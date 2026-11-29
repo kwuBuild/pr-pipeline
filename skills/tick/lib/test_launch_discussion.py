@@ -84,7 +84,7 @@ def test_real_launcher_supplies_complete_context_to_engine(discussion_repo, stag
     # The engine has exited. Clear only this disposable fixture's first run,
     # then dispatch the same head again with edited bodies and discussion.
     completed = wt / ('completion.json' if stage == 'review' else 'result.json')
-    for _ in range(100):
+    for _ in range(600):
         if completed.is_file() and completed.stat().st_size > 0:
             break
         time.sleep(0.05)
@@ -201,7 +201,7 @@ def run_launch(repo, env):
 
 
 def await_proof(wt):
-    for _ in range(200):
+    for _ in range(600):
         proof = wt / 'engine-consumption.json'
         if proof.exists():
             return json.loads(proof.read_text())

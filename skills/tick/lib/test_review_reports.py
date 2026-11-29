@@ -501,11 +501,13 @@ def wait_for_engine_result(worktree):
 
     The engine's stdout is redirected to ``result.json``, so a non-empty file
     can still be mid-write. Like the tick, treat it as complete only after the
-    marker's PID has exited.
+    marker's PID has exited. The deadline only bounds a hung engine: CI runs
+    the suite with one pytest-xdist worker per CPU, so a loaded runner can
+    take several seconds to start and finish the engine subprocess.
     """
     result = worktree / "result.json"
     pid = json.loads((worktree / "dispatch.json").read_text())["pid"]
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if result.exists() and result.stat().st_size and not pid_running(pid):
             return
