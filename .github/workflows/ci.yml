@@ -9,6 +9,24 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its older CI run. Nobody reads the old
+# result, and its macOS jobs hold the account's limited macOS runner slots, so
+# the run for the newest commit waits behind it. The group key is the workflow
+# plus the PR number, so each push to one PR lands in that PR's group and
+# cancels the run already in it.
+#
+# Pushes to main are the exception: they are never cancelled. Each merge commit
+# keeps its own complete result, so a failure traces to the commit that caused
+# it. Two settings hold this, and both are needed:
+#   - cancel-in-progress is true only for `pull_request` events.
+#   - A push has no PR number, so its group falls back to the commit SHA. Each
+#     main commit is then alone in its group. A shared group would still let a
+#     newer queued run cancel an older *pending* one, even without
+#     cancel-in-progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     # The runtime contract is "stdlib only, Python >= 3.11". Prove it on both
