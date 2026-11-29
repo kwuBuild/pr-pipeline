@@ -2199,7 +2199,12 @@ _CONFIG_KEYS += tuple(_INT_SETTINGS)
 
 # Setup evidence belongs only to the repository it measured. It neither
 # inherits from defaults nor changes when an operator edits a routing key.
-_CONFIG_PROBE_KEYS = ("probed_impl_engine", "probed_model")
+_IMPL_PROBE_KEYS = ("probed_impl_engine", "probed_model")
+_FIX_PROBE_KEYS = ("probed_fix_engine", "probed_fix_model")
+_CONFIG_PROBE_KEYS = (*_IMPL_PROBE_KEYS, *_FIX_PROBE_KEYS)
+
+CODEX_WRITE_POLICY = "workspace-write with --approve-for-me"
+
 
 # Wakes the cadence contract never picks (see compute_next_wake), refused
 # rather than moved: a configured interval must be the interval that runs.
@@ -2332,6 +2337,8 @@ class ResolvedConfig:
             setup evidence, independent of routing defaults and CLI flags.
             ``None`` for older setups without evidence or invalid metadata
             (which also adds a startup error).
+        probed_fix_route: The equivalent engine/model pair for the fixer. Older
+            single-stage records supply no fixer evidence.
         loop_short_poll_seconds: Wake while work is queued, at capacity, or
             unknown.
         loop_max_poll_seconds: Longest wait while an engine is in flight.
@@ -2377,6 +2384,7 @@ class ResolvedConfig:
     fix_effort: str = ""
     requested_routes: tuple[tuple[str, str], ...] = ()
     probed_route: tuple[str, str] | None = None
+    probed_fix_route: tuple[str, str] | None = None
     loop_short_poll_seconds: int = LOOP_SHORT_POLL_SECONDS
     loop_max_poll_seconds: int = LOOP_MAX_POLL_SECONDS
     loop_heartbeat_seconds: int = LOOP_HEARTBEAT_SECONDS
@@ -2718,6 +2726,18 @@ def _resolve_string(
     return stripped, ""
 
 
+def codex_policy_problem(permission_mode: str, engine_settings: str) -> str:
+    """Identify Claude restrictions the native Codex writer cannot enforce."""
+    incompatible = []
+    if permission_mode != "auto":
+        incompatible.append("permission_mode=" + permission_mode)
+    if engine_settings:
+        incompatible.append("engine_settings")
+    if incompatible:
+        return "Codex write stages cannot enforce " + " and ".join(incompatible)
+    return ""
+
+
 def valid_engine_settings(value: str) -> bool:
     """Return whether ``value`` is a ``claude --settings`` value engines may get.
 
@@ -3039,9 +3059,15 @@ def resolve_config(
     tuning_errors.extend(_stall_bound_problems(ints))
     routes, route_problems = _resolve_routes(layers)
     tuning_errors.extend(route_problems)
+    if "codex" in (routes["impl_engine"], routes["fix_engine"]):
+        problem = codex_policy_problem(permission_mode, engine_settings)
+        if problem:
+            tuning_errors.append(problem)
     requested_routes = requested_write_routes(layers, routes)
     probed_route, probe_problems = _resolve_probed_route(repo_section, repo)
     tuning_errors.extend(probe_problems)
+    probed_fix_route, fix_probe_problems = _resolve_probed_route(repo_section, repo, _FIX_PROBE_KEYS)
+    tuning_errors.extend(fix_probe_problems)
     errors.extend(tuning_errors)
 
     login, problem, warning = _resolve_login(packaged, declared["operator"])
@@ -3077,6 +3103,7 @@ def resolve_config(
         fix_effort=routes["fix_effort"],
         requested_routes=tuple(requested_routes.items()),
         probed_route=probed_route,
+        probed_fix_route=probed_fix_route,
         login=login,
         allow_touching=allow_touching,
         approved_reviewers=approved_reviewers,
@@ -3145,22 +3172,23 @@ def config_error_settings(config: ResolvedConfig, repo: str) -> list[str]:
 
 
 def _resolve_probed_route(
-    section: Mapping[str, object], repo: str,
+    section: Mapping[str, object], repo: str, keys: tuple[str, str] = _IMPL_PROBE_KEYS,
 ) -> tuple[tuple[str, str] | None, list[str]]:
     """Read setup's evidence without inferring it from routing defaults."""
-    if not any(key in section for key in _CONFIG_PROBE_KEYS):
+    if not any(key in section for key in keys):
         return None, []
     label = f'[repos."{repo}"]'
     missing = [f"{label} {key}: missing setup probe metadata; rerun setup"
-               for key in _CONFIG_PROBE_KEYS if key not in section]
+               for key in keys if key not in section]
     if missing:
         return None, missing
+    engine_key, model_key = keys
     engine, engine_problem = _resolve_string(
-        (label, section["probed_impl_engine"]), "probed_impl_engine", "",
+        (label, section[engine_key]), engine_key, "",
         lambda value: value in ENGINE_ROUTES,
     )
     model, model_problem = _resolve_string(
-        (label, section["probed_model"]), "probed_model", "",
+        (label, section[model_key]), model_key, "",
         lambda value: ENGINE_MODEL_RE.fullmatch(value) is not None,
         blank_means="the engine's default model",
     )
@@ -3841,6 +3869,8 @@ def render_implementation_escalation_comment(
     permission_mode: object,
     verify_tools: object,
     evidence_path: str,
+    engine: str = "claude",
+    permission_policy: object = None,
 ) -> str:
     """Explain a result-driven implementer escalation from dispatch evidence.
 
@@ -3856,13 +3886,18 @@ def render_implementation_escalation_comment(
         if sentinel else "the implementer ended without a completion sentinel"
     )
     unknown = "unknown (not recorded at dispatch)"
-    mode = permission_mode if permission_mode in ("auto", "dontAsk") else unknown
+    if engine == "codex":
+        policy = CODEX_WRITE_POLICY if permission_policy == CODEX_WRITE_POLICY else unknown
+        policy_line = f"- Permission policy at dispatch: {policy}"
+    else:
+        mode = permission_mode if permission_mode in ("auto", "dontAsk") else unknown
+        policy_line = f"- Permission mode at dispatch: {mode}"
     lines = [
         "**Implementer run — escalated for a human decision.**",
         "",
         f"- Why it stopped: {stopped}",
         f"- Engine sentinel: {f'`{sentinel}`' if sentinel else '_none emitted_'}",
-        f"- Permission mode at dispatch: {mode}",
+        policy_line,
         "",
         "**Engine's last message (bounded excerpt)**",
         "",
@@ -3891,21 +3926,24 @@ def render_implementation_escalation_comment(
         ])
     else:
         lines.extend(["", "Denied commands: none recorded in the result."])
-    if not isinstance(verify_tools, list) or not all(isinstance(v, str) for v in verify_tools):
-        grants = unknown
-    elif not verify_tools:
-        grants = "none (empty at dispatch)"
-    else:
-        entries = [
-            v[:500] + (" … (truncated)" if len(v) > 500 else "")
-            for v in verify_tools[:10]
-        ]
-        if len(verify_tools) > 10:
-            entries.append("… (truncated; first 10 grants shown)")
-        grants = _sanitize_engine_report("\n".join(entries))
+    if engine != "codex":
+        if not isinstance(verify_tools, list) or not all(isinstance(v, str) for v in verify_tools):
+            grants = unknown
+        elif not verify_tools:
+            grants = "none (empty at dispatch)"
+        else:
+            entries = [
+                v[:500] + (" … (truncated)" if len(v) > 500 else "")
+                for v in verify_tools[:10]
+            ]
+            if len(verify_tools) > 10:
+                entries.append("… (truncated; first 10 grants shown)")
+            grants = _sanitize_engine_report("\n".join(entries))
+        lines.extend([
+            "", "**Verification grants at dispatch (bounded excerpt)**",
+            "", "```text", grants, "```",
+        ])
     lines.extend([
-        "", "**Verification grants at dispatch (bounded excerpt)**",
-        "", "```text", grants, "```",
         "", "**Full output:** local evidence on the machine that ran the tick:",
         "", "```text", _neutralize_comment_markup(evidence_path), "```",
     ])
@@ -4788,7 +4826,7 @@ _REQUIRED_MARKER_FIELDS = frozenset(
 _ALLOWED_MARKER_KEYS = _REQUIRED_MARKER_FIELDS | frozenset(
     {"pid", "start_time", "pgid", "state", "base_tip_sha", "pr_body",
      "fix_round", "review_sha256", "verification_unconfigured",
-     "permission_mode", "verify_tools", "stall_seconds",
+     "permission_mode", "verify_tools", "permission_policy", "stall_seconds",
      "stall_startup_grace_seconds", "report_protocol_version", "review_handoff",
      "approved_input_sha256", "report_transport"}
 )
@@ -5052,6 +5090,14 @@ def valid_marker(
 
     # Implementer launch policy is one optional snapshot. Old markers omit it;
     # a partial or malformed snapshot could misstate what the engine received.
+    if "permission_policy" in obj and (
+        obj.get("engine") != "codex" or stage not in ("implement", "fix")
+        or obj["permission_policy"] != CODEX_WRITE_POLICY
+        or "permission_mode" in obj or "verify_tools" in obj
+    ):
+        return False
+    # Older Codex implementer markers carry Claude fields. Preserve custody;
+    # render_implementation_escalation_comment ignores those fields for Codex.
     if "permission_mode" in obj or "verify_tools" in obj:
         grants = obj.get("verify_tools")
         if (

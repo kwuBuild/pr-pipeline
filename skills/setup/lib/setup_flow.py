@@ -200,6 +200,8 @@ def run_probe(
         A JSON-serialisable report with ``outcome`` and ``detail``.
     """
     if impl_engine == "codex":
+        if problem := pipeline.codex_policy_problem("auto", engine_settings):
+            raise SetupRefused(problem)
         return _codex_probe(repo, model=model, effort=effort or "", stage=stage,
                             verify_tools=verify_tools, engine_settings=engine_settings)
     allowed = probe_allowed_tools(verify_tools)
@@ -291,6 +293,9 @@ def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequ
     """
     requested = {key: routes.get(key, "") for key in pipeline.WRITE_ROUTE_KEYS}
     resolved = effective_routes(requested)
+    if "codex" in (resolved["impl_engine"], resolved["fix_engine"]):
+        if problem := pipeline.codex_policy_problem("auto", engine_settings):
+            raise SetupRefused(problem)
     reports: dict[str, dict[str, object]] = {}
     previous = None
     for stage, engine_key, model_key, effort_key in (
@@ -342,7 +347,7 @@ def _codex_probe(repo: str, *, model: str, effort: str, stage: str,
     report = {"repo": repo, "impl_engine": "codex", "model": model, "effort": effort,
               "stage": stage, "verify_tools": list(verify_tools), "engine_settings": engine_settings,
               "engine_version": _engine_version("codex", env), "argv": argv,
-              "permission_policy": "workspace-write with --approve-for-me",
+              "permission_policy": pipeline.CODEX_WRITE_POLICY,
               "authenticated_push_proven": False, "outcome": AUTO_FAILED,
               "detail": "Local probe failed; no adoption proof."}
     with tempfile.TemporaryDirectory(prefix="pr-pipeline-codex-probe-") as directory:
@@ -687,8 +692,12 @@ def plan_config(
         measured_stages = record.get("stages", {})
         for stage, engine in (("implement", probed_engine),
                               ("fix", measured_routes.get("fix_engine", probed_engine))):
+            if engine != "codex":
+                continue
+            if problem := pipeline.codex_policy_problem(permission_mode, engine_settings):
+                raise SetupRefused(problem)
             stage_report = measured_stages.get(stage, {}) if isinstance(measured_stages, dict) else {}
-            if engine == "codex" and (not isinstance(stage_report, dict) or stage_report.get("outcome") != PASS):
+            if not isinstance(stage_report, dict) or stage_report.get("outcome") != PASS:
                 raise SetupRefused(f"Codex {stage} requires its own passing probe; dontAsk is a Claude-only remedy")
     if not verify_tools and outcome != PASS:
         raise SetupRefused(
@@ -745,6 +754,9 @@ def plan_config(
         section["impl_effort"] = record["impl_effort"]
     section["probed_impl_engine"] = probed_engine
     section["probed_model"] = probed_model
+    # A legacy single-stage probe supplies no evidence for the fixer.
+    section.pop("probed_fix_engine", None)
+    section.pop("probed_fix_model", None)
     if "routes" in record:
         # Persist the request, not the measurement: a blank fixer key keeps
         # following the implementer route a later run resolves (#127). The
@@ -759,6 +771,8 @@ def plan_config(
             raise SetupRefused("the requested stage routes do not resolve to the measured routes; rerun the probe")
         if (resolved["impl_engine"], resolved["model"]) != (probed_engine, probed_model):
             raise SetupRefused("recorded impl_engine/model route mismatch; rerun the probe")
+        section["probed_fix_engine"] = resolved["fix_engine"]
+        section["probed_fix_model"] = resolved["fix_model"]
         section["impl_model"] = requested["impl_model"]
         # Write a key only when the request differs from what the config
         # already resolves to, so an unspecified setting keeps its layer

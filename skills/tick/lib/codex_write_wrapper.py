@@ -36,7 +36,8 @@ def engine_argv(*, model: str = "", effort: str = "") -> list[str]:
 def collect_stream(stream: Iterable[str], heartbeat: ProgressHeartbeat) -> dict:
     """Require a terminal turn, retain failure, and use only agent final text."""
     final = ""
-    error = ""
+    diagnostic = ""
+    terminal_error = ""
     completed = False
     malformed = False
     usage = None
@@ -64,12 +65,18 @@ def collect_stream(stream: Iterable[str], heartbeat: ProgressHeartbeat) -> dict:
                     malformed = True
         elif kind == "turn.completed":
             completed = True
+            # exec JSONL emits a top-level error for recoverable reconnects.
+            # A terminal turn.failed, malformed stream or nonzero exit still wins.
+            diagnostic = ""
             usage = event.get("usage")
         elif kind in {"turn.failed", "error"}:
             detail = event.get("error", event)
             message = detail.get("message") if isinstance(detail, dict) else detail
-            error = message if isinstance(message, str) and message else "Codex turn failed"
+            diagnostic = message if isinstance(message, str) and message else "Codex turn failed"
+            if kind == "turn.failed":
+                terminal_error = diagnostic
             completed = False
+    error = terminal_error or diagnostic
     failed = bool(error or malformed or not completed or not final.strip())
     result = {
         "type": "result", "engine": "codex", "is_error": failed,

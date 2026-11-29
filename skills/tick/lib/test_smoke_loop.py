@@ -748,6 +748,8 @@ elif a[:2] == [kind, "edit"]:
     (root / "label").write_text(a[a.index("--add-label") + 1])
     sys.exit(0)
 elif a[:2] == [kind, "comment"]:
+    if "--body-file" in a:
+        (root / "posted-comment.md").write_text(Path(a[a.index("--body-file") + 1]).read_text())
     print("https://example.invalid/comment/1"); sys.exit(0)
 else:
     (root / "unexpected").write_text(repr(a))

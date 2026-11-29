@@ -18,6 +18,23 @@ from test_review_reports import (  # noqa: F401
 from test_fixer_reports import original, prepare_fixer  # noqa: F401
 
 
+@pytest.mark.parametrize("route,setting,key", [
+    ("--fix-engine", 'permission_mode="dontAsk"', "permission_mode"),
+    ("--impl-engine", """engine_settings='{"permissions":{"deny":["Bash(false)"]}}'""", "engine_settings"),
+])
+def test_codex_cli_refuses_incompatible_writer_policy(loop_repo, route, setting, key):
+    root, env = loop_repo
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write(setting + "\n")
+    env.update(LOOP_TEST_STAGE="implement", PR_PIPELINE_PYTHON=sys.executable)
+    (root / "label").write_text("ai:available")
+    command = ["bash", str(Path(__file__).parents[1] / "tick.sh"), "#7", route, "codex"]
+    run = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=40)
+    assert run.returncode == 3 and key in run.stderr and "Codex" in run.stderr, run.stderr
+    assert (root / "label").read_text() == "ai:available"
+    assert not (root / ".claude/worktrees/issue-7/dispatch.json").exists()
+
+
 @pytest.mark.parametrize("selection", [[], ["#7"], ["--only", "#7"]])
 def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, selection):
     root, env = loop_repo
@@ -32,6 +49,9 @@ def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, s
     assert first.returncode == 0, first.stderr
     worktree = root / ".claude/worktrees/issue-7"
     wait_for_artifact(worktree / "result.json")
+    marker = json.loads((worktree / "dispatch.json").read_text())
+    assert marker["permission_policy"] == "workspace-write with --approve-for-me"
+    assert "permission_mode" not in marker and "verify_tools" not in marker
     assert (worktree / ".git").is_file()
     assert subprocess.check_output([env["LOOP_TEST_GIT"], "symbolic-ref", "--short", "HEAD"],
         cwd=worktree, text=True).strip() == "agent/issue-7"
@@ -43,6 +63,9 @@ def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, s
     assert second.returncode == 0, second.stderr
     assert (root / "label").read_text() == "ai:needs-human-decision"
     assert not (worktree / "dispatch.json").exists()
+    posted = (root / "posted-comment.md").read_text()
+    assert "Permission policy at dispatch: workspace-write with --approve-for-me" in posted
+    assert "Verification grants at dispatch" not in posted
 
 
 @pytest.mark.parametrize("case", ["mixed", "no-change", "unresolved", "missing", "quota", "nonzero"])
@@ -56,6 +79,7 @@ def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, ori
     wait_for_artifact(worktree / "result.json")
     marker = json.loads((worktree / "dispatch.json").read_text())
     result = json.loads((worktree / "result.json").read_text())
+    assert marker["permission_policy"] == "workspace-write with --approve-for-me"
     assert marker["engine"] == result["engine"] == "codex"
     assert marker["report_protocol_version"] == result["report_protocol_version"] == 2
     assert "report_transport" not in marker
@@ -175,7 +199,7 @@ else:
 (root / "writer-launch.json").write_text(json.dumps({
     "argv": sys.argv[1:], "cwd": str(Path.cwd()), "stdin": bool(prompt),
     "detached": subprocess.run([os.environ["LOOP_TEST_GIT"], "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode != 0,
-    "installed_skill": Path(".agents/skills/pr-pipeline-definition-of-done/SKILL.md").is_file(),
+    "installed_skill": Path(".agents/skills/pr-pipeline-definition-of-done/definition-of-done/SKILL.md").is_file(),
 }))''')
     prefix = f'''import os, sys
 if "--output-schema" in sys.argv:

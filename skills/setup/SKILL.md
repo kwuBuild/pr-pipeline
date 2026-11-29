@@ -49,7 +49,8 @@ not work around it.
    repository's `impl_engine` and `impl_model`, so the tick runs it without flags.
    It preserves blank model intent and existing or inherited effort when no
    effort flag is given. Fixer settings remain explicit or inherited as before.
-   It also writes separate `probed_impl_engine` and `probed_model` evidence.
+   It records each measured route in `probed_impl_engine` / `probed_model`
+   and `probed_fix_engine` / `probed_fix_model`.
    A config edit or flag selecting another route reports `startup_route_unprobed`;
    rerun setup to measure that route. See the [route metadata contract](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
 4. **Each repository**, in order:
@@ -86,7 +87,7 @@ not work around it.
       any other file.
       Codex stages follow the [native probe contract](../tick/README.md#optional-codex-write-stages):
       verify, commit and push in linked worktrees with the dispatch permission
-      preset. Both stages must pass; `dontAsk` cannot remedy a failed Codex probe.
+      preset. Every Codex stage requires a passing probe, `auto`, and empty `engine_settings`.
       The Claude probe asks a headless engine, launched as dispatch launches one, to
       run `git init` in a throwaway directory. That command is in no grant.
       The first run uses `dontAsk`, a negative control that must be denied.
@@ -99,7 +100,7 @@ not work around it.
         pass. Show `detail` and let the operator choose one of two outcomes:
         1. Change the engine route (`--impl-engine`/`--impl-model`) and probe
            again.
-        2. For a failed Claude route, record `--permission-mode dontAsk` with named verification grants.
+        2. When both writers use Claude-family routes, record `--permission-mode dontAsk` with named verification grants.
            If the list is empty, the operator must name the target's
            verification commands, then probe again with them.
 

@@ -801,11 +801,11 @@ best effort, to pace its retry and uses the shipped cadence if that fails. A
 marker written before stall limits were recorded is judged by the shipped
 limits it was dispatched under.
 
-`probed_route` comes from the repository's `probed_impl_engine` and
-`probed_model` metadata. Setup writes it atomically with routing defaults;
-subsequent edits to `impl_engine` or `impl_model` do not change the evidence. The tick
-logs `startup_route_unprobed` when its effective implementer route differs,
-and runs. See the [route metadata contract](../../skills/tick/README.md#deadlines-stall-limits-routing-and-cadence)
+`probed_route` and `probed_fix_route` come from separate repository-local
+engine/model pairs. Setup writes both with the requested routes. The tick logs
+`startup_route_unprobed` for a changed writer or missing Codex stage measurement.
+The permission compatibility check runs before either writer can dispatch.
+See the [route metadata contract](../../skills/tick/README.md#deadlines-stall-limits-routing-and-cadence)
 for validation and older configurations.
 
 Exactly two files are read, both through `_read_toml`:

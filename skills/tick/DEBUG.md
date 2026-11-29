@@ -769,11 +769,9 @@ jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-l
   (`[[defaults]]`, `[[scan]]`) and a relative `$PR_PIPELINE_CONFIG` /
   `$CLAUDE_CONFIG_DIR` are errors too. Grep the tick log for `startup_config_`
   when a setting looks ignored
-- Unprobed engine route: `startup_route_unprobed` means the implementer route
-  this tick ran (after config edits and any `--impl-engine`/`--impl-model` flag)
-  differs from setup's separate `probed_impl_engine`/`probed_model` evidence.
-  The tick still runs. Whether `auto` permission mode works was measured on the
-  recorded route only; rerun setup to probe the new one
+- `startup_route_unprobed` names a writer whose engine or model differs from its
+  setup record, or a Codex writer with no measurement for that stage. Rerun
+  setup to refresh both stage records. A Codex permission conflict stops the tick.
 - Reviewer Codex floor: `codex-cli 0.142.5`
 
 ## Reviewer report failures

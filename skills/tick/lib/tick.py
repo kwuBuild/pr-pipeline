@@ -1012,9 +1012,11 @@ def _fixer_push_permission(head_ref: str) -> str:
     return f"Bash(git push {TARGET_REMOTE} HEAD:refs/heads/{head_ref})"
 
 
-def _verification_prompt(unconfigured: bool) -> str:
+def _verification_prompt(unconfigured: bool, engine: str = "claude") -> str:
     """Supply the engine's dispatch-bound completion obligation."""
     if not unconfigured:
+        if engine == "codex":
+            return "Operator verification commands are configured. Run required checks under the Codex approval policy."
         return (
             "Operator verification grants are configured; "
             "grants are not evidence of execution."
@@ -1165,13 +1167,16 @@ def _launch_codex_engine(
 ) -> subprocess.Popen[bytes] | None:
     """Launch a writer with inherited auth and Codex's automatic approval review.
 
-    Claude permission_mode, verify_tools and engine_settings are deliberately
-    not translated into Codex flags. The shared prompt carries the exact push
-    destination and required checks; Codex policy decides whether each command
+    Strict Claude policies are refused. Verification grants have no Codex flag.
+    The shared prompt carries the exact push destination and required checks.
+    Codex policy decides whether each command
     may execute. Denial must be reported, never retried with broader policy.
     """
     handles = []
     try:
+        problem = pipeline.codex_policy_problem(permission_mode, engine_settings)
+        if problem:
+            raise ValueError(problem)
         pipeline.validate_target_context(
             pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE), cwd=wt_dir, env=env,
         )
@@ -7957,6 +7962,7 @@ def _harvest_one_implementer(
     dispatch_id = ""
     engine = "claude"
     verification_unconfigured = False
+    permission_policy: object = None
     permission_mode: object = None
     verify_tools: object = None
     if os.path.isfile(dispatch_path):
@@ -7966,6 +7972,7 @@ def _harvest_one_implementer(
         except (OSError, json.JSONDecodeError):
             marker = None
         if isinstance(marker, dict):
+            permission_policy = marker.get("permission_policy")
             permission_mode = marker.get("permission_mode")
             verify_tools = marker.get("verify_tools")
             verification_unconfigured = marker.get("verification_unconfigured") is True
@@ -8220,6 +8227,8 @@ def _harvest_one_implementer(
             reason=str(harvest_result.get("reason", "")),
             permission_mode=permission_mode,
             verify_tools=verify_tools,
+            engine=engine,
+            permission_policy=permission_policy,
             evidence_path=_harvest_evidence_path(wt_root, "issue", n, dispatch_id),
         )
         # Record the decision before the transition starts, so a failed or
@@ -9856,7 +9865,9 @@ def _existing_marker_blocks_dispatch(
     return True
 
 
-def _dispatch_config_errors(config: pipeline.ResolvedConfig) -> list[str]:
+def _dispatch_config_errors(
+    config: pipeline.ResolvedConfig, engine: str, permission_mode: str,
+) -> list[str]:
     """Return the configuration errors that should stop one engine dispatch.
 
     Dispatch reads ``verify_tools`` and ``engine_settings`` again before each
@@ -9864,8 +9875,10 @@ def _dispatch_config_errors(config: pipeline.ResolvedConfig) -> list[str]:
     admission cap, deadline, stall, round, cooldown, cadence, route or probe
     metadata keys. The tick reads
     those once, at its startup gate, and runs on the values validated there; an
-    edit made since then is the next tick's to refuse. Escalating this item
-    over a key its dispatch does not read would change the tick partway through.
+    edit made since then is the next tick's to refuse. The selected engine
+    and permission mode remain pinned while engine_settings is read again,
+    so check compatibility against the actual arguments about to launch.
+    An edit to an unrelated tuning key takes effect on the next tick.
 
     Args:
         config: The configuration dispatch just resolved.
@@ -9873,7 +9886,12 @@ def _dispatch_config_errors(config: pipeline.ResolvedConfig) -> list[str]:
     Returns:
         The errors that apply to this dispatch.
     """
-    return [e for e in config.errors if e not in config.tuning_errors]
+    errors = [e for e in config.errors if e not in config.tuning_errors]
+    if engine == "codex":
+        problem = pipeline.codex_policy_problem(permission_mode, config.engine_settings)
+        if problem:
+            errors.append(problem)
+    return errors
 
 
 def _escalate_dispatch_setup_failure(
@@ -11549,7 +11567,7 @@ def _dispatch_one_implementer(
         return
 
     config = pipeline.resolve_config(TRUSTED_HEAD_REPO)
-    dispatch_errors = _dispatch_config_errors(config)
+    dispatch_errors = _dispatch_config_errors(config, impl_engine, permission_mode)
     if dispatch_errors:
         _escalate_dispatch_setup_failure(
             entity="issue", number=issue_number,
@@ -11579,11 +11597,13 @@ def _dispatch_one_implementer(
         "dispatch_id": dispatch_id,
         "state": "launching",
         "verification_unconfigured": verification_unconfigured,
-        "permission_mode": permission_mode,
-        "verify_tools": list(config.verify_tools),
         "stall_seconds": stall_seconds,
         "stall_startup_grace_seconds": stall_startup_grace_seconds,
     }
+    if impl_engine == "codex":
+        lease_marker["permission_policy"] = pipeline.CODEX_WRITE_POLICY
+    else:
+        lease_marker.update(permission_mode=permission_mode, verify_tools=list(config.verify_tools))
     try:
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
@@ -11609,7 +11629,7 @@ def _dispatch_one_implementer(
         )
     prompt = load_prompt_template("implementer", {
         "target_remote": TARGET_REMOTE,
-        "verification_context": _verification_prompt(verification_unconfigured),
+        "verification_context": _verification_prompt(verification_unconfigured, impl_engine),
         "issue_number": issue_number,
         "issue_title": issue_title,
         "issue_body": issue_body,
@@ -11761,7 +11781,7 @@ def _dispatch_one_implementer(
             details={
                 "model": model or None,
                 "effort": (effort or None) if impl_engine == "codex" else engine_extra_env.get("CLAUDE_CODE_EFFORT_LEVEL"),
-                **({"permission_policy": "workspace-write with --approve-for-me"} if impl_engine == "codex" else {}),
+                **({"permission_policy": pipeline.CODEX_WRITE_POLICY} if impl_engine == "codex" else {}),
             },
         )
 
@@ -12648,7 +12668,7 @@ def _dispatch_one_fixer(
         return
 
     config = pipeline.resolve_config(TRUSTED_HEAD_REPO)
-    dispatch_errors = _dispatch_config_errors(config)
+    dispatch_errors = _dispatch_config_errors(config, impl_engine, permission_mode)
     if dispatch_errors:
         _escalate_dispatch_setup_failure(
             entity="pr", number=pr_number,
@@ -12677,6 +12697,8 @@ def _dispatch_one_fixer(
         "stall_seconds": stall_seconds,
         "stall_startup_grace_seconds": stall_startup_grace_seconds,
     }
+    if impl_engine == "codex":
+        lease_marker["permission_policy"] = pipeline.CODEX_WRITE_POLICY
     # PR-body revision provenance, pinned here because none of it can be
     # recovered at harvest: by then the body may already have been replaced (by
     # this run) or edited (by a human), and either reading would defeat the
@@ -12741,7 +12763,7 @@ def _dispatch_one_fixer(
             "No operator-defined verification grants. Set verification_waiver to "
             + pipeline.VERIFICATION_WAIVER + "; this waiver is not evidence that checks passed. "
             "Required checks remain mandatory; if unavailable use NEEDS_HUMAN_DECISION."
-            if verification_unconfigured else "Operator verification grants are configured. Required checks must pass."
+            if verification_unconfigured else _verification_prompt(False, impl_engine) + " Required checks must pass."
         ),
         "pr_number": pr_number,
         **context_values,
@@ -12913,7 +12935,7 @@ def _dispatch_one_fixer(
                 "head_sha": head_sha[:8],
                 "model": model or None,
                 "effort": (effort or None) if impl_engine == "codex" else engine_extra_env.get("CLAUDE_CODE_EFFORT_LEVEL"),
-                **({"permission_policy": "workspace-write with --approve-for-me"} if impl_engine == "codex" else {}),
+                **({"permission_policy": pipeline.CODEX_WRITE_POLICY} if impl_engine == "codex" else {}),
             },
         )
 
@@ -13739,37 +13761,27 @@ def _run_single_tick_locked(
 def _report_unprobed_route(
     config: pipeline.ResolvedConfig, tick_log: TickLog | None,
 ) -> None:
-    """Report an implementer route that differs from the one setup probed.
-
-    Setup probes one route — whether ``auto`` permission mode approves an
-    ungranted command on it — and records it in the repository's section. A
-    config edit or flag that changes the route runs without that measurement.
-    That is the operator's call to make, so the tick reports it and runs.
-
-    Args:
-        config: The configuration this tick runs on.
-        tick_log: Tick log handle, or ``None``.
-    """
-    if config.probed_route is None:
+    """Compare each writer against its recorded engine and model at startup."""
+    differences = []
+    for stage, engine, model, recorded in (
+        ("implementer", config.impl_engine, config.model, config.probed_route),
+        ("fixer", config.fix_engine, config.fix_model, config.probed_fix_route),
+    ):
+        effective = (engine, pipeline.effective_engine_model(engine, model))
+        route = f"{stage} route {_route_text(*effective)}"
+        if recorded is None:
+            if engine == "codex":
+                differences.append(f"{route} has no recorded setup probe")
+            continue
+        probed = (recorded[0], pipeline.effective_engine_model(*recorded))
+        if effective != probed:
+            differences.append(
+                f"{route} differs from the route /pr-pipeline:setup probed for "
+                f"{TRUSTED_HEAD_REPO} ({_route_text(*probed)})"
+            )
+    if not differences:
         return
-    probed_engine, probed_model = config.probed_route
-    effective = (
-        config.impl_engine,
-        pipeline.effective_engine_model(config.impl_engine, config.model),
-    )
-    probed = (
-        probed_engine,
-        pipeline.effective_engine_model(probed_engine, probed_model),
-    )
-    if effective == probed:
-        return
-    msg = (
-        f"tick: implementer route {_route_text(*effective)} differs from the "
-        f"route /pr-pipeline:setup probed for {TRUSTED_HEAD_REPO} "
-        f"({_route_text(*probed)}); permission mode "
-        f"{config.permission_mode!r} was not measured on this route — rerun "
-        "setup to probe it"
-    )
+    msg = "tick: " + "; ".join(differences) + " — rerun setup to probe the selected routes"
     print(msg, file=sys.stderr)
     if tick_log is not None:
         tick_log.log(

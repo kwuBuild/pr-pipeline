@@ -159,6 +159,11 @@ def test_setup_writes_exact_measured_stage_routes(monkeypatch, tmp_path):
     _, _, merged, _ = setup_flow.plan_config("owner/repo", login="owner", verify_tools=[],
         permission_mode="auto", base_ref="main")
     assert {k: merged["repos"]["owner/repo"].get(k) for k in requested} == requested
+    assert merged["repos"]["owner/repo"]["probed_fix_engine"] == "claude"
+    assert merged["repos"]["owner/repo"]["probed_fix_model"] == "sonnet"
+    with pytest.raises(setup_flow.SetupRefused, match="permission_mode"):
+        setup_flow.plan_config("owner/repo", login="owner", verify_tools=[],
+            permission_mode="dontAsk", base_ref="main")
 
 
 @pytest.mark.parametrize("requested", [
@@ -825,6 +830,8 @@ def test_write_config_keeps_everything_else_the_operator_wrote(doubles) -> None:
         "impl_model": "",
         "probed_impl_engine": "claude",
         "probed_model": "",
+        "probed_fix_engine": "claude",
+        "probed_fix_model": "",
     }
     assert path.with_name("config.toml.bak").exists()
 

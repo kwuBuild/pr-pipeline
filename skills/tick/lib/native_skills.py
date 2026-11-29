@@ -62,9 +62,9 @@ def reviewer_prompt(paths: dict[str, str]) -> str:
 def prepare_writer(*, install_root: Path, worktree: Path, skills: Sequence[str]) -> dict[str, str]:
     """Expose installed skills without changing user or target-owned entries.
 
-    Only new links created by this call are rolled back on failure. A retry
-    accepts an identical link. Normal teardown belongs to worktree cleanup;
-    it never removes the operator's home catalog.
+    Each link lives inside a self-ignoring directory owned by this worktree.
+    A retry accepts only the complete existing layout. Worktree cleanup removes
+    the local catalog.
     """
     sources = {}
     for name in skills:
@@ -83,16 +83,27 @@ def prepare_writer(*, install_root: Path, worktree: Path, skills: Sequence[str])
     paths = {}
     try:
         for name, source in sources.items():
-            link = root / f"{CLAUDE_NAMESPACE}-{name}"
-            if link.is_symlink() and link.resolve() == source:
-                pass
+            slot = root / f"{CLAUDE_NAMESPACE}-{name}"
+            link = slot / name
+            ignore = slot / ".gitignore"
+            try:
+                slot.mkdir()
+            except FileExistsError:
+                if (
+                    slot.is_symlink() or not slot.is_dir()
+                    or not link.is_symlink() or link.readlink() != source
+                    or ignore.is_symlink() or not ignore.is_file()
+                    or ignore.read_bytes() != b"*\n"
+                ):
+                    raise FileExistsError(f"skill catalog collision: {slot}")
             else:
+                created.append(slot)
+                ignore.write_bytes(b"*\n")
                 link.symlink_to(source, target_is_directory=True)
-                created.append(link)
             paths[name] = str(link / "SKILL.md")
     except OSError:
-        for link in reversed(created):
-            link.unlink()
+        for slot in reversed(created):
+            shutil.rmtree(slot)
         raise
     return paths
 

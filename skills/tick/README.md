@@ -417,7 +417,8 @@ there, so a later edit does not move them for an engine already running.
 
 `/pr-pipeline:setup` sets `impl_engine` and `impl_model` in the repository's section,
 so the tick runs the measured route without flags. In the same atomic config
-write, it records separate `probed_impl_engine` and `probed_model` evidence.
+write, it records the measured engine/model for each stage in
+`probed_impl_engine` / `probed_model` and `probed_fix_engine` / `probed_fix_model`.
 Setup keeps the requested model separate from the measured model: a blank
 `impl_model` stays blank, while `probed_model` records the effective model.
 An explicit setup `--impl-effort` is recorded as `impl_effort`; omission keeps
@@ -425,10 +426,9 @@ the existing setting or its inheritance. Setup does not resolve and pin fixer
 settings. Old probe records remain readable; their recorded `model` retains
 its prior meaning. Setup writes canonical names in the selected repository
 section and preserves other sections.
-These two metadata keys apply only to that repository; they do not inherit
-from `[defaults]` or CLI flags. Edit routing defaults as needed, and refresh
-probe metadata only by rerunning setup. Both metadata keys must be present
-and valid together; a partial or malformed record stops startup with exit 3.
+Each pair belongs to the repository section. Both keys in a recorded pair must
+be valid together. A partial or malformed pair stops startup with exit 3.
+Rerun setup to refresh the measurements.
 
 Setup writes `impl_model` as requested, not as it resolved. It writes
 `impl_effort`, `fix_engine`, `fix_model` and `fix_effort` as requested, but
@@ -442,13 +442,11 @@ stays an inheritance rule after setup, so a later `--impl-model`,
 explicit fixer key stays pinned. `write-config` refuses a record whose request does not resolve to the
 measured routes, including a record without `requested_routes`; rerun the probe.
 
-When a config edit or flag selects a different implementer route, the tick
-prints `tick: implementer route … differs from the route /pr-pipeline:setup
-probed …` at startup, logs `startup_route_unprobed`, and runs. Setup measured
-`auto` permission mode on one route only; rerun setup to measure another. A
-repository set up before separate probe metadata was recorded has no recorded
-route, so the tick has nothing to compare against; rerun setup to record it.
-Mutable routing defaults alone never count as probe evidence.
+When an engine or model differs from its stage's recorded probe, the tick logs
+`startup_route_unprobed` and names the affected writer. A Codex writer with
+no recorded probe also triggers this advisory, including a fixer selected
+after an older setup. Rerun setup to measure the selected routes. Incompatible
+permission settings stop startup before dispatch.
 
 ### Unconfigured targets
 
@@ -1282,9 +1280,18 @@ that approval through the configured reviewer. A denied required action must
 produce `NEEDS_HUMAN_DECISION`; neither the controller nor the engine changes
 the policy or selects a fallback provider.
 
-Claude's `permission_mode`, `engine_settings`, and `verify_tools` are not
-translated into Codex grants. The target's verification instructions remain
-mandatory. The writer inherits authentication and native configuration; the
+Setup and tick refuse either Codex write stage when the effective configuration
+has `permission_mode = "dontAsk"` or a non-empty `engine_settings`. This also
+applies to CLI overrides, including a fixer-only override. `verify_tools` grants
+commands to Claude. Codex uses its approval reviewer for protected commands.
+The target's required verification still applies.
+
+The push destination in a Codex writer prompt is advisory. The controller
+enforces no refspec, force-push, branch-deletion or `gh` mutation limit on that
+writer. Target branch protections backstop protected refs. The inherited
+credential's repository permissions bound GitHub API access.
+
+The writer inherits authentication and native configuration; the
 reviewer's scrubbed HOME and read-only settings are separate. No new project
 trust is persisted. Choose the CLI on PATH explicitly if a shell wrapper
 selects a different installation in the target checkout.
@@ -1307,10 +1314,11 @@ The [2026-11-22 validation record](../../docs/working/codex-write-stage-validati
 captures the measured CLI, policy, pushed heads, and complete native trial.
 
 `native_skills.prepare_writer` links the installed skill directories under
-`.agents/skills/pr-pipeline-<name>` in each worktree. It preserves existing
-catalog entries, refuses collisions and symlinked catalog parents, and rolls
-back only links it created if setup fails. Normal worktree cleanup owns link
-removal. Do not commit these links. Prompts name the canonical installed source
+a dedicated `.agents/skills/pr-pipeline-<name>/` directory per skill. A local
+`.gitignore` excludes its contents, including itself, from ordinary Git staging.
+Preparation refuses collisions and symlinked catalog parents. A failed
+preparation removes only the directories it created. Worktree cleanup removes
+the links after the run. Prompts name the canonical installed source
 so a same-named target skill cannot silently substitute its contents. Native
 skill discovery grants no permissions; loading telemetry does not prove
 compliance. Codex write telemetry currently reports skill use as unavailable.
@@ -1319,10 +1327,13 @@ The Codex wrapper requires final agent text, a completed turn, and successful
 child exit. It emits the existing stage report plus Codex transport metadata;
 fixer reports retain their dispatch/head/review bindings. Harvest still waits
 for the whole process group to die and rejects a missing Codex transport on a
-Codex marker. Heartbeats are advisory. Quota failures use the Codex cooldown
+Codex marker. A successful terminal turn supersedes earlier reconnect diagnostics.
+A failed turn, incomplete stream, malformed JSONL or nonzero exit fails the run.
+Heartbeats are advisory. Writer quota failures use the Codex cooldown
 domain and existing stage retry limits; versioned fixer failures retain the
-existing escalation contract. Usage comes from Codex counters, not Claude
-counters. Existing Claude markers remain recoverable.
+existing escalation contract. The Codex reviewer runs independently of the
+writer cooldown. Usage comes from Codex counters. Existing Claude markers
+remain recoverable.
 
 The reviewer remains a separate read-only Codex session. Using Codex for both
 writing and review does not establish different model families. Author-led
@@ -1444,23 +1455,12 @@ grants, because that combination strands an engine mid-run. The probe does not
 settle what a denied command does to an otherwise healthy headless run (design
 open question 12.3); it records only whether the command ran.
 
-**Codex uses different controls.** On the locally inspected `codex-cli 0.155.1`,
-`codex exec --help` exposes `--approve-for-me`: automatic review of approval
-requests with a `workspace-write` sandbox. Its configuration uses
-`approval_policy = "on-request"` and `approvals_reviewer = "auto_review"`.
-Actions already permitted by the sandbox proceed normally; eligible requests
-to cross its boundary go to a separate reviewer, which can approve or deny.
-Denial can still stop an unattended task. See OpenAI's
-[auto-review documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review).
-
-The older `--full-auto` is a deprecated compatibility flag for workspace-write,
-not classifier review; see the [CLI reference](https://developers.openai.com/codex/cli/reference).
-Neither flag is the full sandbox/approval bypass. The pipeline's Codex engine is
-a reviewer, so it keeps `-s read-only`, `--ignore-user-config`, and
-`--ignore-rules`; the Claude `permission_mode` setting does not apply to it.
-Applying `--approve-for-me` would permit workspace writes and approval-based
-escalation, changing that review boundary. No live Codex approval probe or
-provider-capability claim is implied by the CLI inspection.
+**Codex permission controls depend on the stage.** The reviewer runs with
+`-s read-only`, `--ignore-user-config` and `--ignore-rules`. The optional
+implementer and fixer use `--approve-for-me`, which selects workspace-write
+and automatic review for actions that need escalation. The Codex dispatch
+marker records this preset. See [Optional Codex write stages](#optional-codex-write-stages)
+for configuration checks, push authority and setup evidence.
 
 ### Revision commits and review scope
 
