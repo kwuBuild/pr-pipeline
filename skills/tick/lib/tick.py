@@ -7750,6 +7750,57 @@ def _implementation_pr_create_args(
     return ["--title", metadata.title, "--body-file", body_file]
 
 
+def _start_provider_cooldown(
+    *,
+    number: int,
+    stage: str,
+    engine: str,
+    result_raw: str,
+    failure_class: str,
+    dispatch_id: str,
+    wt_root: str,
+    tick_log: TickLog | None,
+    cooldown_seconds: int,
+    reset_buffer_seconds: int,
+) -> float | None:
+    """Persist the provider-domain cooldown a transient engine result implies.
+
+    Both writer stages share one domain per engine route, so a known limit
+    holds back queued implementers and fixers on that provider, whatever the
+    harvested item's own outcome.
+
+    Returns:
+        The persisted deadline, or ``None`` after logging
+        ``cooldown_state_error`` when the state could not be written. The caller
+        then retains custody so a later tick records the limit before any
+        transition.
+    """
+    try:
+        result_obj: object = json.loads(result_raw)
+    except json.JSONDecodeError:
+        result_obj = None
+    cooldown_until = transient_cooldown_until(
+        result_obj, now=time.time(),
+        cooldown_seconds=cooldown_seconds,
+        reset_buffer_seconds=reset_buffer_seconds,
+    )
+    try:
+        EngineCooldowns(wt_root).start(
+            _engine_quota_domain(engine), until=cooldown_until, reason=failure_class,
+        )
+    except (OSError, ValueError):
+        if tick_log:
+            tick_log.log(
+                pr=number, phase="harvest", stage=stage,
+                action="cooldown_state_error",
+                reason="failed to persist transient engine cooldown",
+                dispatch_id=dispatch_id,
+                details={"domain": engine},
+            )
+        return None
+    return cooldown_until
+
+
 def _handle_transient_engine_result(
     *,
     entity: str,
@@ -7786,32 +7837,13 @@ def _handle_transient_engine_result(
     scratch evidence intact for a later tick.
     """
     failure_class = str(harvest_result.get("failure_class", "quota_or_limit"))
-    try:
-        result_obj: object = json.loads(result_raw)
-    except json.JSONDecodeError:
-        result_obj = None
-    now = time.time()
-    cooldown_until = transient_cooldown_until(
-        result_obj, now=now,
-        cooldown_seconds=transient_cooldown_seconds,
+    cooldown_until = _start_provider_cooldown(
+        number=number, stage=config.stage, engine=engine, result_raw=result_raw,
+        failure_class=failure_class, dispatch_id=dispatch_id, wt_root=wt_root,
+        tick_log=tick_log, cooldown_seconds=transient_cooldown_seconds,
         reset_buffer_seconds=transient_cooldown_reset_buffer_seconds,
     )
-    try:
-        domain = _engine_quota_domain(engine)
-        EngineCooldowns(wt_root).start(
-            domain,
-            until=cooldown_until,
-            reason=failure_class,
-        )
-    except (OSError, ValueError):
-        if tick_log:
-            tick_log.log(
-                pr=number, phase="harvest", stage=config.stage,
-                action="cooldown_state_error",
-                reason="failed to persist transient engine cooldown",
-                dispatch_id=dispatch_id,
-                details={"domain": engine},
-            )
+    if cooldown_until is None:
         return False
 
     next_attempt = attempts.read(number) + 1 if attempts is not None else 1
@@ -7912,7 +7944,7 @@ def _handle_transient_engine_result(
             details={
                 "attempt": next_attempt,
                 "cooldown_until": cooldown_until,
-                "domain": domain,
+                "domain": _engine_quota_domain(engine),
                 "failure_class": failure_class,
             },
         )
@@ -9183,6 +9215,30 @@ def _harvest_one_fixer(
         skill_usage_status=skill_usage_status,
         engine=engine,
     )
+
+    # A versioned report escalates this PR even when the provider named a
+    # limit; the legacy retry path never runs. The limit still binds queued
+    # writers on that provider, so the cooldown lands before the hold gate,
+    # the archive and the terminal intent. A write failure retains custody.
+    escalation_failure = harvest_result.get("failure_class")
+    if harvest_action == "escalate" and isinstance(escalation_failure, str) and escalation_failure:
+        cooldown_until = _start_provider_cooldown(
+            number=n, stage=_FIXER_CONFIG.stage, engine=engine, result_raw=result_raw,
+            failure_class=escalation_failure, dispatch_id=dispatch_id, wt_root=wt_root,
+            tick_log=tick_log, cooldown_seconds=transient_cooldown_seconds,
+            reset_buffer_seconds=transient_cooldown_reset_buffer_seconds,
+        )
+        if cooldown_until is None:
+            return
+        if tick_log:
+            tick_log.log(
+                pr=n, phase="harvest", stage=_FIXER_CONFIG.stage,
+                action="escalation_cooldown", reason=escalation_failure,
+                engine=engine, dispatch_id=dispatch_id,
+                details={"cooldown_until": cooldown_until,
+                         "domain": _engine_quota_domain(engine),
+                         "failure_class": escalation_failure},
+            )
 
     fixer_body = (
         str(harvest_result.get("comment_body", ""))

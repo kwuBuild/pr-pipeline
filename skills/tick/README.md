@@ -428,7 +428,9 @@ its prior meaning. Setup writes canonical names in the selected repository
 section and preserves other sections.
 Each pair belongs to the repository section. Both keys in a recorded pair must
 be valid together. A partial or malformed pair stops startup with exit 3.
-Rerun setup to refresh the measurements.
+Rerun setup to refresh the measurements. Setup's probe does not refuse on that
+pair, because a passing probe and `write-config` replace it; an invalid route
+or a Codex policy conflict still stops the probe before it measures anything.
 
 Setup writes `impl_model` as requested, not as it resolved. It writes
 `impl_effort`, `fix_engine`, `fix_model` and `fix_effort` as requested, but
@@ -1296,16 +1298,21 @@ reviewer's scrubbed HOME and read-only settings are separate. No new project
 trust is persisted. Choose the CLI on PATH explicitly if a shell wrapper
 selects a different installation in the target checkout.
 
-Setup probes both effective stages. For example:
+Setup probes both effective stages. Run the probe through `/pr-pipeline:setup`,
+which invokes `setup.sh probe` from the installed plugin. The standalone
+launcher has no `setup` subcommand. From a development checkout of
+pr-pipeline, the equivalent command is:
 
 ```bash
-pr-pipeline setup probe owner/repo --impl-engine codex --model gpt-6-astra --effort high
+bash skills/setup/setup.sh probe owner/repo --impl-engine codex --impl-model gpt-6-astra --impl-effort high
 ```
 
 The Codex probe uses the dispatch argv in disposable linked worktrees. It
 verifies a file, commits, and pushes to a local bare repository, with a detached
 HEAD for the fixer. Its report records CLI version, argv, routes, outcomes, and
-pushed heads. A passing local probe does **not** prove authenticated network
+pushed heads. A stage whose CLI cannot launch, or whose disposable worktree
+cannot be prepared, records `inconclusive` for that stage, which blocks the
+Codex route like any other non-passing stage. A passing local probe does **not** prove authenticated network
 push, target-specific rules, or the complete controller lifecycle. Before
 adoption, run a disposable issue through implementation, repository checks,
 commit/push, controller PR creation, rejection, Codex fixing, and separate
@@ -1329,10 +1336,12 @@ fixer reports retain their dispatch/head/review bindings. Harvest still waits
 for the whole process group to die and rejects a missing Codex transport on a
 Codex marker. A successful terminal turn supersedes earlier reconnect diagnostics.
 A failed turn, incomplete stream, malformed JSONL or nonzero exit fails the run.
-Heartbeats are advisory. Writer quota failures use the Codex cooldown
-domain and existing stage retry limits; versioned fixer failures retain the
-existing escalation contract. The Codex reviewer runs independently of the
-writer cooldown. Usage comes from Codex counters. Existing Claude markers
+Heartbeats are advisory. Writer quota failures start the Codex cooldown
+domain. An implementer quota result keeps the bounded stage retry. A versioned
+fixer quota result still escalates its PR, and harvest persists the cooldown
+first, so queued Codex implementers and fixers wait for it; see
+[transient quota and limit results](#transient-quota-and-limit-results).
+The Codex reviewer runs independently of the writer cooldown. Usage comes from Codex counters. Existing Claude markers
 remain recoverable.
 
 The reviewer remains a separate read-only Codex session. Using Codex for both
@@ -1445,10 +1454,19 @@ fails if the base grants ever cover the probe command.
 | `auto_failed` | Control held; `auto` denied, rejected, failed, or timed out | Another route, or `dontAsk` with named grants |
 | `unmeasurable` | Not denied under `dontAsk`: the host does not enforce the allowlist (for example sandbox `autoAllowBashIfSandboxed`) | Another route, `dontAsk` with named grants, or a new probe with [engine settings](#engine-settings) that disable the sandbox |
 | `inconclusive` | Nothing measured: route cannot launch, control never attempted the command, or the probe command is granted | Another route, or `dontAsk` with named grants |
+| `unfinished` | The latest probe attempt stopped before it recorded a result | Nothing; probe again |
 
 The operator chooses the fallback; setup never picks one. The result is
 recorded per repository as `permission_mode` in `[repos."owner/name"]`, and the
 probe evidence is kept under `setup-probes/` beside the operator config.
+
+The latest probe attempt is authoritative. After setup validates the request,
+it replaces the record with an `unfinished` one before it measures anything,
+and the attempt's own result replaces that. An interrupted or crashed attempt
+therefore cannot leave an earlier pass in force, and `write-config` refuses an
+`unfinished` record in every mode. When a stage does not pass, the record's
+`failed_stage` names the first such stage, and the top-level `detail` begins
+with that stage and repeats its explanation.
 `write-config` refuses `auto`, or an empty `verify_tools`, without a passing
 probe for exactly the grants and engine settings being written. It also refuses `dontAsk` with no
 grants, because that combination strands an engine mid-run. The probe does not
@@ -1759,6 +1777,17 @@ a known session/usage/quota-limit message. A valid success or
 `NEEDS_HUMAN_DECISION` sentinel remains authoritative even if the surrounding text
 mentions a limit.
 
+A versioned fixer report has no retry path, so a failed fixer run that names a
+provider limit escalates its PR to `ai:needs-human-decision`. The limit still
+applies to queued work: harvest persists the same provider cooldown before its
+late hold and head check, the evidence archive and the terminal transition, and
+the escalation comment names the failure class. Only a result that the engine
+itself marked failed (`is_error: true`) is classified this way, so report prose
+that mentions a limit starts no cooldown. A failed cooldown write retains the
+marker and result for the next tick. A result that reconciliation routes to
+held-completion cleanup, because a hold was already present, starts no cooldown
+for either writer stage.
+
 Transient results share an account-domain cooldown across implementer and fixer
 dispatch. `claude`, `claude-ds`, and `codex` use separate domains so a provider
 limit does not block the other write routes. When the provider message includes a
@@ -1780,6 +1809,7 @@ The structured tick log records every decision:
 | Action | Meaning |
 |---|---|
 | `transient_revert` | Cooldown persisted and the item requeued for a bounded retry |
+| `escalation_cooldown` | Cooldown persisted for a versioned fixer quota result that escalates its PR |
 | `cooldown_skip` | Implementer/fixer dispatch skipped while that provider domain is cooling down |
 | `transient_exhausted` | Third transient result escalated instead of spending a fourth engine run |
 | `cooldown_state_error` | Cooldown state could not be read or written; paid dispatch fails closed |

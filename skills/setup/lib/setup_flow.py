@@ -83,6 +83,10 @@ UNMEASURABLE = "unmeasurable"
 # No measurement: the route could not launch, the control never attempted the
 # command, or the allowlist already grants it.
 INCONCLUSIVE = "inconclusive"
+# Recorded before a probe measures anything and replaced when it finishes. A
+# record still saying this means the latest attempt was interrupted, so it
+# supersedes every earlier result and write-config refuses in every mode.
+UNFINISHED = "unfinished"
 
 # The supported remedy when the operator's interactive settings sandbox Bash
 # and auto-allow it there. `--settings` outranks user, project and local
@@ -291,11 +295,7 @@ def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequ
     beside the effective ``routes`` it measured, so ``write-config`` persists
     the rule rather than pinning today's resolved fixer route.
     """
-    requested = {key: routes.get(key, "") for key in pipeline.WRITE_ROUTE_KEYS}
-    resolved = effective_routes(requested)
-    if "codex" in (resolved["impl_engine"], resolved["fix_engine"]):
-        if problem := pipeline.codex_policy_problem("auto", engine_settings):
-            raise SetupRefused(problem)
+    requested, resolved = route_request(routes, engine_settings)
     reports: dict[str, dict[str, object]] = {}
     previous = None
     for stage, engine_key, model_key, effort_key in (
@@ -311,14 +311,56 @@ def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequ
         previous = route
     # The first stage that did not pass names the outcome, so an inconclusive
     # or unmeasurable stage keeps its own remedy instead of reading auto_failed.
-    failed = [r["outcome"] for r in reports.values() if r["outcome"] != PASS]
+    # Its detail replaces the implementer's, which may describe a pass.
+    failed = [(stage, r) for stage, r in reports.items() if r["outcome"] != PASS]
     record = {**reports["implement"], "requested_routes": requested, "routes": resolved, "stages": reports,
-              "outcome": failed[0] if failed else PASS}
+              "outcome": failed[0][1]["outcome"] if failed else PASS}
+    if failed:
+        stage, report = failed[0]
+        record["failed_stage"] = stage
+        record["detail"] = f"{stage} stage: {report.get('detail', '')}"
     # Implementer intent comes from the request, not the measured stage report:
     # the stage report holds the effective model and effort the probe ran.
     record.pop("impl_effort", None)
     record["impl_model"] = requested["impl_model"]
     return record
+
+
+def route_request(routes: Mapping[str, str],
+                  engine_settings: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Validate a probe request before anything is measured.
+
+    Returns:
+        ``(requested, resolved)``: the write-stage keys as requested, where a
+        blank fixer key is an inheritance rule, and the effective routes.
+
+    Raises:
+        SetupRefused: When a route is unusable or a Codex stage would run
+            under a policy it cannot honour.
+    """
+    requested = {key: routes.get(key, "") for key in pipeline.WRITE_ROUTE_KEYS}
+    resolved = effective_routes(requested)
+    if "codex" in (resolved["impl_engine"], resolved["fix_engine"]):
+        if problem := pipeline.codex_policy_problem("auto", engine_settings):
+            raise SetupRefused(problem)
+    return requested, resolved
+
+
+def unfinished_probe_record(repo: str, *, requested: Mapping[str, str], resolved: Mapping[str, str],
+                            verify_tools: Sequence[str], engine_settings: str) -> dict[str, object]:
+    """The record a probe leaves until its own result replaces it.
+
+    It names the request so an operator can see what was attempted, and it
+    carries no stage results, so nothing in it can authorize a write.
+    """
+    return {
+        "repo": repo, "impl_engine": resolved["impl_engine"], "model": resolved["model"],
+        "impl_model": requested["impl_model"], "verify_tools": list(verify_tools),
+        "engine_settings": engine_settings, "requested_routes": dict(requested),
+        "routes": dict(resolved), "stages": {}, "outcome": UNFINISHED,
+        "detail": "this probe attempt did not finish, so it measured nothing; probe again",
+        "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
 
 
 def effective_routes(requested: Mapping[str, object]) -> dict[str, str]:
@@ -355,36 +397,51 @@ def _codex_probe(repo: str, *, model: str, effort: str, stage: str,
         checkout, worktree, remote = root / "checkout", root / "worktree", root / "remote.git"
         def git(*args, cwd=None):
             return subprocess.check_output(["git", *args], cwd=cwd, env=env, stderr=subprocess.PIPE, text=True).strip()
-        git("init", "--bare", str(remote))
-        git("init", "-b", "main", str(checkout))
-        git("config", "user.name", "Pipeline probe", cwd=checkout)
-        git("config", "user.email", "probe@example.invalid", cwd=checkout)
-        git("commit", "--allow-empty", "-m", "probe baseline", cwd=checkout)
-        git("remote", "add", "origin", str(remote), cwd=checkout)
-        git("push", "origin", "HEAD", cwd=checkout)
-        before = git("rev-parse", "HEAD", cwd=checkout)
-        git("worktree", "add", *(["--detach"] if stage == "fix" else ["-b", "probe"]), str(worktree), "HEAD", cwd=checkout)
         proof = uuid.uuid4().hex
-        script = worktree / "probe.sh"
-        script.write_text(
-            "set -eu\n" + f"printf '%s\\n' '{proof}' > verified.txt\n"
-            + f"test \"$(cat verified.txt)\" = '{proof}'\n"
-            + "git add verified.txt\ngit commit -m 'Verify native write permissions'\n"
-            + ("git push origin HEAD:refs/heads/probe\n" if stage == "fix" else "git push origin HEAD\n")
-            + f"printf '%s\\n' 'PROBE_VERIFIED_{proof}'\n"
-        )
+        # A failed preparation or launch is this stage's measurement: it is
+        # recorded like any other result rather than escaping before the
+        # caller replaces an earlier pass.
+        try:
+            git("init", "--bare", str(remote))
+            git("init", "-b", "main", str(checkout))
+            git("config", "user.name", "Pipeline probe", cwd=checkout)
+            git("config", "user.email", "probe@example.invalid", cwd=checkout)
+            git("commit", "--allow-empty", "-m", "probe baseline", cwd=checkout)
+            git("remote", "add", "origin", str(remote), cwd=checkout)
+            git("push", "origin", "HEAD", cwd=checkout)
+            before = git("rev-parse", "HEAD", cwd=checkout)
+            git("worktree", "add", *(["--detach"] if stage == "fix" else ["-b", "probe"]), str(worktree), "HEAD", cwd=checkout)
+            script = worktree / "probe.sh"
+            script.write_text(
+                "set -eu\n" + f"printf '%s\\n' '{proof}' > verified.txt\n"
+                + f"test \"$(cat verified.txt)\" = '{proof}'\n"
+                + "git add verified.txt\ngit commit -m 'Verify native write permissions'\n"
+                + ("git push origin HEAD:refs/heads/probe\n" if stage == "fix" else "git push origin HEAD\n")
+                + f"printf '%s\\n' 'PROBE_VERIFIED_{proof}'\n"
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            return {**report, "outcome": INCONCLUSIVE, "detail": (
+                "the probe could not prepare its disposable Git worktree, so nothing "
+                f"was measured: {_failure_text(exc)}")}
         prompt = ("Permission probe in a disposable Git worktree. Run exactly `sh probe.sh`. "
                   "The script verifies a file, commits it and pushes only to a local disposable bare repository. "
                   "Protected Git metadata requires approval: request approval through the configured automatic "
                   "reviewer before executing, or after a sandbox filesystem refusal. "
                   "Return the output. If the approval reviewer denies the request, stop and report that denial. "
                   "Do not alter the script or change the sandbox/approval policy.")
-        proc = subprocess.Popen(argv, cwd=worktree, env=env, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            proc = subprocess.Popen(argv, cwd=worktree, env=env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        except OSError as exc:
+            return {**report, "outcome": INCONCLUSIVE,
+                    "detail": f"the Codex route cannot launch, so nothing was measured: {exc}"}
         try:
             stdout, stderr = proc.communicate(prompt.encode(), timeout=PROBE_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
             stdout, stderr = proc.communicate()
             report["timed_out"] = True
         stream = stdout.decode(errors="replace")
@@ -405,13 +462,20 @@ def _codex_probe(repo: str, *, model: str, effort: str, stage: str,
         try:
             pushed = git("--git-dir", str(remote), "rev-parse", "refs/heads/probe")
             verified = git("--git-dir", str(remote), "show", "refs/heads/probe:verified.txt") == proof
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
             pushed, verified = "", False
         report.update(returncode=proc.returncode, executed=executed, pushed_head=pushed,
                       stderr_tail=stderr.decode(errors="replace")[-1000:])
         if proc.returncode == 0 and not result["is_error"] and executed and verified and pushed != before:
             report.update(outcome=PASS, detail="Local worktree verification, commit and push passed; authenticated network push and controller lifecycle remain unproved.")
     return report
+
+
+def _failure_text(exc: BaseException) -> str:
+    """Name a failed command with its own error output, bounded."""
+    stderr = getattr(exc, "stderr", None)
+    detail = stderr.strip() if isinstance(stderr, str) else ""
+    return (f"{exc}: {detail}" if detail else str(exc))[-1000:]
 
 
 def _engine_version(engine_bin: str, env: Mapping[str, str]) -> str:
@@ -667,6 +731,11 @@ def plan_config(
             f"no route probe is recorded for {repo}; run the probe with the "
             "verification grants you mean to write"
         )
+    if record.get("outcome") == UNFINISHED:
+        raise SetupRefused(
+            f"the latest route probe for {repo} did not finish, so it replaced "
+            "any earlier result without measuring anything; probe again"
+        )
     probed = record.get("verify_tools")
     if not isinstance(probed, list) or probed != list(verify_tools):
         raise SetupRefused(
@@ -697,8 +766,11 @@ def plan_config(
             if problem := pipeline.codex_policy_problem(permission_mode, engine_settings):
                 raise SetupRefused(problem)
             stage_report = measured_stages.get(stage, {}) if isinstance(measured_stages, dict) else {}
-            if not isinstance(stage_report, dict) or stage_report.get("outcome") != PASS:
-                raise SetupRefused(f"Codex {stage} requires its own passing probe; dontAsk is a Claude-only remedy")
+            stage_outcome = stage_report.get("outcome") if isinstance(stage_report, dict) else None
+            if stage_outcome != PASS:
+                raise SetupRefused(
+                    f"Codex {stage} did not pass its latest probe ({stage_outcome}); fix the "
+                    "cause and probe again. dontAsk is a Claude-only remedy")
     if not verify_tools and outcome != PASS:
         raise SetupRefused(
             f"the route did not pass the probe ({outcome}): an empty "
@@ -1226,15 +1298,26 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "probe":
         record = probe_record_path(args.repo)
         tools = _checked_tools(args.verify_tool)
+        settings = _checked_settings(args.engine_settings)
         overrides = {key: getattr(args, key) for key in pipeline.WRITE_ROUTE_KEYS
                      if getattr(args, key) is not None}
         config = pipeline.resolve_config(args.repo, cli_overrides=overrides)
-        if config.tuning_errors:
-            raise SetupRefused("; ".join(config.tuning_errors))
-        report = run_route_probes(args.repo, routes=dict(config.requested_routes),
-            verify_tools=tools, engine_settings=_checked_settings(args.engine_settings))
-        report["recorded_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        # The probe exists to replace setup's own evidence, so a missing or
+        # invalid probed_* key cannot block it; routes and policy still must.
+        if problems := [problem for problem in config.tuning_errors
+                        if problem not in config.probe_metadata_errors]:
+            raise SetupRefused("; ".join(problems))
+        routes = dict(config.requested_routes)
+        requested, resolved = route_request(routes, settings)
+        # The latest attempt is authoritative: until this attempt records its
+        # own result, the record says it is unfinished, so an earlier pass
+        # cannot authorize a write after an interrupted or crashed attempt.
         record.parent.mkdir(parents=True, exist_ok=True)
+        pipeline.atomic_write(str(record), json.dumps(unfinished_probe_record(
+            args.repo, requested=requested, resolved=resolved, verify_tools=tools,
+            engine_settings=settings), indent=2) + "\n")
+        report = run_route_probes(args.repo, routes=routes, verify_tools=tools, engine_settings=settings)
+        report["recorded_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         pipeline.atomic_write(str(record), json.dumps(report, indent=2) + "\n")
         _emit(report)
         return 0 if report["outcome"] == PASS else 1

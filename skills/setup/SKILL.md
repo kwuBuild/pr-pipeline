@@ -93,7 +93,8 @@ not work around it.
       The first run uses `dontAsk`, a negative control that must be denied.
       The second uses `auto`, which must run the command and return its
       output. See [the probe contract](../tick/README.md#setup-route-probe).
-   5. Act on `outcome`:
+   5. Act on `outcome`. When a stage did not pass, `failed_stage` names it and
+      `detail` begins with that stage; show it as given:
       - `pass`: record `--permission-mode auto`. An empty grant list is
         acceptable; the tick then marks its PRs "Verification unconfigured".
       - `auto_failed`, `unmeasurable`, or `inconclusive`: the route did not
@@ -125,8 +126,10 @@ not work around it.
       and drops comments. The previous file is kept as `config.toml.bak`. On
       the operator's approval, rerun without `--dry-run`. `changed: false`
       means the file already says this. `write-config` refuses a combination
-      the probe did not support. It writes routing defaults and separate probe
-      metadata beside the grants; deadlines, stall limits, the round limit and
+      the probe did not support, and it refuses after a probe attempt that did not
+      finish: the latest attempt replaces any earlier result, so probe again.
+      It writes routing defaults and separate probe metadata beside the
+      grants; deadlines, stall limits, the round limit and
       cadence keep their shipped defaults unless the operator edits them (tick
       README "Deadlines, stall limits, routing and cadence").
 5. **Deny rules.** Run `setup.sh deny-rules` and show the rules. Under `auto`
@@ -148,8 +151,13 @@ not work around it.
 
 Setup is idempotent. The same answers for a configured repository create no
 labels and leave the config unchanged (`changed: false`). The probe still runs
-and records fresh evidence. When a tick finds a target with no
-`[repos."owner/name"]` section, it exits 6 and names this skill. See
+and records fresh evidence. The latest attempt is authoritative: a failed or
+interrupted probe replaces an earlier pass. Missing or invalid `probed_*`
+metadata does not block the probe; a passing probe and `write-config` replace
+it. An invalid route or a Codex policy conflict still stops the probe.
+
+When a tick finds a target with no `[repos."owner/name"]` section, it exits 6
+and names this skill. See
 [unconfigured targets](../tick/README.md#unconfigured-targets).
 
 ## Optional Codex routes
@@ -162,7 +170,9 @@ the implementer route; see the
 [route metadata contract](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
 Codex uses its own fixed
 `--approve-for-me` preset; Claude grants, settings, negative control, and
-`dontAsk` remedies do not apply to it. A failed Codex probe blocks adoption;
+`dontAsk` remedies do not apply to it. A failed Codex probe blocks adoption,
+including a stage whose CLI cannot launch or whose disposable worktree cannot
+be prepared (`inconclusive`);
 do not substitute a Claude permission mode. See the authoritative
 [Codex write-stage contract](../tick/README.md#optional-codex-write-stages)
 for local-probe limits and the required production-controller trial.

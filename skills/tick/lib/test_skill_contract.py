@@ -784,6 +784,7 @@ def test_readme_documents_transient_engine_result_contract() -> None:
         "### Transient quota and limit results",
         ".engine-cooldowns/",
         "`transient_revert`",
+        "`escalation_cooldown`",
         "`cooldown_skip`",
         "`transient_exhausted`",
         "`MAX_DISPATCH_ATTEMPTS = 3`",

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -218,6 +219,91 @@ def test_dontask_cannot_bypass_a_failed_codex_stage_probe(monkeypatch, tmp_path,
     with pytest.raises(setup_flow.SetupRefused, match="Codex"):
         setup_flow.plan_config("owner/repo", login="owner", verify_tools=["sh ./check.sh"],
             permission_mode="dontAsk", base_ref="main")
+
+
+@pytest.mark.parametrize("failure", ["missing-codex", "missing-git", "interrupted"])
+def test_codex_latest_probe_attempt_controls_write_config(doubles, tmp_path, monkeypatch, failure):
+    """pass → failed attempt → write refused → successful re-probe → write accepted."""
+    tools = isolated_codex_path(tmp_path, doubles, monkeypatch)
+    probe = ("probe", REPO, "--impl-engine", "codex")
+    write = ("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
+    first = run_setup_public(*probe)
+    assert first.returncode == 0, first.stderr
+    record = setup_flow.probe_record_path(REPO)
+    passed = record.read_bytes()
+
+    if failure == "interrupted":
+        hang = tmp_path / "codex-hang"
+        monkeypatch.setenv("FAKE_CODEX_HANG", str(hang))
+        proc = subprocess.Popen(["bash", str(SETUP_PY.parents[1] / "setup.sh"), *probe],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        deadline = time.monotonic() + 60
+        while not hang.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+        assert hang.exists(), "the Codex double never started"
+        os.killpg(int(hang.read_text()), signal.SIGKILL)
+        proc.communicate(timeout=30)
+        monkeypatch.delenv("FAKE_CODEX_HANG")
+        assert record.read_bytes() != passed
+        assert json.loads(record.read_text())["outcome"] != setup_flow.PASS
+    else:
+        moved = tools / ("codex" if failure == "missing-codex" else "git")
+        moved.rename(tmp_path / "set-aside")
+        failed = run_setup_public(*probe)
+        assert failed.returncode == 1, failed.stderr
+        report = json.loads(failed.stdout)
+        assert report["outcome"] == setup_flow.INCONCLUSIVE
+        assert report["stages"]["implement"]["outcome"] == setup_flow.INCONCLUSIVE
+        assert json.loads(record.read_text())["outcome"] == setup_flow.INCONCLUSIVE
+        (tmp_path / "set-aside").rename(moved)
+
+    refused = run_setup_public(*write)
+    assert refused.returncode == 1 and "probe again" in refused.stderr, refused.stderr
+    assert not pipeline.operator_config_path().exists()
+    again = run_setup_public(*probe)
+    assert again.returncode == 0, again.stderr
+    accepted = run_setup_public(*write)
+    assert accepted.returncode == 0, accepted.stderr
+    config = pipeline.resolve_config(REPO)
+    assert config.errors == () and (config.impl_engine, config.fix_engine) == ("codex", "codex")
+
+
+def test_codex_probe_names_the_failing_fixer_stage_in_its_detail(doubles, tmp_path, monkeypatch):
+    isolated_codex_path(tmp_path, doubles, monkeypatch)
+    monkeypatch.setenv("FAKE_CODEX_DENY_STAGE", "fix")
+    result = run_setup_public("probe", REPO, "--impl-engine", "codex")
+    assert result.returncode == 1, result.stderr
+    report = json.loads(result.stdout)
+    assert report["stages"]["implement"]["outcome"] == setup_flow.PASS
+    assert report["outcome"] == setup_flow.AUTO_FAILED
+    assert report["failed_stage"] == "fix"
+    assert report["detail"].startswith("fix stage: ")
+    assert "permission denied" in report["detail"] and "passed" not in report["detail"]
+
+
+@pytest.mark.parametrize("metadata", [
+    'probed_fix_engine = "codex"\n',
+    'probed_impl_engine = "codex"\n',
+    'probed_fix_engine = "nope"\nprobed_fix_model = "gpt-5.5"\n',
+])
+def test_setup_probe_replaces_incomplete_historical_probe_metadata(doubles, tmp_path, monkeypatch, metadata):
+    """Setup measures replacement evidence instead of refusing on the old one."""
+    isolated_codex_path(tmp_path, doubles, monkeypatch)
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[repos."{REPO}"]\nimpl_engine = "codex"\n' + metadata)
+    assert pipeline.resolve_config(REPO).tuning_errors
+    invalid = run_setup_public("probe", REPO, "--impl-effort", "max")
+    assert invalid.returncode == 1 and "effort" in invalid.stderr, invalid.stderr
+    assert not setup_flow.probe_record_path(REPO).exists()
+    probe = run_setup_public("probe", REPO)
+    assert probe.returncode == 0, probe.stderr
+    write = run_setup_public("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
+    assert write.returncode == 0, write.stderr
+    config = pipeline.resolve_config(REPO)
+    assert config.errors == ()
+    assert config.probed_route == config.probed_fix_route == ("codex", "")
 
 
 # --- The probe command is not a grant ---
@@ -1322,6 +1408,32 @@ def test_impl_settings_setup_equivalent_whitespace_aliases_use_normalized_model(
 # --- Helpers ---
 
 
+def isolated_codex_path(tmp_path: Path, doubles: dict[str, Path],
+                        monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Put only the doubles and the tools setup and its Codex probe need on PATH.
+
+    The host may have a real Codex CLI. With an isolated PATH, a removed
+    double is a missing executable rather than a fallback to the real one.
+    Probe scratch directories stay under ``tmp_path`` even after a kill.
+    """
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("bash", "sh", "cat", "dirname", "git"):
+        found = shutil.which(name)
+        assert found, name
+        os.symlink(found, tools / name)
+    (doubles["bin"] / "codex").unlink()
+    codex = tools / "codex"
+    codex.write_text(f"#!{sys.executable}\n{CODEX_PROBE_DOUBLE}")
+    codex.chmod(0o755)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setenv("PATH", f"{doubles['bin']}{os.pathsep}{tools}")
+    monkeypatch.setenv("PR_PIPELINE_PYTHON", sys.executable)
+    return tools
+
+
 def set_route(monkeypatch: pytest.MonkeyPatch, **behaviour: str) -> None:
     monkeypatch.setenv("FAKE_CLAUDE_BEHAVIOUR", json.dumps(behaviour))
 
@@ -1495,4 +1607,31 @@ elif behaviour == "claim":
           "result": "Initialized empty Git repository in " + os.getcwd() + "/.git/"})
 else:
     emit({"type": "result", "result": "I would rather not.", "permission_denials": []})
+'''
+
+# Runs the probe script for real in the linked worktree setup prepared. The
+# stage is read from Git: the fixer probe runs on a detached HEAD.
+CODEX_PROBE_DOUBLE = r'''
+import json, os, subprocess, sys, time
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.171.0")
+    raise SystemExit(0)
+assert "--approve-for-me" in sys.argv and "--permission-mode" not in sys.argv
+sys.stdin.read()
+hang = os.environ.get("FAKE_CODEX_HANG")
+if hang:
+    with open(hang + ".tmp", "w") as fh:
+        fh.write(str(os.getpid()))
+    os.replace(hang + ".tmp", hang)
+    time.sleep(600)
+detached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode != 0
+if os.environ.get("FAKE_CODEX_DENY_STAGE") == ("fix" if detached else "implement"):
+    print(json.dumps({"type": "turn.failed", "error": {"message": "permission denied"}}))
+    raise SystemExit(1)
+p = subprocess.run(["sh", "probe.sh"], capture_output=True, text=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "sh probe.sh",
+                  "exit_code": p.returncode, "aggregated_output": p.stdout + p.stderr}}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "probe finished"}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+raise SystemExit(p.returncode)
 '''

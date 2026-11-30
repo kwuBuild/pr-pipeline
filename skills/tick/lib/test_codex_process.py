@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import pipeline
+import tick
 
 from test_smoke_loop import ENGINE_SHIM, loop_repo  # noqa: F401
 from test_review_reports import (  # noqa: F401
@@ -69,7 +70,7 @@ def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, s
 
 
 @pytest.mark.parametrize("case", ["mixed", "no-change", "unresolved", "missing", "quota", "nonzero"])
-def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, original, report, case):
+def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, original, report, case, monkeypatch):
     root, env = report_repo
     prepare_fixer(root, env, original, engine="codex", case=case)
     install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
@@ -102,7 +103,75 @@ def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, ori
         assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
     assert (root / "fixer-launches").read_text() == "1"
     assert list((root / ".claude/worktrees/.harvest-evidence").glob("pr-7-*/fix-manifest.json"))
+    # A known provider limit outlives this PR's escalation: queued Codex
+    # writers of either stage must wait for the cooldown, other domains not.
+    monkeypatch.setattr(tick, "WT_ROOT", str(root / ".claude/worktrees"))
+    blocked = {(stage, engine): tick._provider_cooldown_blocks_dispatch(
+        number=8, stage=stage, engine=engine, tick_log=None)
+        for stage in ("implement", "fix") for engine in ("codex", "claude")}
+    assert blocked == {key: case == "quota" and key[1] == "codex" for key in blocked}
+    if case == "quota":
+        state = json.loads((root / ".claude/worktrees/.engine-cooldowns/codex.json").read_text())
+        assert state["reason"] == "quota_or_limit" and state["until"] > time.time() + 3000
+        published = json.loads((root / "reports.json").read_text())
+        assert "quota_or_limit" in published[-1]
     run_report_tick(root, env)
+    assert (root / "fixer-launches").read_text() == "1"
+
+
+def test_codex_implementer_quota_requeues_and_holds_back_the_next_codex_writer(loop_repo):
+    root, env = loop_repo
+    env.update(LOOP_TEST_STAGE="implement", LOOP_TEST_ENGINE="codex", PR_PIPELINE_PYTHON=sys.executable)
+    codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+    codex.write_text(f"#!{sys.executable}\n" + ENGINE_SHIM.replace('if engine == "codex":', '''if engine == "codex":
+    print(json.dumps({"type": "turn.failed", "error": {"message": "usage limit reached"}}), flush=True)
+    raise SystemExit(1)
+if False:''', 1))
+    (root / "label").write_text("ai:available")
+    (root / "engine-exit").touch()
+    command = ["bash", str(Path(__file__).parents[1] / "tick.sh"), "#7", "--impl-engine", "codex"]
+
+    def tick_once():
+        run = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=40)
+        assert run.returncode == 0, run.stderr
+
+    tick_once()
+    wait_for_artifact(root / ".claude/worktrees/issue-7/result.json")
+    tick_once()  # Transient harvest: requeue and start the codex cooldown.
+    assert (root / "label").read_text() == "ai:available"
+    tick_once()  # The requeued issue is eligible, but its provider is cooling down.
+    assert (root / "label").read_text() == "ai:available"
+    state = json.loads((root / ".claude/worktrees/.engine-cooldowns/codex.json").read_text())
+    assert state["reason"] == "quota_or_limit" and state["until"] > time.time() + 3000
+    calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+    assert sum(call[0] == "codex" for call in calls) == 1
+
+
+def test_codex_fixer_quota_cooldown_write_failure_retains_custody(report_repo, original, report):
+    """The escalation waits until the provider limit is durably recorded."""
+    root, env = report_repo
+    prepare_fixer(root, env, original, engine="codex", case="quota")
+    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_writer(env, "quota")
+    run_report_tick(root, env)
+    worktree = root / ".claude/worktrees/pr-7"
+    wait_for_artifact(worktree / "result.json")
+    before = (worktree / "result.json").read_bytes()
+    obstacle = root / ".claude/worktrees/.engine-cooldowns"
+    obstacle.write_text("not a directory")
+    run_report_tick(root, env)
+    assert (worktree / "dispatch.json").is_file()
+    assert (worktree / "result.json").read_bytes() == before
+    assert (root / "label").read_text() == pipeline.LABEL_FIXING
+    assert len(json.loads((root / "reports.json").read_text())) == 1
+    obstacle.unlink()
+    run_report_tick(root, env)
+    assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+    assert json.loads((obstacle / "codex.json").read_text())["reason"] == "quota_or_limit"
+    events = [json.loads(line) for path in (root / ".claude/worktrees/.tick-log").glob("*.jsonl")
+              for line in path.read_text().splitlines()]
+    actions = [event.get("action") for event in events]
+    assert "cooldown_state_error" in actions and "escalation_cooldown" in actions
     assert (root / "fixer-launches").read_text() == "1"
 
 

@@ -2353,6 +2353,9 @@ class ResolvedConfig:
             keys once, at its startup gate, so a later read within the same
             tick — dispatch's own read of ``verify_tools`` and
             ``engine_settings`` — must not act on an error in them.
+        probe_metadata_errors: The entries of :attr:`tuning_errors` about
+            setup's own ``probed_*`` evidence. Setup's probe replaces that
+            evidence, so it alone may proceed past them.
     """
 
     login: str
@@ -2394,6 +2397,7 @@ class ResolvedConfig:
         TRANSIENT_COOLDOWN_RESET_BUFFER_SECONDS
     )
     tuning_errors: tuple[str, ...] = ()
+    probe_metadata_errors: tuple[str, ...] = ()
 
     def cadence(self) -> CadenceSettings:
         """Return the cadence keyword arguments for :func:`compute_next_wake`.
@@ -3065,9 +3069,9 @@ def resolve_config(
             tuning_errors.append(problem)
     requested_routes = requested_write_routes(layers, routes)
     probed_route, probe_problems = _resolve_probed_route(repo_section, repo)
-    tuning_errors.extend(probe_problems)
     probed_fix_route, fix_probe_problems = _resolve_probed_route(repo_section, repo, _FIX_PROBE_KEYS)
-    tuning_errors.extend(fix_probe_problems)
+    probe_metadata_errors = (*probe_problems, *fix_probe_problems)
+    tuning_errors.extend(probe_metadata_errors)
     errors.extend(tuning_errors)
 
     login, problem, warning = _resolve_login(packaged, declared["operator"])
@@ -3118,6 +3122,7 @@ def resolve_config(
         warnings=tuple(warnings),
         repo_configured=repo_configured,
         tuning_errors=tuple(tuning_errors),
+        probe_metadata_errors=probe_metadata_errors,
     )
 
 
@@ -4718,6 +4723,18 @@ def _decide_fixer_report(
         ) or fixer_reports.outcome_problem(
             report, current_head=current_head, verification_unconfigured=verification_unconfigured,
         )
+    # A failed engine run that names a provider limit still escalates this PR,
+    # but the limit outlives it: harvest starts that provider's writer cooldown.
+    # Only a result the engine itself marked failed is classified, so report
+    # prose that mentions a limit cannot start one.
+    failure_class = (
+        classify_engine_result_failure(result_obj)
+        if report is None and isinstance(result_obj, dict) and result_obj.get("is_error") is True
+        else None
+    )
+    if failure_class:
+        problem += (f" The engine reported a provider failure (`{failure_class}`); "
+                    "later writer dispatch on that provider waits for its cooldown.")
     sentinel = report["outcome"] if report else None
     recheck = not problem and sentinel in {SENTINEL_FIXES_PUSHED, SENTINEL_NO_CHANGES}
     action, label = ("recheck", LABEL_REVISED) if recheck else ("escalate", LABEL_NEEDS_HUMAN)
@@ -4748,9 +4765,12 @@ def _decide_fixer_report(
         )
     else:
         body = rendered
-    return {"action": action, "label": label, "sentinel": sentinel, "post_comment": True,
-            "comment_body": body, "rendered_report": rendered, "validation_reason": problem,
-            "head_advanced": pinned_head != current_head}
+    decision = {"action": action, "label": label, "sentinel": sentinel, "post_comment": True,
+                "comment_body": body, "rendered_report": rendered, "validation_reason": problem,
+                "head_advanced": pinned_head != current_head}
+    if failure_class:
+        decision["failure_class"] = failure_class
+    return decision
 
 
 def trusted_issue_candidate(metadata: object, *, trusted_author: str) -> bool:
