@@ -715,8 +715,8 @@ jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-l
   `structured_output`; prose in `result` is ignored. "Missing structured revision
   report" means that object is absent or not an object (check `is_error`,
   `subtype` and `stderr.log`). "Missing or malformed JSON revision report" occurs
-  only for a marker without `report_transport`, whose final message must be the
-  JSON report. See [report transport](README.md#report-transport). The manifest records
+  only for a marker without `report_transport` (Codex or older Claude dispatches).
+  Its final message must be the JSON report. See [report transport](README.md#report-transport). The manifest records
   complete source/rendered digests and validation reason. A malformed or
   oversized report takes a human hold; do not rerun code merely to repair prose.
   See [complete fixer reports](README.md#complete-fixer-reports) for limits,
@@ -769,11 +769,9 @@ jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-l
   (`[[defaults]]`, `[[scan]]`) and a relative `$PR_PIPELINE_CONFIG` /
   `$CLAUDE_CONFIG_DIR` are errors too. Grep the tick log for `startup_config_`
   when a setting looks ignored
-- Unprobed engine route: `startup_route_unprobed` means the implementer route
-  this tick ran (after config edits and any `--impl-engine`/`--impl-model` flag)
-  differs from setup's separate `probed_impl_engine`/`probed_model` evidence.
-  The tick still runs. Whether `auto` permission mode works was measured on the
-  recorded route only; rerun setup to probe the new one
+- `startup_route_unprobed` names a writer whose engine or model differs from its
+  setup record, or a Codex writer with no measurement for that stage. Rerun
+  setup to refresh both stage records. A Codex permission conflict stops the tick.
 - Reviewer Codex floor: `codex-cli 0.142.5`
 
 ## Reviewer report failures
@@ -787,3 +785,20 @@ publication. A failed archive, post, or relabel retains the marker and source
 for retry. A missing or mismatched completion version is not accepted as legacy
 completion. See the [report contract](../../docs/working/reviewer-report-contract.md)
 for recovery ownership and compatibility.
+
+## Codex write-stage failures
+
+Inspect `stderr.log`, `result.json`, and the dispatch/harvest log before retrying.
+Confirm `codex --version` from the target environment; a Node wrapper can select
+a different architecture or installation there. Codex 0.171.0 supports the
+write adapter. Do not combine `--sandbox` with `--approve-for-me`. A sandbox
+filesystem refusal can require the normal automatic approval request; an
+approval-review denial must end the run with an explicit blocked outcome.
+Never bypass policy to make a probe pass.
+
+Missing native skill links, empty guidance, or catalog collisions require
+repair of the installation/target. Do not replace user-owned skill directories.
+A result file or heartbeat never overrides live process custody. Preserve
+markers and evidence after publication failure, then let the next tick retry.
+See [Optional Codex write stages](README.md#optional-codex-write-stages) for
+the policy and native acceptance requirements.

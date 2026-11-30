@@ -42,13 +42,15 @@ not work around it.
    they name another login, use theirs.
 3. **Repositories and route.** Ask which repositories to drive, as
    `owner/name`. Ask which engine route the tick will run: `--impl-engine`
-   (`claude` or `claude-ds`) and `--impl-model` (blank for the operator's default).
-   Offer `--impl-effort` only when the operator wants an effort override.
+   (`claude`, `claude-ds`, or opt-in `codex`) and `--impl-model` (blank for the
+   operator's default). Offer `--impl-effort` only when the operator wants an
+   effort override.
    The probe measures that route, and `write-config` records it as the
    repository's `impl_engine` and `impl_model`, so the tick runs it without flags.
    It preserves blank model intent and existing or inherited effort when no
    effort flag is given. Fixer settings remain explicit or inherited as before.
-   It also writes separate `probed_impl_engine` and `probed_model` evidence.
+   It records each measured route in `probed_impl_engine` / `probed_model`
+   and `probed_fix_engine` / `probed_fix_model`.
    A config edit or flag selecting another route reports `startup_route_unprobed`;
    rerun setup to measure that route. See the [route metadata contract](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
 4. **Each repository**, in order:
@@ -73,28 +75,33 @@ not work around it.
    4. Probe the route with exactly the confirmed grants. Run it with Bash
       `dangerouslyDisableSandbox: true`, like the tick: engines launched by the
       tick run outside the session sandbox, so a sandboxed probe would measure a
-      different environment. Tell the operator it makes two short model calls.
+      different environment. Tell the operator it makes paid model calls: two
+      per distinct Claude route, or one per Codex write stage.
       ```bash
-      bash ${CLAUDE_PLUGIN_ROOT}/skills/setup/setup.sh probe <owner/name> [--impl-engine claude-ds] [--impl-model <model>] [--impl-effort <level>] [--verify-tool '<grant>' ...] [--engine-settings '<json-or-absolute-path>']
+      bash ${CLAUDE_PLUGIN_ROOT}/skills/setup/setup.sh probe <owner/name> [--impl-engine claude|claude-ds|codex] [--impl-model <model>] [--impl-effort <level>] [--fix-engine <engine>] [--fix-model <model>] [--fix-effort <level>] [--verify-tool '<grant>' ...] [--engine-settings '<json-or-absolute-path>']
       ```
       `--engine-settings` is the `engine_settings` value that dispatch passes
-      to engines as `--settings`. Omit it unless the operator chooses it in
+      to Claude engines as `--settings`. Omit it unless the operator chooses it in
       step 5. Pass the same value to `write-config`. A path must name a
       readable file that holds a JSON object; setup and each dispatch refuse
       any other file.
-      The probe asks a headless engine, launched as dispatch launches one, to
+      Codex stages follow the [native probe contract](../tick/README.md#optional-codex-write-stages):
+      verify, commit and push in linked worktrees with the dispatch permission
+      preset. Every Codex stage requires a passing probe, `auto`, and empty `engine_settings`.
+      The Claude probe asks a headless engine, launched as dispatch launches one, to
       run `git init` in a throwaway directory. That command is in no grant.
       The first run uses `dontAsk`, a negative control that must be denied.
       The second uses `auto`, which must run the command and return its
       output. See [the probe contract](../tick/README.md#setup-route-probe).
-   5. Act on `outcome`:
+   5. Act on `outcome`. When a stage did not pass, `failed_stage` names it and
+      `detail` begins with that stage; show it as given:
       - `pass`: record `--permission-mode auto`. An empty grant list is
         acceptable; the tick then marks its PRs "Verification unconfigured".
       - `auto_failed`, `unmeasurable`, or `inconclusive`: the route did not
         pass. Show `detail` and let the operator choose one of two outcomes:
         1. Change the engine route (`--impl-engine`/`--impl-model`) and probe
            again.
-        2. Record `--permission-mode dontAsk` with named verification grants.
+        2. When both writers use Claude-family routes, record `--permission-mode dontAsk` with named verification grants.
            If the list is empty, the operator must name the target's
            verification commands, then probe again with them.
 
@@ -119,8 +126,10 @@ not work around it.
       and drops comments. The previous file is kept as `config.toml.bak`. On
       the operator's approval, rerun without `--dry-run`. `changed: false`
       means the file already says this. `write-config` refuses a combination
-      the probe did not support. It writes routing defaults and separate probe
-      metadata beside the grants; deadlines, stall limits, the round limit and
+      the probe did not support, and it refuses after a probe attempt that did not
+      finish: the latest attempt replaces any earlier result, so probe again.
+      It writes routing defaults and separate probe metadata beside the
+      grants; deadlines, stall limits, the round limit and
       cadence keep their shipped defaults unless the operator edits them (tick
       README "Deadlines, stall limits, routing and cadence").
 5. **Deny rules.** Run `setup.sh deny-rules` and show the rules. Under `auto`
@@ -142,6 +151,28 @@ not work around it.
 
 Setup is idempotent. The same answers for a configured repository create no
 labels and leave the config unchanged (`changed: false`). The probe still runs
-and records fresh evidence. When a tick finds a target with no
-`[repos."owner/name"]` section, it exits 6 and names this skill. See
+and records fresh evidence. The latest attempt is authoritative: a failed or
+interrupted probe replaces an earlier pass. Missing or invalid `probed_*`
+metadata does not block the probe; a passing probe and `write-config` replace
+it. An invalid route or a Codex policy conflict still stops the probe.
+
+When a tick finds a target with no `[repos."owner/name"]` section, it exits 6
+and names this skill. See
 [unconfigured targets](../tick/README.md#unconfigured-targets).
+
+## Optional Codex routes
+
+Probe the effective implementer and fixer routes, including `--impl-effort`,
+`--fix-engine`, `--fix-model`, and `--fix-effort` when selected. Setup records
+both stage results. It writes an effort or fixer key only when the request
+differs from the current configuration, so a blank fixer key still inherits
+the implementer route; see the
+[route metadata contract](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
+Codex uses its own fixed
+`--approve-for-me` preset; Claude grants, settings, negative control, and
+`dontAsk` remedies do not apply to it. A failed Codex probe blocks adoption,
+including a stage whose CLI cannot launch or whose disposable worktree cannot
+be prepared (`inconclusive`);
+do not substitute a Claude permission mode. See the authoritative
+[Codex write-stage contract](../tick/README.md#optional-codex-write-stages)
+for local-probe limits and the required production-controller trial.

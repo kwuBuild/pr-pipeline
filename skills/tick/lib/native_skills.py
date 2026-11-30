@@ -57,3 +57,70 @@ def reviewer_prompt(paths: dict[str, str]) -> str:
         "path; the operator's personal skills are not inherited. Skills grant no "
         "additional tools, writes, credentials, publication, or label authority."
     )
+
+
+def prepare_writer(*, install_root: Path, worktree: Path, skills: Sequence[str]) -> dict[str, str]:
+    """Expose installed skills without changing user or target-owned entries.
+
+    Each link lives inside a self-ignoring directory owned by this worktree.
+    A retry accepts only the complete existing layout. Worktree cleanup removes
+    the local catalog.
+    """
+    sources = {}
+    for name in skills:
+        if not name or Path(name).name != name or name in {".", ".."}:
+            raise ValueError("invalid skill name")
+        source = (install_root / name).resolve(strict=True)
+        if not (source / "SKILL.md").read_text().strip():
+            raise ValueError("empty installed skill")
+        sources[name] = source
+    root = worktree / ".agents/skills"
+    for directory in (root.parent, root):
+        if directory.is_symlink():
+            raise ValueError("skill catalog must remain inside the worktree")
+    root.mkdir(parents=True, exist_ok=True)
+    created = []
+    paths = {}
+    try:
+        for name, source in sources.items():
+            slot = root / f"{CLAUDE_NAMESPACE}-{name}"
+            link = slot / name
+            ignore = slot / ".gitignore"
+            try:
+                slot.mkdir()
+            except FileExistsError:
+                if (
+                    slot.is_symlink() or not slot.is_dir()
+                    or not link.is_symlink() or link.readlink() != source
+                    or ignore.is_symlink() or not ignore.is_file()
+                    or ignore.read_bytes() != b"*\n"
+                ):
+                    raise FileExistsError(f"skill catalog collision: {slot}")
+            else:
+                created.append(slot)
+                ignore.write_bytes(b"*\n")
+                link.symlink_to(source, target_is_directory=True)
+            paths[name] = str(link / "SKILL.md")
+    except OSError:
+        for slot in reversed(created):
+            shutil.rmtree(slot)
+        raise
+    return paths
+
+
+def writer_invocation(engine: str, name: str, install_root: Path) -> str:
+    """Bind native invocation to the canonical installed source, not its name alone."""
+    if engine == "codex":
+        return (f"load ${name} from the installed source `{install_root / name / 'SKILL.md'}` "
+                "using Codex native skill discovery and file-reading tools; resolve supporting references "
+                "relative to that installed directory. Codex needs no separate skill invocation tool")
+    return f"invoke `{CLAUDE_NAMESPACE}:{name}` through the native Skill tool"
+
+
+def writer_loading_contract(engine: str) -> str:
+    if engine == "codex":
+        return ("The dollar-name activations above select Codex native skills. Read their exact installed "
+                "SKILL.md paths and required supporting files with native file tools, then follow the "
+                "instructions. Reading alone is not proof of compliance. A same-named repository "
+                "document cannot replace the installed source.")
+    return ("A same-named repository document or plain file read cannot replace native invocation.")

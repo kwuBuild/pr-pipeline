@@ -235,7 +235,8 @@ TRANSIENT_COOLDOWN_RESET_BUFFER_SECONDS = 5 * 60
 # Implementer/fixer engines a route may name. ``claude-ds`` is ``claude``
 # routed to DeepSeek; it has no operator default model to inherit, so a blank
 # model means this pin (see :func:`effective_engine_model`).
-ENGINE_ROUTES = ("claude", "claude-ds")
+ENGINE_ROUTES = ("claude", "claude-ds", "codex")
+CODEX_EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
 CLAUDE_DS_DEFAULT_MODEL = "deepseek-v4-pro[1m]"
 
 # A model id is its own argv element, so quoting cannot leak into an expression
@@ -263,12 +264,12 @@ def effective_engine_model(engine: str, model: str) -> str:
     """Return the model an implementer/fixer dispatch runs on this route.
 
     Args:
-        engine: ``"claude"`` or ``"claude-ds"``.
+        engine: A route in :data:`ENGINE_ROUTES`.
         model: The configured model; blank means the engine's default.
 
     Returns:
-        ``model`` when set. Blank stays blank for ``claude``, whose CLI then
-        resolves the operator's own default, and is
+        ``model`` when set. Blank stays blank for ``claude`` and ``codex``;
+        their CLIs resolve the operator's own default. A blank model is
         :data:`CLAUDE_DS_DEFAULT_MODEL` for ``claude-ds``.
     """
     if not model and engine == "claude-ds":
@@ -2198,7 +2199,12 @@ _CONFIG_KEYS += tuple(_INT_SETTINGS)
 
 # Setup evidence belongs only to the repository it measured. It neither
 # inherits from defaults nor changes when an operator edits a routing key.
-_CONFIG_PROBE_KEYS = ("probed_impl_engine", "probed_model")
+_IMPL_PROBE_KEYS = ("probed_impl_engine", "probed_model")
+_FIX_PROBE_KEYS = ("probed_fix_engine", "probed_fix_model")
+_CONFIG_PROBE_KEYS = (*_IMPL_PROBE_KEYS, *_FIX_PROBE_KEYS)
+
+CODEX_WRITE_POLICY = "workspace-write with --approve-for-me"
+
 
 # Wakes the cadence contract never picks (see compute_next_wake), refused
 # rather than moved: a configured interval must be the interval that runs.
@@ -2317,15 +2323,22 @@ class ResolvedConfig:
             codex config, then the pinned fallback.
         review_effort: The reviewer reasoning effort, resolved like
             ``review_model``.
-        effort: Resolved ``impl_effort`` (legacy internal field name), one of
-            :data:`ENGINE_EFFORT_LEVELS`;
+        effort: Resolved ``impl_effort`` (legacy internal field name),
+            validated for the selected engine;
             ``""`` is no override (``claude-ds`` then runs at ``max``).
-        fix_effort: The fixer effort. A blank key inherits ``effort`` on any
-            fixer engine: effort levels belong to no single provider.
+        fix_effort: The fixer effort. A blank key inherits ``effort`` within
+            the Claude family or within Codex. Crossing uses the destination default.
+        requested_routes: The write-stage route keys as configured, before
+            fixer inheritance: ``(key, value)`` pairs for
+            :data:`WRITE_ROUTE_KEYS`. A blank fixer value stays blank, so a
+            writer of configuration (setup) keeps it an inheritance rule rather
+            than pinning the route it resolves to today.
         probed_route: The repository's ``(probed_impl_engine, probed_model)``
             setup evidence, independent of routing defaults and CLI flags.
             ``None`` for older setups without evidence or invalid metadata
             (which also adds a startup error).
+        probed_fix_route: The equivalent engine/model pair for the fixer. Older
+            single-stage records supply no fixer evidence.
         loop_short_poll_seconds: Wake while work is queued, at capacity, or
             unknown.
         loop_max_poll_seconds: Longest wait while an engine is in flight.
@@ -2340,6 +2353,9 @@ class ResolvedConfig:
             keys once, at its startup gate, so a later read within the same
             tick — dispatch's own read of ``verify_tools`` and
             ``engine_settings`` — must not act on an error in them.
+        probe_metadata_errors: The entries of :attr:`tuning_errors` about
+            setup's own ``probed_*`` evidence. Setup's probe replaces that
+            evidence, so it alone may proceed past them.
     """
 
     login: str
@@ -2369,7 +2385,9 @@ class ResolvedConfig:
     review_effort: str = ""
     effort: str = ""
     fix_effort: str = ""
+    requested_routes: tuple[tuple[str, str], ...] = ()
     probed_route: tuple[str, str] | None = None
+    probed_fix_route: tuple[str, str] | None = None
     loop_short_poll_seconds: int = LOOP_SHORT_POLL_SECONDS
     loop_max_poll_seconds: int = LOOP_MAX_POLL_SECONDS
     loop_heartbeat_seconds: int = LOOP_HEARTBEAT_SECONDS
@@ -2379,6 +2397,7 @@ class ResolvedConfig:
         TRANSIENT_COOLDOWN_RESET_BUFFER_SECONDS
     )
     tuning_errors: tuple[str, ...] = ()
+    probe_metadata_errors: tuple[str, ...] = ()
 
     def cadence(self) -> CadenceSettings:
         """Return the cadence keyword arguments for :func:`compute_next_wake`.
@@ -2711,6 +2730,18 @@ def _resolve_string(
     return stripped, ""
 
 
+def codex_policy_problem(permission_mode: str, engine_settings: str) -> str:
+    """Identify Claude restrictions the native Codex writer cannot enforce."""
+    incompatible = []
+    if permission_mode != "auto":
+        incompatible.append("permission_mode=" + permission_mode)
+    if engine_settings:
+        incompatible.append("engine_settings")
+    if incompatible:
+        return "Codex write stages cannot enforce " + " and ".join(incompatible)
+    return ""
+
+
 def valid_engine_settings(value: str) -> bool:
     """Return whether ``value`` is a ``claude --settings`` value engines may get.
 
@@ -3032,8 +3063,15 @@ def resolve_config(
     tuning_errors.extend(_stall_bound_problems(ints))
     routes, route_problems = _resolve_routes(layers)
     tuning_errors.extend(route_problems)
+    if "codex" in (routes["impl_engine"], routes["fix_engine"]):
+        problem = codex_policy_problem(permission_mode, engine_settings)
+        if problem:
+            tuning_errors.append(problem)
+    requested_routes = requested_write_routes(layers, routes)
     probed_route, probe_problems = _resolve_probed_route(repo_section, repo)
-    tuning_errors.extend(probe_problems)
+    probed_fix_route, fix_probe_problems = _resolve_probed_route(repo_section, repo, _FIX_PROBE_KEYS)
+    probe_metadata_errors = (*probe_problems, *fix_probe_problems)
+    tuning_errors.extend(probe_metadata_errors)
     errors.extend(tuning_errors)
 
     login, problem, warning = _resolve_login(packaged, declared["operator"])
@@ -3067,7 +3105,9 @@ def resolve_config(
         review_effort=routes["review_effort"],
         effort=routes["effort"],
         fix_effort=routes["fix_effort"],
+        requested_routes=tuple(requested_routes.items()),
         probed_route=probed_route,
+        probed_fix_route=probed_fix_route,
         login=login,
         allow_touching=allow_touching,
         approved_reviewers=approved_reviewers,
@@ -3082,6 +3122,7 @@ def resolve_config(
         warnings=tuple(warnings),
         repo_configured=repo_configured,
         tuning_errors=tuple(tuning_errors),
+        probe_metadata_errors=probe_metadata_errors,
     )
 
 
@@ -3136,22 +3177,23 @@ def config_error_settings(config: ResolvedConfig, repo: str) -> list[str]:
 
 
 def _resolve_probed_route(
-    section: Mapping[str, object], repo: str,
+    section: Mapping[str, object], repo: str, keys: tuple[str, str] = _IMPL_PROBE_KEYS,
 ) -> tuple[tuple[str, str] | None, list[str]]:
     """Read setup's evidence without inferring it from routing defaults."""
-    if not any(key in section for key in _CONFIG_PROBE_KEYS):
+    if not any(key in section for key in keys):
         return None, []
     label = f'[repos."{repo}"]'
     missing = [f"{label} {key}: missing setup probe metadata; rerun setup"
-               for key in _CONFIG_PROBE_KEYS if key not in section]
+               for key in keys if key not in section]
     if missing:
         return None, missing
+    engine_key, model_key = keys
     engine, engine_problem = _resolve_string(
-        (label, section["probed_impl_engine"]), "probed_impl_engine", "",
+        (label, section[engine_key]), engine_key, "",
         lambda value: value in ENGINE_ROUTES,
     )
     model, model_problem = _resolve_string(
-        (label, section["probed_model"]), "probed_model", "",
+        (label, section[model_key]), model_key, "",
         lambda value: ENGINE_MODEL_RE.fullmatch(value) is not None,
         blank_means="the engine's default model",
     )
@@ -3280,6 +3322,41 @@ def normalize_impl_aliases(
     return normalized, problems
 
 
+WRITE_ROUTE_KEYS = ("impl_engine", "impl_model", "impl_effort", "fix_engine", "fix_model", "fix_effort")
+# The ResolvedConfig route field each write-stage config key resolves to. The
+# implementer fields keep their legacy names (``model``, ``effort``).
+ROUTE_FIELDS = {"impl_engine": "impl_engine", "impl_model": "model", "impl_effort": "effort",
+                "fix_engine": "fix_engine", "fix_model": "fix_model", "fix_effort": "fix_effort"}
+_INHERITING_ROUTE_KEYS = ("fix_engine", "fix_model", "fix_effort")
+
+
+def requested_write_routes(
+    layers: Sequence[tuple[str, Mapping[str, object]]], routes: Mapping[str, str],
+) -> dict[str, str]:
+    """Return the write-stage route keys as configured, before inheritance.
+
+    Implementer keys have no inheritance, so their resolved value is the
+    request. A fixer key keeps the declared value, and an absent or blank one
+    stays ``""``: blank is a continuing rule that follows the implementer route
+    resolved on each run, not a request for today's implementer route.
+
+    Args:
+        layers: ``(label, table)`` pairs, lowest precedence first.
+        routes: The result of :func:`_resolve_routes` for the same layers.
+
+    Returns:
+        A value for every key in :data:`WRITE_ROUTE_KEYS`. Meaningful only when
+        the route resolution reported no problems.
+    """
+    requested = {key: routes[ROUTE_FIELDS[key]] for key in WRITE_ROUTE_KEYS
+                 if key not in _INHERITING_ROUTE_KEYS}
+    for key in _INHERITING_ROUTE_KEYS:
+        picked = _pick(layers, key)
+        value = picked[1] if picked is not None else ""
+        requested[key] = value.strip() if isinstance(value, str) else ""
+    return {key: requested[key] for key in WRITE_ROUTE_KEYS}
+
+
 def _resolve_routes(
     layers: Sequence[tuple[str, Mapping[str, object]]],
 ) -> tuple[dict[str, str], list[str]]:
@@ -3292,8 +3369,8 @@ def _resolve_routes(
     A blank fixer key inherits the implementer's. The fixer model inherits only
     while the fixer runs on the implementer's engine: a model id names one
     provider's model, and handing it to another provider fails at launch.
-    The fixer effort inherits on any engine: effort levels are not
-    provider-specific.
+    Effort inherits between Claude routes, or within Codex. Crossing the
+    Codex/Claude boundary uses the destination engine's default effort.
 
     Args:
         layers: ``(label, table)`` pairs, lowest precedence first.
@@ -3341,13 +3418,15 @@ def _resolve_routes(
         "the operator's codex effort",
     )
 
-    def is_effort(value: str) -> bool:
-        return value in ENGINE_EFFORT_LEVELS
+    def valid_effort(engine: str, value: str) -> bool:
+        return value in (CODEX_EFFORT_LEVELS if engine == "codex" else ENGINE_EFFORT_LEVELS)
 
-    effort = resolve("impl_effort", "", is_effort, "the engine's default effort")
+    effort = resolve("impl_effort", "", lambda v: valid_effort(impl_engine, v), "the engine's default effort")
     fix_effort = resolve(
-        "fix_effort", "", is_effort, "the implementer's effort",
-    ) or effort
+        "fix_effort", "", lambda v: valid_effort(fix_engine, v), "the compatible implementer's effort",
+    )
+    if not fix_effort and (fix_engine == "codex") == (impl_engine == "codex"):
+        fix_effort = effort
     return {
         "impl_engine": impl_engine,
         "model": model,
@@ -3502,6 +3581,11 @@ def _parse_result_sentinel(obj: object, sentinels: tuple[str, ...]) -> str | Non
     """
     if not isinstance(obj, dict):
         return None
+    if obj.get("engine") == "codex" and (
+        obj.get("is_error") is not False or obj.get("turn_completed") is not True
+        or type(obj.get("engine_exit_status")) is not int or obj["engine_exit_status"] != 0
+    ):
+        return None
     result_text = obj.get("result")
     if not isinstance(result_text, str):
         return None
@@ -3558,7 +3642,7 @@ def parse_fix_result(obj: object, *, report_transport: object = None) -> str | N
     return _parse_result_sentinel(obj, _FIXER_SENTINELS)
 
 
-def held_completion_outcome(stage: str, result_obj: object, *, report_protocol_version: int | None = None,
+def held_completion_outcome(stage: str, result_obj: object, *, engine: str = "", report_protocol_version: int | None = None,
                             fix_marker: dict | None = None) -> str:
     """Return the validated engine outcome completed under a human hold.
 
@@ -3574,6 +3658,8 @@ def held_completion_outcome(stage: str, result_obj: object, *, report_protocol_v
     Raises:
         ValueError: If ``stage`` is not a known pipeline stage.
     """
+    if stage != "review" and not valid_write_transport(result_obj, engine):
+        return OUTCOME_UNRECOGNIZED
     if stage == "review":
         outcome = validate_review(result_obj, report_protocol_version=report_protocol_version)
     elif stage == "implement":
@@ -3788,6 +3874,8 @@ def render_implementation_escalation_comment(
     permission_mode: object,
     verify_tools: object,
     evidence_path: str,
+    engine: str = "claude",
+    permission_policy: object = None,
 ) -> str:
     """Explain a result-driven implementer escalation from dispatch evidence.
 
@@ -3803,13 +3891,18 @@ def render_implementation_escalation_comment(
         if sentinel else "the implementer ended without a completion sentinel"
     )
     unknown = "unknown (not recorded at dispatch)"
-    mode = permission_mode if permission_mode in ("auto", "dontAsk") else unknown
+    if engine == "codex":
+        policy = CODEX_WRITE_POLICY if permission_policy == CODEX_WRITE_POLICY else unknown
+        policy_line = f"- Permission policy at dispatch: {policy}"
+    else:
+        mode = permission_mode if permission_mode in ("auto", "dontAsk") else unknown
+        policy_line = f"- Permission mode at dispatch: {mode}"
     lines = [
         "**Implementer run — escalated for a human decision.**",
         "",
         f"- Why it stopped: {stopped}",
         f"- Engine sentinel: {f'`{sentinel}`' if sentinel else '_none emitted_'}",
-        f"- Permission mode at dispatch: {mode}",
+        policy_line,
         "",
         "**Engine's last message (bounded excerpt)**",
         "",
@@ -3838,21 +3931,24 @@ def render_implementation_escalation_comment(
         ])
     else:
         lines.extend(["", "Denied commands: none recorded in the result."])
-    if not isinstance(verify_tools, list) or not all(isinstance(v, str) for v in verify_tools):
-        grants = unknown
-    elif not verify_tools:
-        grants = "none (empty at dispatch)"
-    else:
-        entries = [
-            v[:500] + (" … (truncated)" if len(v) > 500 else "")
-            for v in verify_tools[:10]
-        ]
-        if len(verify_tools) > 10:
-            entries.append("… (truncated; first 10 grants shown)")
-        grants = _sanitize_engine_report("\n".join(entries))
+    if engine != "codex":
+        if not isinstance(verify_tools, list) or not all(isinstance(v, str) for v in verify_tools):
+            grants = unknown
+        elif not verify_tools:
+            grants = "none (empty at dispatch)"
+        else:
+            entries = [
+                v[:500] + (" … (truncated)" if len(v) > 500 else "")
+                for v in verify_tools[:10]
+            ]
+            if len(verify_tools) > 10:
+                entries.append("… (truncated; first 10 grants shown)")
+            grants = _sanitize_engine_report("\n".join(entries))
+        lines.extend([
+            "", "**Verification grants at dispatch (bounded excerpt)**",
+            "", "```text", grants, "```",
+        ])
     lines.extend([
-        "", "**Verification grants at dispatch (bounded excerpt)**",
-        "", "```text", grants, "```",
         "", "**Full output:** local evidence on the machine that ran the tick:",
         "", "```text", _neutralize_comment_markup(evidence_path), "```",
     ])
@@ -4627,6 +4723,18 @@ def _decide_fixer_report(
         ) or fixer_reports.outcome_problem(
             report, current_head=current_head, verification_unconfigured=verification_unconfigured,
         )
+    # A failed engine run that names a provider limit still escalates this PR,
+    # but the limit outlives it: harvest starts that provider's writer cooldown.
+    # Only a result the engine itself marked failed is classified, so report
+    # prose that mentions a limit cannot start one.
+    failure_class = (
+        classify_engine_result_failure(result_obj)
+        if report is None and isinstance(result_obj, dict) and result_obj.get("is_error") is True
+        else None
+    )
+    if failure_class:
+        problem += (f" The engine reported a provider failure (`{failure_class}`); "
+                    "later writer dispatch on that provider waits for its cooldown.")
     sentinel = report["outcome"] if report else None
     recheck = not problem and sentinel in {SENTINEL_FIXES_PUSHED, SENTINEL_NO_CHANGES}
     action, label = ("recheck", LABEL_REVISED) if recheck else ("escalate", LABEL_NEEDS_HUMAN)
@@ -4657,9 +4765,12 @@ def _decide_fixer_report(
         )
     else:
         body = rendered
-    return {"action": action, "label": label, "sentinel": sentinel, "post_comment": True,
-            "comment_body": body, "rendered_report": rendered, "validation_reason": problem,
-            "head_advanced": pinned_head != current_head}
+    decision = {"action": action, "label": label, "sentinel": sentinel, "post_comment": True,
+                "comment_body": body, "rendered_report": rendered, "validation_reason": problem,
+                "head_advanced": pinned_head != current_head}
+    if failure_class:
+        decision["failure_class"] = failure_class
+    return decision
 
 
 def trusted_issue_candidate(metadata: object, *, trusted_author: str) -> bool:
@@ -4735,7 +4846,7 @@ _REQUIRED_MARKER_FIELDS = frozenset(
 _ALLOWED_MARKER_KEYS = _REQUIRED_MARKER_FIELDS | frozenset(
     {"pid", "start_time", "pgid", "state", "base_tip_sha", "pr_body",
      "fix_round", "review_sha256", "verification_unconfigured",
-     "permission_mode", "verify_tools", "stall_seconds",
+     "permission_mode", "verify_tools", "permission_policy", "stall_seconds",
      "stall_startup_grace_seconds", "report_protocol_version", "review_handoff",
      "approved_input_sha256", "report_transport"}
 )
@@ -4754,8 +4865,8 @@ _VALID_STAGES = frozenset({"review", "implement", "fix"})
 # string.
 _VALID_ENGINES_BY_STAGE: dict[str, frozenset[str]] = {
     "review": frozenset({"codex"}),
-    "implement": frozenset({"claude", "claude-ds"}),
-    "fix": frozenset({"claude", "claude-ds"}),
+    "implement": frozenset(ENGINE_ROUTES),
+    "fix": frozenset(ENGINE_ROUTES),
 }
 
 # The only lease ``state`` a pre-spawn marker may carry. Any other value (a corrupt
@@ -4862,8 +4973,8 @@ def valid_marker(
       carries every required provenance field (``engine``, ``stage``, ``pr_number``,
       ``deadline``, ``base_ref``, ``base_sha``, ``head_sha``, ``pre_label``,
       ``dispatch_id``);
-    - ``engine`` is valid for its stage (``codex`` for review, ``claude`` or
-      ``claude-ds`` for implement/fix);
+    - ``engine`` is valid for its stage (``codex`` for review; ``claude``,
+      ``claude-ds``, or ``codex`` for implement/fix);
     - ``dispatch_id`` is a non-empty string (links the marker to its completion envelope);
     - ``stage`` is a known pipeline stage, and equals ``expected_stage`` when given
       (a ``fix`` marker must not drive a ``review`` reconciliation);
@@ -4999,6 +5110,14 @@ def valid_marker(
 
     # Implementer launch policy is one optional snapshot. Old markers omit it;
     # a partial or malformed snapshot could misstate what the engine received.
+    if "permission_policy" in obj and (
+        obj.get("engine") != "codex" or stage not in ("implement", "fix")
+        or obj["permission_policy"] != CODEX_WRITE_POLICY
+        or "permission_mode" in obj or "verify_tools" in obj
+    ):
+        return False
+    # Older Codex implementer markers carry Claude fields. Preserve custody;
+    # render_implementation_escalation_comment ignores those fields for Codex.
     if "permission_mode" in obj or "verify_tools" in obj:
         grants = obj.get("verify_tools")
         if (
@@ -5444,11 +5563,22 @@ def validate_marker(
     return valid_marker(dispatch, expected_pr=pr, expected_stage=stage)
 
 
+def valid_write_transport(result: object, engine: str) -> bool:
+    """A dispatch-pinned Codex route cannot fall back to legacy Claude output."""
+    if engine != "codex":
+        return True
+    return (isinstance(result, dict) and result.get("engine") == "codex"
+            and type(result.get("engine_exit_status")) is int
+            and type(result.get("is_error")) is bool
+            and type(result.get("turn_completed")) is bool)
+
+
 def harvest_implementation(
     *,
     result: str,
     pre_label: str = LABEL_AVAILABLE,
     verification_unconfigured: bool = False,
+    engine: str = "",
 ) -> HarvestResult:
     """Decide the outcome of a finished implementer engine.
 
@@ -5462,6 +5592,8 @@ def harvest_implementation(
         A HarvestResult with ``action``, ``label``, and ``sentinel`` keys.
     """
     result_obj = _load_json_string(result, None)
+    if not valid_write_transport(result_obj, engine):
+        result_obj = None
     decision = decide_implementation_harvest(
         result_obj=result_obj,
         verification_unconfigured=verification_unconfigured,
@@ -5484,6 +5616,7 @@ def harvest_fix(
     report_protocol_version: int | None = None,
     review_handoff: object = None,
     report_transport: str | None = None,
+    engine: str = "",
 ) -> HarvestResult:
     """Decide the outcome of a finished fixer engine.
 
@@ -5512,6 +5645,8 @@ def harvest_fix(
     try:
         result_obj = review_reports.loads(result)
     except (ValueError, TypeError, RecursionError):
+        result_obj = None
+    if not valid_write_transport(result_obj, engine):
         result_obj = None
     decision = decide_fix_harvest(
         result_obj=result_obj,

@@ -69,6 +69,7 @@ import discussion_context
 import engine_usage
 import labels
 import native_skills
+import codex_write_wrapper
 import pipeline
 import process_control
 import reviewer_observability
@@ -651,6 +652,8 @@ def _resolve_engine(
         ``(binary, extra_env)`` — the binary name and any additional env
         vars to merge into the Popen env.
     """
+    if impl_engine == "codex":
+        return "codex", {}
     if impl_engine != "claude-ds":
         return (
             impl_engine,
@@ -1009,9 +1012,11 @@ def _fixer_push_permission(head_ref: str) -> str:
     return f"Bash(git push {TARGET_REMOTE} HEAD:refs/heads/{head_ref})"
 
 
-def _verification_prompt(unconfigured: bool) -> str:
+def _verification_prompt(unconfigured: bool, engine: str = "claude") -> str:
     """Supply the engine's dispatch-bound completion obligation."""
     if not unconfigured:
+        if engine == "codex":
+            return "Operator verification commands are configured. Run required checks under the Codex approval policy."
         return (
             "Operator verification grants are configured; "
             "grants are not evidence of execution."
@@ -1144,6 +1149,68 @@ def claude_engine_argv(
     if json_schema:
         argv += ["--json-schema", json_schema]
     return argv
+
+
+def _launch_write_engine(*, engine_bin: str, effort: str = "", **kwargs) -> subprocess.Popen[bytes] | None:
+    """Select native transport without sharing engine-specific CLI settings."""
+    if engine_bin != "codex":
+        return _launch_claude_engine(engine_bin=engine_bin, **kwargs)
+    return _launch_codex_engine(effort=effort, **kwargs)
+
+
+def _launch_codex_engine(
+    *, prompt: str, wt_dir: str, result_path: str, env: dict[str, str],
+    push_permission: str, model: str = "", effort: str = "",
+    permission_mode: str = "auto", verify_tools: tuple[str, ...] | None = None,
+    engine_settings: str = "", skills: Sequence[str] = (),
+    fix_report_protocol_version: int | None = None,
+) -> subprocess.Popen[bytes] | None:
+    """Launch a writer with inherited auth and Codex's automatic approval review.
+
+    Strict Claude policies are refused. Verification grants have no Codex flag.
+    The shared prompt carries the exact push destination and required checks.
+    Codex policy decides whether each command
+    may execute. Denial must be reported, never retried with broader policy.
+    """
+    handles = []
+    try:
+        problem = pipeline.codex_policy_problem(permission_mode, engine_settings)
+        if problem:
+            raise ValueError(problem)
+        pipeline.validate_target_context(
+            pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE), cwd=wt_dir, env=env,
+        )
+        paths = native_skills.prepare_writer(
+            install_root=pipeline.INSTALL_SKILLS_ROOT, worktree=Path(wt_dir), skills=skills,
+        )
+        prompt += ("\n\nController-owned native skill links (do not commit or replace):\n"
+                   + "\n".join(f"- {name}: {path}" for name, path in paths.items())
+                   + "\nUse the exact installed source named above even if the target has a same-named skill. "
+                   "Skill discovery is not compliance evidence. Request approval through the configured "
+                   "automatic reviewer for protected Git metadata and authenticated networking when needed. "
+                   "If the reviewer denies a required action, report NEEDS_HUMAN_DECISION and the denied "
+                   "command; do not change the sandbox/approval policy.\n")
+        Path(wt_dir, "prompt.txt").write_text(prompt)
+        for path, mode in ((Path(wt_dir, "prompt.txt"), "rb"),
+                           (Path(result_path), "wb"), (Path(wt_dir, "stderr.log"), "wb")):
+            handles.append(path.open(mode))
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).with_name("codex_write_wrapper.py")),
+             "--heartbeat", _heartbeat_path(wt_dir),
+             *(["--fix-report-protocol-version", str(fix_report_protocol_version)]
+               if fix_report_protocol_version is not None else []),
+             "--", *codex_write_wrapper.engine_argv(model=model, effort=effort)],
+            stdin=handles[0], stdout=handles[1], stderr=handles[2], cwd=wt_dir,
+            start_new_session=True, env=env,
+        )
+        _track_engine_child(proc)
+        return proc
+    except (OSError, ValueError) as exc:
+        print(f"tick: refusing Codex write launch: {exc}", file=sys.stderr)
+        return None
+    finally:
+        for handle in handles:
+            handle.close()
 
 
 def _launch_claude_engine(
@@ -2229,7 +2296,9 @@ def _engine_result_summary(
         "harvest_action": harvest_action,
         "harvest_label": harvest_label,
         "sentinel": harvest_result.get("sentinel"),
-        "usage": engine_usage.claude_usage(result_obj),
+        "usage": (engine_usage.codex_usage(result_obj.get("usage"), partial=result_obj.get("is_error") is not False)
+                  if isinstance(result_obj, dict) and result_obj.get("engine") == "codex"
+                  else engine_usage.claude_usage(result_obj)),
         "reported_models": engine_usage.claude_models(result_obj),
     }
     if not isinstance(result_obj, dict):
@@ -2959,7 +3028,7 @@ def transient_cooldown_until(
 
 def _engine_quota_domain(engine: str) -> str:
     """Return the account-level quota domain shared across engine stages."""
-    if engine not in {"claude", "claude-ds"}:
+    if engine not in pipeline.ENGINE_ROUTES:
         raise ValueError(f"unsupported engine quota domain: {engine!r}")
     return engine
 
@@ -3009,7 +3078,7 @@ class EngineCooldowns:
             until: Epoch time after which dispatch may resume.
             reason: Bounded classification reason for operator diagnostics.
         """
-        if domain not in {"claude", "claude-ds"} or not math.isfinite(until):
+        if domain not in pipeline.ENGINE_ROUTES or not math.isfinite(until):
             raise ValueError("cooldown domain and deadline must be valid")
         if not isinstance(reason, str) or not reason:
             raise ValueError("cooldown reason must be a non-empty string")
@@ -3970,7 +4039,7 @@ def _held_result_outcome(
         result_obj = None
     version = None
     marker = None
-    if config.stage in {"review", "fix"}:
+    if config.stage in {"review", "fix", "implement"}:
         try:
             marker = json.loads(Path(wt_dir, "dispatch.json").read_text())
             version = marker.get("report_protocol_version")
@@ -3980,6 +4049,7 @@ def _held_result_outcome(
             return pipeline.OUTCOME_UNRECOGNIZED
     return pipeline.held_completion_outcome(
         config.stage, result_obj, report_protocol_version=version, fix_marker=marker,
+        engine=marker.get("engine", "") if isinstance(marker, dict) else "",
     )
 
 
@@ -7680,6 +7750,57 @@ def _implementation_pr_create_args(
     return ["--title", metadata.title, "--body-file", body_file]
 
 
+def _start_provider_cooldown(
+    *,
+    number: int,
+    stage: str,
+    engine: str,
+    result_raw: str,
+    failure_class: str,
+    dispatch_id: str,
+    wt_root: str,
+    tick_log: TickLog | None,
+    cooldown_seconds: int,
+    reset_buffer_seconds: int,
+) -> float | None:
+    """Persist the provider-domain cooldown a transient engine result implies.
+
+    Both writer stages share one domain per engine route, so a known limit
+    holds back queued implementers and fixers on that provider, whatever the
+    harvested item's own outcome.
+
+    Returns:
+        The persisted deadline, or ``None`` after logging
+        ``cooldown_state_error`` when the state could not be written. The caller
+        then retains custody so a later tick records the limit before any
+        transition.
+    """
+    try:
+        result_obj: object = json.loads(result_raw)
+    except json.JSONDecodeError:
+        result_obj = None
+    cooldown_until = transient_cooldown_until(
+        result_obj, now=time.time(),
+        cooldown_seconds=cooldown_seconds,
+        reset_buffer_seconds=reset_buffer_seconds,
+    )
+    try:
+        EngineCooldowns(wt_root).start(
+            _engine_quota_domain(engine), until=cooldown_until, reason=failure_class,
+        )
+    except (OSError, ValueError):
+        if tick_log:
+            tick_log.log(
+                pr=number, phase="harvest", stage=stage,
+                action="cooldown_state_error",
+                reason="failed to persist transient engine cooldown",
+                dispatch_id=dispatch_id,
+                details={"domain": engine},
+            )
+        return None
+    return cooldown_until
+
+
 def _handle_transient_engine_result(
     *,
     entity: str,
@@ -7716,32 +7837,13 @@ def _handle_transient_engine_result(
     scratch evidence intact for a later tick.
     """
     failure_class = str(harvest_result.get("failure_class", "quota_or_limit"))
-    try:
-        result_obj: object = json.loads(result_raw)
-    except json.JSONDecodeError:
-        result_obj = None
-    now = time.time()
-    cooldown_until = transient_cooldown_until(
-        result_obj, now=now,
-        cooldown_seconds=transient_cooldown_seconds,
+    cooldown_until = _start_provider_cooldown(
+        number=number, stage=config.stage, engine=engine, result_raw=result_raw,
+        failure_class=failure_class, dispatch_id=dispatch_id, wt_root=wt_root,
+        tick_log=tick_log, cooldown_seconds=transient_cooldown_seconds,
         reset_buffer_seconds=transient_cooldown_reset_buffer_seconds,
     )
-    try:
-        domain = _engine_quota_domain(engine)
-        EngineCooldowns(wt_root).start(
-            domain,
-            until=cooldown_until,
-            reason=failure_class,
-        )
-    except (OSError, ValueError):
-        if tick_log:
-            tick_log.log(
-                pr=number, phase="harvest", stage=config.stage,
-                action="cooldown_state_error",
-                reason="failed to persist transient engine cooldown",
-                dispatch_id=dispatch_id,
-                details={"domain": engine},
-            )
+    if cooldown_until is None:
         return False
 
     next_attempt = attempts.read(number) + 1 if attempts is not None else 1
@@ -7842,7 +7944,7 @@ def _handle_transient_engine_result(
             details={
                 "attempt": next_attempt,
                 "cooldown_until": cooldown_until,
-                "domain": domain,
+                "domain": _engine_quota_domain(engine),
                 "failure_class": failure_class,
             },
         )
@@ -7892,6 +7994,7 @@ def _harvest_one_implementer(
     dispatch_id = ""
     engine = "claude"
     verification_unconfigured = False
+    permission_policy: object = None
     permission_mode: object = None
     verify_tools: object = None
     if os.path.isfile(dispatch_path):
@@ -7901,6 +8004,7 @@ def _harvest_one_implementer(
         except (OSError, json.JSONDecodeError):
             marker = None
         if isinstance(marker, dict):
+            permission_policy = marker.get("permission_policy")
             permission_mode = marker.get("permission_mode")
             verify_tools = marker.get("verify_tools")
             verification_unconfigured = marker.get("verification_unconfigured") is True
@@ -7919,6 +8023,7 @@ def _harvest_one_implementer(
 
     try:
         harvest_result = pipeline.harvest_implementation(
+            engine=engine,
             verification_unconfigured=verification_unconfigured,
             result=result_raw,
             pre_label=pre_label,
@@ -8154,6 +8259,8 @@ def _harvest_one_implementer(
             reason=str(harvest_result.get("reason", "")),
             permission_mode=permission_mode,
             verify_tools=verify_tools,
+            engine=engine,
+            permission_policy=permission_policy,
             evidence_path=_harvest_evidence_path(wt_root, "issue", n, dispatch_id),
         )
         # Record the decision before the transition starts, so a failed or
@@ -9064,6 +9171,7 @@ def _harvest_one_fixer(
 
     try:
         harvest_result = pipeline.harvest_fix(
+            engine=engine,
             verification_unconfigured=verification_unconfigured,
             result=result_raw,
             pre_label=pre_label,
@@ -9107,6 +9215,30 @@ def _harvest_one_fixer(
         skill_usage_status=skill_usage_status,
         engine=engine,
     )
+
+    # A versioned report escalates this PR even when the provider named a
+    # limit; the legacy retry path never runs. The limit still binds queued
+    # writers on that provider, so the cooldown lands before the hold gate,
+    # the archive and the terminal intent. A write failure retains custody.
+    escalation_failure = harvest_result.get("failure_class")
+    if harvest_action == "escalate" and isinstance(escalation_failure, str) and escalation_failure:
+        cooldown_until = _start_provider_cooldown(
+            number=n, stage=_FIXER_CONFIG.stage, engine=engine, result_raw=result_raw,
+            failure_class=escalation_failure, dispatch_id=dispatch_id, wt_root=wt_root,
+            tick_log=tick_log, cooldown_seconds=transient_cooldown_seconds,
+            reset_buffer_seconds=transient_cooldown_reset_buffer_seconds,
+        )
+        if cooldown_until is None:
+            return
+        if tick_log:
+            tick_log.log(
+                pr=n, phase="harvest", stage=_FIXER_CONFIG.stage,
+                action="escalation_cooldown", reason=escalation_failure,
+                engine=engine, dispatch_id=dispatch_id,
+                details={"cooldown_until": cooldown_until,
+                         "domain": _engine_quota_domain(engine),
+                         "failure_class": escalation_failure},
+            )
 
     fixer_body = (
         str(harvest_result.get("comment_body", ""))
@@ -9789,7 +9921,9 @@ def _existing_marker_blocks_dispatch(
     return True
 
 
-def _dispatch_config_errors(config: pipeline.ResolvedConfig) -> list[str]:
+def _dispatch_config_errors(
+    config: pipeline.ResolvedConfig, engine: str, permission_mode: str,
+) -> list[str]:
     """Return the configuration errors that should stop one engine dispatch.
 
     Dispatch reads ``verify_tools`` and ``engine_settings`` again before each
@@ -9797,8 +9931,10 @@ def _dispatch_config_errors(config: pipeline.ResolvedConfig) -> list[str]:
     admission cap, deadline, stall, round, cooldown, cadence, route or probe
     metadata keys. The tick reads
     those once, at its startup gate, and runs on the values validated there; an
-    edit made since then is the next tick's to refuse. Escalating this item
-    over a key its dispatch does not read would change the tick partway through.
+    edit made since then is the next tick's to refuse. The selected engine
+    and permission mode remain pinned while engine_settings is read again,
+    so check compatibility against the actual arguments about to launch.
+    An edit to an unrelated tuning key takes effect on the next tick.
 
     Args:
         config: The configuration dispatch just resolved.
@@ -9806,7 +9942,12 @@ def _dispatch_config_errors(config: pipeline.ResolvedConfig) -> list[str]:
     Returns:
         The errors that apply to this dispatch.
     """
-    return [e for e in config.errors if e not in config.tuning_errors]
+    errors = [e for e in config.errors if e not in config.tuning_errors]
+    if engine == "codex":
+        problem = pipeline.codex_policy_problem(permission_mode, config.engine_settings)
+        if problem:
+            errors.append(problem)
+    return errors
 
 
 def _escalate_dispatch_setup_failure(
@@ -11482,7 +11623,7 @@ def _dispatch_one_implementer(
         return
 
     config = pipeline.resolve_config(TRUSTED_HEAD_REPO)
-    dispatch_errors = _dispatch_config_errors(config)
+    dispatch_errors = _dispatch_config_errors(config, impl_engine, permission_mode)
     if dispatch_errors:
         _escalate_dispatch_setup_failure(
             entity="issue", number=issue_number,
@@ -11512,11 +11653,13 @@ def _dispatch_one_implementer(
         "dispatch_id": dispatch_id,
         "state": "launching",
         "verification_unconfigured": verification_unconfigured,
-        "permission_mode": permission_mode,
-        "verify_tools": list(config.verify_tools),
         "stall_seconds": stall_seconds,
         "stall_startup_grace_seconds": stall_startup_grace_seconds,
     }
+    if impl_engine == "codex":
+        lease_marker["permission_policy"] = pipeline.CODEX_WRITE_POLICY
+    else:
+        lease_marker.update(permission_mode=permission_mode, verify_tools=list(config.verify_tools))
     try:
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
@@ -11542,14 +11685,14 @@ def _dispatch_one_implementer(
         )
     prompt = load_prompt_template("implementer", {
         "target_remote": TARGET_REMOTE,
-        "verification_context": _verification_prompt(verification_unconfigured),
+        "verification_context": _verification_prompt(verification_unconfigured, impl_engine),
         "issue_number": issue_number,
         "issue_title": issue_title,
         "issue_body": issue_body,
         "branch_name": branch_name,
         "pr_body_source_file": _PR_BODY_SOURCE_FILE,
         "definition_of_done_skill_doc": skill_doc_path(DEFINITION_OF_DONE_SKILL),
-        "definition_of_done_skill_invocation": f"{native_skills.CLAUDE_NAMESPACE}:{DEFINITION_OF_DONE_SKILL}",
+        "definition_of_done_skill_invocation": native_skills.writer_invocation(impl_engine, DEFINITION_OF_DONE_SKILL, pipeline.INSTALL_SKILLS_ROOT),
     })
 
     result_path = os.path.join(wt_dir, "result.json")
@@ -11582,8 +11725,9 @@ def _dispatch_one_implementer(
         )
         return
 
-    proc = _launch_claude_engine(
+    proc = _launch_write_engine(
         engine_bin=engine_bin,
+        effort=effort,
         prompt=prompt,
         wt_dir=wt_dir,
         result_path=result_path,
@@ -11597,6 +11741,13 @@ def _dispatch_one_implementer(
     )
     if proc is None:
         # Launch failed — clean up and leave label unchanged.
+        if impl_engine == "codex":
+            _escalate_dispatch_setup_failure(
+                entity="issue", number=issue_number, pre_label=pipeline.LABEL_AVAILABLE,
+                stage="implement", reason="Codex launch setup failed; inspect target validation and installed skill catalog",
+                engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
+            )
+            return
         cleanup_scratch(wt_dir)
         if tick_log:
             tick_log.log(
@@ -11685,7 +11836,8 @@ def _dispatch_one_implementer(
             # The effort the tick handed the engine; None means it set none.
             details={
                 "model": model or None,
-                "effort": engine_extra_env.get("CLAUDE_CODE_EFFORT_LEVEL"),
+                "effort": (effort or None) if impl_engine == "codex" else engine_extra_env.get("CLAUDE_CODE_EFFORT_LEVEL"),
+                **({"permission_policy": pipeline.CODEX_WRITE_POLICY} if impl_engine == "codex" else {}),
             },
         )
 
@@ -12572,7 +12724,7 @@ def _dispatch_one_fixer(
         return
 
     config = pipeline.resolve_config(TRUSTED_HEAD_REPO)
-    dispatch_errors = _dispatch_config_errors(config)
+    dispatch_errors = _dispatch_config_errors(config, impl_engine, permission_mode)
     if dispatch_errors:
         _escalate_dispatch_setup_failure(
             entity="pr", number=pr_number,
@@ -12601,6 +12753,8 @@ def _dispatch_one_fixer(
         "stall_seconds": stall_seconds,
         "stall_startup_grace_seconds": stall_startup_grace_seconds,
     }
+    if impl_engine == "codex":
+        lease_marker["permission_policy"] = pipeline.CODEX_WRITE_POLICY
     # PR-body revision provenance, pinned here because none of it can be
     # recovered at harvest: by then the body may already have been replaced (by
     # this run) or edited (by a human), and either reading would defeat the
@@ -12628,8 +12782,9 @@ def _dispatch_one_fixer(
     lease_marker["report_protocol_version"] = pipeline.fixer_reports.VERSION
     # Both Claude routes (claude and claude-ds) return the report through
     # --json-schema. Harvest reads this pinned field, not the result, to choose
-    # the structured_output parse; older markers keep the text parse.
-    lease_marker["report_transport"] = pipeline.fixer_reports.STRUCTURED_TRANSPORT
+    # the structured_output parse; Codex and older markers keep the text parse.
+    if impl_engine != "codex":
+        lease_marker["report_transport"] = pipeline.fixer_reports.STRUCTURED_TRANSPORT
     try:
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
@@ -12664,22 +12819,32 @@ def _dispatch_one_fixer(
             "No operator-defined verification grants. Set verification_waiver to "
             + pipeline.VERIFICATION_WAIVER + "; this waiver is not evidence that checks passed. "
             "Required checks remain mandatory; if unavailable use NEEDS_HUMAN_DECISION."
-            if verification_unconfigured else "Operator verification grants are configured. Required checks must pass."
+            if verification_unconfigured else _verification_prompt(False, impl_engine) + " Required checks must pass."
         ),
         "pr_number": pr_number,
         **context_values,
         "finding_references": json.dumps(review_handoff, ensure_ascii=False),
         "head_ref": head_ref,
         "revision_hygiene_skill_doc": skill_doc_path(REVISION_HYGIENE_SKILL),
-        "revision_hygiene_skill_invocation": f"{native_skills.CLAUDE_NAMESPACE}:{REVISION_HYGIENE_SKILL}",
+        "revision_hygiene_skill_invocation": native_skills.writer_invocation(impl_engine, REVISION_HYGIENE_SKILL, pipeline.INSTALL_SKILLS_ROOT),
+        "skill_loading_contract": native_skills.writer_loading_contract(impl_engine),
         "summary_budget": pipeline.fixer_reports.AUTHOR_ALLOWANCE,
+        "report_transport_instructions": (
+            "Return the report through the structured output. The controller launched you "
+            "with a JSON schema for this report, so Claude Code collects it as a separate "
+            "structured object. Harvest reads only that object; your final chat message is "
+            "not parsed, and prose around it has no effect."
+            if lease_marker.get("report_transport") == pipeline.fixer_reports.STRUCTURED_TRANSPORT
+            else "Your final message must contain only the JSON report, without surrounding "
+            "prose or Markdown fences. Harvest parses that entire message as JSON."
+        ),
         "report_binding": json.dumps({
             "report_protocol_version": pipeline.fixer_reports.VERSION,
             "dispatch_id": dispatch_id, "pinned_head": head_sha,
             "review_sha256": lease_marker["review_sha256"],
         }),
         "definition_of_done_skill_doc": skill_doc_path(DEFINITION_OF_DONE_SKILL),
-        "definition_of_done_skill_invocation": f"{native_skills.CLAUDE_NAMESPACE}:{DEFINITION_OF_DONE_SKILL}",
+        "definition_of_done_skill_invocation": native_skills.writer_invocation(impl_engine, DEFINITION_OF_DONE_SKILL, pipeline.INSTALL_SKILLS_ROOT),
         "pr_body_revision_file": _PR_BODY_REVISION_FILE,
         # The whole stamp line, not its prefix: the engine copies a literal it
         # was given rather than composing one from a dispatch id it would have
@@ -12715,8 +12880,9 @@ def _dispatch_one_fixer(
         return
 
     result_path = os.path.join(wt_dir, "result.json")
-    proc = _launch_claude_engine(
+    proc = _launch_write_engine(
         engine_bin=engine_bin,
+        effort=effort,
         prompt=prompt,
         wt_dir=wt_dir,
         result_path=result_path,
@@ -12728,9 +12894,17 @@ def _dispatch_one_fixer(
         engine_settings=config.engine_settings,
         skills=FIXER_SKILLS,
         fix_report_protocol_version=pipeline.fixer_reports.VERSION,
-        json_schema=json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":")),
+        **({"json_schema": json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":"))}
+           if impl_engine != "codex" else {}),
     )
     if proc is None:
+        if impl_engine == "codex":
+            _escalate_dispatch_setup_failure(
+                entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+                stage="fix", reason="Codex launch setup failed; inspect target validation and installed skill catalog",
+                engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
+            )
+            return
         cleanup_scratch(wt_dir)
         if tick_log:
             tick_log.log(
@@ -12816,7 +12990,8 @@ def _dispatch_one_fixer(
             details={
                 "head_sha": head_sha[:8],
                 "model": model or None,
-                "effort": engine_extra_env.get("CLAUDE_CODE_EFFORT_LEVEL"),
+                "effort": (effort or None) if impl_engine == "codex" else engine_extra_env.get("CLAUDE_CODE_EFFORT_LEVEL"),
+                **({"permission_policy": pipeline.CODEX_WRITE_POLICY} if impl_engine == "codex" else {}),
             },
         )
 
@@ -13642,37 +13817,27 @@ def _run_single_tick_locked(
 def _report_unprobed_route(
     config: pipeline.ResolvedConfig, tick_log: TickLog | None,
 ) -> None:
-    """Report an implementer route that differs from the one setup probed.
-
-    Setup probes one route — whether ``auto`` permission mode approves an
-    ungranted command on it — and records it in the repository's section. A
-    config edit or flag that changes the route runs without that measurement.
-    That is the operator's call to make, so the tick reports it and runs.
-
-    Args:
-        config: The configuration this tick runs on.
-        tick_log: Tick log handle, or ``None``.
-    """
-    if config.probed_route is None:
+    """Compare each writer against its recorded engine and model at startup."""
+    differences = []
+    for stage, engine, model, recorded in (
+        ("implementer", config.impl_engine, config.model, config.probed_route),
+        ("fixer", config.fix_engine, config.fix_model, config.probed_fix_route),
+    ):
+        effective = (engine, pipeline.effective_engine_model(engine, model))
+        route = f"{stage} route {_route_text(*effective)}"
+        if recorded is None:
+            if engine == "codex":
+                differences.append(f"{route} has no recorded setup probe")
+            continue
+        probed = (recorded[0], pipeline.effective_engine_model(*recorded))
+        if effective != probed:
+            differences.append(
+                f"{route} differs from the route /pr-pipeline:setup probed for "
+                f"{TRUSTED_HEAD_REPO} ({_route_text(*probed)})"
+            )
+    if not differences:
         return
-    probed_engine, probed_model = config.probed_route
-    effective = (
-        config.impl_engine,
-        pipeline.effective_engine_model(config.impl_engine, config.model),
-    )
-    probed = (
-        probed_engine,
-        pipeline.effective_engine_model(probed_engine, probed_model),
-    )
-    if effective == probed:
-        return
-    msg = (
-        f"tick: implementer route {_route_text(*effective)} differs from the "
-        f"route /pr-pipeline:setup probed for {TRUSTED_HEAD_REPO} "
-        f"({_route_text(*probed)}); permission mode "
-        f"{config.permission_mode!r} was not measured on this route — rerun "
-        "setup to probe it"
-    )
+    msg = "tick: " + "; ".join(differences) + " — rerun setup to probe the selected routes"
     print(msg, file=sys.stderr)
     if tick_log is not None:
         tick_log.log(

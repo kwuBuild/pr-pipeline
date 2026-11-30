@@ -45,6 +45,32 @@ def test_full_mixed_report_preserves_markdown_and_all_finding_references(origina
             assert finding[field] in result["comment_body"]
 
 
+@pytest.mark.parametrize("exit_status,completed,valid", [(0, True, True), (1, True, False), (0, False, False), (True, True, False)])
+def test_codex_transport_preserves_versioned_revision_validation(revision, exit_status, completed, valid):
+    payload = {"engine": "codex", "engine_exit_status": exit_status, "turn_completed": completed,
+               "is_error": False, "report_protocol_version": 2, "result": json.dumps(revision)}
+    parsed, problem = pipeline.fixer_reports.parse_result(payload, 2)
+    assert (parsed == revision) == valid
+    assert bool(problem) != valid
+
+
+@pytest.mark.parametrize("engine_failed", [True, False])
+def test_only_a_failed_engine_quota_result_names_a_provider_cooldown(original, engine_failed):
+    """Prose that mentions a limit, in a run the engine completed, starts nothing."""
+    payload = {"type": "result", "is_error": engine_failed, "claude_exit_status": int(engine_failed),
+               "report_protocol_version": 2, "result": "quota exceeded"}
+    if engine_failed:
+        payload["api_error_status"] = 429
+    result = pipeline.harvest_fix(
+        result=json.dumps(payload), pinned_head="a" * 40, current_head="a" * 40,
+        dispatch_id="fix-run", review_sha256=pipeline.review_reports.digest(original),
+        report_protocol_version=2, review_handoff=pipeline.review_reports.handoff(original),
+    )
+    assert result["action"] == "escalate" and result["label"] == pipeline.LABEL_NEEDS_HUMAN
+    assert result.get("failure_class") == ("quota_or_limit" if engine_failed else None)
+    assert ("`quota_or_limit`" in result["comment_body"]) is engine_failed
+
+
 @pytest.mark.parametrize("defect", ["missing", "duplicate", "unknown", "bare", "version", "dispatch", "head", "review", "waiver", "error", "duplicate-key"])
 def test_invalid_new_report_holds_without_retry_or_legacy_fallback(original, revision, defect):
     extra = {}
@@ -332,6 +358,12 @@ def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report
             assert manifest["validation_reason"]
         run_report_tick(root, env)
         assert json.loads((root / "reports.json").read_text()) == published
+    # Only a provider limit starts the writer cooldown; the PR still escalates.
+    cooldown = root / ".claude/worktrees/.engine-cooldowns/claude.json"
+    assert cooldown.exists() is (case == "quota")
+    if case == "quota":
+        assert json.loads(cooldown.read_text())["reason"] == "quota_or_limit"
+        assert "quota_or_limit" in published[-1]
     assert (root / "fixer-launches").read_text() == "1"
 
 
