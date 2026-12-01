@@ -209,7 +209,7 @@ WAKE_REQUEST_PATH = os.path.join(WT_ROOT, ".tick-state", "wake-request")
 # cap. Fixed, not configurable; the resolver refuses a configured stall
 # threshold at or below it.
 MAX_LEGITIMATE_ENGINE_SILENCE_SECONDS = pipeline.MAX_LEGITIMATE_ENGINE_SILENCE_SECONDS
-# Progress-stall threshold. An implementer/fixer that has emitted no engine
+# Progress-stall threshold. An engine that has emitted no engine
 # output for this long is wedged rather than working — a network call that
 # never returns, a permission wait, a silent retry loop. Set at 3x the bound
 # above rather than at it: a threshold equal to the longest legal tool call
@@ -1084,7 +1084,7 @@ def _heartbeat_path(wt_dir: str) -> str:
         wt_dir: The engine's worktree directory.
 
     Returns:
-        The absolute heartbeat file path, alongside ``result.json``.
+        The absolute heartbeat file path, alongside the stage's result file.
     """
     return os.path.abspath(
         os.path.join(wt_dir, claude_stream_wrapper.HEARTBEAT_FILENAME),
@@ -1099,6 +1099,7 @@ def claude_engine_argv(
     model: str = "",
     settings: str = "",
     skill_plugin: str = "",
+    json_schema: str = "",
 ) -> list[str]:
     """Return the headless Claude argv every implementer and fixer runs.
 
@@ -1120,6 +1121,9 @@ def claude_engine_argv(
         model: ``--model`` value; empty omits the flag.
         settings: ``--settings`` value (the resolved ``engine_settings``);
             empty omits the flag.
+        json_schema: ``--json-schema`` value; empty omits the flag. Only the
+            fixer passes one (``fixer_reports.schema()``): Claude Code then
+            returns the report in the result's ``structured_output``.
 
     Returns:
         The argv, without the stream wrapper dispatch places in front of it.
@@ -1137,6 +1141,8 @@ def claude_engine_argv(
         argv += ["--settings", settings]
     if skill_plugin:
         argv += ["--plugin-dir", skill_plugin]
+    if json_schema:
+        argv += ["--json-schema", json_schema]
     return argv
 
 
@@ -1154,6 +1160,7 @@ def _launch_claude_engine(
     engine_settings: str = "",
     skills: Sequence[str] = (),
     fix_report_protocol_version: int | None = None,
+    json_schema: str = "",
 ) -> subprocess.Popen[bytes] | None:
     """Launch headless ``claude -p`` with narrow pre-approved tool grants.
 
@@ -1189,6 +1196,8 @@ def _launch_claude_engine(
             the bounded ``--allowedTools`` allowlist still resolves first.
         engine_settings: The target's resolved ``engine_settings``, passed as
             ``--settings``; empty (the default) omits the flag.
+        json_schema: The fixer report schema, passed as ``--json-schema``;
+            empty (the default) omits the flag.
 
     Returns:
         The Popen handle, or ``None`` when target validation, prompt/result
@@ -1232,6 +1241,7 @@ def _launch_claude_engine(
         model=model,
         settings=engine_settings,
         skill_plugin=skill_plugin,
+        json_schema=json_schema,
     )
     prompt_fh = result_fh = stderr_fh = None
     try:
@@ -1557,18 +1567,24 @@ def _notify_terminal_label(
     tick_log: "TickLog | None",
     phase: str,
     stage: str,
+    *,
+    rounds: int | None = None,
+    max_iterations: int | None = None,
 ) -> None:
     """Emit best-effort operator signals for terminal label transitions."""
     reason = f"{entity} #{number} reached terminal label {label}"
     print(f"tick: {reason}", file=sys.stderr)
     if tick_log is not None:
+        details = {"entity": entity, "label": label}
+        if label == pipeline.LABEL_MAX_ITERATIONS:
+            details.update(rounds=rounds, max_iterations=max_iterations)
         tick_log.log(
             pr=number,
             phase=phase,
             stage=stage,
             action="notify_terminal_label",
             reason=reason,
-            details={"entity": entity, "label": label},
+            details=details,
         )
     _emit_operator_notification(
         title="PR pipeline terminal label",
@@ -1841,6 +1857,8 @@ def _converge_pipeline_labels(
     tick_log: "TickLog | None",
     phase: str,
     stage: str,
+    rounds: int | None = None,
+    max_iterations: int | None = None,
 ) -> bool:
     """Converge all remote pipeline labels to one target, or none.
 
@@ -1915,6 +1933,7 @@ def _converge_pipeline_labels(
         if target_label in _TERMINAL_LABELS:
             _notify_terminal_label(
                 entity, number, target_label, tick_log, phase, stage,
+                rounds=rounds, max_iterations=max_iterations,
             )
         return True
 
@@ -1974,6 +1993,7 @@ def _converge_pipeline_labels(
     if target_label in _TERMINAL_LABELS:
         _notify_terminal_label(
             entity, number, target_label, tick_log, phase, stage,
+            rounds=rounds, max_iterations=max_iterations,
         )
     return True
 
@@ -3398,6 +3418,27 @@ def _nonempty_file(path: str) -> bool:
         return os.path.getsize(path) > 0
     except OSError:
         return False
+
+
+def _engine_start_time(pid: int) -> float:
+    """Return the start time to record in a published engine marker.
+
+    Identity verification compares the recorded value with
+    :func:`process_control.get_process_start_time`, so record that same OS
+    value. macOS ``ps -o lstart=`` reports whole seconds: a wall-clock stamp
+    taken after spawn sits up to one second plus the launch delay later, and
+    on a slow host that exceeds the 1s tolerance. The live engine then reads
+    as PID reuse, so the tick stops counting it and can harvest it as gone.
+
+    Args:
+        pid: The spawned engine's process identifier.
+
+    Returns:
+        The OS-reported start time, or the current wall-clock time when the
+        OS value is unreadable.
+    """
+    start = process_control.get_process_start_time(pid)
+    return time.time() if start is None else start
 
 
 def _is_positive_marker_pid(marker: Mapping[str, object]) -> bool:
@@ -6833,6 +6874,8 @@ def _harvest_one_reviewer(
         if not _converge_pipeline_labels(
             "pr", n, harvest_label,
             tick_log=tick_log, phase="harvest", stage=_REVIEWER_CONFIG.stage,
+            rounds=harvest_result.get("rounds_after"),
+            max_iterations=harvest_result.get("max_iterations"),
         ):
             skip_cleanup = True
         else:
@@ -6857,7 +6900,10 @@ def _harvest_one_reviewer(
             reason="review outcome handed off after publication and label convergence",
             engine=str(marker.get("engine", "codex")), dispatch_id=dispatch_id,
             details={"label": harvest_label, "outcome": harvest_result.get("action"),
-                     "head_sha": current_head},
+                     "head_sha": current_head,
+                     "rounds": harvest_result.get("rounds_after"),
+                     "max_iterations": harvest_result.get("max_iterations"),
+                     "finding_counts": harvest_result.get("finding_counts")},
         )
     if archive_dir and not _finalize_harvest_archive(
         wt_dir, archive_dir, number=n, stage="review", phase="harvest",
@@ -9029,6 +9075,7 @@ def _harvest_one_fixer(
             approved_input_sha256=marker.get("approved_input_sha256", ""),
             report_protocol_version=marker.get("report_protocol_version"),
             review_handoff=marker.get("review_handoff"),
+            report_transport=marker.get("report_transport"),
         )
     except Exception:
         # Cap persistent parse errors to avoid infinite retries.
@@ -10105,6 +10152,8 @@ def dispatch_reviewers(
     trusted_author: str = "",
     max_in_flight: int = pipeline.DEFAULT_MAX_IN_FLIGHT,
     timeout_seconds: int = REVIEW_TIMEOUT,
+    stall_seconds: int = ENGINE_STALL_SECONDS,
+    stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
     *,
     only: Sequence[tuple[str, int]] | None = None,
 ) -> None:
@@ -10138,6 +10187,8 @@ def dispatch_reviewers(
         timeout_seconds: Reviewer deadline from dispatch. The tick passes the
             ``review_timeout_seconds`` its startup gate validated; the default
             serves direct callers.
+        stall_seconds: Advisory output-silence limit recorded in both marker forms.
+        stall_startup_grace_seconds: Extra silence allowed before first output.
         only: Resolved ``--only`` scope items, or ``None``. When set, each
             listed PR is read directly in list order and the label queue is
             not listed, so a listed PR beyond the bounded queue page is still
@@ -10291,6 +10342,8 @@ def dispatch_reviewers(
             review_effort=review_effort,
             trusted_author=trusted_author,
             timeout_seconds=timeout_seconds,
+            stall_seconds=stall_seconds,
+            stall_startup_grace_seconds=stall_startup_grace_seconds,
         )
 
         # Track this new engine in the in-flight set.
@@ -10374,6 +10427,8 @@ def _dispatch_one_reviewer(
     review_effort: str = "",
     trusted_author: str = "",
     timeout_seconds: int = REVIEW_TIMEOUT,
+    stall_seconds: int = ENGINE_STALL_SECONDS,
+    stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
 ) -> None:
     """Launch a single codex reviewer engine for one PR.
 
@@ -10398,6 +10453,8 @@ def _dispatch_one_reviewer(
             direct callers that are not running a tick.
         timeout_seconds: Seconds from dispatch to the deadline recorded in
             the marker, which reconciliation enforces.
+        stall_seconds: Advisory output-silence limit recorded in both marker forms.
+        stall_startup_grace_seconds: Extra silence allowed before first output.
     """
     trusted_author = trusted_author or TRUSTED_REVIEW_AUTHOR
     wt_dir = os.path.abspath(os.path.join(WT_ROOT, f"pr-{pr_number}"))
@@ -10640,6 +10697,8 @@ def _dispatch_one_reviewer(
         "pre_label": pre_label,
         "dispatch_id": dispatch_id,
         "state": "launching",
+        "stall_seconds": stall_seconds,
+        "stall_startup_grace_seconds": stall_startup_grace_seconds,
     }
     try:
         pipeline.atomic_write(
@@ -10744,6 +10803,9 @@ def _dispatch_one_reviewer(
         "--result-path", result_path,
         "--envelope-path", envelope_path,
         "--observation-path", observation_path,
+        "--heartbeat", _heartbeat_path(wt_dir),
+        "--stall-seconds", str(stall_seconds),
+        "--stall-startup-grace-seconds", str(stall_startup_grace_seconds),
         "--engine", "codex",
         "--stage", "review",
         "--pr-number", str(pr_number),
@@ -10824,7 +10886,7 @@ def _dispatch_one_reviewer(
     published_marker = dict(lease_marker)
     published_marker.pop("state", None)
     published_marker["pid"] = proc.pid
-    published_marker["start_time"] = time.time()
+    published_marker["start_time"] = _engine_start_time(proc.pid)
     published_marker["pgid"] = proc.pid
 
     marker_ok = _publish_marker_or_revert(
@@ -11555,7 +11617,7 @@ def _dispatch_one_implementer(
     published_marker = dict(lease_marker)
     published_marker.pop("state", None)
     published_marker["pid"] = proc.pid
-    published_marker["start_time"] = time.time()
+    published_marker["start_time"] = _engine_start_time(proc.pid)
     published_marker["pgid"] = proc.pid
 
     marker_ok = _publish_marker_or_revert(
@@ -11717,6 +11779,10 @@ def _fix_within_budget(
         if not pipeline.at_max_iterations(rounds, max_iterations):
             return True
         relabel("pr", number, pre_label, pipeline.LABEL_MAX_ITERATIONS)
+        _notify_terminal_label(
+            "pr", number, pipeline.LABEL_MAX_ITERATIONS, tick_log, "dispatch", "fix",
+            rounds=rounds, max_iterations=max_iterations,
+        )
         reason = f"fixer input reached round cap ({rounds}/{max_iterations})"
     except (ValueError, subprocess.CalledProcessError) as exc:
         reason = f"fixer admission refused: {exc} — retained for retry"
@@ -12560,6 +12626,10 @@ def _dispatch_one_fixer(
     if approved_input_sha256:
         lease_marker["approved_input_sha256"] = approved_input_sha256
     lease_marker["report_protocol_version"] = pipeline.fixer_reports.VERSION
+    # Both Claude routes (claude and claude-ds) return the report through
+    # --json-schema. Harvest reads this pinned field, not the result, to choose
+    # the structured_output parse; older markers keep the text parse.
+    lease_marker["report_transport"] = pipeline.fixer_reports.STRUCTURED_TRANSPORT
     try:
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
@@ -12658,6 +12728,7 @@ def _dispatch_one_fixer(
         engine_settings=config.engine_settings,
         skills=FIXER_SKILLS,
         fix_report_protocol_version=pipeline.fixer_reports.VERSION,
+        json_schema=json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":")),
     )
     if proc is None:
         cleanup_scratch(wt_dir)
@@ -12680,7 +12751,7 @@ def _dispatch_one_fixer(
     published_marker = dict(lease_marker)
     published_marker.pop("state", None)
     published_marker["pid"] = proc.pid
-    published_marker["start_time"] = time.time()
+    published_marker["start_time"] = _engine_start_time(proc.pid)
     published_marker["pgid"] = proc.pid
 
     marker_ok = _publish_marker_or_revert(
@@ -13144,8 +13215,9 @@ def main(
         Process exit code: 0 = full tick completed, 1 = reconcile failed
         (dispatch gated), 2 = reconcile succeeded but authoritative in-flight
         label read failed (dispatch gated, retryable), 3 = startup probe
-        failed (required binary missing), 4 = unhandled exception, 5 = another
-        tick already holds the mutex, 6 = the target has no
+        failed (required binary missing), 4 = unhandled exception or loop
+        record startup failure, 5 = another tick already holds the mutex,
+        6 = the target has no
         ``[repos."owner/name"]`` section (run setup; ``--loop`` logs a skip).
     """
     # Resolve repo root. The main checkout, never the linked worktree the
@@ -13832,6 +13904,167 @@ def _compute_post_dispatch_state(
     return in_flight_count, has_queue, held_items
 
 
+def _loop_record_path(wt_root: str | None = None) -> str:
+    return os.path.join(WT_ROOT if wt_root is None else wt_root, ".tick-state", "loop.json")
+
+
+def _valid_loop_record(record: object) -> bool:
+    """Validate version 1 before any PID reaches the process APIs."""
+    if not isinstance(record, dict):
+        return False
+    if type(record.get("schema_version")) is not int or record["schema_version"] != 1:
+        return False
+    pid = record.get("pid")
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+        return False
+    for key in ("process_start_time", "recorded_at"):
+        value = record.get(key)
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            return False
+    if any(not isinstance(record.get(key), str) or not record[key].strip()
+           for key in ("host", "invocation_id")):
+        return False
+    scope = record.get("scope")
+    if not isinstance(scope, dict):
+        return False
+    mode, targets = scope.get("mode"), scope.get("targets")
+    if mode not in ("full", "target", "only") or not isinstance(targets, list):
+        return False
+    if any(not isinstance(item, str) or not re.fullmatch(r"(?:#|pr:)[1-9][0-9]*", item)
+           for item in targets):
+        return False
+    return (mode == "full" and not targets
+            or mode == "target" and len(targets) == 1
+            or mode == "only" and bool(targets) and len(set(targets)) == len(targets))
+
+
+def classify_loop_process(wt_root: str | None = None) -> dict[str, object]:
+    """Return a versioned, read-only observation of the recorded local loop.
+
+    Missing evidence is unavailable, never proof of death. This takes no tick
+    lock and never repairs records. The signal-zero existence probe delivers
+    no signal. See ``skills/status/LOOP-STATUS.md`` for the JSON contract.
+    """
+    path = _loop_record_path(wt_root)
+    health = {"record": "missing", "process": "not_checked"}
+    result: dict[str, object] = {
+        "schema_version": 1, "observed_at": time.time(), "state": "unavailable",
+        "record_present": None, "source_health": health,
+        "reason": "record_missing", "record": None,
+    }
+    try:
+        Path(path).stat()
+        result["record_present"] = True
+    except FileNotFoundError:
+        result["record_present"] = False
+    except OSError:
+        pass
+    try:
+        with open(path, encoding="utf-8") as handle:
+            record = json.load(handle)
+    except FileNotFoundError:
+        result["record_present"] = False
+        return result
+    except (ValueError, UnicodeError):
+        result.update(record_present=True, reason="record_malformed")
+        health["record"] = "malformed"
+        return result
+    except OSError:
+        result["reason"] = "record_unreadable"
+        health["record"] = "unreadable"
+        return result
+    result["record_present"] = True
+    if not _valid_loop_record(record):
+        result["reason"] = "record_malformed"
+        health["record"] = "malformed"
+        return result
+    health["record"] = "readable"
+    result["record"] = record
+    result["state"] = "unknown"
+    if record["host"] != platform.node():
+        result["reason"] = "host_mismatch"
+        health["process"] = "foreign_host"
+        return result
+    # Read the state before the identity. A PID cannot be reused while its
+    # process (or zombie) exists, so a later matching start time shows that
+    # this state belongs to the recorded process.
+    proc_state = process_control.get_process_state(record["pid"])
+    start_time = process_control.get_process_start_time(record["pid"])
+    if start_time is not None and start_time != record["process_start_time"]:
+        result.update(state="not_running", reason="identity_mismatch")
+        health["process"] = "mismatch"
+        return result
+    if start_time is not None and proc_state is not None:
+        if process_control.process_state_is_exited(proc_state):
+            # Killed but unreaped: the PID and start time survive the exit.
+            result.update(state="not_running", reason="process_zombie")
+            health["process"] = "zombie"
+        else:
+            result.update(state="running", reason="identity_verified")
+            health["process"] = "verified"
+        return result
+    try:
+        alive = process_control.pid_is_alive(record["pid"])
+    except OSError:
+        alive = True  # A failed existence probe is not proof of death.
+    if not alive:
+        result.update(state="not_running", reason="process_dead")
+        health["process"] = "dead"
+    else:
+        result["reason"] = ("identity_unreadable" if start_time is None
+                            else "process_state_unreadable")
+        health["process"] = "unreadable"
+    return result
+
+
+def _publish_loop_record(
+    parsed_target: tuple[str, int] | None,
+    only: tuple[tuple[str, int], ...] | None,
+) -> dict[str, object]:
+    """Publish only while TickLock and the loop's stop handlers are held."""
+    pid = os.getpid()
+    start_time = process_control.get_process_start_time(pid)
+    if start_time is None:
+        raise RuntimeError("cannot read loop process identity")
+    scope = {"mode": "full", "targets": []}
+    if parsed_target is not None:
+        scope = {"mode": "target", "targets": [_only_token(parsed_target)]}
+    elif only is not None:
+        scope = {"mode": "only", "targets": [_only_token(item) for item in only]}
+    record = {
+        "schema_version": 1, "invocation_id": str(uuid.uuid4()), "pid": pid,
+        "process_start_time": start_time, "recorded_at": time.time(),
+        "host": platform.node(), "scope": scope,
+    }
+    path = _loop_record_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    pipeline.atomic_write(path, json.dumps(record) + "\n")
+    return record
+
+
+def _remove_loop_record(record: dict[str, object]) -> None:
+    """Remove this invocation's unchanged record before TickLock release."""
+    path = _loop_record_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            current = json.load(handle)
+        if current == record:
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"tick: loop record cleanup unavailable: {exc}", file=sys.stderr)
+
+
+def _cmd_loop_status(argv: list[str]) -> int:
+    """Print one JSON observation without entering tick startup or locking."""
+    if argv and (len(argv) != 2 or argv[0] != "--wt-root"):
+        print("usage: tick.py loop-status [--wt-root PATH]", file=sys.stderr)
+        return 2
+    print(json.dumps(classify_loop_process(argv[1] if argv else None)))
+    return 0
+
+
 def _run_loop_locked(
     parsed_target: tuple[str, int] | None,
     impl_engine: str,
@@ -13871,15 +14104,22 @@ def _run_loop_locked(
         stop_event.set()
         wake_event.set()
 
-    signal.signal(signal.SIGINT, request_stop)
-    signal.signal(signal.SIGTERM, request_stop)
     # After startup, only full scheduled waits advance the quiet streak.
     # There is no second in-memory streak or post-summary state observation.
     after_heartbeat = True
     last_rc = 0
-    watcher = _start_wake_watcher(stop_event, wake_event)
+    watcher = None
+    record = None
 
     try:
+        try:
+            signal.signal(signal.SIGINT, request_stop)
+            signal.signal(signal.SIGTERM, request_stop)
+            record = _publish_loop_record(parsed_target, only)
+            watcher = _start_wake_watcher(stop_event, wake_event)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"tick: loop startup failed: {exc}", file=sys.stderr)
+            return TICK_CRASH_EXIT_CODE
         while not stop_event.is_set():
             # Clear before the tick so a nudge arriving during it is preserved
             # for the next wait instead of being consumed by this iteration.
@@ -13928,11 +14168,13 @@ def _run_loop_locked(
             # the next quiet observation. Nudges must not advance the streak.
             after_heartbeat = timer_expired
     finally:
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
         stop_event.set()
         if watcher is not None:
             watcher.join(timeout=WAKE_WATCH_POLL_SECONDS)
+        if record is not None:
+            _remove_loop_record(record)
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
 
     return last_rc
 
@@ -14368,12 +14610,8 @@ def _engine_progress(
 ) -> _EngineProgress | None:
     """Return the newest progress evidence for one dispatched engine.
 
-    Only implementers and fixers are considered. Their stream wrapper owns the
-    engine's stdout and bumps a heartbeat file as output events arrive, which
-    is what makes progress observable at all. The reviewer wrapper discards
-    engine output, so it has no equivalent signal — and its stall cost is
-    already bounded by the review deadline, so inventing a weaker
-    proxy for it is deliberately deferred rather than guessed at.
+    Each stage's stdout reader bumps a heartbeat as output events arrive. Review observations and completion validation remain
+    independent of this advisory mtime-only signal.
 
     Args:
         wt_dir: The engine's worktree directory.
@@ -14384,7 +14622,7 @@ def _engine_progress(
         applies to it — or ``None`` when this marker has no progress contract
         (wrong stage) or no usable clock at all.
     """
-    if marker.get("stage") not in ("implement", "fix"):
+    if marker.get("stage") not in ("implement", "fix", "review"):
         return None
     # The limits this engine was dispatched under. A marker written before
     # they were recorded was dispatched under the shipped defaults.
@@ -14446,11 +14684,12 @@ def _stalled_engine_identity(
 
     Returns:
         The identity-verification result when the engine classifies ``live``,
-        otherwise ``None``. ``result.json`` is the right result file for both
-        stages that have a progress contract; the reviewer never reaches here.
+        otherwise ``None``. Reviewers complete through ``review.json``; the
+        write stages use ``result.json``.
     """
     classify_state, identity, _alive = _classify_marker(
-        wt_dir, marker, result_file="result.json",
+        wt_dir, marker,
+        result_file="review.json" if marker.get("stage") == "review" else "result.json",
     )
     return identity if classify_state == "live" else None
 
@@ -14473,7 +14712,7 @@ def engine_progress_report(wt_root: str) -> list[tuple[str, str]]:
         ``(worktree_name, label)`` per marker, sorted by name. The label is
         ``STALLED-Nm`` for a proven-live engine past its silence threshold,
         ``quiet-Nm`` for any other readable progress clock, and ``-`` where
-        no progress contract exists (the reviewer stage, or a marker with no
+        no progress contract exists (an unknown stage or a marker with no
         usable clock).
     """
     rows: list[tuple[str, str]] = []
@@ -15569,6 +15808,8 @@ def _run_tick_body(
                 trusted_author=trusted_author,
                 max_in_flight=max_in_flight,
                 timeout_seconds=tuning.review_timeout_seconds,
+                stall_seconds=tuning.engine_stall_seconds,
+                stall_startup_grace_seconds=tuning.engine_stall_startup_grace_seconds,
                 only=dispatch_items,
             )
         if "implementer" not in guidance_blocked:
@@ -15784,9 +16025,11 @@ class CliArgs(TypedDict):
 _VALUE_FLAGS = {
     "--only": "only",
     "--impl-engine": "impl_engine",
+    "--impl-model": "model",
     "--model": "model",
     "--fix-engine": "fix_engine",
     "--fix-model": "fix_model",
+    "--impl-effort": "effort",
     "--effort": "effort",
     "--fix-effort": "fix_effort",
     "--review-model": "review_model",
@@ -15822,12 +16065,23 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
     """
     values: dict[str, str] = dict.fromkeys(_VALUE_FLAGS.values(), "")
     seen_flags: set[str] = set()
+    alias_values: dict[str, str] = {}
     target: str | None = None
     loop = False
 
     def set_value(flag: str, value: str) -> None:
-        # Route flags keep their last-value behavior. A second --only list
-        # would silently replace the first priority statement, so refuse it.
+        # Repeating one spelling keeps its last-value behavior. Different
+        # spellings of an implementer setting must agree within this CLI layer.
+        counterparts = {
+            "--model": "--impl-model", "--impl-model": "--model",
+            "--effort": "--impl-effort", "--impl-effort": "--effort",
+        }
+        other = counterparts.get(flag)
+        if other in alias_values and alias_values[other].strip() != value.strip():
+            print(f"tick: conflicting {flag} and {other} aliases", file=sys.stderr)
+            raise SystemExit(1)
+        alias_values[flag] = value
+        # A second --only would silently replace the first priority statement.
         if flag == "--only" and flag in seen_flags:
             print(f"tick: {flag} given more than once", file=sys.stderr)
             raise SystemExit(1)
@@ -15933,6 +16187,8 @@ if __name__ == "__main__":  # pragma: no cover
         raise SystemExit(_cmd_config(sys.argv[2:]))
     if sys.argv[1:2] == ["engine-progress"]:
         raise SystemExit(_cmd_engine_progress(sys.argv[2:]))
+    if sys.argv[1:2] == ["loop-status"]:
+        raise SystemExit(_cmd_loop_status(sys.argv[2:]))
     cli_args = parse_cli_args(sys.argv[1:])
     raise SystemExit(
         main(

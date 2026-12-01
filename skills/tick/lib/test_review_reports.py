@@ -371,14 +371,16 @@ report = {"report_protocol_version": 2, "dispatch_id": marker["dispatch_id"],
                        for ref in snapshot["finding_refs"]],
           "verification": "Probe passed.", "verification_status": "passed", "verification_waiver": "",
           "documentation": "No updates needed.", "remaining_work": "Independent review."}
-print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
-                  "result": json.dumps(report)}))
+event = {"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(report)}
+if "--json-schema" in sys.argv:
+    event["structured_output"] = report
+print(json.dumps(event))
 ''')
     worktree = seed_wrapper(root, env, report, 2)
     run_report_tick(root, env)
     body = json.loads((root / "reports.json").read_text())[0]
     snapshot = json.loads((worktree / "dispatch.json").read_text())["review_handoff"]
-    wait_for_artifact(worktree / "result.json")
+    wait_for_engine_result(worktree)
     run_report_tick(root, env)
     wait_for_artifact(root / "reviewer-argv.json")
     argv = json.loads((root / "reviewer-argv.json").read_text())
@@ -492,6 +494,35 @@ def wait_for_artifact(path):
             return
         time.sleep(0.02)
     pytest.fail(f"engine did not produce {path.name}")
+
+
+def wait_for_engine_result(worktree):
+    """Wait until the wrapperless engine has exited with a non-empty result.
+
+    The engine's stdout is redirected to ``result.json``, so a non-empty file
+    can still be mid-write. Like the tick, treat it as complete only after the
+    marker's PID has exited. The deadline only bounds a hung engine: CI runs
+    the suite with one pytest-xdist worker per CPU, so a loaded runner can
+    take several seconds to start and finish the engine subprocess.
+    """
+    result = worktree / "result.json"
+    pid = json.loads((worktree / "dispatch.json").read_text())["pid"]
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if result.exists() and result.stat().st_size and not pid_running(pid):
+            return
+        time.sleep(0.02)
+    pytest.fail(f"engine {pid} did not exit with a non-empty {result.name}")
+
+
+def pid_running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def install_reviewer_shim(root, env, report):

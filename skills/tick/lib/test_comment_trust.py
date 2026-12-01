@@ -762,11 +762,11 @@ def test_cli_approved_reply_cannot_exceed_configured_round_cap(comment_cli, labe
         report = revision_for(marker["review_handoff"], dispatch_id=marker["dispatch_id"],
                               pinned_head=marker["head_sha"], published_head=marker["head_sha"],
                               outcome=pipeline.SENTINEL_NEEDS_HUMAN_DECISION)
-        from test_review_reports import wait_for_artifact
-        wait_for_artifact(marker_path.with_name("result.json"))
+        from test_review_reports import wait_for_engine_result
+        wait_for_engine_result(marker_path.parent)
         marker_path.with_name("result.json").write_text(json.dumps({
             "type": "result", "is_error": False, "claude_exit_status": 0,
-            "report_protocol_version": 2, "result": json.dumps(report)}))
+            "report_protocol_version": 2, "result": json.dumps(report), "structured_output": report}))
         run_comment_tick(root, env)
         data = json.loads(state.read_text())
         assert data["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
@@ -973,6 +973,13 @@ def test_cli_reviewer_harvest_counts_local_approved_reservations(comment_cli, si
                        for call in calls)
     assert data["pr_labels"] == [expected], data["pr_labels"]
     assert (wt / "dispatch.json").exists() is (not silent_count)
+    records = [json.loads(line) for path in (wt.parent / ".tick-log").glob("*.jsonl")
+               for line in path.read_text().splitlines()]
+    handoff, = [entry for entry in records if entry["action"] == "review_handoff"]
+    # The published approved source and its local receipt are one prior round.
+    assert handoff["details"]["rounds"] == silent_count + 2
+    assert handoff["details"]["max_iterations"] == 3
+    assert handoff["details"]["finding_counts"] == {"blocker": 0, "major": 1, "minor": 0}
 
 
 @pytest.mark.parametrize("receipts", [[], ["id:silent-1", "id:silent-2"], {"invalid": True}])

@@ -271,11 +271,11 @@ work along the map's edges, so the map must not suggest that it does.
 
 ## Decisions and deferred work
 
-- **Review deadline and stall limit (planned in #115, still open).** #115 will
-  add the reviewer heartbeat and a 3600-second default review deadline. Until
-  it lands, the review deadline stays at 1200 seconds and the reviewer has no
-  progress signal. After #115, startup rejects a review deadline at or below
-  the stall limit; existing explicit settings are not silently changed.
+- **Review deadline and stall limit (shipped in #115).** The reviewer writes a
+  heartbeat and records `stall_seconds`, and all three stage deadlines default
+  to 3600 seconds. Startup rejects a stall limit at or above any stage
+  deadline. A reviewer marker written before the upgrade has no heartbeat and
+  shows only elapsed time and deadline.
 - **Light theme.** Not designed yet.
 - **Phase 2 actions.** Command contracts come first. Loop stopping is deferred;
-  #117 provides read-only process observation and #120 provides no actions.
+  #117 shipped read-only process observation and #120 provides no actions.

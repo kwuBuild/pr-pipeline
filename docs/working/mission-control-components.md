@@ -10,9 +10,9 @@ The data gaps in section 6 map to these issues:
 | Gap | Issue |
 |---|---|
 | 1 (no machine-readable status) and 8 (tick summary is internal) | #116 |
-| 2 (reviewer has no progress heartbeat) | #115 |
-| 5 (loop process is invisible) | #117 |
-| 6 (round count not exported) and 14 (finding counts not in events) | #118 |
+| 2 (reviewer heartbeat), shipped | #115 (closed by #132) |
+| 5 (loop process observation), shipped | #117 (#131) |
+| 6 (round count) and 14 (finding counts), shipped | #118 (#133) |
 | 7 (outcomes missing from events) | #119 |
 | 13 (no resolved configuration) | #123 |
 
@@ -20,8 +20,10 @@ The other gaps have no issue. Gaps 3, 4, 9 and 11 are by design: the heartbeat
 stores only an mtime, no engine narrative is kept, history is bounded, and engines
 on other machines are not visible. Gaps 10 and 12 are read from GitHub by the
 monitor itself. #116 and the corrected design are prerequisites for #120.
-The other signal issues are optional; their observations remain unavailable
-until implemented. #123 has shipped; its export describes a standalone
+#115, #117, #118 and #123 have shipped. A consumer still treats their fields
+as optional observations: a marker written before #115 can lack `stall_seconds`,
+and an older retained event can lack the #118 counts. Other signal issues remain
+unavailable until implemented. #123 has shipped; its export describes a standalone
 invocation and does not prove an existing loop's applied settings.
 
 The cut list in section 7 names the early design mockups (`Main`,
@@ -42,10 +44,16 @@ This document does not describe colors, fonts, or materials.
   mechanism or a missing command contract. Loop stopping is deferred; neither
   #117 nor #120 implements a stop control.
 
-Current runtime facts were checked against commit `8ab8b28`. Interfaces
-assigned to #115–#119 are proposed capabilities, not claims that those
-features ship today. #123 has shipped as the read-only `tick config --json`
-export ([configuration export schema](../../skills/status/CONFIG.md)). "GAP" marks missing data; section 6 lists each gap.
+Current runtime facts were checked against commit `2e4587e`. #115, #117,
+#118 and #123 are shipped; interfaces assigned to #116 and #119 are still
+proposed capabilities, not claims that those features ship today. The shipped
+contracts are the loop record and classifier
+([loop process evidence](../../skills/status/LOOP-STATUS.md)), the review
+`rounds`, `max_iterations` and `finding_counts` fields
+([event feed](../../skills/status/EVENTS.md#events-and-confirmation)), the
+reviewer heartbeat and the 3600-second review deadline
+([internals](pr-pipeline-internals.md), stage table), and
+`tick config --json` ([configuration export schema](../../skills/status/CONFIG.md)). "GAP" marks missing data; section 6 lists each gap.
 
 ### Terms
 
@@ -56,13 +64,13 @@ export ([configuration export schema](../../skills/status/CONFIG.md)). "GAP" mar
 | Engine | A headless worker: `claude -p` (implementer, fixer) or `codex exec` (reviewer). |
 | Task | One unit of work as the user sees it: an issue, its closing PR, or a PR with no issue. |
 | Marker | `.claude/worktrees/{issue,pr}-N/dispatch.json`. It records an engine that **this machine** launched. Markers are machine-local. |
-| Heartbeat | `<worktree>/heartbeat`. The implement/fix stream wrapper updates its mtime, at most once per 5 s, when the engine emits output. The mtime is the only content. |
+| Heartbeat | `<worktree>/heartbeat`. The implement/fix stream wrapper and the reviewer's bounded JSONL reader update its mtime, at most once per 5 s, when the engine emits output. The mtime is the only content. |
 | Pickup label | A stage candidate label; other admission checks still apply: `ai:available` (implement), `ai:implemented` or `ai:revised` (review), `ai:changes-requested` (fix). Source: `pipeline.STAGE_PICKUP_LABELS`. |
 | In-flight label | `ai:implementing`, `ai:reviewing`, `ai:fixing`. It means "an engine or a person holds this item". Source: `pipeline.STAGE_IN_FLIGHT_LABELS`. |
 | Hold | `ai:needs-human-decision` or `ai:blocked` (`pipeline.HOLD_LABELS`). A human hold outranks every other label. |
 | Workflow custody | Who may move labels and advance the stage. A hold moves it to the human. |
 | Process custody | Who owns the running process and its deadline. It never leaves the tick. |
-| Tick evidence | What retained logs say about ticks. Process identity is a separate observation supplied only after #117. |
+| Tick evidence | What retained logs say about ticks. Process identity is a separate observation from the #117 classifier. |
 | Event feed | `pr-pipeline events --json`, schema version 1 (`skills/status/EVENTS.md`). |
 
 The complete label vocabulary is the 11 `LABEL_*` constants in
@@ -149,8 +157,8 @@ already runs.
 | S1 | Status indicator | What condition is this item or source in? | Derived by the rules in section 4 | normal; waiting; your turn; warning; alarm; unknown; stale | Focus or hover shows the rule and source that produced the state | 1 | Always shows a text word. Shape and text carry meaning, not color alone. Unknown has its own word and shape. |
 | S2 | Task token | Which item is this? | GitHub REST item `number` and `pull_request` key; marker directory prefix `issue-` or `pr-` | issue; PR; issue with PR; malformed (`?`, marker `pr_number` unreadable) | Activate opens Task detail; secondary link opens GitHub in a new tab | 1 | Accessible name "Issue 439: <title>" or "Pull request 468: <title>". A map token shows no title, to keep stations compact. Every list, alarm and detail heading shows the title (GitHub REST `title`) beside the ID. Use the directory prefix, not marker `pr_number`: `status.sh` prints implementer issue numbers as `PR#`. |
 | S3 | Time-ago label | How long ago did this happen? | Event `ts`; heartbeat mtime; marker `start_time` (epoch, set at spawn); server read time | under 1 min; minutes; hours; days; unknown (no timestamp); clock skew (future time, show absolute) | Focus or hover shows absolute local time | 1 | Use `<time datetime>`. Update text at most every 30 s. Never announce updates. |
-| S4 | Deadline meter | How long until the tick treats this engine as hung? | Marker `deadline` (epoch) and `start_time`. Defaults: implement and fix 3600 s, review 1200 s (`*_timeout_seconds`) | within deadline; under 20 % left; overdue (shared classification `hung`); lease (`state: launching`, no PID); no marker (hidden) | None | 1 | Text such as "18 min left of 60". Meter has `role="meter"` and `aria-valuetext`. |
-| S5 | Activity bar | Has the engine produced output recently? | #116 heartbeat-backed `progress_at`, sampled every 5 s and held in memory only. Implement and fix today; review after #115. | output seen in interval; no output in interval; no data (before server start or sample gap); not applicable (reviewer: no progress signal); unreadable | None | 1 | Text equivalent such as "Output in 9 of the last 15 min; last 2 min ago". "No data" must differ from "no output". Binary per interval only; no counts exist (GAP 3). |
+| S4 | Deadline meter | How long until the tick treats this engine as hung? | Marker `deadline` (epoch) and `start_time`. Defaults: implement, fix and review 3600 s (`*_timeout_seconds`) | within deadline; under 20 % left; overdue (shared classification `hung`); lease (`state: launching`, no PID); no marker (hidden) | None | 1 | Text such as "18 min left of 60". Meter has `role="meter"` and `aria-valuetext`. |
+| S5 | Activity bar | Has the engine produced output recently? | #116 heartbeat-backed `progress_at`, sampled every 5 s and held in memory only. All three stages, when the marker records `stall_seconds`. | output seen in interval; no output in interval; no data (before server start or sample gap); not applicable (marker without `stall_seconds`, for example a reviewer leased before #115 was installed); unreadable | None | 1 | Text equivalent such as "Output in 9 of the last 15 min; last 2 min ago". "No data" must differ from "no output". Binary per interval only; no counts exist (GAP 3). |
 | S6 | Stage station | How many tasks are at this stage? | Label counts from the GitHub read, mapped by section 4.2 | empty; has tasks; has an alarm task (alarm border; every alarm token, including Attention, uses the alarm marker); crowded (more tasks than the token preview shows: "+N more"); selected; unavailable (GitHub read failed) | Activate, or activate "+N more", to open the Task list for this station. The token preview follows the design document ("Crowded stations"). | 1 | A button with a full name such as "Queued: 7 tasks, 2 shown" or "Reviewing: 2 tasks, 1 alarm". The selected station has `aria-pressed="true"`. |
 | S7 | Label chip | Which exact label does GitHub show? | GitHub `labels[].name` starting with `ai:`; vocabulary from `labels.py vocabulary` | known workflow label; hold label; unknown `ai:` label; vocabulary unavailable | None | 1 | The visible text is the exact label name. |
 | S8 | Engine badge | Which engine and model run this stage? | Marker `engine` (`claude`, `claude-ds`, `codex`) and `stage`; `launch` event `details.model` and `details.effort` | known; model unknown (`null`); no engine | None | 1 | Text only, for example "codex reviewer, gpt-5.5". |
@@ -162,7 +170,7 @@ already runs.
 | ID | Name | Question it answers | Data source | States | Interactions | Phase | Accessibility |
 |---|---|---|---|---|---|---|---|
 | C1 | Header and scope bar | Which repository and which machine am I looking at? | `skills/tick/resolve-target.sh` (the same resolver as `status.sh`); host name; S9 per source | normal; target resolution failed (resolver exits 2: whole-page error that names the cause); Python 3.11+ unavailable (warning: progress, tick logs, and vocabulary unavailable) | None | 1 | The page heading contains the repository. Permanent text: "Engines shown: this machine only". |
-| C2 | Tick outcome and loop evidence | Did the last tick succeed, and what scheduling/process evidence exists? | #116 `dispatch-scope --json`: source health, scope and expansion, distinct tick timestamps, completed `tick_state`, `last_successful_tick_completion_at` with retained-evidence coverage, cadence and separate action counts; current GitHub items for waiting-work counts; #117 shared process classifier when available; failure/stop events | see section 4.1 | Expand shows scope, source times and recorded action counts. `escalated` and `reverted` count decisions, not confirmed remote changes. | 1 (display); 2 adds C18 | Announce outcome and activity changes separately in a polite live region. |
+| C2 | Tick outcome and loop evidence | Did the last tick succeed, and what scheduling/process evidence exists? | #116 `dispatch-scope --json`: source health, scope and expansion, distinct tick timestamps, completed `tick_state`, `last_successful_tick_completion_at` with retained-evidence coverage, cadence and separate action counts; current GitHub items for waiting-work counts; #117 shared process classifier (`loop-status`); failure/stop events | see section 4.1 | Expand shows scope, source times and recorded action counts. `escalated` and `reverted` count decisions, not confirmed remote changes. | 1 (display); 2 adds C18 | Announce outcome and activity changes separately in a polite live region. |
 | C3 | Alarm strip | Is anything stuck or broken? | The alarm rules in section 4.6 | hidden (no alarm and every source current; the strip never shows "No alarms" text); "Cannot check: <source> unavailable"; list of alarms | Each alarm names its task ID and title, and opens its Task detail or Source health. The strip lists every alarm; it is never truncated. | 1 | `role="alert"` only for a newly added alarm. The heading carries the count. |
 | C4 | Your turn list | What needs me? | GitHub labels `ai:needs-human-decision`, `ai:max-iterations`, `ai:ready-for-human`, `ai:blocked`; conflicting-label items (section 4.2); escalation reason from `terminal` event `details.reason` (can be `null`) | empty ("Nothing waiting for you", only when GitHub is current); unavailable; grouped list | Each item shows its ID and title. Open Task detail; open on GitHub. Phase 2 adds Guidance (C20) and Release block (section 5) | 1 | Group headings name each reason in text. Ready-for-you and needs-decision are separate groups. |
 | C5 | Summary counters | How much is in each bucket? | Counts from C3, C4, C6, and `ai:available` issues | number; unknown ("—" with the word "unknown"); stale | Activate moves focus to the section | 1 | Never show 0 for an unknown count. Accessible name such as "Alarms: unknown, GitHub unavailable". |
@@ -200,7 +208,8 @@ UI evaluates each rule list top to bottom; the first match wins.
 
 These are separate facts. Read them from the #116 JSON and source health;
 never parse display text or internal tick logs. The current GitHub snapshot
-supplies waiting-work counts. #117 adds a separate process observation.
+supplies waiting-work counts. The #117 classifier
+([loop process evidence](../../skills/status/LOOP-STATUS.md)) supplies a separate process observation.
 
 #### Last tick outcome
 
@@ -227,9 +236,9 @@ in progress.
 |---|---|---|---|
 | 1 | Tick evidence unavailable | Snapshot source health reports a read failure or required evidence is unavailable | unknown |
 | 2 | Loop running; tick evidence stale | Evidence is `STALE` and #117 verifies the recorded loop as `running` | alarm |
-| 3 | Loop ended without cleanup | Evidence is not `ended`, and #117 reports `not_running` with `record_present: true` | alarm when a local dispatch marker exists or the current pickup count (see [Current work with stale evidence](#current-work-with-stale-evidence)) is above zero; unknown ("Cannot check: <source> unavailable") when that count is unknown; otherwise warning |
-| 4 | Tick started; completion not observed | Evidence is `active` with a start but no completion | scheduling evidence; does not clear a failed or partial outcome |
-| 5 | Next tick due by HH:MM | Evidence is `active` with a completion and advertised next wake | scheduling evidence; does not prove a loop runs or that the tick succeeded. When #117 reports `unavailable` with `record_present: false`, show "Next wake advertised HH:MM; no loop record on this machine" instead |
+| 3 | Loop ended without cleanup | Evidence is `STALE`, and #117 reports `not_running` with `record_present: true` | alarm when a local dispatch marker exists or the current pickup count (see [Current work with stale evidence](#current-work-with-stale-evidence)) is above zero; unknown ("Cannot check: <source> unavailable") when that count is unknown; otherwise warning |
+| 4 | Tick started; completion not observed | Evidence is `active` with a start but no completion | scheduling evidence; does not clear a failed or partial outcome. The retained-record note of row 5 applies here too |
+| 5 | Next tick due by HH:MM | Evidence is `active` with a completion and advertised next wake | scheduling evidence; does not prove a loop runs or that the tick succeeded. When #117 reports `unavailable` with `record_present: false`, show "Next wake advertised HH:MM; no loop record on this machine" instead. When #117 reports `not_running` with `record_present: true`, append "Loop record from PID N remains; ticks continue from another invocation" (normal; see the retained-record paragraph below) |
 | 6 | Stopped: reason | Evidence is `ended` from a recorded stop or cadence `stop=true` | scheduling evidence; retain the last tick outcome |
 | 7 | Tick evidence stale | Evidence is `STALE`, and #117 is absent or reports `unknown` or `unavailable` | alarm while a local dispatch marker exists; otherwise warning with current waiting-work count |
 | 8 | No tick evidence | No evidence and the source was read successfully | warning |
@@ -238,39 +247,70 @@ in progress.
 do not display a second-by-second countdown. Recent scheduling evidence never
 makes a failed, partial or unknown outcome look normal.
 
-Row 3 depends on the #117 record lifecycle. Only `--loop` publishes the record.
-A clean exit removes its own record, and a lock-refused invocation leaves the
-record unchanged. Therefore a retained record with a dead process means that
-the loop ended without its own cleanup: for example, SIGHUP from a closed
-terminal, SIGKILL, the OOM killer or a host reboot. The tick installs stop
-handlers only for SIGINT and SIGTERM (`tick.py`, `_run_loop_locked`). One-shot
-ticks and normal stops do not produce this state. Crashes and startup failures
-end through the normal exit path and raise "Last tick failed". Row 3 does not
-claim why the process ended. If #117 changes this lifecycle, for example by
-cleaning up on SIGHUP, review row 3 again.
+Row 3 depends on the #117 record lifecycle
+([record ownership](../../skills/status/LOOP-STATUS.md#record-ownership-and-lifecycle)).
+Only a new `--loop` replaces or removes the record. A one-shot tick, including
+one that a harness schedules repeatedly, neither creates nor removes it. A loop
+that exits through its handled paths removes its own record. SIGHUP (a closed
+terminal), SIGKILL, the OOM killer or a host reboot leave it behind: `tick.py`
+installs stop handlers only for SIGINT and SIGTERM (`_run_loop_locked`). A
+retained record with a dead process therefore says that the recorded loop ended
+without its own cleanup. It does not say why, and it does not say that the
+pipeline is stopped.
 
-#### Process observation (after #117)
+The record can outlive its loop while one-shot ticks continue from another
+invocation (for example `/loop` with `pr-pipeline:tick`). Fresh `active`
+evidence shows that ticks still run, so that state is not an alarm: rows 4 and 5
+show the retained-record note. Row 3 therefore requires `STALE` evidence. A loop
+that was just killed shows "Next tick due by" until the evidence becomes stale,
+a delay of at most one cadence interval. The tick evidence cannot name the
+invocation that wrote it, so row 3 never claims that the stale evidence belongs
+to the recorded loop. Recording the newest tick's PID in #116 could remove that
+delay; it is a possible later refinement, not part of this contract. If #117
+changes the lifecycle, for example by cleaning up on SIGHUP, review row 3 again.
+
+#### Process observation
 
 Show the classifier's `running`, `not_running`, `unknown` or `unavailable`
-result beside tick evidence. `not_running` with `record_present=true` reads
-"Loop record remains; recorded process is not running". This does not prove
-why it ended or whether it completed its work; scheduling evidence row 3 owns
-its alarm class. A missing record is `unavailable` with `record_present=false`;
-it is not proof that no loop exists, so it stays a warning. An unreadable
-identity is `unknown`. There is no `exited` state. Before #117, show "Loop
-process observation unavailable".
+result beside tick evidence. Read it from `tick.py loop-status`, or from
+`classify_loop_process`, and use `reason` and `source_health` as evidence
+quality; the table in [LOOP-STATUS.md](../../skills/status/LOOP-STATUS.md#shared-read-only-classifier)
+owns the states. Do not restate it here.
+
+- `not_running` with `record_present: true` covers `process_dead`,
+  `process_zombie` and `identity_mismatch`. It reads "Loop record remains;
+  recorded process is not running". It does not prove why the process ended or
+  whether it completed its work. Scheduling evidence rows 3 to 5 own its class.
+- `unavailable` with `record_present: false` and reason `record_missing` is a
+  missing record. It does not prove that no loop exists, so it stays a warning.
+- `unavailable` with `record_present: null` (`classifier_unavailable`,
+  `record_unreadable`) is unavailable evidence. `record_malformed` has
+  `record_present: true`. None of these is `not_running`.
+- `unknown` covers an unreadable identity or process state and
+  `host_mismatch`. `host_mismatch` has `record_present: true`; the recorded
+  process cannot be checked on this host. It never raises row 3.
+- There is no `exited` state. A consumer treats an unrecognized `schema_version`
+  as unavailable evidence.
+- A loop that cannot publish its record exits 4 before it writes a tick summary,
+  so "Last tick failed" does not cover that path. The previous record and tick
+  evidence stay, and rows 2 to 5 evaluate them as usual.
 
 #### Current work with stale evidence
 
 A one-shot tick records cadence too; its evidence becomes stale without any
-loop having failed. Without #117 process evidence, current waiting work alone
+loop having failed. Without verified process evidence, current waiting work alone
 is a warning, not proof of a dead loop. A local marker, a verified
-running-but-stale loop, or a retained loop record whose process is not running
-(row 3) raises the alarm described above.
+running-but-stale loop, or stale evidence with a retained loop record whose
+process is not running (row 3) raises the alarm described above.
 
 1. Count items currently at Queued, Awaiting review or Waiting for fixer
    (section 4.2), within the last observed dispatch scope. Full queue includes
    all those items; a target or `--only` scope uses its recorded expansion.
+   For row 3, use the scope that the accused record holds (`record.scope`: its
+   `mode` and `targets`), not the newest tick log's scope, which can belong to
+   another invocation. A `record.scope` target maps to its own item, and an
+   `--only` target list maps to its listed items. Show the count as unknown when
+   a target cannot be mapped. Rows 2 and 7 use the newest tick's scope.
 2. Say "N items at a pickup label; no tick since HH:MM". This is not proven
    dispatch eligibility: trust, invocation configuration and admission still
    apply.
@@ -336,7 +376,7 @@ lands, these rows cannot be shown faithfully.
 | 8 | Progress unknown | Classification `live` and progress verdict `?` | unknown |
 | 9 | Last output N min ago | Classification `live`, progress source `heartbeat` | normal. This is the only state that shows recent output (the breathing light). The text never says "healthy" or "working"; `quiet-Nm` is not a health verdict (`skills/status/SKILL.md`, "Progress column"). |
 | 10 | No output observed since launch | Classification `live`, progress source `start_time`: no heartbeat yet, so the clock runs from dispatch plus the startup grace | normal |
-| 11 | Running, no progress signal | Classification `live`, progress source `none` (the reviewer stage, until #115) | normal but visibly unmonitored: show only elapsed time and deadline |
+| 11 | Running, no progress signal | Classification `live`, progress source `none`: the marker has no `stall_seconds`, for example a reviewer leased before #115 was installed | normal but visibly unmonitored: show only elapsed time and deadline |
 | 12 | Custody unknown | In-flight stage (Implementing, Reviewing or Fixing) and no local marker directory | unknown. It is never an alarm and never healthy. |
 
 Identity `unknown` adds the flag "identity not verified" to rows 2 to 11. The
@@ -357,23 +397,22 @@ identity check refutes liveness; it does not confirm it.
 
 - The threshold is the marker's `stall_seconds`. Dispatch records the
   operator's `engine_stall_seconds` there. The shipped value is 1800 s (30 min).
-  Startup refuses a value of 600 s or less, or a value at or above the
-  implementer or fixer deadline. #115 extends this validation to the review
-  deadline and rejects incompatible explicit settings; it does not silently disable review stall reporting.
+  Startup refuses a value of 600 s or less, or a value at or above any of
+  the three stage deadlines (implementer, fixer and review).
 - Before the first heartbeat exists, the clock starts at `start_time`, and the
   marker's `stall_startup_grace_seconds` (shipped 300 s) is added.
 - A stall is reported only for a live engine with identity not refuted. A reused
   PID or an overdue engine renders `quiet-Nm`, not `STALLED`.
-- The reviewer stage has no progress heartbeat. It cannot stall in the UI. Its
-  only bound is `review_timeout_seconds` (shipped 1200 s). #115 adds a
-  reviewer heartbeat and a 3600 s shipped deadline together; until it lands,
-  preserve the current limit.
+- All three stages write a heartbeat and record `stall_seconds`, and all three
+  ship a 3600 s deadline. The reviewer can stall in the UI like the other
+  stages. A marker without `stall_seconds` (a reviewer leased before #115 was
+  installed) has progress source `none`; show it by row 11 of section 4.3.
 
 ### 4.6 What counts as an alarm
 
 An alarm is any of: Last tick failed; a verified running loop with stale tick
 evidence; stale tick evidence while a local dispatch marker remains; a loop
-that ended without cleanup while a local dispatch marker remains or current
+that ended without cleanup (stale evidence) while a local dispatch marker remains or current
 pickup work exists in its recorded scope (section 4.1, scheduling evidence
 row 3); Engine
 evidence unavailable; stuck Launching; Overdue; Stalled; a completed, failed
@@ -433,7 +472,7 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 | 3 | Run these items | Start `~/.claude/pr-pipeline/bin/pr-pipeline tick --loop --only '<tokens>'` from the target root | Existing tick flag. `--only` limits launches only; harvest stays global. Listed items still need a pickup label. A loop holds `.claude/worktrees/.tick.lock` for its whole life, so a second tick or loop exits 5. The list loop ends itself when the list is settled or exhausted (`loop_only_stop`). Spends model tokens. | Yes. List the items, the engines, and `max_in_flight`. State that list order applies within each stage only (C17). |
 | 4 | Start loop | Start `pr-pipeline tick --loop` | Same lock rule. Spends model tokens. Stops after 3 quiescent heartbeats (shipped). | Yes |
 | 5 | Run one tick | Start `pr-pipeline tick` | Exits 5 if a loop is running. May launch engines. | Yes |
-| 6 | Stop run | Deferred: needs a later command contract | #117 adds observation only. No stop button or new signal command is included in #117 or #120. Existing CLI termination behavior is not a UI authorization contract. | Unavailable until separately designed |
+| 6 | Stop run | Deferred: needs a later command contract | #117 shipped observation only. No stop button or new signal command is included in #117 or #120. Existing CLI termination behavior is not a UI authorization contract. | Unavailable until separately designed |
 | 7 | Hold (stop advancing) | Add `ai:blocked` (or `ai:needs-human-decision`) | The one label move a human may make on marker-owned work (pr-guidelines, "Pipeline label authority"). Dispatch skips the item. A finished result is posted as a comment and not harvested. Process custody stays with the tick: the engine runs until it exits or reaches its deadline. This is not a pause; there is no resume to the same point. | Yes. Use the button name "Hold", not "Pause". |
 | 8 | Release block | Show the exact proposed change: remove `ai:blocked` and all other non-hold workflow labels; add the one pickup label selected by the operator; preserve unrelated labels | Refuse a local marker, any in-flight label or another hold. Require explicit confirmation that other machines have released custody. Re-read labels immediately before writing and refuse a changed precondition. Verify afterward that the selected pickup is the sole workflow label; failed/inconclusive verification is not success. Issue pickup: `ai:available`; PR pickup: `ai:implemented`, `ai:revised` or `ai:changes-requested`. | Yes; explain machine-local visibility and the selected stage. Never guess it. |
 | 9 | Send guidance to the fixer | Post a PR conversation comment as the operator on a PR at `ai:needs-human-decision` with no marker and no other workflow label except `ai:changes-requested` | Existing approved-input path (tick README, "Comment trust and incomplete history"). The next tick replaces the hold with `ai:changes-requested` and dispatches a fixer, or sets `ai:max-iterations` at the round cap. The comment must stay unedited and must contain no `<!-- pr-pipeline:` marker. It uses one review round. The loop does not wake for a comment. | Yes. State that it uses a round. State that a local check cannot see another machine: if another machine still holds the PR and publishes its held result, that comment is a newer pipeline action, so this guidance does not release the hold. |
@@ -447,11 +486,11 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 | # | Gap | Consequence for the UI | Smallest change that closes it |
 |---|---|---|---|
 | 1 | No complete machine-readable status snapshot | Text cannot preserve classification, evidence provenance and nested read failures for dashboards. | #116 exports shared classifications, identity, marker mtime, progress and complete source health. Required before #120. |
-| 2 | The reviewer has no progress heartbeat. The wrapper reads the reviewer's JSONL stream for sanitized observations but exports no output recency. | Reviewer rows cannot show output age or stall. They show elapsed time and deadline only. | #115: heartbeat updates in the existing stream reader, with no content kept. |
+| 2 | Shipped (#115): the reviewer writes a heartbeat and records `stall_seconds`. A marker written before the upgrade has neither. | Reviewer rows show output age and stall like the other stages. An older marker shows elapsed time and deadline only (4.3 row 11). | None. |
 | 3 | The heartbeat is an mtime only. No output rate or history exists. | Per-minute output counts are impossible. The activity bar is binary and starts when the server starts. | None recommended. Use S5 as specified, or cut it. |
 | 4 | No live engine narrative ("what is it doing"). | "Latest update" is the newest event plus output age, not engine text. | None in scope. Keeping model output conflicts with the sanitization rules. |
-| 5 | No verified loop-process observation; one-shot ticks also record cadence | Tick evidence alone cannot establish a running loop or abnormal exit. | #117 records `pid`, `process_start_time`, `recorded_at`, host and scope under the lock, and exports the shared classifier with `record_present`. No stop command; loop stopping is deferred. |
-| 6 | Review round count is not exported. `count_review_rounds` reads trusted PR comments. The tick README quick reference says the count is "iteration in label"; no label carries it. | "Round N of 5" needs GitHub comment reads and a copy of the trust logic. | Add `rounds` and `max_iterations` to `review_handoff` and `terminal` event details (an additive field is allowed in version 1). Fix the README line. |
+| 5 | Shipped (#117): `tick.py loop-status` classifies the recorded loop process. One-shot ticks also record cadence, so tick evidence alone still cannot establish a running loop. | Use the classifier with tick evidence (4.1). A missing or foreign-host record is not proof that no loop exists. | None. No stop command; loop stopping is deferred. Contract: [LOOP-STATUS.md](../../skills/status/LOOP-STATUS.md). |
+| 6 | Shipped (#118): `review_handoff` carries `rounds`, `max_iterations` and `finding_counts`, and `terminal` for `ai:max-iterations` carries `rounds` and `max_iterations`. Older retained events lack them. | "Round N of M" comes from the newest such event. A missing field is unknown, not zero. | None. Fields: [EVENTS.md](../../skills/status/EVENTS.md#events-and-confirmation). |
 | 7 | Confirmed requeue and held-result publication are absent from the feed | Recovery can be missing from history and attention can remain open. | #119 projects `revert_confirmed` as `requeued` and confirmed `held_result_published`, with attention recovery. Retention observations and raw decisions stay diagnostic-only. |
 | 8 | Tick summaries are internal records | A consumer cannot rely on raw summary format or equate cadence with success. | #116 exports completed status, distinct tick times, cadence and separate recorded action counts. No new tick event is required. |
 | 9 | History is bounded and local: 50 retained tick logs plus the newest, this machine only. | Timelines are incomplete for older tasks and for other machines' work. | None required. Show the bound. (Issue #69 tracks harvest-evidence archive retention, which is a separate store.) |
@@ -459,27 +498,27 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 | 11 | Other machines' engines are invisible. | An in-flight label with no local marker shows "custody unknown". | None in scope. This is the documented design. |
 | 12 | Time at the current label is not available. | The UI cannot say "at `ai:implementing` for 3 days". | The server reads labeled-event timeline items for C11 items only. |
 | 13 | No safe configuration export, and standalone defaults do not prove an existing loop's applied settings | Initial Phase 1 defers the definitive author-eligibility flag and per-item provider applicability; show unknown when needed. | #123 (shipped: `tick config --json`) exports its own standalone invocation context for configured values. Definitive existing-loop claims would need a separate tick-owned applied-configuration snapshot; #123 does not make them available. |
-| 14 | Review finding counts are not in events. | "2 blocking findings" cannot be shown. | Add a finding count by severity to `review_handoff` details. |
+| 14 | Shipped (#118): `finding_counts` (`blocker`, `major`, `minor`) is in `review_handoff` details, or `null`. | "2 blocking findings" is shown from a non-null count of the newest review, with the head it describes. A discarded review's counts describe the discarded result. | None. See gap 6. |
 
 ## 7. Cut list
 
 | Mockup element | Where | Why cut | Replacement |
 |---|---|---|---|
 | Stall after 10 min ("Stall flagged: no output for 10m", `stallMinutes: 10`) | Main | The shipped threshold is 30 min, plus 5 min before first output. Startup refuses 600 s or less, so 10 min cannot be configured. | Show the `engine-progress` verdict and the marker's own threshold. |
-| Output age, "NOW", and output bars on the Codex reviewer row | Main, InstrumentPanel | Reviewer output recency is not exported. No progress signal exists. | "Running, no progress signal" with deadline (4.3 row 11). |
+| Output bars on the Codex reviewer row | Main, InstrumentPanel | The heartbeat is an mtime only, so bars with heights cannot exist (gap 3). | Output age and the progress verdict from the heartbeat (4.3 rows 7 to 10). "Running, no progress signal" only for a marker without `stall_seconds`. |
 | "OUTPUT PER MINUTE · LAST 30 MIN" bars with heights | InstrumentPanel | Heartbeat is an mtime only. No counts and no history exist. | Binary activity bar since server start (S5), or nothing. |
-| "Revision N of 3" and "Stopped after 3 revisions · needs your decision" | Main, InstrumentPanel ("R3") | The cap is `max_iterations`, 5 shipped. At the cap the label is `ai:max-iterations`, not `ai:needs-human-decision`. The count is not exported. | "Round limit" stage. A round count only after #118 lands. |
+| "Revision N of 3" and "Stopped after 3 revisions · needs your decision" | Main, InstrumentPanel ("R3") | The cap is `max_iterations`, 5 shipped. At the cap the label is `ai:max-iterations`, not `ai:needs-human-decision`. The count is exported by #118. | "Round limit" stage. "Round N of M" from the `rounds` and `max_iterations` event fields. |
 | "Pause loop" / "Resume loop", "Loop paused" | Main | No pause mechanism exists; stopping is deferred. | No control until a separate stop-command contract exists. |
 | "Pause this task" | Main | A hold does not pause an engine. The engine keeps running. | "Hold" with honest confirmation text (action 7). |
 | "Stop engine" | Main | No mechanism. Needs a new tick-owned command. | Nothing until that command exists. |
-| "Loop: Healthy", "LOOP OK" | Main, InstrumentPanel | The UI cannot see the loop process. | "Next tick due by HH:MM" from tick evidence (4.1). |
+| "Loop: Healthy", "LOOP OK" | Main, InstrumentPanel | The classifier reports one local process observation, not health. | The classifier state with tick evidence: "Next tick due by HH:MM" (4.1). |
 | "Next tick in 1:42" countdown | Main, InstrumentPanel | The interval is an upper bound; nudges start ticks sooner. | "Next tick due by HH:MM". |
 | "Engines running · All producing output" | Main | Counts only this machine. A reviewer cannot claim output. `quiet-Nm` is not a health verdict. | "Running here" count, and alarms listed separately. |
 | Cooldown task in the Implement stage, "Retry in 3m50s" per task | Main, InstrumentPanel (`#136 RETRY`) | After a transient failure the item returns to its pickup label (queue). The cooldown is provider-wide. | Pickup stage plus a recorded retry observation and provider-wide C14 banner; no prediction of per-item applicability. |
 | Queue positions and `Next up: #155` | Main | The full-queue pick order has no priority. Only an `--only` list has an order, and only within each stage. | Show no position in full-queue mode. For a list run, show list order as the priority within each stage (C17). |
 | "Picked up from the queue" timeline entry | Main | No such event exists. The first event is `launch`. | Start the timeline at `launch`. |
 | "Tick finished · nothing to harvest yet" feed entries | Main | Tick summaries are not events. They are also noise. | Show the last tick in C2 only. |
-| "Changes requested · 2 blocking findings" | Main | Finding counts are not in events. | "Changes requested" from `review_handoff` `details.label`. |
+| "Changes requested · 2 blocking findings" | Main | Counts are by severity (`blocker`, `major`, `minor`) and can be `null`. "Blocking" is not a recorded term. | "Changes requested" from `review_handoff` `details.label`, with the severity counts when `finding_counts` is non-null. |
 | Free-text task narratives ("Fixing 2 blocking findings from the first review") | Main | No engine narrative exists. | Newest event `message`. |
 | Linear track Issue → Implement → Review → Fix → Ready | Main | After a fix, the PR returns to review, not to Ready. Four ends exist, not one. | The pipeline map loop and ends (C7). |
 | "Waiting on you = decision + ready" as one number | Main | It merges two different responses. | Separate groups in C4. |

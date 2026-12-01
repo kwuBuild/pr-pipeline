@@ -218,8 +218,8 @@ LOOP_QUIESCENT_STOP_AFTER = 3
 # Stage deadlines recorded in each dispatch marker.
 IMPLEMENTER_TIMEOUT_SECONDS = 60 * 60
 FIXER_TIMEOUT_SECONDS = 60 * 60
-REVIEW_TIMEOUT_SECONDS = 20 * 60
-# Implementer/fixer stall detection; see tick.ENGINE_STALL_SECONDS for the
+REVIEW_TIMEOUT_SECONDS = 60 * 60
+# Engine stall detection; see tick.ENGINE_STALL_SECONDS for the
 # reasoning behind the shipped threshold.
 ENGINE_STALL_SECONDS = 30 * 60
 ENGINE_STALL_STARTUP_GRACE_SECONDS = 5 * 60
@@ -1950,6 +1950,9 @@ def decide_review_harvest(
         ``label`` (the label to set), ``sentinel``, ``verdict`` (validated, may
         be ``None``), ``base_retarget`` (bool), ``base_drift`` (bool),
         ``head_drift`` (bool), ``rounds`` (prior recorded rounds),
+        ``rounds_after`` (accounted rounds after the proposed handoff),
+        ``max_iterations`` (configured cap), ``finding_counts`` (validated
+        counts by severity, or ``None`` when validation is unavailable),
         ``post_comment`` (bool), and ``comment_body`` (str, empty when not
         posting).
     """
@@ -1958,6 +1961,15 @@ def decide_review_harvest(
         approved_input_reservations=approved_input_reservations,
     )
     verdict = validate_review(review_obj, report_protocol_version=report_protocol_version)
+    observations = {
+        "rounds_after": rounds,
+        "max_iterations": threshold,
+        "finding_counts": (
+            {severity: sum(finding["severity"] == severity for finding in review_obj["findings"])
+             for severity in ("blocker", "major", "minor")}
+            if verdict is not None else None
+        ),
+    }
 
     # A retargeted PR invalidates the review outright: the diff was anchored
     # to the old base, and the SHA drift checks below cannot see the change —
@@ -1972,6 +1984,7 @@ def decide_review_harvest(
     )
     if base_retarget:
         return {
+            **observations,
             "action": "discard",
             "label": pre_label,
             "sentinel": SENTINEL_BLOCKERS,
@@ -1988,6 +2001,7 @@ def decide_review_harvest(
     head_drift = head_advanced(pinned_head, current_head)
     if base_drift or head_drift:
         return {
+            **observations,
             "action": "discard",
             "label": pre_label,
             "sentinel": SENTINEL_BLOCKERS,
@@ -2033,6 +2047,7 @@ def decide_review_harvest(
     if (verdict is None or verdict == "needs_human_decision" or validation_reason
             or (verdict == VERDICT_CHANGES and not blocking)):
         return {
+            **observations,
             "action": "escalate",
             "label": LABEL_NEEDS_HUMAN,
             "sentinel": SENTINEL_BLOCKERS,
@@ -2073,6 +2088,7 @@ def decide_review_harvest(
     if not review_reports.within_limit(comment_body):
         reason = "Complete rendered report exceeds 60,000 characters or UTF-8 bytes."
         return {
+            **observations,
             "action": "escalate", "label": LABEL_NEEDS_HUMAN,
             "sentinel": SENTINEL_BLOCKERS, "verdict": verdict,
             "base_retarget": False, "base_drift": False, "head_drift": False,
@@ -2108,6 +2124,8 @@ def decide_review_harvest(
         label, sentinel = LABEL_CHANGES_REQUESTED, SENTINEL_BLOCKERS
 
     return {
+        **observations,
+        "rounds_after": rounds_after,
         "action": action,
         "label": label,
         "sentinel": sentinel,
@@ -2138,6 +2156,8 @@ _CONFIG_KEYS = (
     "engine_settings",
     "max_in_flight",
     "impl_engine",
+    "impl_model",
+    "impl_effort",
     "model",
     "fix_engine",
     "fix_model",
@@ -2280,14 +2300,15 @@ class ResolvedConfig:
         implementer_timeout_seconds: Implementer deadline from dispatch.
         fixer_timeout_seconds: Fixer deadline from dispatch.
         review_timeout_seconds: Reviewer deadline from dispatch.
-        engine_stall_seconds: Implementer/fixer output silence that reports
+        engine_stall_seconds: Engine output silence that reports
             a stall. Above :data:`MAX_LEGITIMATE_ENGINE_SILENCE_SECONDS` and
-            below both deadlines, or an entry in :attr:`errors`.
+            below all three deadlines, or an entry in :attr:`errors`.
         engine_stall_startup_grace_seconds: Extra silence allowed before an
             engine's first output event.
         max_iterations: Review/fix rounds before ``ai:max-iterations``.
         impl_engine: The implementer engine, one of :data:`ENGINE_ROUTES`.
-        model: The implementer ``--model``; ``""`` is the engine default.
+        model: Resolved ``impl_model`` (legacy internal field name);
+            ``""`` is the engine default.
         fix_engine: The fixer engine; a blank key inherits ``impl_engine``.
         fix_model: The fixer ``--model``. A blank key inherits ``model`` when
             the fixer runs on the implementer's engine, and is the engine
@@ -2296,7 +2317,8 @@ class ResolvedConfig:
             codex config, then the pinned fallback.
         review_effort: The reviewer reasoning effort, resolved like
             ``review_model``.
-        effort: The implementer effort, one of :data:`ENGINE_EFFORT_LEVELS`;
+        effort: Resolved ``impl_effort`` (legacy internal field name), one of
+            :data:`ENGINE_EFFORT_LEVELS`;
             ``""`` is no override (``claude-ds`` then runs at ``max``).
         fix_effort: The fixer effort. A blank key inherits ``effort`` on any
             fixer engine: effort levels belong to no single provider.
@@ -3210,10 +3232,10 @@ def _resolve_int(
 
 
 def _stall_bound_problems(ints: Mapping[str, int]) -> list[str]:
-    """Report a stall threshold that cannot sit below both engine deadlines.
+    """Report a stall threshold that cannot sit below all three engine deadlines.
 
     The lower bound, above :data:`MAX_LEGITIMATE_ENGINE_SILENCE_SECONDS`, is
-    the key's own minimum. The upper bound spans two keys, so it is checked on
+    the key's own minimum. The upper bound spans deadline keys, so it is checked on
     the resolved values: a threshold at or past a deadline can never report a
     stall before the deadline kills the engine.
 
@@ -3227,9 +3249,35 @@ def _stall_bound_problems(ints: Mapping[str, int]) -> list[str]:
     return [
         f"engine_stall_seconds ({stall}) must be less than {key} "
         f"({ints[key]}), or a stall is never reported before the deadline"
-        for key in ("implementer_timeout_seconds", "fixer_timeout_seconds")
+        for key in ("implementer_timeout_seconds", "fixer_timeout_seconds", "review_timeout_seconds")
         if stall >= ints[key]
     ]
+
+
+def normalize_impl_aliases(
+    table: Mapping[str, object], label: str,
+) -> tuple[dict[str, object], list[str]]:
+    """Normalize implementer aliases in one layer, before selecting precedence.
+
+    Equal strings after whitespace trimming are equivalent. Conflicts are
+    errors even when another layer would override them. Callers must refuse
+    errors before launch or persistence.
+    """
+    normalized = dict(table)
+    problems: list[str] = []
+    for legacy in ("model", "effort"):
+        canonical = f"impl_{legacy}"
+        if legacy not in normalized:
+            continue
+        old = normalized.pop(legacy)
+        if canonical in normalized:
+            new = normalized[canonical]
+            if not (isinstance(old, str) and isinstance(new, str)
+                    and old.strip() == new.strip()):
+                problems.append(f"{label}: conflicting {canonical} and {legacy} aliases")
+        else:
+            normalized[canonical] = old
+    return normalized, problems
 
 
 def _resolve_routes(
@@ -3255,11 +3303,16 @@ def _resolve_routes(
         :class:`ResolvedConfig` route field.
     """
     problems: list[str] = []
+    normalized_layers = []
+    for label, table in layers:
+        normalized, alias_problems = normalize_impl_aliases(table, label)
+        normalized_layers.append((label, normalized))
+        problems.extend(alias_problems)
 
     def resolve(key: str, default: str, valid: Callable[[str], bool],
                 blank_means: str = "") -> str:
         value, problem = _resolve_string(
-            _pick(layers, key), key, default, valid, blank_means=blank_means,
+            _pick(normalized_layers, key), key, default, valid, blank_means=blank_means,
         )
         if problem:
             problems.append(problem)
@@ -3272,7 +3325,7 @@ def _resolve_routes(
         return ENGINE_MODEL_RE.fullmatch(value) is not None
 
     impl_engine = resolve("impl_engine", ENGINE_ROUTES[0], is_engine)
-    model = resolve("model", "", is_model, "the engine's default model")
+    model = resolve("impl_model", "", is_model, "the engine's default model")
     fix_engine = resolve(
         "fix_engine", "", is_engine, "the implementer's engine",
     ) or impl_engine
@@ -3291,7 +3344,7 @@ def _resolve_routes(
     def is_effort(value: str) -> bool:
         return value in ENGINE_EFFORT_LEVELS
 
-    effort = resolve("effort", "", is_effort, "the engine's default effort")
+    effort = resolve("impl_effort", "", is_effort, "the engine's default effort")
     fix_effort = resolve(
         "fix_effort", "", is_effort, "the implementer's effort",
     ) or effort
@@ -3481,7 +3534,7 @@ def parse_implementation_result(obj: object) -> str | None:
     return _parse_result_sentinel(obj, _IMPLEMENTATION_SENTINELS)
 
 
-def parse_fix_result(obj: object) -> str | None:
+def parse_fix_result(obj: object, *, report_transport: object = None) -> str | None:
     """Extract the fixer sentinel from a ``claude -p --output-format json`` result.
 
     The fixer's ``result.json`` uses ``FIXES_PUSHED_RECHECK_NEEDED`` (code
@@ -3492,13 +3545,15 @@ def parse_fix_result(obj: object) -> str | None:
 
     Args:
         obj: The parsed ``result.json`` contents (any JSON value).
+        report_transport: The dispatch marker's ``report_transport``; selects
+            the structured-output parse for a versioned result.
 
     Returns:
         The sentinel string, or ``None`` if ``obj`` is not a valid result or
         contains no recognised sentinel.
     """
     if isinstance(obj, dict) and "report_protocol_version" in obj:
-        report, _ = fixer_reports.parse_result(obj, obj["report_protocol_version"])
+        report, _ = fixer_reports.parse_result(obj, obj["report_protocol_version"], report_transport)
         return report["outcome"] if report else None
     return _parse_result_sentinel(obj, _FIXER_SENTINELS)
 
@@ -3525,8 +3580,10 @@ def held_completion_outcome(stage: str, result_obj: object, *, report_protocol_v
         outcome = parse_implementation_result(result_obj)
     elif stage == "fix":
         if report_protocol_version is not None:
-            report, problem = fixer_reports.parse_result(result_obj, report_protocol_version)
             marker = fix_marker or {}
+            report, problem = fixer_reports.parse_result(
+                result_obj, report_protocol_version, marker.get("report_transport"),
+            )
             if report and not problem:
                 problem = fixer_reports.binding_problem(
                     report, dispatch_id=marker.get("dispatch_id", ""),
@@ -4399,6 +4456,7 @@ def decide_fix_harvest(
     verification_unconfigured: bool = False,
     report_protocol_version: int | None = None,
     review_handoff: object = None,
+    report_transport: str | None = None,
 ) -> dict[str, object]:
     """Decide the outcome of a finished fixer engine.
 
@@ -4472,7 +4530,7 @@ def decide_fix_harvest(
             dispatch_id=dispatch_id, pinned_head=pinned_head, current_head=current_head,
             review_sha256=review_sha256, review_handoff=review_handoff,
             verification_unconfigured=verification_unconfigured, body_revision=body_revision,
-            approved_input_sha256=approved_input_sha256,
+            approved_input_sha256=approved_input_sha256, report_transport=report_transport,
         )
     sentinel = parse_fix_result(result_obj)
     report = _sanitize_engine_report(
@@ -4559,8 +4617,9 @@ def _decide_fixer_report(
     *, result_obj: object, report_protocol_version: object, dispatch_id: str,
     pinned_head: str, current_head: str, review_sha256: str, review_handoff: object,
     verification_unconfigured: bool, body_revision: str, approved_input_sha256: str,
+    report_transport: str | None = None,
 ) -> dict[str, object]:
-    report, problem = fixer_reports.parse_result(result_obj, report_protocol_version)
+    report, problem = fixer_reports.parse_result(result_obj, report_protocol_version, report_transport)
     if report:
         problem = fixer_reports.binding_problem(
             report, dispatch_id=dispatch_id, pinned_head=pinned_head,
@@ -4678,10 +4737,10 @@ _ALLOWED_MARKER_KEYS = _REQUIRED_MARKER_FIELDS | frozenset(
      "fix_round", "review_sha256", "verification_unconfigured",
      "permission_mode", "verify_tools", "stall_seconds",
      "stall_startup_grace_seconds", "report_protocol_version", "review_handoff",
-     "approved_input_sha256"}
+     "approved_input_sha256", "report_transport"}
 )
 
-# The stall limits an implementer/fixer was dispatched under, with the minimum
+# The stall limits an engine was dispatched under, with the minimum
 # each must meet. Optional: markers written before the limits were configurable
 # omit them and are judged against the shipped defaults.
 _MARKER_STALL_LIMITS = {"stall_seconds": 1, "stall_startup_grace_seconds": 0}
@@ -4821,8 +4880,8 @@ def valid_marker(
     - ``review_sha256``, when present, is a lowercase SHA-256 fingerprint on a
       *fix* marker only, binding the originating review for coverage checks;
     - ``stall_seconds`` (at least 1) and ``stall_startup_grace_seconds`` (at
-      least 0), when present, are integers on an *implement* or *fix* marker
-      only — the stall limits that engine was dispatched under;
+      least 0), when present, are integers on any stage's marker — the stall
+      limits that engine was dispatched under;
     - ``pre_label`` is one of the real pre-dispatch labels (``ai:implemented`` /
       ``ai:revised``) — never an arbitrary or terminal label, which reconciliation
       would otherwise revert to;
@@ -4925,6 +4984,13 @@ def valid_marker(
         if stage == "fix" and "review_handoff" not in obj:
             return False
 
+    # Only a versioned fixer dispatch may pin the structured-output transport.
+    # Harvest selects the report parse from this field, never from the result.
+    if "report_transport" in obj:
+        if (stage != "fix" or "report_protocol_version" not in obj
+                or obj["report_transport"] != fixer_reports.STRUCTURED_TRANSPORT):
+            return False
+
     if "review_handoff" in obj:
         if stage != "fix" or not review_reports.valid_handoff(obj["review_handoff"]):
             return False
@@ -4977,7 +5043,7 @@ def valid_marker(
         if key in obj:
             value = obj[key]
             if (
-                stage not in {"implement", "fix"}
+                stage not in {"implement", "fix", "review"}
                 or isinstance(value, bool)
                 or not isinstance(value, int)
                 or value < minimum
@@ -5417,6 +5483,7 @@ def harvest_fix(
     verification_unconfigured: bool = False,
     report_protocol_version: int | None = None,
     review_handoff: object = None,
+    report_transport: str | None = None,
 ) -> HarvestResult:
     """Decide the outcome of a finished fixer engine.
 
@@ -5434,6 +5501,10 @@ def harvest_fix(
         review_sha256: Original review fingerprint pinned at fixer dispatch.
         verification_unconfigured: Whether dispatch pinned empty verification
             grants; successful completion then requires an explicit waiver.
+        report_transport: The dispatch marker's ``report_transport``.
+            ``fixer_reports.STRUCTURED_TRANSPORT`` reads the report from the
+            result's ``structured_output``; ``None`` keeps the final-message
+            text parse for dispatches launched before the schema transport.
 
     Returns:
         A HarvestResult with ``action``, ``label``, and ``sentinel`` keys.
@@ -5454,6 +5525,7 @@ def harvest_fix(
         dispatch_id=dispatch_id,
         review_sha256=review_sha256,
         approved_input_sha256=approved_input_sha256,
+        report_transport=report_transport,
     )
     return decision  # type: ignore[return-value]
 
@@ -5715,6 +5787,7 @@ def _cmd_harvest_fix(args: argparse.Namespace) -> int:
         report_protocol_version=args.report_protocol_version,
         review_handoff=_load_json(args.review_handoff, None) if args.review_handoff else None,
         verification_unconfigured=args.verification_unconfigured,
+        report_transport=args.report_transport,
     )
     print(json.dumps(decision))
     return 0
@@ -5994,9 +6067,10 @@ def _clock(ts: float) -> str:
 def dispatch_scope_report(log_dir: str, *, now: float) -> str:
     """Describe the newest tick's dispatch scope and how current that evidence is.
 
-    The dashboard cannot see the loop process, so this reads only retained
-    tick logs. The newest log holding a tick (a ``tick_complete`` summary, a
-    ``tick_scope_requested`` record, or a resolved scope record) names the
+    This reads only retained tick logs. The separate loop-process classifier
+    reports local identity evidence. The newest log holding a tick (a
+    ``tick_complete`` summary, a ``tick_scope_requested`` record, or a resolved
+    scope record) names the
     scope: an ``--only`` list with its expanded items, an unreadable list, a
     positional target, or the full queue. A list or target that was requested
     but never resolved (startup, target resolution, or harvest failed first)
@@ -6241,6 +6315,10 @@ def main(argv: list[str] | None = None) -> int:
     p_harvest_fix.add_argument("--result", required=True, help="Path to result.json")
     p_harvest_fix.add_argument("--dispatch-id", default="", help="Fixer dispatch identity")
     p_harvest_fix.add_argument("--report-protocol-version", type=int)
+    p_harvest_fix.add_argument(
+        "--report-transport", choices=[fixer_reports.STRUCTURED_TRANSPORT],
+        help="Dispatch-pinned report transport; omit for the final-message text parse",
+    )
     p_harvest_fix.add_argument("--review-handoff", help="Path to the dispatch-pinned review_handoff JSON")
     p_harvest_fix.add_argument("--verification-unconfigured", action="store_true")
     p_harvest_fix.add_argument(

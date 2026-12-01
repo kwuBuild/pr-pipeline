@@ -3,11 +3,11 @@
 import json
 import re
 from pathlib import Path
-import time
 
 import pytest
 
 import tick
+from test_review_reports import wait_for_engine_result
 from test_verification_cli import offline_tick, run_tick
 
 
@@ -776,8 +776,5 @@ def test_cli_fixer_list_transitions_preserve_authority(offline_tick, list_transi
 def completed_implementer(root, env):
     run_tick(root, env)
     wt = root / ".claude" / "worktrees" / "issue-7"
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            return wt
-        time.sleep(0.02)
-    raise AssertionError("offline implementer did not finish")
+    wait_for_engine_result(wt)
+    return wt

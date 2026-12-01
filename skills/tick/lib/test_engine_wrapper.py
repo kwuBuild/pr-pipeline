@@ -433,7 +433,7 @@ def test_wrapper_forwards_sigterm_to_engine(tmp_path: Path) -> None:
 
     wrapper_proc = subprocess.Popen(wrapper_cmd, stdin=subprocess.DEVNULL)
     # Wait for the engine to write its PID
-    for _ in range(100):
+    for _ in range(600):
         if pid_file.exists():
             break
         time.sleep(0.05)

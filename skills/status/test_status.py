@@ -305,22 +305,21 @@ def test_status_applies_the_startup_grace_to_a_missing_heartbeat(
     assert "quiet-0m" in row
 
 
-def test_status_leaves_the_reviewer_stage_without_a_stall_verdict(
+@pytest.mark.parametrize("with_heartbeat", [False, True])
+def test_status_reports_reviewer_output_recency(
     tmp_path: Path,
     live_engine: tuple[int, float],
+    with_heartbeat: bool,
 ) -> None:
-    """The reviewer wrapper discards engine output, so it has no heartbeat.
-
-    Falling back to the dispatch clock for it would flag every review that
-    outlives the threshold, which is a normal long review, not a stall.
-    """
+    """The dashboard uses the shared review-stage progress and stall verdict."""
     pid, start_time = live_engine
     repo = install_status_script(tmp_path)
     worktree_dir = repo / ".claude/worktrees/pr-577"
     worktree_dir.mkdir(parents=True)
+    quiet = stalled_quiet_seconds()
     write_marker_with_heartbeat(
         worktree_dir,
-        quiet_seconds=None,
+        quiet_seconds=quiet if with_heartbeat else None,
         pid=pid,
         start_time=start_time,
         stage="review",
@@ -329,10 +328,8 @@ def test_status_leaves_the_reviewer_stage_without_a_stall_verdict(
     result = run_status(repo)
 
     assert result.stderr == ""
-    # `-`, not `?`: the report was produced and said this stage has no
-    # progress contract. `?` would mean the dashboard could not reach the
-    # classifier at all, which is a different claim to the operator.
-    assert progress_cell(result.stdout, pr_number=577) == "-"
+    expected = f"STALLED-{int(quiet // 60)}m" if with_heartbeat else "quiet-0m"
+    assert progress_cell(result.stdout, pr_number=577) == expected
 
 
 def test_status_marks_the_progress_column_unknown_when_the_report_fails(
@@ -572,6 +569,63 @@ def test_status_displays_requests_and_evidence_without_claiming_compliance(tmp_p
     assert "no observation; use unknown" in result.stdout
 
 
+@pytest.mark.parametrize('present', [False, True])
+def test_status_separates_loop_record_from_tick_log_evidence(tmp_path, tick_module, live_engine, present):
+    repo = install_status_script(tmp_path)
+    root = repo / ".claude/worktrees"
+    path = root / ".tick-state/loop.json"
+    if present:
+        pid, start = live_engine
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "schema_version": 1, "invocation_id": "status-test", "pid": pid,
+            "process_start_time": start, "recorded_at": time.time(),
+            "host": tick_module.platform.node(),
+            "scope": {"mode": "target", "targets": ["#117"]},
+        }))
+    before = {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    result = run_status(repo)
+    assert result.returncode == 0, result.stderr
+    assert "LOOP PROCESS: " + ("running" if present else "unavailable") in result.stdout
+    assert "record_present=" + ("true" if present else "false") in result.stdout
+    assert "DISPATCH SCOPE:" in result.stdout
+    assert "LAST TICK AUDIT LOG" in result.stdout
+    after = {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    assert after == before
+
+
+def test_status_reports_a_killed_unreaped_loop_as_not_running(tmp_path, tick_module):
+    """A zombie keeps its PID and start time, but it cannot run ticks."""
+    process_control = tick_module.process_control
+    repo = install_status_script(tmp_path)
+    path = repo / ".claude/worktrees/.tick-state/loop.json"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        start = process_control.get_process_start_time(proc.pid)
+        assert start is not None, "cannot read the child's start time"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "schema_version": 1, "invocation_id": "zombie-test", "pid": proc.pid,
+            "process_start_time": start, "recorded_at": time.time(),
+            "host": tick_module.platform.node(),
+            "scope": {"mode": "full", "targets": []},
+        }))
+        before = path.read_bytes()
+        proc.kill()
+        deadline = time.monotonic() + 10  # Popen.poll() would reap the zombie.
+        while not (process_control.get_process_state(proc.pid) or "").startswith("Z"):
+            assert time.monotonic() < deadline, "killed child never became a zombie"
+            time.sleep(0.05)
+        result = run_status(repo)
+        assert result.returncode == 0, result.stderr
+        assert "LOOP PROCESS: not_running · record_present=true · process_zombie" in result.stdout
+        assert "source=readable/zombie" in result.stdout
+        assert path.read_bytes() == before
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
 # --- Helpers ---
 
 
@@ -675,9 +729,9 @@ def dispatch_real_implementer_marker(
     """Emit one ``dispatch.json`` through ``tick.py``'s real dispatch path.
 
     Only the boundaries the dashboard does not depend on are stubbed: git
-    (no real worktree to create), the engine subprocess, and the label
-    write. Marker construction, deadline math, and the atomic write are
-    the production code.
+    (no real worktree to create), the engine subprocess and its start-time
+    read, and the label write. Marker construction, deadline math, and the
+    atomic write are the production code.
     """
     wt_root = repo / ".claude/worktrees"
     wt_dir = wt_root / f"issue-{issue_number}"
@@ -703,6 +757,9 @@ def dispatch_real_implementer_marker(
         mock.patch.object(tick.pipeline, "validate_target_context"),
         mock.patch.object(tick, "relabel"),
         mock.patch("subprocess.Popen", return_value=proc),
+        mock.patch.object(
+            tick.process_control, "get_process_start_time", return_value=None,
+        ),
     ):
         tick._dispatch_one_implementer(  # type: ignore[attr-defined]
             issue_number=issue_number,

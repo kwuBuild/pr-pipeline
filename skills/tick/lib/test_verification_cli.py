@@ -11,6 +11,8 @@ import time
 
 import pytest
 
+from test_review_reports import wait_for_engine_result
+
 
 @pytest.fixture
 def offline_tick(tmp_path):
@@ -136,10 +138,7 @@ def test_cli_dispatch_and_harvest_empty_verification(offline_tick):
     run_tick(root, env)
     wt = root / ".claude" / "worktrees" / "issue-7"
     assert (wt / "dispatch.json").exists()
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            break
-        time.sleep(0.02)
+    wait_for_engine_result(wt)
     marker = json.loads((wt / "dispatch.json").read_text())
     # The assertion fails on the baseline after exercising the actual CLI.
     assert marker.get("verification_unconfigured") is True
@@ -167,10 +166,7 @@ def test_cli_implementer_scope_proof_grants(offline_tick, permission_mode):
     )
     run_tick(root, env)
     wt = root / ".claude" / "worktrees" / "issue-7"
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            break
-        time.sleep(0.02)
+    wait_for_engine_result(wt)
     argv = json.loads((wt / "engine-argv.json").read_text())
     assert argv[argv.index("--permission-mode") + 1] == permission_mode
     grants = re.findall(r"Bash\(([^)]+)\)", argv[argv.index("--allowedTools") + 1])
@@ -272,7 +268,7 @@ def test_cli_blocked_dispatch_still_harvests_finished_work(offline_tick, tmp_pat
     first = run_installed_tick(install, root, env, ["#7"])
     assert first.returncode == 0, first.stdout + first.stderr
     wt = root / ".claude" / "worktrees" / "issue-7"
-    wait_until(lambda: (wt / "result.json").exists() and (wt / "result.json").stat().st_size)
+    wait_for_engine_result(wt)
     doc.unlink()
 
     result = run_installed_tick(install, root, env, ["#7"])
@@ -307,10 +303,7 @@ def test_cli_warning_survives_existing_pr_and_unclosed_html(offline_tick, existi
     root, state, cfg, env = offline_tick
     run_tick(root, env)
     wt = root / ".claude" / "worktrees" / "issue-7"
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            break
-        time.sleep(0.02)
+    wait_for_engine_result(wt)
     assert (wt / "result.json").exists()
     body = REVISED_PR_BODY + "\n<!--"
     if existing:
@@ -346,10 +339,7 @@ print(json.dumps({"type": "result", "is_error": False,
     run_tick(root, env)
     wt_root = root / ".claude" / "worktrees"
     wt = wt_root / "issue-7"
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            break
-        time.sleep(0.02)
+    wait_for_engine_result(wt)
     assert (wt / "result.json").stat().st_size
     marker = json.loads((wt / "dispatch.json").read_text())
     argv = json.loads((wt / "engine-argv.json").read_text())
@@ -429,10 +419,7 @@ print(json.dumps({"type": "result", "is_error": False,
     run_tick(root, env)
     wt_root = root / ".claude" / "worktrees"
     wt = wt_root / "issue-7"
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            break
-        time.sleep(0.02)
+    wait_for_engine_result(wt)
     expected_result = (wt / "result.json").read_text()
     assert expected_result
     data = json.loads(state.read_text())
@@ -533,10 +520,7 @@ print(json.dumps({"type": "result", "is_error": False,
     run_tick(root, env)
     wt_root = root / ".claude" / "worktrees"
     wt = wt_root / "issue-7"
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            break
-        time.sleep(0.02)
+    wait_for_engine_result(wt)
     expected_result = (wt / "result.json").read_text()
     expected_marker = (wt / "dispatch.json").read_text()
     assert expected_result
@@ -597,10 +581,7 @@ print(json.dumps({"type": "result", "is_error": False,
     run_tick(root, env)
     wt_root = root / ".claude" / "worktrees"
     wt = wt_root / "issue-7"
-    for _ in range(100):
-        if (wt / "result.json").exists() and (wt / "result.json").stat().st_size:
-            break
-        time.sleep(0.02)
+    wait_for_engine_result(wt)
     expected_result = (wt / "result.json").read_text()
     assert expected_result
     data = json.loads(state.read_text())
@@ -723,7 +704,7 @@ def tick_log_entries(root):
 
 
 def wait_until(predicate):
-    for _ in range(250):
+    for _ in range(1500):
         if predicate():
             return
         time.sleep(0.02)

@@ -360,16 +360,16 @@ activity. Each one can be set in `[defaults]` and overridden in
 |---|---|---|---|---|
 | `implementer_timeout_seconds` | seconds | 3600 | integer ≥ 60, greater than `engine_stall_seconds` | implementer dispatch, recorded as the marker `deadline` |
 | `fixer_timeout_seconds` | seconds | 3600 | integer ≥ 60, greater than `engine_stall_seconds` | fixer dispatch, recorded as the marker `deadline` |
-| `review_timeout_seconds` | seconds | 1200 | integer ≥ 60 | reviewer dispatch, recorded as the marker `deadline` |
-| `engine_stall_seconds` | seconds | 1800 | integer > 600 and less than both engine deadlines | implementer/fixer dispatch, recorded in the marker for stall detection |
-| `engine_stall_startup_grace_seconds` | seconds | 300 | integer ≥ 0 | implementer/fixer dispatch, recorded in the marker |
+| `review_timeout_seconds` | seconds | 3600 | integer ≥ 60, greater than `engine_stall_seconds` | reviewer dispatch, recorded as the marker `deadline` |
+| `engine_stall_seconds` | seconds | 1800 | integer > 600 and less than all three engine deadlines | all three stage dispatchers, recorded in the marker for stall detection |
+| `engine_stall_startup_grace_seconds` | seconds | 300 | integer ≥ 0 | all three stage dispatchers, recorded in the marker |
 | `max_iterations` | review/fix rounds | 5 | integer ≥ 1 | reviewer harvest: the round that reaches it gets `ai:max-iterations` |
 | `impl_engine` | — | `"claude"` | `"claude"` or `"claude-ds"` | implementer launch |
-| `model` | — | `""` | blank, or a model id not starting with `-` | implementer `--model` (`ANTHROPIC_MODEL` for claude-ds) |
+| `impl_model` | — | `""` | blank, or a model id not starting with `-` | implementer `--model` (`ANTHROPIC_MODEL` for claude-ds) |
 | `fix_engine` | — | `""` | blank (the implementer's engine), `"claude"`, or `"claude-ds"` | fixer launch |
-| `fix_model` | — | `""` | blank, or a model id | fixer `--model`; blank inherits `model` only while the fixer runs on the implementer's engine |
-| `effort` | — | `""` | blank, `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"` | implementer `CLAUDE_CODE_EFFORT_LEVEL`; blank sets nothing on claude (the inherited environment and settings apply) and means `max` on claude-ds |
-| `fix_effort` | — | `""` | blank, or a level allowed for `effort` | fixer `CLAUDE_CODE_EFFORT_LEVEL`; blank inherits `effort` on any fixer engine |
+| `fix_model` | — | `""` | blank, or a model id | fixer `--model`; blank inherits `impl_model` only while the fixer runs on the implementer's engine |
+| `impl_effort` | — | `""` | blank, `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"` | implementer `CLAUDE_CODE_EFFORT_LEVEL`; blank sets nothing on claude (the inherited environment and settings apply) and means `max` on claude-ds |
+| `fix_effort` | — | `""` | blank, or a level allowed for `impl_effort` | fixer `CLAUDE_CODE_EFFORT_LEVEL`; blank inherits `impl_effort` on any fixer engine |
 | `review_model` | — | `""` | blank (codex config, then `gpt-5.5`), or a model id | reviewer `--model` |
 | `review_effort` | — | `""` | blank (codex config, then `high`), or a bare token | reviewer `model_reasoning_effort` |
 | `loop_short_poll_seconds` | seconds | 270 | integer ≥ 60, not 300 | wake while work is queued, at capacity, or state is unknown |
@@ -381,10 +381,19 @@ activity. Each one can be set in `[defaults]` and overridden in
 
 Precedence is the same as for every key: explicit CLI flags, then
 `[repos."owner/name"]`, then `[defaults]`, then the packaged floor. Only the
-route keys have flags: `--impl-engine`, `--model`, `--fix-engine`,
-`--fix-model`, `--effort`, `--fix-effort`, `--review-model`, and
+route keys have flags: `--impl-engine`, `--impl-model`, `--fix-engine`,
+`--fix-model`, `--impl-effort`, `--fix-effort`, `--review-model`, and
 `--review-effort`. A typed flag is
 validated like a config value.
+
+`model` and `effort` remain compatibility aliases for `impl_model` and
+`impl_effort`. Each layer normalizes aliases before precedence is applied:
+for example, a repository's legacy `model` overrides a canonical `impl_model`
+in `[defaults]`. Within one table, both names must contain equal strings after
+whitespace trimming; conflicting aliases stop startup even if a higher layer
+would override them. The CLI accepts `--model` and `--effort` with the same
+rule: mixed spellings must agree. Repeating one spelling keeps its last value.
+These rules apply to both tick and setup probe flags.
 
 Integer keys accept integers only. A boolean, float, or string, a value below
 the minimum, a wake of exactly 300 seconds (the prompt-cache TTL cliff, which
@@ -406,9 +415,16 @@ deadline and stall limits are recorded in its `dispatch.json` at dispatch:
 reconciliation, the stall watcher, and the status dashboard read them from
 there, so a later edit does not move them for an engine already running.
 
-`/pr-pipeline:setup` sets `impl_engine` and `model` in the repository's section,
+`/pr-pipeline:setup` sets `impl_engine` and `impl_model` in the repository's section,
 so the tick runs the measured route without flags. In the same atomic config
 write, it records separate `probed_impl_engine` and `probed_model` evidence.
+Setup keeps the requested model separate from the measured model: a blank
+`impl_model` stays blank, while `probed_model` records the effective model.
+An explicit setup `--impl-effort` is recorded as `impl_effort`; omission keeps
+the existing setting or its inheritance. Setup does not resolve and pin fixer
+settings. Old probe records remain readable; their recorded `model` retains
+its prior meaning. Setup writes canonical names in the selected repository
+section and preserves other sections.
 These two metadata keys apply only to that repository; they do not inherit
 from `[defaults]` or CLI flags. Edit routing defaults as needed, and refresh
 probe metadata only by rerunning setup. Both metadata keys must be present
@@ -669,7 +685,9 @@ exits after the configured number of quiescent heartbeats.
 Every tick invocation, looped or one-shot, takes a non-blocking mutex at
 `.claude/worktrees/.tick.lock`. If another tick is running, the new invocation
 exits immediately with code `5`, writes `lock_held` to the tick log when
-possible, and does no harvest or dispatch work.
+possible, and does no harvest or dispatch work. Native loops also publish a
+[local process record](../status/LOOP-STATUS.md) while holding the mutex;
+one-shot ticks do not. Status reports that identity separately from tick logs.
 
 | State at end of tick | Next wake (shipped default) |
 |---|---|
@@ -769,10 +787,10 @@ a sleep into an early tick:
 
    This is the generic nudge interface for external transports (an operator, a
    webhook forwarder) — none of them need to know anything about tick internals.
-3. **Engine stall.** The same watcher poll checks whether a live implementer or
-   fixer has stopped *producing*. Its stream wrapper bumps the mtime of a
-   `heartbeat` file beside `result.json` as engine output events arrive; when
-   that mtime has not moved for the engine's stall threshold (`engine_stall_seconds`,
+3. **Engine stall.** The same watcher poll checks whether a live implementer, fixer,
+   or reviewer has stopped *producing*. Its wrapper bumps the mtime of a
+   `heartbeat` file beside `result.json` (`review.json` for reviewers) as output
+   events arrive. When that mtime has not moved for the engine's stall threshold (`engine_stall_seconds`,
    30 minutes shipped, recorded in its marker) the loop wakes and the operator gets
    an `engine_stalled` tick-log entry and a notification. See
    [Engine progress heartbeats](DEBUG.md#engine-progress-heartbeats-engine_stalled).
@@ -1042,13 +1060,13 @@ writes the probed implementer route there. A flag overrides the configuration
 for one run, and the tick reports at startup when that run's implementer route
 differs from the probed one (see [Configuration](#deadlines-stall-limits-routing-and-cadence)).
 
-### Model override (`--model`)
+### Model override (`--impl-model`)
 
 ```bash
-~/.claude/pr-pipeline/bin/pr-pipeline tick --model claude-sonnet-4-6
+~/.claude/pr-pipeline/bin/pr-pipeline tick --impl-model claude-sonnet-4-6
 ```
 
-Sets the implementer model (config key `model`), which the fixer inherits as
+Sets the implementer model (config key `impl_model`), which the fixer inherits as
 described above. When the resolved value is blank, the
 `claude` engine gets **no `--model` flag at all**, so the CLI resolves the model
 through its own settings precedence — upgrade your default and the pipeline
@@ -1060,20 +1078,20 @@ it when a run must be pinned regardless of branch content. `claude-ds` still
 defaults to `deepseek-v4-pro[1m]`, because the DeepSeek endpoint cannot resolve
 Anthropic model aliases and so has no operator default to inherit.
 
-When given, `--model` overrides the `--model` CLI flag for the `claude` engine
+When given, `--impl-model` supplies the native `--model` CLI flag for the `claude` engine
 and additionally sets `ANTHROPIC_MODEL` for `claude-ds`.
 
-### Implementer and fixer effort (`--effort`, `--fix-effort`)
+### Implementer and fixer effort (`--impl-effort`, `--fix-effort`)
 
 ```bash
-~/.claude/pr-pipeline/bin/pr-pipeline tick --effort high --fix-effort medium
+~/.claude/pr-pipeline/bin/pr-pipeline tick --impl-effort high --fix-effort medium
 ```
 
 Sets the effort level that the implementer and the fixer receive as
-`CLAUDE_CODE_EFFORT_LEVEL` (config keys `effort` and `fix_effort`). The allowed
+`CLAUDE_CODE_EFFORT_LEVEL` (config keys `impl_effort` and `fix_effort`). The allowed
 levels are `low`, `medium`, `high`, `xhigh` and `max`; any other value stops the
 tick at startup with an error that names the key. A blank `fix_effort` inherits
-`effort` on any fixer engine, because effort levels are not specific to one
+`impl_effort` on any fixer engine, because effort levels are not specific to one
 provider (a model id is, which is why `fix_model` inherits only on the same
 engine).
 
@@ -1309,7 +1327,7 @@ the value to the repository section even when blank, so a nonblank
 Accepting `--permission-mode auto` proves nothing, and neither does a run that
 merely starts: `auto` depends on the provider, model, and account, and a
 classifier denial is not an approval. Setup therefore measures the route the
-tick will use (`impl_engine`, `model`) for each repository, and `write-config`
+tick will use (`impl_engine`, `impl_model`) for each repository, and `write-config`
 records routing defaults and separate probe evidence in the repository's
 section (see [the route metadata contract](#deadlines-stall-limits-routing-and-cadence)):
 
@@ -1364,6 +1382,21 @@ a reviewer, so it keeps `-s read-only`, `--ignore-user-config`, and
 Applying `--approve-for-me` would permit workspace writes and approval-based
 escalation, changing that review boundary. No live Codex approval probe or
 provider-capability claim is implied by the CLI inspection.
+
+### Revision commits and review scope
+
+The [fixer prompt](lib/prompts/fixer.txt) requests one focused appended commit
+for a changed revision round and preserves published history. A no-change
+response needs no commit or push. The owner controls the final merge and any
+squash, according to the target repository's policy; target history requirements
+do not widen the fixer's normal-push authority.
+
+The [reviewer prompt](lib/prompts/reviewer.txt) requires the complete current PR
+diff on every round, including re-review. The original findings and fixer report
+guide follow-up without restricting new findings. Dispatch supplies the pinned
+diff base, current head, and complete discussion context. These are engine
+instructions: report validation does not prove review depth or enforce the
+number of commits a fixer creates.
 
 ### Prompt-bound skills (`skill_unresolved`)
 
@@ -1697,13 +1730,46 @@ and owner clarifications; there is no second context acquisition lifecycle.
 Both Claude and Claude-DS receive installed revision-hygiene and definition-of-done
 guidance through native skill binding.
 
-The fixer returns one JSON object as its final response. The stream adapter
-preserves that response in `result.json` and stamps the dispatch protocol version
-beside it. The report repeats the dispatch ID, pinned head, published head and
+#### Report transport
+
+The fixer returns its report through Claude Code structured output, not as its
+final chat message. The normal sequence is:
+
+1. Dispatch builds one JSON Schema from the field sets in `lib/fixer_reports.py`
+   (`fixer_reports.schema()`) and passes it as `claude -p --json-schema`. It pins
+   `report_transport="structured_output"` in the dispatch marker. Implementer and
+   reviewer launches do not change.
+2. Claude Code makes the model submit the report through its `StructuredOutput`
+   tool, validates it against the schema, and puts the object in the stream's
+   `result` event as `structured_output`.
+3. The stream adapter keeps that event, including `structured_output`, in
+   `result.json` and stamps the dispatch protocol version beside it.
+4. Harvest reads the report from `structured_output` only. Prose in the final
+   message (`result`) has no effect. The report then passes the same field,
+   binding, coverage and outcome checks as before; the schema does not replace them.
+
+Both fixer routes use this transport. A live probe with Claude Code 2.1.331
+returned a schema-valid `structured_output` on `claude` and on `claude-ds`
+(DeepSeek's Anthropic-compatible endpoint), in both cases under `dontAsk` with a
+narrow `--allowedTools` list. `claude-ds` therefore has no text-parse fallback.
+
+| Dispatch marker | Report source | Missing or non-object source |
+|---|---|---|
+| `report_transport="structured_output"` (new dispatches) | `result.json` `structured_output` | "Missing structured revision report …" human hold |
+| No `report_transport` (dispatched before this transport) | The whole final message in `result`, parsed as JSON | "Missing or malformed JSON revision report …" human hold |
+
+The marker alone selects the parse; harvest never guesses from the result's
+content. A dispatch already running when this change deploys keeps the text
+parse. A `report_transport` value on any marker other than a versioned fixer
+marker makes the marker invalid.
+
+#### Report contents
+
+The report repeats the dispatch ID, pinned head, published head and
 original review fingerprint. Its dedicated `outcome` field selects the result;
 completion tokens inside prose or code examples have no control authority.
-The response fields are defined in `lib/fixer_reports.py` and explained in the
-fixer prompt: revision summary, one assessment/disposition/evidence/change-or-reason
+The report fields are defined once in `lib/fixer_reports.py` (the same sets
+build the schema and the validator) and explained in the fixer prompt: revision summary, one assessment/disposition/evidence/change-or-reason
 per finding, verification and status, PR/documentation updates, remaining work,
 and optional Additional context. Prose can contain paragraphs, lists, code fences
 and subsections. Mechanical validation checks identity, coverage and completeness;
@@ -2008,19 +2074,37 @@ while true; do clear; ~/.claude/pr-pipeline/bin/pr-pipeline status; sleep 5; don
 ```
 
 Read-only — safe to run alongside a live tick. It reads GitHub labels, worktree
-markers, and tick logs; it never writes, edits labels, or touches engines.
+markers, the native loop record, and tick logs; it never writes, edits labels,
+or touches engines.
+
+#### LOOP PROCESS
+
+Native `tick --loop` publishes `.claude/worktrees/.tick-state/loop.json` under
+`TickLock`, after installing stop handlers. It removes only its own unchanged
+record before unlocking. One-shot ticks write no loop record. A lock-refused
+invocation leaves it unchanged; SIGKILL can leave stale evidence.
+
+The dashboard calls the shared `tick.py loop-status` JSON classifier and shows
+`running`, `not_running`, `unknown`, or `unavailable` with `record_present` and
+source health. Missing records mean unavailable evidence, not proof of no loop.
+`not_running` describes the recorded identity, not completion or an exit cause.
+A matching start time with an exited-but-unreaped (zombie) process state is
+`not_running`. Unreadable process identity or state stays unknown unless
+existence evidence proves absence. See the authoritative [record and classifier contract](../status/LOOP-STATUS.md)
+for schema, failure handling, scope, and consumer rules. Stop commands remain
+deferred.
 
 #### DISPATCH SCOPE
 
-The first line under the header names the newest tick's dispatch scope and
+This separate banner names the newest tick's dispatch scope and
 how current that evidence is:
 
 ```
 DISPATCH SCOPE: --only #439,pr:468 (dispatch scope #439,pr:470,pr:468) · log evidence active: last tick 14:32:15, next due by 14:36:45
 ```
 
-The dashboard cannot see the loop process, so the banner reads only retained
-tick logs. The scope is `full queue`, `target #N (scope …)`,
+This banner reads only retained tick logs; `LOOP PROCESS` reports local
+process evidence separately. The scope is `full queue`, `target #N (scope …)`,
 `--only <list> (dispatch scope <expanded items>)`, or
 `--only <list> (scope UNREADABLE at last tick; no engine started)`.
 
@@ -2636,7 +2720,7 @@ a failed lookup or malformed response leaves the label unchanged either way.
 | "What did the reviewer find?" | Worktree → `review.json` |
 | "Why did the reviewer reject?" | Worktree → `review.json` → `.verdict` field |
 | "Which reviewer skill files were observed?" | Tick log → `reviewer_skill_observation` (`observed_skills`) |
-| "How many fix iterations has this PR gone through?" | Dashboard (iteration in label) or `gh pr view` |
+| "How many review rounds has this PR used?" | `pr-pipeline events --json pr:N` → `review_handoff.details.rounds` and `.max_iterations`; also present on `ai:max-iterations` terminal events. See the [event fields](../status/EVENTS.md#events-and-confirmation). |
 | "Did a dispatch fail to launch?" | Tick log → `select(.action|startswith("skip_"))` |
 | "Is the pipeline currently quiescent?" | Dashboard → IN-FLIGHT ENGINES shows `(none)`, state shows all terminal labels |
 
