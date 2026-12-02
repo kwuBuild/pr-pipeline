@@ -21,7 +21,7 @@ stores only an mtime, no engine narrative is kept, history is bounded, and engin
 on other machines are not visible. Gaps 10 and 12 are read from GitHub by the
 monitor itself. #116 and the corrected design are prerequisites for #120.
 #115, #117, #118 and #123 have shipped. A consumer still treats their fields
-as optional observations: a marker written before #115 can lack `stall_seconds`,
+as optional observations: a marker written before #115 can lack `stall_seconds` (the shared helper then applies the shipped default thresholds),
 and an older retained event can lack the #118 counts. Other signal issues remain
 unavailable until implemented. #123 has shipped; its export describes a standalone
 invocation and does not prove an existing loop's applied settings.
@@ -158,7 +158,7 @@ already runs.
 | S2 | Task token | Which item is this? | GitHub REST item `number` and `pull_request` key; marker directory prefix `issue-` or `pr-` | issue; PR; issue with PR; malformed (`?`, marker `pr_number` unreadable) | Activate opens Task detail; secondary link opens GitHub in a new tab | 1 | Accessible name "Issue 439: <title>" or "Pull request 468: <title>". A map token shows no title, to keep stations compact. Every list, alarm and detail heading shows the title (GitHub REST `title`) beside the ID. Use the directory prefix, not marker `pr_number`: `status.sh` prints implementer issue numbers as `PR#`. |
 | S3 | Time-ago label | How long ago did this happen? | Event `ts`; heartbeat mtime; marker `start_time` (epoch, set at spawn); server read time | under 1 min; minutes; hours; days; unknown (no timestamp); clock skew (future time, show absolute) | Focus or hover shows absolute local time | 1 | Use `<time datetime>`. Update text at most every 30 s. Never announce updates. |
 | S4 | Deadline meter | How long until the tick treats this engine as hung? | Marker `deadline` (epoch) and `start_time`. Defaults: implement, fix and review 3600 s (`*_timeout_seconds`) | within deadline; under 20 % left; overdue (shared classification `hung`); lease (`state: launching`, no PID); no marker (hidden) | None | 1 | Text such as "18 min left of 60". Meter has `role="meter"` and `aria-valuetext`. |
-| S5 | Activity bar | Has the engine produced output recently? | #116 heartbeat-backed `progress_at`, sampled every 5 s and held in memory only. All three stages, when the marker records `stall_seconds`. | output seen in interval; no output in interval; no data (before server start or sample gap); not applicable (marker without `stall_seconds`, for example a reviewer leased before #115 was installed); unreadable | None | 1 | Text equivalent such as "Output in 9 of the last 15 min; last 2 min ago". "No data" must differ from "no output". Binary per interval only; no counts exist (GAP 3). |
+| S5 | Activity bar | Has the engine produced output recently? | #116 heartbeat-backed `progress_at`, sampled every 5 s and held in memory only. All three stages. A marker without `stall_seconds` uses the shipped default thresholds. | output seen in interval; no output in interval; no data (before server start or sample gap); not applicable (shared progress source `none`: no heartbeat and no usable `start_time`); unreadable | None | 1 | Text equivalent such as "Output in 9 of the last 15 min; last 2 min ago". "No data" must differ from "no output". Binary per interval only; no counts exist (GAP 3). |
 | S6 | Stage station | How many tasks are at this stage? | Label counts from the GitHub read, mapped by section 4.2 | empty; has tasks; has an alarm task (alarm border; every alarm token, including Attention, uses the alarm marker); crowded (more tasks than the token preview shows: "+N more"); selected; unavailable (GitHub read failed) | Activate, or activate "+N more", to open the Task list for this station. The token preview follows the design document ("Crowded stations"). | 1 | A button with a full name such as "Queued: 7 tasks, 2 shown" or "Reviewing: 2 tasks, 1 alarm". The selected station has `aria-pressed="true"`. |
 | S7 | Label chip | Which exact label does GitHub show? | GitHub `labels[].name` starting with `ai:`; vocabulary from `labels.py vocabulary` | known workflow label; hold label; unknown `ai:` label; vocabulary unavailable | None | 1 | The visible text is the exact label name. |
 | S8 | Engine badge | Which engine and model run this stage? | Marker `engine` (`claude`, `claude-ds`, `codex`) and `stage`; `launch` event `details.model` and `details.effort` | known; model unknown (`null`); no engine | None | 1 | Text only, for example "codex reviewer, gpt-5.5". |
@@ -238,7 +238,7 @@ in progress.
 | 2 | Loop running; tick evidence stale | Evidence is `STALE` and #117 verifies the recorded loop as `running` | alarm |
 | 3 | Loop ended without cleanup | Evidence is `STALE`, and #117 reports `not_running` with `record_present: true` | alarm when a local dispatch marker exists or the current pickup count (see [Current work with stale evidence](#current-work-with-stale-evidence)) is above zero; unknown ("Cannot check: <source> unavailable") when that count is unknown; otherwise warning |
 | 4 | Tick started; completion not observed | Evidence is `active` with a start but no completion | scheduling evidence; does not clear a failed or partial outcome. The retained-record note of row 5 applies here too |
-| 5 | Next tick due by HH:MM | Evidence is `active` with a completion and advertised next wake | scheduling evidence; does not prove a loop runs or that the tick succeeded. When #117 reports `unavailable` with `record_present: false`, show "Next wake advertised HH:MM; no loop record on this machine" instead. When #117 reports `not_running` with `record_present: true`, append "Loop record from PID N remains; ticks continue from another invocation" (normal; see the retained-record paragraph below) |
+| 5 | Next tick due by HH:MM | Evidence is `active` with a completion and advertised next wake | scheduling evidence; does not prove a loop runs or that the tick succeeded. When #117 reports `unavailable` with `record_present: false`, show "Next wake advertised HH:MM; no loop record on this machine" instead. When #117 reports `not_running` with `record_present: true`, append "Recorded loop is not running (PID N); recent tick evidence remains" (a note, not an alarm; see the retained-record paragraph below) |
 | 6 | Stopped: reason | Evidence is `ended` from a recorded stop or cadence `stop=true` | scheduling evidence; retain the last tick outcome |
 | 7 | Tick evidence stale | Evidence is `STALE`, and #117 is absent or reports `unknown` or `unavailable` | alarm while a local dispatch marker exists; otherwise warning with current waiting-work count |
 | 8 | No tick evidence | No evidence and the source was read successfully | warning |
@@ -260,10 +260,15 @@ pipeline is stopped.
 
 The record can outlive its loop while one-shot ticks continue from another
 invocation (for example `/loop` with `pr-pipeline:tick`). Fresh `active`
-evidence shows that ticks still run, so that state is not an alarm: rows 4 and 5
-show the retained-record note. Row 3 therefore requires `STALE` evidence. A loop
-that was just killed shows "Next tick due by" until the evidence becomes stale,
-a delay of at most one cadence interval. The tick evidence cannot name the
+evidence shows only that a tick was recent. It does not show that another
+invocation exists, because the recorded loop's own last tick stays `active`
+after the loop is killed. Rows 4 and 5 therefore show a neutral note, "Recorded
+loop is not running; recent tick evidence remains", and not an alarm. Row 3
+requires `STALE` evidence. After a kill, the note remains until the evidence
+expires under the shared rules: a completed tick that advertised a next wake
+stays `active` until that wake plus a 120 s grace; a start-only record stays
+`active` for 1800 s. The delay is therefore the advertised interval plus the
+grace, or up to 1800 s for an unfinished tick, not one cadence interval. The tick evidence cannot name the
 invocation that wrote it, so row 3 never claims that the stale evidence belongs
 to the recorded loop. Recording the newest tick's PID in #116 could remove that
 delay; it is a possible later refinement, not part of this contract. If #117
@@ -308,9 +313,12 @@ process is not running (row 3) raises the alarm described above.
    all those items; a target or `--only` scope uses its recorded expansion.
    For row 3, use the scope that the accused record holds (`record.scope`: its
    `mode` and `targets`), not the newest tick log's scope, which can belong to
-   another invocation. A `record.scope` target maps to its own item, and an
-   `--only` target list maps to its listed items. Show the count as unknown when
-   a target cannot be mapped. Rows 2 and 7 use the newest tick's scope.
+   another invocation. `record.scope` holds the requested tokens, not the
+   resolved dispatch scope. Resolve them with the documented expansion
+   (`LOOP-STATUS.md`; `_resolve_only_scope`): an issue token also includes its
+   open closing PR, so `--only #121` can include PR 122 at Awaiting review.
+   Count the resolved items. Show the count as unknown when GitHub cannot
+   establish the expansion. Never borrow another invocation's latest expansion. Rows 2 and 7 use the newest tick's scope.
 2. Say "N items at a pickup label; no tick since HH:MM". This is not proven
    dispatch eligibility: trust, invocation configuration and admission still
    apply.
@@ -376,7 +384,7 @@ lands, these rows cannot be shown faithfully.
 | 8 | Progress unknown | Classification `live` and progress verdict `?` | unknown |
 | 9 | Last output N min ago | Classification `live`, progress source `heartbeat` | normal. This is the only state that shows recent output (the breathing light). The text never says "healthy" or "working"; `quiet-Nm` is not a health verdict (`skills/status/SKILL.md`, "Progress column"). |
 | 10 | No output observed since launch | Classification `live`, progress source `start_time`: no heartbeat yet, so the clock runs from dispatch plus the startup grace | normal |
-| 11 | Running, no progress signal | Classification `live`, progress source `none`: the marker has no `stall_seconds`, for example a reviewer leased before #115 was installed | normal but visibly unmonitored: show only elapsed time and deadline |
+| 11 | Running, no progress signal | Classification `live`, shared progress source `none`: no heartbeat and no usable `start_time`, so the helper has no clock | normal but visibly unmonitored: show only elapsed time and deadline. A marker without `stall_seconds` is not this row: it uses rows 8 to 10 with the default thresholds. |
 | 12 | Custody unknown | In-flight stage (Implementing, Reviewing or Fixing) and no local marker directory | unknown. It is never an alarm and never healthy. |
 
 Identity `unknown` adds the flag "identity not verified" to rows 2 to 11. The
@@ -406,7 +414,10 @@ identity check refutes liveness; it does not confirm it.
 - All three stages write a heartbeat and record `stall_seconds`, and all three
   ship a 3600 s deadline. The reviewer can stall in the UI like the other
   stages. A marker without `stall_seconds` (a reviewer leased before #115 was
-  installed) has progress source `none`; show it by row 11 of section 4.3.
+  installed) uses the default thresholds (1800 s stall, 300 s grace) and the
+  heartbeat or `start_time` clock, so it can show `STALLED`. Only progress
+  source `none` uses row 11 of section 4.3. Present the exported source and
+  verdict; do not recompute them.
 
 ### 4.6 What counts as an alarm
 
@@ -486,7 +497,7 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 | # | Gap | Consequence for the UI | Smallest change that closes it |
 |---|---|---|---|
 | 1 | No complete machine-readable status snapshot | Text cannot preserve classification, evidence provenance and nested read failures for dashboards. | #116 exports shared classifications, identity, marker mtime, progress and complete source health. Required before #120. |
-| 2 | Shipped (#115): the reviewer writes a heartbeat and records `stall_seconds`. A marker written before the upgrade has neither. | Reviewer rows show output age and stall like the other stages. An older marker shows elapsed time and deadline only (4.3 row 11). | None. |
+| 2 | Shipped (#115): the reviewer writes a heartbeat and records `stall_seconds`. A marker written before the upgrade has neither. | Reviewer rows show output age and stall like the other stages. An older marker is judged with the default thresholds from the heartbeat or dispatch clock (4.3 rows 8 to 10). | None. |
 | 3 | The heartbeat is an mtime only. No output rate or history exists. | Per-minute output counts are impossible. The activity bar is binary and starts when the server starts. | None recommended. Use S5 as specified, or cut it. |
 | 4 | No live engine narrative ("what is it doing"). | "Latest update" is the newest event plus output age, not engine text. | None in scope. Keeping model output conflicts with the sanitization rules. |
 | 5 | Shipped (#117): `tick.py loop-status` classifies the recorded loop process. One-shot ticks also record cadence, so tick evidence alone still cannot establish a running loop. | Use the classifier with tick evidence (4.1). A missing or foreign-host record is not proof that no loop exists. | None. No stop command; loop stopping is deferred. Contract: [LOOP-STATUS.md](../../skills/status/LOOP-STATUS.md). |
@@ -498,14 +509,14 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 | 11 | Other machines' engines are invisible. | An in-flight label with no local marker shows "custody unknown". | None in scope. This is the documented design. |
 | 12 | Time at the current label is not available. | The UI cannot say "at `ai:implementing` for 3 days". | The server reads labeled-event timeline items for C11 items only. |
 | 13 | No safe configuration export, and standalone defaults do not prove an existing loop's applied settings | Initial Phase 1 defers the definitive author-eligibility flag and per-item provider applicability; show unknown when needed. | #123 (shipped: `tick config --json`) exports its own standalone invocation context for configured values. Definitive existing-loop claims would need a separate tick-owned applied-configuration snapshot; #123 does not make them available. |
-| 14 | Shipped (#118): `finding_counts` (`blocker`, `major`, `minor`) is in `review_handoff` details, or `null`. | "2 blocking findings" is shown from a non-null count of the newest review, with the head it describes. A discarded review's counts describe the discarded result. | None. See gap 6. |
+| 14 | Shipped (#118): `finding_counts` (`blocker`, `major`, `minor`) is in `review_handoff` details, or `null`. | Severity counts (for example "1 blocker, 1 major") are shown from a non-null count of the newest review, with the head it describes. A discarded review's counts describe the discarded result. | None. See gap 6. |
 
 ## 7. Cut list
 
 | Mockup element | Where | Why cut | Replacement |
 |---|---|---|---|
 | Stall after 10 min ("Stall flagged: no output for 10m", `stallMinutes: 10`) | Main | The shipped threshold is 30 min, plus 5 min before first output. Startup refuses 600 s or less, so 10 min cannot be configured. | Show the `engine-progress` verdict and the marker's own threshold. |
-| Output bars on the Codex reviewer row | Main, InstrumentPanel | The heartbeat is an mtime only, so bars with heights cannot exist (gap 3). | Output age and the progress verdict from the heartbeat (4.3 rows 7 to 10). "Running, no progress signal" only for a marker without `stall_seconds`. |
+| Output bars on the Codex reviewer row | Main, InstrumentPanel | The heartbeat is an mtime only, so bars with heights cannot exist (gap 3). | Output age and the progress verdict from the heartbeat (4.3 rows 7 to 10). "Running, no progress signal" only when the shared progress source is `none`. |
 | "OUTPUT PER MINUTE · LAST 30 MIN" bars with heights | InstrumentPanel | Heartbeat is an mtime only. No counts and no history exist. | Binary activity bar since server start (S5), or nothing. |
 | "Revision N of 3" and "Stopped after 3 revisions · needs your decision" | Main, InstrumentPanel ("R3") | The cap is `max_iterations`, 5 shipped. At the cap the label is `ai:max-iterations`, not `ai:needs-human-decision`. The count is exported by #118. | "Round limit" stage. "Round N of M" from the `rounds` and `max_iterations` event fields. |
 | "Pause loop" / "Resume loop", "Loop paused" | Main | No pause mechanism exists; stopping is deferred. | No control until a separate stop-command contract exists. |
@@ -513,7 +524,7 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 | "Stop engine" | Main | No mechanism. Needs a new tick-owned command. | Nothing until that command exists. |
 | "Loop: Healthy", "LOOP OK" | Main, InstrumentPanel | The classifier reports one local process observation, not health. | The classifier state with tick evidence: "Next tick due by HH:MM" (4.1). |
 | "Next tick in 1:42" countdown | Main, InstrumentPanel | The interval is an upper bound; nudges start ticks sooner. | "Next tick due by HH:MM". |
-| "Engines running · All producing output" | Main | Counts only this machine. A reviewer cannot claim output. `quiet-Nm` is not a health verdict. | "Running here" count, and alarms listed separately. |
+| "Engines running · All producing output" | Main | Counts only this machine. A reviewer's heartbeat shows output age only. `quiet-Nm` is not a health verdict. | "Running here" count, and alarms listed separately. |
 | Cooldown task in the Implement stage, "Retry in 3m50s" per task | Main, InstrumentPanel (`#136 RETRY`) | After a transient failure the item returns to its pickup label (queue). The cooldown is provider-wide. | Pickup stage plus a recorded retry observation and provider-wide C14 banner; no prediction of per-item applicability. |
 | Queue positions and `Next up: #155` | Main | The full-queue pick order has no priority. Only an `--only` list has an order, and only within each stage. | Show no position in full-queue mode. For a list run, show list order as the priority within each stage (C17). |
 | "Picked up from the queue" timeline entry | Main | No such event exists. The first event is `launch`. | Start the timeline at `launch`. |

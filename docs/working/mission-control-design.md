@@ -274,8 +274,9 @@ work along the map's edges, so the map must not suggest that it does.
 - **Review deadline and stall limit (shipped in #115).** The reviewer writes a
   heartbeat and records `stall_seconds`, and all three stage deadlines default
   to 3600 seconds. Startup rejects a stall limit at or above any stage
-  deadline. A reviewer marker written before the upgrade has no heartbeat and
-  shows only elapsed time and deadline.
+  deadline. A reviewer marker written before the upgrade has no
+  `stall_seconds`; the shared helper judges it with the default thresholds from
+  the heartbeat or dispatch clock.
 - **Light theme.** Not designed yet.
 - **Phase 2 actions.** Command contracts come first. Loop stopping is deferred;
   #117 shipped read-only process observation and #120 provides no actions.
