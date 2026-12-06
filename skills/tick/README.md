@@ -364,12 +364,12 @@ activity. Each one can be set in `[defaults]` and overridden in
 | `engine_stall_seconds` | seconds | 1800 | integer > 600 and less than all three engine deadlines | all three stage dispatchers, recorded in the marker for stall detection |
 | `engine_stall_startup_grace_seconds` | seconds | 300 | integer ≥ 0 | all three stage dispatchers, recorded in the marker |
 | `max_iterations` | review/fix rounds | 5 | integer ≥ 1 | reviewer harvest: the round that reaches it gets `ai:max-iterations` |
-| `impl_engine` | — | `"claude"` | `"claude"` or `"claude-ds"` | implementer launch |
+| `impl_engine` | — | `"claude"` | `"claude"`, `"claude-ds"`, or `"codex"` | implementer launch |
 | `impl_model` | — | `""` | blank, or a model id not starting with `-` | implementer `--model` (`ANTHROPIC_MODEL` for claude-ds) |
-| `fix_engine` | — | `""` | blank (the implementer's engine), `"claude"`, or `"claude-ds"` | fixer launch |
+| `fix_engine` | — | `""` | blank (the implementer's engine), `"claude"`, `"claude-ds"`, or `"codex"` | fixer launch |
 | `fix_model` | — | `""` | blank, or a model id | fixer `--model`; blank inherits `impl_model` only while the fixer runs on the implementer's engine |
-| `impl_effort` | — | `""` | blank, `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"` | implementer `CLAUDE_CODE_EFFORT_LEVEL`; blank sets nothing on claude (the inherited environment and settings apply) and means `max` on claude-ds |
-| `fix_effort` | — | `""` | blank, or a level allowed for `impl_effort` | fixer `CLAUDE_CODE_EFFORT_LEVEL`; blank inherits `impl_effort` on any fixer engine |
+| `impl_effort` | — | `""` | blank, `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"` (`max` is Claude only) | engine-native effort (`CLAUDE_CODE_EFFORT_LEVEL` or Codex `model_reasoning_effort`); blank sets nothing on claude (the inherited environment and settings apply) and means `max` on claude-ds |
+| `fix_effort` | — | `""` | blank, or a level allowed for `impl_effort` on the fixer engine | engine-native effort; blank inherits `impl_effort` within the Claude family or within Codex |
 | `review_model` | — | `""` | blank (codex config, then `gpt-5.5`), or a model id | reviewer `--model` |
 | `review_effort` | — | `""` | blank (codex config, then `high`), or a bare token | reviewer `model_reasoning_effort` |
 | `loop_short_poll_seconds` | seconds | 270 | integer ≥ 60, not 300 | wake while work is queued, at capacity, or state is unknown |
@@ -417,7 +417,8 @@ there, so a later edit does not move them for an engine already running.
 
 `/pr-pipeline:setup` sets `impl_engine` and `impl_model` in the repository's section,
 so the tick runs the measured route without flags. In the same atomic config
-write, it records separate `probed_impl_engine` and `probed_model` evidence.
+write, it records the measured engine/model for each stage in
+`probed_impl_engine` / `probed_model` and `probed_fix_engine` / `probed_fix_model`.
 Setup keeps the requested model separate from the measured model: a blank
 `impl_model` stays blank, while `probed_model` records the effective model.
 An explicit setup `--impl-effort` is recorded as `impl_effort`; omission keeps
@@ -425,18 +426,29 @@ the existing setting or its inheritance. Setup does not resolve and pin fixer
 settings. Old probe records remain readable; their recorded `model` retains
 its prior meaning. Setup writes canonical names in the selected repository
 section and preserves other sections.
-These two metadata keys apply only to that repository; they do not inherit
-from `[defaults]` or CLI flags. Edit routing defaults as needed, and refresh
-probe metadata only by rerunning setup. Both metadata keys must be present
-and valid together; a partial or malformed record stops startup with exit 3.
+Each pair belongs to the repository section. Both keys in a recorded pair must
+be valid together. A partial or malformed pair stops startup with exit 3.
+Rerun setup to refresh the measurements. Setup's probe does not refuse on that
+pair, because a passing probe and `write-config` replace it; an invalid route
+or a Codex policy conflict still stops the probe before it measures anything.
 
-When a config edit or flag selects a different implementer route, the tick
-prints `tick: implementer route … differs from the route /pr-pipeline:setup
-probed …` at startup, logs `startup_route_unprobed`, and runs. Setup measured
-`auto` permission mode on one route only; rerun setup to measure another. A
-repository set up before separate probe metadata was recorded has no recorded
-route, so the tick has nothing to compare against; rerun setup to record it.
-Mutable routing defaults alone never count as probe evidence.
+Setup writes `impl_model` as requested, not as it resolved. It writes
+`impl_effort`, `fix_engine`, `fix_model` and `fix_effort` as requested, but
+only when the request differs from what the configuration already resolves
+to; an unchanged key keeps its layer, so setup does not pin a `[defaults]`
+value into the repository section. The probe record keeps both
+`requested_routes` (configuration and flags, before fixer inheritance) and
+`routes` (the effective stage routes it measured). A blank fixer key therefore
+stays an inheritance rule after setup, so a later `--impl-model`,
+`--impl-effort` or `--impl-engine` override still reaches the fixer; an
+explicit fixer key stays pinned. `write-config` refuses a record whose request does not resolve to the
+measured routes, including a record without `requested_routes`; rerun the probe.
+
+When an engine or model differs from its stage's recorded probe, the tick logs
+`startup_route_unprobed` and names the affected writer. A Codex writer with
+no recorded probe also triggers this advisory, including a fixer selected
+after an older setup. Rerun setup to measure the selected routes. Incompatible
+permission settings stop startup before dispatch.
 
 ### Unconfigured targets
 
@@ -756,8 +768,8 @@ a sleep into an early tick:
    apply. The artifact check is reviewer-only: a
    `completion.json` or `review.json` has landed, which the reviewer wrapper
    publishes by atomic rename after the engine exits. Implementers and fixers
-   run wrapperless and publish neither, and their engine holds a `Write` tool
-   with the worktree as its cwd — so for them one of those files is untrusted
+   do not use the review completion wrapper and publish neither. They can write
+   files in their worktree — so for them one of those files is untrusted
    input, not evidence, and is not read. The liveness check runs for every
    stage: both the marker's recorded PID and process group are no longer
    alive. Wrapper death alone is not
@@ -1047,8 +1059,8 @@ nor a wedged cap caused by a human holding an engine can go unexplained.
 ~/.claude/pr-pipeline/bin/pr-pipeline tick --fix-engine claude-ds --fix-model deepseek-v4-flash
 ```
 
-Controls whether the implementer uses `claude` (default) or `claude-ds`
-(DeepSeek via Claude wrapper). The fixer runs on the implementer's route unless
+Selects `claude` (default), `claude-ds` (DeepSeek via Claude), or opt-in `codex`.
+See [Optional Codex write stages](#optional-codex-write-stages) for its policy. The fixer runs on the implementer's route unless
 `fix_engine`/`--fix-engine` names its own engine; `fix_model`/`--fix-model`
 names its model. A blank fixer model inherits the implementer's model only while
 the fixer runs on the implementer's engine, because a model id names one
@@ -1088,12 +1100,13 @@ and additionally sets `ANTHROPIC_MODEL` for `claude-ds`.
 ```
 
 Sets the effort level that the implementer and the fixer receive as
-`CLAUDE_CODE_EFFORT_LEVEL` (config keys `impl_effort` and `fix_effort`). The allowed
-levels are `low`, `medium`, `high`, `xhigh` and `max`; any other value stops the
-tick at startup with an error that names the key. A blank `fix_effort` inherits
-`impl_effort` on any fixer engine, because effort levels are not specific to one
-provider (a model id is, which is why `fix_model` inherits only on the same
-engine).
+`CLAUDE_CODE_EFFORT_LEVEL` on Claude routes or `model_reasoning_effort` on
+Codex (config keys `impl_effort` and `fix_effort`). Claude accepts `low`,
+`medium`, `high`, `xhigh`, and `max`; Codex accepts the first four. Any other
+value stops the tick at startup with an error that names the key. A blank
+`fix_effort` inherits `impl_effort` within the Claude family or within Codex.
+Crossing that boundary uses the destination default. A model id is specific
+to one provider, which is why `fix_model` inherits only on the same engine.
 
 When the resolved effort is blank, `claude` gets no `CLAUDE_CODE_EFFORT_LEVEL`
 from the tick, so an exported value or the Claude settings apply as before.
@@ -1249,6 +1262,92 @@ accepted as a value only when nothing exists at that path, while missing,
 directory, dangling-symlink, permission, and other path-read failures fail
 closed. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are optional.
 
+### Optional Codex write stages
+
+Set `impl_engine = "codex"` or `fix_engine = "codex"` in the target's operator
+configuration, or pass the corresponding flags to `tick`. Claude remains the
+default. One-shot, native loop, positional targets, and `--only` use the same
+route resolver. A blank fixer engine inherits the implementer. A blank fixer
+model inherits only when both engines match. A blank fixer effort inherits
+within the Claude family or within Codex; crossing that boundary uses the
+destination default. Codex accepts `low`, `medium`, `high`, and `xhigh`; `max`
+is rejected. Blank Codex model/effort values leave resolution to Codex settings.
+
+The writer runs `codex exec --json --color never --approve-for-me`, with the
+prompt on stdin and the controller-created worktree as cwd. The permission
+preset selects workspace-write plus automatic approval review. Do not also
+pass `--sandbox`: CLI 0.171.0 rejects that combination. Protected Git metadata
+and authenticated command networking can require approval. The engine requests
+that approval through the configured reviewer. A denied required action must
+produce `NEEDS_HUMAN_DECISION`; neither the controller nor the engine changes
+the policy or selects a fallback provider.
+
+Setup and tick refuse either Codex write stage when the effective configuration
+has `permission_mode = "dontAsk"` or a non-empty `engine_settings`. This also
+applies to CLI overrides, including a fixer-only override. `verify_tools` grants
+commands to Claude. Codex uses its approval reviewer for protected commands.
+The target's required verification still applies.
+
+The push destination in a Codex writer prompt is advisory. The controller
+enforces no refspec, force-push, branch-deletion or `gh` mutation limit on that
+writer. Target branch protections backstop protected refs. The inherited
+credential's repository permissions bound GitHub API access.
+
+The writer inherits authentication and native configuration; the
+reviewer's scrubbed HOME and read-only settings are separate. No new project
+trust is persisted. Choose the CLI on PATH explicitly if a shell wrapper
+selects a different installation in the target checkout.
+
+Setup probes both effective stages. Run the probe through `/pr-pipeline:setup`,
+which invokes `setup.sh probe` from the installed plugin. The standalone
+launcher has no `setup` subcommand. From a development checkout of
+pr-pipeline, the equivalent command is:
+
+```bash
+bash skills/setup/setup.sh probe owner/repo --impl-engine codex --impl-model gpt-6-astra --impl-effort high
+```
+
+The Codex probe uses the dispatch argv in disposable linked worktrees. It
+verifies a file, commits, and pushes to a local bare repository, with a detached
+HEAD for the fixer. Its report records CLI version, argv, routes, outcomes, and
+pushed heads. A stage whose CLI cannot launch, or whose disposable worktree
+cannot be prepared, records `inconclusive` for that stage, which blocks the
+Codex route like any other non-passing stage. A passing local probe does **not** prove authenticated network
+push, target-specific rules, or the complete controller lifecycle. Before
+adoption, run a disposable issue through implementation, repository checks,
+commit/push, controller PR creation, rejection, Codex fixing, and separate
+re-review. Record unavailable or denied steps rather than calling them passed.
+The [2026-11-22 validation record](../../docs/working/codex-write-stage-validation.md)
+captures the measured CLI, policy, pushed heads, and complete native trial.
+
+`native_skills.prepare_writer` links the installed skill directories under
+a dedicated `.agents/skills/pr-pipeline-<name>/` directory per skill. A local
+`.gitignore` excludes its contents, including itself, from ordinary Git staging.
+Preparation refuses collisions and symlinked catalog parents. A failed
+preparation removes only the directories it created. Worktree cleanup removes
+the links after the run. Prompts name the canonical installed source
+so a same-named target skill cannot silently substitute its contents. Native
+skill discovery grants no permissions; loading telemetry does not prove
+compliance. Codex write telemetry currently reports skill use as unavailable.
+
+The Codex wrapper requires final agent text, a completed turn, and successful
+child exit. It emits the existing stage report plus Codex transport metadata;
+fixer reports retain their dispatch/head/review bindings. Harvest still waits
+for the whole process group to die and rejects a missing Codex transport on a
+Codex marker. A successful terminal turn supersedes earlier reconnect diagnostics.
+A failed turn, incomplete stream, malformed JSONL or nonzero exit fails the run.
+Heartbeats are advisory. Writer quota failures start the Codex cooldown
+domain. An implementer quota result keeps the bounded stage retry. A versioned
+fixer quota result still escalates its PR, and harvest persists the cooldown
+first, so queued Codex implementers and fixers wait for it; see
+[transient quota and limit results](#transient-quota-and-limit-results).
+The Codex reviewer runs independently of the writer cooldown. Usage comes from Codex counters. Existing Claude markers
+remain recoverable.
+
+The reviewer remains a separate read-only Codex session. Using Codex for both
+writing and review does not establish different model families. Author-led
+checks cannot advance a PR to independent approval.
+
 ### Engine permission modes
 
 Claude implementers and fixers default to `--permission-mode auto`. The existing
@@ -1355,33 +1454,31 @@ fails if the base grants ever cover the probe command.
 | `auto_failed` | Control held; `auto` denied, rejected, failed, or timed out | Another route, or `dontAsk` with named grants |
 | `unmeasurable` | Not denied under `dontAsk`: the host does not enforce the allowlist (for example sandbox `autoAllowBashIfSandboxed`) | Another route, `dontAsk` with named grants, or a new probe with [engine settings](#engine-settings) that disable the sandbox |
 | `inconclusive` | Nothing measured: route cannot launch, control never attempted the command, or the probe command is granted | Another route, or `dontAsk` with named grants |
+| `unfinished` | The latest probe attempt stopped before it recorded a result | Nothing; probe again |
 
 The operator chooses the fallback; setup never picks one. The result is
 recorded per repository as `permission_mode` in `[repos."owner/name"]`, and the
 probe evidence is kept under `setup-probes/` beside the operator config.
+
+The latest probe attempt is authoritative. After setup validates the request,
+it replaces the record with an `unfinished` one before it measures anything,
+and the attempt's own result replaces that. An interrupted or crashed attempt
+therefore cannot leave an earlier pass in force, and `write-config` refuses an
+`unfinished` record in every mode. When a stage does not pass, the record's
+`failed_stage` names the first such stage, and the top-level `detail` begins
+with that stage and repeats its explanation.
 `write-config` refuses `auto`, or an empty `verify_tools`, without a passing
 probe for exactly the grants and engine settings being written. It also refuses `dontAsk` with no
 grants, because that combination strands an engine mid-run. The probe does not
 settle what a denied command does to an otherwise healthy headless run (design
 open question 12.3); it records only whether the command ran.
 
-**Codex uses different controls.** On the locally inspected `codex-cli 0.155.1`,
-`codex exec --help` exposes `--approve-for-me`: automatic review of approval
-requests with a `workspace-write` sandbox. Its configuration uses
-`approval_policy = "on-request"` and `approvals_reviewer = "auto_review"`.
-Actions already permitted by the sandbox proceed normally; eligible requests
-to cross its boundary go to a separate reviewer, which can approve or deny.
-Denial can still stop an unattended task. See OpenAI's
-[auto-review documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review).
-
-The older `--full-auto` is a deprecated compatibility flag for workspace-write,
-not classifier review; see the [CLI reference](https://developers.openai.com/codex/cli/reference).
-Neither flag is the full sandbox/approval bypass. The pipeline's Codex engine is
-a reviewer, so it keeps `-s read-only`, `--ignore-user-config`, and
-`--ignore-rules`; the Claude `permission_mode` setting does not apply to it.
-Applying `--approve-for-me` would permit workspace writes and approval-based
-escalation, changing that review boundary. No live Codex approval probe or
-provider-capability claim is implied by the CLI inspection.
+**Codex permission controls depend on the stage.** The reviewer runs with
+`-s read-only`, `--ignore-user-config` and `--ignore-rules`. The optional
+implementer and fixer use `--approve-for-me`, which selects workspace-write
+and automatic review for actions that need escalation. The Codex dispatch
+marker records this preset. See [Optional Codex write stages](#optional-codex-write-stages)
+for configuration checks, push authority and setup evidence.
 
 ### Revision commits and review scope
 
@@ -1422,8 +1519,8 @@ commands. If the engine cannot read required guidance or complete a required
 Phase A or Phase B step, the prompt requires `NEEDS_HUMAN_DECISION`. Denied
 commands must be recorded as `not run — <command> denied`; missing evidence
 cannot be replaced by an n/a claim. The harvest checks only the body's section
-structure. It neither validates the evidence nor adds a warning when the block
-is missing, including when it publishes a generated fallback body.
+structure and the presence of the required evidence labels. Missing evidence
+adds a visible notice; harvest does not validate the claims or approve the change.
 
 Claude already discovers namespaced skills from plugins. Dispatch loads the
 pipeline's installed plugin directly with `claude -p --plugin-dir <install>` and
@@ -1434,8 +1531,10 @@ source so a same-named task-branch skill does not satisfy the binding. No copied
 plugin or second namespace is created. Supporting files remain in the install.
 
 Required invocation or supporting-file access can still be denied by host policy;
-the engine must report `NEEDS_HUMAN_DECISION`. There is no silent document-read
-fallback. Verification commands retain their existing permission rules, and
+the engine must report `NEEDS_HUMAN_DECISION`. Claude has no silent document-read
+fallback. Codex uses its native name/path activation and file-reading workflow;
+see [Optional Codex write stages](#optional-codex-write-stages).
+Verification commands retain their existing permission rules, and
 skills do not grant publication or label authority.
 
 The Codex reviewer has an isolated home. Dispatch links `native_skills.REVIEW_SKILLS`
@@ -1678,9 +1777,20 @@ a known session/usage/quota-limit message. A valid success or
 `NEEDS_HUMAN_DECISION` sentinel remains authoritative even if the surrounding text
 mentions a limit.
 
+A versioned fixer report has no retry path, so a failed fixer run that names a
+provider limit escalates its PR to `ai:needs-human-decision`. The limit still
+applies to queued work: harvest persists the same provider cooldown before its
+late hold and head check, the evidence archive and the terminal transition, and
+the escalation comment names the failure class. Only a result that the engine
+itself marked failed (`is_error: true`) is classified this way, so report prose
+that mentions a limit starts no cooldown. A failed cooldown write retains the
+marker and result for the next tick. A result that reconciliation routes to
+held-completion cleanup, because a hold was already present, starts no cooldown
+for either writer stage.
+
 Transient results share an account-domain cooldown across implementer and fixer
-dispatch. `claude` and `claude-ds` use separate domains so a Claude subscription
-limit does not block DeepSeek-routed work. When the provider message includes a
+dispatch. `claude`, `claude-ds`, and `codex` use separate domains so a provider
+limit does not block the other write routes. When the provider message includes a
 reset wall-clock time, the cooldown ends `transient_cooldown_reset_buffer_seconds`
 (shipped: five minutes) after the next occurrence; otherwise it lasts
 `transient_cooldown_seconds` (shipped: one hour). Durable state lives in
@@ -1699,6 +1809,7 @@ The structured tick log records every decision:
 | Action | Meaning |
 |---|---|
 | `transient_revert` | Cooldown persisted and the item requeued for a bounded retry |
+| `escalation_cooldown` | Cooldown persisted for a versioned fixer quota result that escalates its PR |
 | `cooldown_skip` | Implementer/fixer dispatch skipped while that provider domain is cooling down |
 | `transient_exhausted` | Third transient result escalated instead of spending a fourth engine run |
 | `cooldown_state_error` | Cooldown state could not be read or written; paid dispatch fails closed |
@@ -1732,8 +1843,8 @@ guidance through native skill binding.
 
 #### Report transport
 
-The fixer returns its report through Claude Code structured output, not as its
-final chat message. The normal sequence is:
+Claude and Claude-DS fixers return their reports through Claude Code structured
+output. The normal sequence for those routes is:
 
 1. Dispatch builds one JSON Schema from the field sets in `lib/fixer_reports.py`
    (`fixer_reports.schema()`) and passes it as `claude -p --json-schema`. It pins
@@ -1748,15 +1859,19 @@ final chat message. The normal sequence is:
    message (`result`) has no effect. The report then passes the same field,
    binding, coverage and outcome checks as before; the schema does not replace them.
 
-Both fixer routes use this transport. A live probe with Claude Code 2.1.331
+Both Claude routes use this transport. A live probe with Claude Code 2.1.331
 returned a schema-valid `structured_output` on `claude` and on `claude-ds`
 (DeepSeek's Anthropic-compatible endpoint), in both cases under `dontAsk` with a
 narrow `--allowedTools` list. `claude-ds` therefore has no text-parse fallback.
 
 | Dispatch marker | Report source | Missing or non-object source |
 |---|---|---|
-| `report_transport="structured_output"` (new dispatches) | `result.json` `structured_output` | "Missing structured revision report …" human hold |
-| No `report_transport` (dispatched before this transport) | The whole final message in `result`, parsed as JSON | "Missing or malformed JSON revision report …" human hold |
+| `report_transport="structured_output"` (new Claude dispatches) | `result.json` `structured_output` | "Missing structured revision report …" human hold |
+| No `report_transport` (Codex or older Claude dispatches) | The whole final message in `result`, parsed as JSON | "Missing or malformed JSON revision report …" human hold |
+
+Codex receives no Claude JSON-schema flag. Its prompt requires a final message
+containing only the JSON report, and its wrapper validates the terminal turn
+and child exit before harvest applies the same report and binding checks.
 
 The marker alone selects the parse; harvest never guesses from the result's
 content. A dispatch already running when this change deploys keeps the text
