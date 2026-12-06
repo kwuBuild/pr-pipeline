@@ -4,24 +4,30 @@
 [architecture](../architecture.md), [internals](pr-pipeline-internals.md), and the
 [tick README](../../skills/tick/README.md).
 
-This proposal extends `pr-pipeline` upstream of `ai:available`. An operator
-describes a goal, and the pipeline does three things:
+**Revision of 6 Dec 2026.** The owner cut the interactive `/pr-pipeline:plan`
+skill and its plan-review choreography, and removed `ai:blocked` instead of
+renaming it. [§6](#6-planning-in-interactive-sessions) records what replaces
+the skill, and [§3](#3-decisions) lists the withdrawn decisions. The earlier
+text is in the history of this file (#128).
 
-1. It drafts the goal as issues, each with its definition of done. When the
-   operator agrees the scope, it publishes them on GitHub as a proposal.
-2. An independent reviewer checks the published issues as one plan. The plan is
-   fixed until the review is clean, and then the operator confirms each issue.
-3. `tick` implements the approved issues in dependency order. GitHub's native
-   `blockedBy` edges set the order. When an approved issue's blockers are
-   complete, the pipeline tells the operator, and the issue starts only after
-   the operator confirms it.
+This proposal extends `pr-pipeline` upstream of `ai:available` with three labels
+and GitHub's own issue relationships. No pipeline component keeps planning
+state:
+
+1. An agent in the operator's interactive session drafts a goal as a Goal issue
+   with sub-issues and `blockedBy` edges, and labels each draft `ai:proposed`.
+2. The operator checks the drafts. An approved issue gets `ai:planned`.
+3. The operator confirms each start: `ai:planned` becomes `ai:available`.
+   `tick` checks the issue's blockers live before it dispatches it, and closes
+   a Goal when all of its sub-issues are complete.
+4. The Mission Control Goals view shows all of this, read-only.
 
 Nothing starts without the operator's confirmation, so an unattended loop never
 starts work that the operator did not expect.
 
 **A single issue needs none of this.** An operator who creates one issue and adds
 `ai:available` gets today's behavior. An issue with no `blockedBy` edges passes
-every dependency check. The plan skill is optional.
+every dependency check.
 
 The labels, Goals, and links already run as a hand-set trial on this
 repository's open issues. See [§8](#8-trial-on-this-repository).
@@ -31,41 +37,48 @@ repository's open issues. See [§8](#8-trial-on-this-repository).
 Today `tick` treats every `ai:available` issue as independent. A goal that
 spans several issues has these problems:
 
-- The operator splits the goal into issues and relays them for review by hand.
 - `tick` dispatches dependent issues before their prerequisites, or runs them in
   parallel and causes edit collisions.
-- No label says "approved, but not started".
+- No label says "approved, but not started", and no label keeps a draft out of
+  the queue.
+- The operator cannot see a goal's progress, its blockers, and the items that
+  wait for them in one place.
 
 **Goals**
 
-- An interactive `/pr-pipeline:plan` skill takes a goal through drafting, scope
-  agreement, publication as a proposal, independent review, and per-issue
-  confirmation. A plan can create new issues and adopt existing open issues.
+- Three labels form a funnel on GitHub. An agent in the operator's session,
+  or the operator, proposes an issue with `ai:proposed`. Only the operator
+  approves it with `ai:planned` and starts it with `ai:available`. No component
+  keeps planning state of its own.
 - GitHub-native primitives hold the structure and the order: a Goal issue with
-  sub-issues, and `blockedBy` edges. `tick` reads GitHub's own blocked status.
-  No pipeline label copies it.
-- `tick` finds the approved issues that can start, and the operator confirms
-  each start. The pipeline separates two situations: every blocker is complete,
-  or a blocker was canceled.
-- `tick` starts higher-priority ready issues first, within the existing
-  `max_in_flight` cap.
-- `tick` closes a Goal when all of its sub-issues are complete.
-- `ai:blocked` becomes `ai:hold`, so that "blocked" refers only to GitHub
-  dependencies.
+  sub-issues, and `blockedBy` edges. `tick` reads them live. No pipeline label
+  copies them.
+- `tick` never starts a Goal, or an item with `ai:goal`, `ai:proposed`, or
+  `ai:planned`. It starts an `ai:available` issue only when the operator added
+  the label (D18), every blocker is closed, and no open PR already closes the
+  issue.
+- `tick` closes a Goal by the trusted author (D6) when all of its sub-issues are
+  closed. A dropped issue counts as completed (D19).
+- `ai:blocked` is removed. `ai:needs-human-decision` is the only hold, so
+  "blocked" refers only to GitHub dependencies.
+- The Mission Control Goals view shows each Goal's progress, its blockers, and
+  what needs the operator. It writes nothing.
 
 **Non-goals**
 
-- Projects v2 writes, or a backlog ordering engine. Priority labels order
-  dispatch only. A Projects v2 board stays an optional view that the pipeline
-  never reads.
-- Milestones. The pipeline neither reads nor writes them. A milestone can hold
-  several Goals, or a pool of candidates that never completes as a whole.
+- A plan skill with review stages, review manifests, confirmation records, or a
+  decision review. §6 replaces them with work in interactive sessions.
+- Priority-ordered dispatch. `priority:*` labels are user labels. A view can
+  sort by them, and `tick` ignores them.
+- Projects v2 writes, or a backlog ordering engine. A Projects v2 board stays an
+  optional view that the pipeline never reads.
+- Milestones. The pipeline neither reads nor writes them.
 - A second controller that writes workflow labels. The only label writers are
-  `tick`, the plan skill acting for the operator, and the operator.
+  `tick`, the operator, and agents that act for the operator in the operator's
+  interactive sessions (§6.2).
 - Automatic promotion. `tick` never moves an issue toward implementation on its
   own.
-- Unattended multi-issue publication. This is deferred to
-  [Phase 3](#7-phase-3-deferred).
+- Unattended planning. This is deferred to [Phase 3](#7-phase-3-deferred).
 - A guarantee against merge conflicts from `## File ownership`. Overlap checks
   are advisory only.
 
@@ -74,86 +87,84 @@ spans several issues has these problems:
 ### 2.1 Label rules
 
 The `ai:` prefix is reserved for the pipeline. Every other label belongs to the
-user. `tick` never adds, removes, or reacts to a user label, with one exception:
-it reads `priority:*` labels to order dispatch. A user can put any number of
-their own labels on any issue or PR.
+user, including `backlog` and `priority:*`. `tick` never adds, removes, or
+reacts to a user label. A user can put any number of their own labels on any
+issue or PR.
 
 | Label | Meaning | Added by | Removed by | `tick` use |
 |---|---|---|---|---|
-| `backlog` | Not approved: an idea, or work that the operator chose not to approve now. It has no priority label (D12). A plan that is still in review uses `ai:proposed` instead. | Operator, plan skill | Operator, plan skill | None. The plan skill can take a backlog issue as its goal. |
-| `ai:proposed` | Part of a plan whose scope the operator agreed. The issue waits for the independent review and the operator's confirmation, and it has no priority label yet (D15). On the Goal, it is also the first review stage: the plan waits for a review round (D16). | Plan skill | Plan skill at confirmation; operator | Never dispatched |
-| `ai:plan-changes` | Goal review stage: the last review found gaps, and the plan skill has not fixed them yet (D16) | Plan skill | Plan skill; operator | Never dispatched |
-| `ai:plan-reviewed` | Goal review stage: the last review is clean, and the issues wait for the operator's confirmation (D16) | Plan skill | Plan skill; operator | Never dispatched |
-| `priority:P0` to `priority:P3` | Dispatch order of approved work, P0 first. The operator chooses it when approving. | Operator, plan skill | Operator, plan skill when it moves an item to the backlog | Orders ready issues (§5.4) |
-| `ai:planned` | Reviewed and approved, but not started. It starts only after the operator confirms. This covers both a blocked issue and an issue that the operator wants to start later. | Operator, plan skill | Operator, plan skill | Read only. `tick` reports when the issue can start (§5.3). |
-| `ai:available` | Approved, and confirmed to start | Operator, plan skill, `tick` (existing requeue only) | `tick` at dispatch; operator; plan skill | Dispatch candidate |
-| `ai:owner-task` | Approved work that only the operator does: a decision, a deploy, a manual check, or an outside input (D13) | Operator, plan skill | Nobody. The operator closes the issue when the work is done. | Never dispatched. `tick` reports when its blockers are complete (§5.3). |
+| `ai:goal` | Goal issue: a container that is never implemented. Optional: an open issue with one or more sub-issues is a Goal without it (D6). The label also marks a Goal that has no sub-issues yet. | Operator; agent in a session | Nobody. It stays after the Goal closes. | Never dispatched. Goal close (§5.5). |
+| `ai:proposed` | Draft: an agent or the operator proposed this Goal or issue, and the operator has not checked it yet (D17) | Agent in a session; operator | Operator only: at approval, or to reject the draft | Never dispatched |
+| `ai:planned` | Approved by the operator, but not started. It waits for its blockers, for the operator's start, or for both (D3). | Operator only | Operator only | Never dispatched |
+| `ai:available` | Approved, and confirmed to start now | Operator; `tick` (existing requeue only) | `tick` at dispatch; operator | Dispatch candidate when the operator's login added it (D18), after the dependency check (§5.2) |
 | Existing stage labels, from `ai:implementing` to `ai:max-iterations` | Existing pipeline stages | `tick` | `tick` | Unchanged |
-| `ai:needs-human-decision` | Hold: the pipeline needs the operator's decision | `tick`, operator, plan skill at the review round limit (§6.1) | Operator, plan skill for the operator (§6.3) | Hold, unchanged |
-| `ai:hold` (renamed from `ai:blocked`) | Hold: the operator froze this item | Operator only | Operator, plan skill for the operator (§6.3) | Hold, unchanged |
-| `ai:goal` | Goal issue: a container that is never implemented. While its plan is in review, the Goal also has one review stage label. After confirmation, it has its plan's priority label, or `backlog`. | Operator, plan skill | Nobody. It stays after the Goal closes. | Never dispatched. Found for auto-close (§5.5). |
+| `ai:needs-human-decision` | The only hold: the pipeline needs the operator's decision, or the operator holds the item (D1). A hold stops `tick` from advancing the item. It does not stop a running engine (§5.4). | `tick`, operator | Operator; `tick` by its existing rules | Hold, unchanged |
 
-An issue with no `ai:` label is outside the pipeline. It is either not
-scheduled, or its labels already moved to its closing PR. `backlog` marks the
-first case explicitly.
+An open issue with no `ai:` label is not approved. It is outside the pipeline:
+cold backlog, an idea, or work whose labels already moved to its closing PR.
+`backlog` and `priority:*` are user labels from now on. They can stay on an
+issue, and they change nothing.
 
-An `ai:available` issue with open blockers starts automatically when its
-blockers complete. Only an operator who adds `ai:available` by hand creates
-this case, and that label is the operator's confirmation. To be asked first, use
-`ai:planned`. The decision review lists every such issue, so that a label set
-before its blockers existed is not forgotten (§6.3).
+Work that only the operator can do, such as a deploy or a decision, is an
+ordinary issue. It stays `ai:planned` or unlabeled, and the operator closes it
+when the work is done. `tick` never starts it.
 
 **Precedence.** `tick` applies the first rule that matches an item's `ai:`
 labels:
 
-1. A hold (`ai:hold` or `ai:needs-human-decision`) wins over everything. `tick`
-   leaves the item alone.
+1. `ai:needs-human-decision` wins over everything. `tick` leaves the item alone.
 2. An in-flight label means that an engine holds the item. This is unchanged.
-3. `ai:goal` makes the issue a Goal, and `ai:owner-task` makes it work for the
-   operator. `ai:proposed`, `ai:plan-changes`, and `ai:plan-reviewed` make it
-   part of a plan in review. None of them is ever dispatched, whatever other
-   labels the issue carries. An issue that carries `ai:proposed` and an approval
-   label is an interrupted confirmation, and the decision review asks about it
-   (§6.3).
-4. `ai:planned` makes the issue wait for the operator. It wins over
-   `ai:available`: an issue that carries both labels is an interrupted change.
-   `tick` does not dispatch it, and the decision review asks about it (§6.3).
-5. `ai:available` makes the issue a dispatch candidate.
-6. Any other `ai:` label is unknown. Status lists an item that carries only
+3. A Goal (D6), and an item that carries `ai:goal`, `ai:proposed`, or
+   `ai:planned`, is never dispatched, whatever other labels it carries. An
+   issue with one or more sub-issues is a Goal even without `ai:goal`. An issue
+   that carries a planning label and `ai:available` is a label change that
+   stopped halfway (D5). The planning labels belong on issues: `tick` starts no
+   reviewer or fixer for a PR that carries one. Nor does `tick` start an item
+   with a stage label that its type cannot carry: a PR stage label on an issue,
+   or `ai:available` on a PR. The views show each of these cases as needing the
+   operator (§2.4, and
+   [component inventory §4.2](mission-control-components.md#42-stage-github-labels)).
+4. `ai:available` makes the issue a dispatch candidate when the operator's login
+   added it (D18). The dependency check decides whether it starts (§5.2).
+5. Any other `ai:` label is unknown. Status lists an item that carries only
    unknown `ai:` labels as parked. The existing label convergence removes every
    `ai:` label except its target, so an unknown `ai:` label does not survive a
    converged stage change. For their own labels, users choose a prefix other
    than `ai:`.
 
+Phase 1 adds `ai:goal`, `ai:proposed`, and `ai:planned` to the pipeline's label
+vocabulary, so that status and Mission Control show them as planning labels, not
+as parked items (§5.7). They are not stage labels: they never count toward
+Mission Control's Conflicting labels rule.
+
 ### 2.2 Issue lifecycle
 
 | From | To | Actor | When |
 |---|---|---|---|
-| No `ai:` label, or `backlog` | `ai:proposed` | Plan skill | The operator agrees the plan's scope, and the skill publishes the proposal (§6.2) |
-| Goal at `ai:proposed` | `ai:plan-changes` | Plan skill | The independent review reports a blocker or a major finding (§6.1) |
-| Goal at `ai:plan-changes` | `ai:proposed` | Plan skill | The skill fixes the plan and posts a revision note. The next review round follows. |
-| Goal at `ai:proposed` | `ai:plan-reviewed` | Plan skill | The review reports no blocker and no major finding |
-| Goal at `ai:plan-reviewed` | `ai:proposed` | Plan skill | A member's body, the member set, or an edge changed after the clean review |
-| `ai:proposed`, on a Goal at `ai:plan-reviewed` | `ai:planned`, `ai:available`, `ai:owner-task`, `backlog`, or closed | Plan skill | The operator confirms the issue (§6.1) |
-| Goal review stage label | The plan's priority label, or `backlog` | Plan skill | No member has `ai:proposed` any more |
-| No `ai:` label, or `backlog` | `ai:planned` | Operator | The operator approves the issue by hand and chooses its priority, but does not start it now |
-| No `ai:` label, or `backlog` | `ai:available` | Operator | The operator approves an issue with no pending blocker by hand, chooses its priority, and starts it now, or creates a standalone issue |
-| No `ai:` label, or `backlog` | `ai:owner-task` | Operator | The operator approves work that only the operator does, by hand |
-| `ai:planned` | `ai:available` | Plan skill, through the decision review | The operator confirms the start (§6.3) |
-| A hold | `ai:planned` or `ai:available` | Plan skill, through the decision review | The operator releases the hold (§6.3) |
-| `ai:planned` or `ai:available` | `backlog` | Plan skill or operator | The operator withdraws the approval. The priority label goes too. |
-| `ai:available` | `ai:implementing`, then the existing PR pipeline | `tick` | Dispatch (§5.4) |
-| `ai:owner-task` | Closed | Operator | The operator finishes the work |
-| Open Goal | Closed as completed | `tick` | Every sub-issue closed as `COMPLETED` (§5.5) |
+| No `ai:` label | `ai:proposed` | Agent in a session, or operator | A draft Goal or issue is ready for the operator's check (§6.1) |
+| `ai:proposed` | `ai:planned` | Operator | The operator approves the issue |
+| `ai:proposed` | No `ai:` label, or closed as not planned | Operator | The operator rejects or defers the draft |
+| No `ai:` label | `ai:planned` | Operator | The operator approves an existing issue |
+| `ai:planned` | `ai:available` | Operator | The operator confirms the start, usually when the Goals view lists the issue as Ready to start |
+| No `ai:` label | `ai:available` | Operator | The operator approves and starts an issue at once, or creates a standalone issue. This is today's behavior. |
+| `ai:planned` or `ai:available` | No `ai:` label | Operator | The operator withdraws the approval |
+| `ai:available` | `ai:implementing`, then the existing PR pipeline | `tick` | Dispatch, when the operator added the label and every blocker is closed (§5.2, §5.4) |
+| Any open item | `ai:needs-human-decision` | `tick` or operator | An escalation, or the operator holds the item |
+| Open Goal by the trusted author (D6) | Closed as completed | `tick` | Every sub-issue is closed (§5.5, D19) |
 
-`tick` never moves an issue toward implementation on its own.
+`tick` never moves an issue toward implementation on its own. Each label change
+adds the new label first and then removes the old one (D5), in two commands:
+`gh issue edit N --add-label <new>`, then `gh issue edit N --remove-label <old>`.
+One `gh issue edit` with both flags sends the two mutations at the same time,
+so it does not keep this order.
 
 ### 2.3 What GitHub provides, and what `tick` adds
 
 GitHub provides these primitives natively:
 
-- `blockedBy` and `blocking` relationships between issues. The plan skill writes
-  them with `gh issue edit --add-blocked-by` (`gh >= 2.94`).
+- `blockedBy` and `blocking` relationships between issues. An agent or the
+  operator writes them with `gh issue edit --add-blocked-by` (`gh >= 2.94`).
+- Sub-issue links between a parent issue and its children.
 - A Blocked badge in the GitHub UI on every issue that has an open blocker.
 - The search qualifiers `is:blocked` and `is:blocking`.
 - GraphQL `Issue.blockedBy`, which lists each blocker with its state and
@@ -166,204 +177,372 @@ GitHub provides these primitives natively:
 `tick` adds three things that GitHub does not provide:
 
 - GitHub counts every closed blocker as done, also one closed as `NOT_PLANNED`
-  or `DUPLICATE`. `tick` checks `stateReason` (§5.2).
-- `is:blocked` comes from the search index, which can lag behind a change.
-  `tick` reads `blockedBy` live before it reports or launches an issue (§5.2).
+  or `DUPLICATE`, and `tick` does the same (D19). But a count from
+  `issueDependenciesSummary` cannot show a blocker that the token cannot read.
+  `tick` reads each blocker node (§5.2).
+- `tick` does not use the `is:blocked` qualifier. The search index can lag
+  behind a change, and the qualifier does not work on every endpoint: on
+  6 Dec 2026, `gh issue list --search 'is:blocked'` returned this repository's
+  22 blocked open issues, but the REST `search/issues` endpoint returned none
+  for the same qualifier. `tick` reads `blockedBy` live through GraphQL before
+  it dispatches or launches an issue (§5.2).
 - GitHub does not close a parent issue when its sub-issues close. `tick` closes
   a complete Goal (§5.5).
+
+GitHub also gives each issue a Status: Backlog, Todo, In progress, In review,
+Done, Not planned, or Duplicate. The feature is in public preview. Users,
+agents, and API clients can set the Status, also when they create an issue, and
+GitHub changes it on some events, for example an assignment or a linked PR.
+`pr-pipeline` does not read or write Status. The labels in §2.1 are the only
+workflow state: a copy in Status would drift from them. An approved issue, or
+an issue that a PR is implementing, can show any Status, for example Backlog.
+
+### 2.4 How a view shows plan state
+
+This section is the rule for any view that shows a Goal or the state of an
+issue in a Goal, such as the Mission Control Goals view (§7, 3A).
+
+**Sources.** The view reads everything live from GitHub: labels, sub-issue
+links, each issue's state and `stateReason`, each issue's open closing PRs with
+their labels, who added each `ai:available` label, and the `blockedBy` verdict
+from the shared check (§5.2). It keeps no copy, and it does not use GitHub's
+Status (§2.3).
+
+**Scope.** The view shows the pipeline's items only: the Goals that the
+operator opened, and the operator's issues and PRs that carry an `ai:` label.
+`tick` ignores everything else (D6, tick README, "Admission gate: issue
+authors"). A Goal's sub-issue that has no `ai:` label, or that someone else
+opened, is outside the pipeline. It still keeps its Goal open, so the Goal's
+detail lists it in one line (issue row 16). A dropped issue, closed as not
+planned or as a duplicate, does not appear (D19).
+
+**Read-only.** A view never writes a label, an edge, or an issue state. It
+links each item to GitHub. The operator makes every change on GitHub or in an
+interactive session (§6).
+
+**Complete reads.** A view decides from a read that accounts for every item it
+shows. For a Goal, that is every sub-issue, open and closed, with its
+`stateReason`. For each issue it shows, that is every `blockedBy` edge, with the
+blocker's state and `stateReason`. The view identifies every item by its
+repository and number, never by its number alone: a blocker, a sub-issue, or a
+closing PR in another repository can have the same number as a shown item. An
+item from another repository appears with its repository, number, title, and
+state, and links to its own repository. When a read fails, or returns fewer items
+than GitHub counts, the view says so. The affected Goal's progress and
+attention are unavailable, and an issue with an incomplete edge read shows its
+edges as unavailable. It never shows a guess.
+
+**What counts as a Goal.** An open issue is a Goal when it carries `ai:goal` or
+has one or more sub-issues (D6). A Goal that carries `ai:proposed` is a
+proposal, and the view marks it so. Every other open issue that is not a Goal's
+sub-issue is a standalone issue. The view lists it in its own section by the
+same issue rules, when it is in scope. A Goal is shown as a Goal wherever it appears: a Goal that
+is another Goal's sub-issue shows its Goal attention in the parent, not an
+issue state.
+
+Each open PR is one item, with its
+[Mission Control §4.2](mission-control-components.md#42-stage-github-labels) stage. A PR that closes a Goal appears on the Goal's
+row and in its detail. A PR with an `ai:` label that closes no shown issue or
+Goal appears in the standalone section. A PR that closes several shown issues
+counts once wherever the view counts PRs: at its pipeline station, in its Goal's
+counts, and in Needs you when its stage's class is "your turn". Each issue that
+it closes still counts toward its Goal's progress.
+
+**A Goal's attention** says whether the Goal itself needs the operator. The
+first matching row decides:
+
+| # | Goal | Attention |
+|---|---|---|
+| 1 | The read is incomplete | Unavailable |
+| 2 | `ai:needs-human-decision` on the Goal | Needs you. `tick` leaves the Goal alone (§5.5). |
+| 3 | `ai:available` or a PR stage label on the Goal | With `ai:available` and `ai:implementing`, and no PR stage label: None, because an implementer holds the Goal and Mission Control shows its stage. A `tick` before Phase 1 can start a Goal that has no `ai:goal`. Otherwise: Needs you: check labels. `tick` never starts a Goal (§2.1, rule 3), and a Goal cannot carry a PR stage. |
+| 4 | No sub-issues | None. The Goal stays open (§5.5). |
+| 5 | Every sub-issue closed | Complete. `tick` closes it (§5.5). A dropped sub-issue counts as completed (D19). |
+| 6 | Any other Goal | None. Its open sub-issues show their own states. |
+
+A dropped sub-issue counts as completed for the Goal's close and for the issues
+that it blocks (D19). The view does not show it, and the Goal's progress does
+not count it.
+
+**An issue's state** comes from the issue's own labels, its state, the labels of
+its open closing PRs, and the §5.2 verdict. The first matching row decides. The
+order follows the precedence in §2.1. "An approval label" is `ai:planned` or
+`ai:available`. Rows 3 to 15 apply to the operator's issues; any other open
+issue matches row 16.
+
+| # | Issue | State |
+|---|---|---|
+| 1 | Closed as `COMPLETED` | Done |
+| 2 | Closed for another reason: dropped | Not shown. It counts as completed for its Goal's close and for the issues it blocks, and it does not count toward progress (D19). |
+| 3 | `ai:needs-human-decision` | Needs you: needs decision |
+| 4 | A PR stage label, from `ai:implemented` to `ai:max-iterations` | Needs you: check labels. An issue cannot carry a PR stage, and `tick` does not dispatch it ([component inventory §4.2](mission-control-components.md#42-stage-github-labels), row 4). |
+| 5 | No `ai:` label, and one or more open closing PRs | Count every open closing PR, with or without labels. Two or more: Needs you, with each PR. Exactly one with an `ai:` label: the PR's stage, by the Mission Control stage rules ([component inventory §4.2](mission-control-components.md#42-stage-github-labels)). The PR is Needs you when its stage's class is "your turn", and In pipeline otherwise. An unknown `ai:` label beside a stage label does not change the stage (§2.1, rule 5). Exactly one with no `ai:` label: the PR is outside the pipeline, and row 16 decides. |
+| 6 | `ai:implementing` | In pipeline |
+| 7 | `ai:goal`, `ai:proposed`, or `ai:planned`, together with `ai:available`; or `ai:available` that someone other than the operator added | Needs you: check labels. A label change stopped halfway, or the view names who added the label. `tick` does not start the issue (§2.1, §5.4). |
+| 8 | Any other `ai:` label, and one or more open closing PRs | Needs you: check labels. A PR already closes the issue, and the view shows each such PR with its stage. With an approval label, a start would duplicate the work, so `tick` skips the issue (§5.4). With `ai:proposed`, the draft would hide the PR. |
+| 9 | `ai:proposed` | Proposal |
+| 10 | An approval label, and the verdict is `unknown` | Readiness unknown. The view shows the labels and says that the read failed. It does not count the issue as ready, blocked, or queued. |
+| 11 | An approval label, and the verdict is `waiting` | Blocked. An `ai:available` issue starts when its blockers complete (§5.2). |
+| 12 | An approval label, and the verdict is `unresolvable` | Needs you: not sure (D4). The view names each blocker that it cannot read. |
+| 13 | `ai:planned`, and the verdict is `ready` | Needs you: ready to start |
+| 14 | `ai:available`, and the verdict is `ready` | In pipeline: queued |
+| 15 | Any other `ai:` label | Needs you, with the exact labels |
+| 16 | No `ai:` label, or another author | Outside the pipeline. The view lists it only in its Goal's detail, in one line, because it keeps the Goal open. A standalone issue outside the pipeline does not appear. |
+
+A closed blocker counts as done, whatever its reason (D19). While a blocker is
+open, the verdict is `waiting`. A blocker that cannot be read gives
+`unresolvable` first (§5.2).
+
+**Board columns.** The Goals board groups the issues by state, in this order:
+Proposals, Blocked, In pipeline, Needs you, and Done. Proposals
+stay in their own column and their own Goal section, so that a draft never
+hides an issue that is ready to merge or ready to start. Needs you collects the
+issue rows that say so and the Goal attention rows 2 and 3. An issue at Readiness unknown appears in the Blocked column,
+marked Unknown, because `tick` also skips it (§5.2). The column counts it
+separately, never as blocked. The view can sort Goals and issues by an
+existing `priority:*` label. The label means nothing else.
+
+**Goal sections.** The board lists each Goal in one section. The first
+matching rule decides:
+
+1. The read is incomplete: Proposals if the Goal carries `ai:proposed`,
+   otherwise Active. The Goal shows Unavailable instead of its progress.
+2. Active: the Goal's attention is Needs you, or one of its sub-issues is
+   Blocked, In pipeline, or Needs you.
+3. Proposals: the Goal carries `ai:proposed`, or one of its sub-issues is a
+   Proposal.
+4. Complete: the Goal's attention is Complete.
+5. Not started: any other Goal.
+
+A Goal that carries `ai:proposed` shows a Proposal marker in every section.
+
+**Mission Control's own stage rules.** The Mission Control
+[component inventory](mission-control-components.md#42-stage-github-labels) (§4.2, rows 4, 5, and 13) classifies `ai:goal`,
+`ai:proposed`, and `ai:planned` as planning labels, and a Goal by its
+sub-issues. It leaves their items to the Goals view, not to Your turn, and
+shows a planning label with `ai:available`, or on a PR, as needing the
+operator. Phase 0 drops its `ai:blocked` rows (§4).
 
 ## 3. Decisions
 
 | # | Decision | Reason |
 |---|---|---|
-| D1 | Rename `ai:blocked` to `ai:hold` as a clean cut | One installation exists, so no compatibility code is needed |
-| D2 | GitHub's native `blockedBy` edges and blocked status decide readiness. No pipeline label records whether an issue is blocked. | A copy of GitHub's state can drift from GitHub |
-| D3 | `ai:planned` records an approved issue that has not started. Only the operator's confirmation moves it to `ai:available`. | An unattended loop must never start work that the operator did not expect. The name says what the issue is, not what it waits for. |
-| D4 | The pipeline reports two separate situations: **ready** (every blocker closed as `COMPLETED`) and **not sure** (a blocker was canceled or cannot be read) | A ready issue needs only a yes. A not-sure issue needs the evidence and the choice to re-plan. |
-| D5 | Each label change adds the new label first, confirms it, and then removes the old label in a second write. `ai:planned`, the plan review labels, and the holds win over `ai:available`. | `gh` sends the add and the remove as separate mutations. With add-first and this precedence, a partial outcome leaves an extra label that never starts work. |
-| D6 | `ai:goal` marks a Goal issue | `tick` never dispatches it, and uses it to find the Goals to close |
-| D7 | `tick` closes a Goal when every sub-issue closed as `COMPLETED` | GitHub has no built-in auto-close for a parent issue, and a close starts no work |
-| D8 | Dispatch orders ready issues by `priority:*`, then by age, within `max_in_flight` | The operator controls the order and the concurrency cap |
-| D9 | The plan skill keeps no state of its own. GitHub holds the state: body markers, review comments with their manifest, relationships, and labels. | The pipeline already uses labels as its source of truth. A second state store would need its own recovery rules. |
-| D10 | The plan writes each issue's definition of done: Phase A of the [definition-of-done skill](../../skills/definition-of-done/SKILL.md) | The proof bar is cheapest to set before work starts, and the reviewer checks it together with the plan |
-| D11 | The spec reviewer uses the pipeline's review route, not a fixed model | Review is model-agnostic, as implementation is |
-| D12 | An issue or Goal in the backlog has no priority label. The operator chooses the priority when approving it. | Priority orders approved work. Work that is not approved is not ordered yet. |
-| D13 | `ai:owner-task` marks work that only the operator does | No engine may start it, but its Goal must not close without it |
-| D14 | A plan can adopt existing open issues. An adopted issue keeps its body, its history, and any in-flight or held labels. | Most work already exists as issues. Copying it into new issues would lose the history and the links. |
-| D15 | After the operator agrees a plan's scope, the plan skill publishes it as a proposal: the Goal and its issues carry `ai:proposed`. An independent reviewer reviews the published plan, and the operator confirms each issue. | Agreeing which issues to create does not prove that the issues are complete or that the edges are right. A reviewer who did not write the plan finds gaps that the author misses. A published plan survives an interrupted session. `backlog` means "not approved", which is not the same as "in review". |
-| D16 | The review stage is on the Goal: `ai:proposed`, then `ai:plan-changes` while fixes are pending, then `ai:plan-reviewed`. The members keep `ai:proposed` until the operator confirms them. A clean review records a manifest of the plan. A change after it returns the Goal to `ai:proposed`. | A review checks the whole plan, and a fix can add an issue, remove one, or change an edge between two. The PR stage labels are not reused, because `tick` and status read them as PR stages. The manifest makes the operator confirm the plan that was reviewed. |
+| D1 | Remove `ai:blocked` as a clean cut. `ai:needs-human-decision` is the only hold. | `ai:blocked` meant "waiting on a dependency or decision". `blockedBy` edges and `ai:planned` now carry the first meaning, and `ai:needs-human-decision` carries the second. One installation exists, and no open item carries `ai:blocked` (§4). |
+| D2 | GitHub's native `blockedBy` edges decide readiness. No pipeline label records whether an issue is blocked. | A copy of GitHub's state can drift from GitHub |
+| D3 | `ai:planned` records an approved issue that has not started. Only the operator sets it, and only the operator moves it to `ai:available`. | An unattended loop must never start work that the operator did not expect. The name says what the issue is, not what it waits for. |
+| D4 | The pipeline separates two situations: **ready** (every blocker is closed, D19) and **not sure** (a blocker cannot be read) | A ready issue needs only a yes. A not-sure issue needs the evidence and the choice to re-plan. |
+| D5 | Each label change adds the new label first and then removes the old label, in two `gh` commands. `ai:goal`, `ai:proposed`, `ai:planned`, and the hold win over `ai:available`. | With add-first and this precedence, a change that stops halfway leaves an extra label that never starts work. One `gh` command with both flags sends the add and the remove at the same time (`gh` 2.101.0), so it cannot keep the order. |
+| D6 | A Goal is an open issue by the trusted author that carries `ai:goal` or has one or more sub-issues. `tick` never dispatches a Goal. | Sub-issue links already show the structure, so a Goal stays out of dispatch with or without the label. The label marks a Goal with no sub-issues yet. |
+| D7 | `tick` closes a Goal when every sub-issue is closed (D19) | GitHub has no built-in auto-close for a parent issue, and a close starts no work |
+| D9 | No pipeline component keeps planning state. GitHub holds all of it: labels, sub-issue links, and `blockedBy` edges. | The pipeline already uses labels as its source of truth. A second state store would need its own recovery rules. |
+| D14 | A Goal can include existing open issues as sub-issues. An included issue keeps its body, its history, and its labels. | Most work already exists as issues. Copying it into new issues would lose the history and the links. |
+| D17 | `ai:proposed` is a stateless intake label. An agent that drafts a Goal or an issue for the operator adds it. Only the operator removes it, by approving or rejecting the draft. No label records a review. | A draft must stay out of dispatch and out of the operator's urgent list until the operator checks it. The review itself happens in the operator's session and leaves comments, not state. |
+| D18 | `tick` starts work only on a pickup label that the operator's login added: `ai:available` on an issue, and the reviewer and fixer pickup labels on a PR (§5.4). It compares the label's actor with the operator login that already decides which issue authors `tick` trusts. There is no new setting. | Anyone with triage access, and any bot with a write token, can change labels. Without the check, they could start the operator's engines on the operator's own issues and PRs. `tick` writes its own labels under the operator's login, so they pass. |
+| D19 | A dropped issue, closed as `NOT_PLANNED` or `DUPLICATE`, counts as completed: for its Goal's close and as a blocker. The views do not show it. | The owner decided this on 6 Dec 2026. Dropping an issue is already the operator's decision, so `tick` does not ask again. |
 
-## 4. Phase 0: rename `ai:blocked` to `ai:hold`
+**Withdrawn on 6 Dec 2026** with the plan skill (§6): D8 (priority dispatch
+order), D10 (the plan writes each definition of done), D11 (the spec reviewer's
+route), D12 (`backlog` without a priority label), D13 (`ai:owner-task`), D15
+(publication as a reviewed proposal), and D16 (the Goal review stages
+`ai:plan-changes` and `ai:plan-reviewed`, and the review manifest). The rename
+in the former D1 is also withdrawn.
+
+## 4. Phase 0: remove `ai:blocked`
 
 **Changes**
 
-- `pipeline.py`: rename `LABEL_BLOCKED` to `LABEL_HOLD = "ai:hold"`.
-  `HOLD_LABELS` follows.
-- Update the hold call sites, the log events, `status.sh`, the prompts, and the
-  operator docs that name `ai:blocked`. This includes the target-completion
-  rule in the tick README.
+- `pipeline.py`: delete `LABEL_BLOCKED`. `HOLD_LABELS` becomes
+  `frozenset({LABEL_NEEDS_HUMAN})`, and `ai:blocked` leaves `WORKFLOW_LABELS`.
+- Update the hold call sites, the log events, `status.sh`, the prompts, the
+  setup skill, and the tests that name `ai:blocked`.
+- Update the operator docs that name `ai:blocked`: the tick README (including
+  its target-completion rule), `SKILL.md`, `DEBUG.md`, the PR guidelines
+  (workflow labels, the human emergency stop, and the transitions), the
+  architecture document and its state-machine image, the top-level README, and
+  the library README (its `held` count). A human holds an item with
+  `ai:needs-human-decision`.
+- The Mission Control documents drop `ai:blocked`: the hold definition, the
+  label vocabulary, the Your turn sources (C4), the stage row in
+  [§4.2](mission-control-components.md#42-stage-github-labels), the Blocked end in C7 and in the cut list's "four ends", the
+  Blocked station in the [design's pipeline map](mission-control-design.md),
+  and the Blocked station in the
+  [static monitor sample](mission-control-mockup.html).
 
 **Rollout on a repository**
 
-1. Review each item that carries `ai:blocked`. The label often means "parked",
-   not "frozen". Move each parked item to `backlog`: add `backlog`, confirm, and
-   remove `ai:blocked` (D5). Remove its priority label (D12). A rename alone
-   would give every parked item `ai:hold`, which means "frozen".
+1. List the open issues and PRs that carry `ai:blocked`. Do this first: after
+   the upgrade, `ai:blocked` is an unknown label and holds nothing. To release
+   an item, remove `ai:blocked`. To keep it held, add `ai:needs-human-decision`,
+   then remove `ai:blocked` (two commands, D5). If this stops halfway, the item
+   keeps a hold, or it has none and the next tick can start one engine run on
+   it. A held PR with a newer operator or approved-reviewer input resumes:
+   `tick` reads the input as the answer and starts a fixer (tick README,
+   "Comment trust and incomplete history").
 2. Stop the loop.
 3. Upgrade the plugin.
-4. Rename the label: `gh label edit ai:blocked --name ai:hold`. GitHub keeps a
-   renamed label on every item that carries it.
+4. Delete the label: `gh label delete ai:blocked`. Do this only after step 1:
+   the deletion removes the label from every item at once.
 5. Start the loop.
 
-On this repository, step 1 is done. On 2026-11-29, #21, #35, #36, #37, and #41
-moved from `ai:blocked` to `backlog`. Only #39 still has `ai:blocked`. It is a
-tracking issue that the Goals replace, and it waits for the owner to close it.
+On this repository, step 1 has no work: on 6 Dec 2026 no open issue or PR
+carried `ai:blocked`.
 
-`labels.verify` refuses every tick while a vocabulary label is missing. A runner
-therefore never runs against the other vocabulary.
-
-**Verification.** The existing hold tests pass under the new name.
+**Verification.** The existing hold tests pass with `ai:needs-human-decision`
+as the only hold. A new test shows that an item that carries only `ai:blocked`
+is parked as an unknown label and is not held.
 
 ## 5. Phase 1: dependency-aware `tick`
 
-This phase also applies to issues that an operator links by hand. It does not
-need the plan skill. The only new label or state write that `tick` makes is the
-Goal close (§5.5).
+This phase also applies to issues that an operator links by hand. The only new
+label or state write that `tick` makes is the Goal close (§5.5).
 
 ### 5.1 Order within one tick
 
-DISPATCH gains two steps before implementer dispatch. HARVEST is unchanged.
+DISPATCH gains one step before implementer dispatch. HARVEST is unchanged.
 
 1. Close complete Goals (§5.5).
-2. Find the `ai:planned` and `ai:owner-task` issues that can start, and report
-   them (§5.3).
-3. Dispatch ready `ai:available` issues in priority order (§5.4).
+2. Dispatch the `ai:available` issues whose verdict is `ready` (§5.4).
 
 ### 5.2 Dependency check
 
-One shared function decides readiness for dispatch, for the readiness report,
-and for cadence. If cadence counted work that dispatch refuses, the loop would
-short-poll forever.
+One shared function decides readiness, and one shared pickup rule decides
+eligibility (§5.4). Dispatch, the launch check, and cadence all use both. If
+cadence counted work that dispatch refuses, the loop would short-poll forever. The Goals view uses the same function for the verdicts that
+it shows (§2.4).
 
-**Queries.** The queue queries add `-is:blocked` to their search. A blocked
-issue therefore never takes a place in the bounded read of at most 200 matching
-issues.
-
-- Dispatch: open `ai:available` issues by the trusted author. This is the
-  existing query with the filter added.
-- Readiness report: open `ai:planned` and `ai:owner-task` issues by the
-  trusted author.
+**Query.** The dispatch query reads the open `ai:available` issues by the
+trusted author, every page. Today it stops at 200 issues. With 200 newer issues
+that wait for blockers, a ready older issue would never be read, and the full
+page would keep the loop warm forever. Dispatch and cadence read the same
+pages. A read that fails part way counts as `unknown` for cadence. The query
+does not use the `is:blocked` qualifier (§2.3).
 
 **Live read.** For each candidate, `tick` reads the issue's `blockedBy` list
 through GraphQL, not through search. It reads every page, with each blocker's
-state and `stateReason`. The first matching row decides the verdict:
+state and `stateReason`. The same request returns the issue's own state, its
+labels, who added its `ai:available` label (D18), its sub-issue count, and its
+open closing PRs, which dispatch and the launch check
+also use (§5.4). The first matching row decides the verdict:
 
-| Live read | Verdict | `ai:available` issue | `ai:planned` or `ai:owner-task` issue |
-|---|---|---|---|
-| The request failed: network error, timeout, 5xx, rate limit, or malformed response | `unknown` | Skip. The loop stays warm and never proves quiescence. | Skip. Report nothing. |
-| The read succeeded, but it cannot account for a blocker: a null node, `FORBIDDEN` or `NOT_FOUND` on a blocker, or fewer nodes than `totalCount` after the last page | `unresolvable` | Skip. Report as **not sure**. | Report as **not sure** |
-| A blocker is open, because the search result lagged | `waiting` | Skip | Nothing to report |
-| A blocker closed as `NOT_PLANNED` or `DUPLICATE`, or with no reason | `canceled` | Skip. Report as **not sure**. | Report as **not sure** |
-| No blocker, or every blocker closed as `COMPLETED` | `ready` | Dispatch | Report as **ready** |
+| Live read | Verdict | `ai:available` issue |
+|---|---|---|
+| The request failed: network error, timeout, 5xx, rate limit, or malformed response | `unknown` | Skip. The loop stays warm and never proves quiescence. |
+| The read succeeded, but it cannot account for a blocker: a null node, `FORBIDDEN` or `NOT_FOUND` on a blocker, or fewer nodes than `totalCount` after the last page | `unresolvable` | Skip |
+| A blocker is open | `waiting` | Skip |
+| No blocker, or every blocker closed, whatever its reason (D19) | `ready` | Dispatch |
 
-`tick` writes nothing for any verdict. A skipped issue keeps its labels, and the
-operator answers through the decision review (§6.3).
+`tick` writes nothing for any verdict. A skipped issue keeps its labels. The
+Goals view shows it as Blocked, Not sure, or Readiness unknown (§2.4). For a
+blocker that it cannot read, the operator fixes the access or removes the edge
+on GitHub.
 
 Before the implementation codes this classifier, it records GitHub's real
 response for a blocker that the token cannot read.
 
-The `-is:blocked` filter only keeps blocked issues out of the bounded read. The
-live read is the authority. A search result that lags in the other direction
-delays a report or a dispatch by one tick.
+### 5.3 Readiness report (deferred)
 
-### 5.3 Readiness report
-
-The report tells the operator which approved issues wait for a confirmation. It
-covers the `ai:planned` and `ai:owner-task` issues and the skipped
-`ai:available` issues from §5.2, in two groups:
-
-- **Ready:** every blocker closed as `COMPLETED`. A ready owner task is listed
-  as work for the operator, not as a start to confirm.
-- **Not sure:** a blocker closed as `NOT_PLANNED` or `DUPLICATE`, closed with no
-  reason, or cannot be read. The report names each such blocker.
-
-The report reaches the operator in three places:
-
-1. **A notification** when an issue first enters a group. `tick` remembers which
-   issues it already reported, and in which group, in
-   `.claude/worktrees/.tick-state/readiness-notified.json`. This file is
-   bookkeeping only. If it is lost, a notification repeats, and no work starts.
-2. **The stop notice.** When the loop stops quietly, the notice lists both
-   groups.
-3. **`/pr-pipeline:status`**, which shows both groups, read-only.
-
-Neither group is cadence work, because both wait for the operator.
+The readiness report and its notifications (#156) are deferred. `tick` does not
+read `ai:planned` issues. The Goals view shows the same verdicts for them:
+Ready to start, Blocked, and Not sure (§2.4).
 
 ### 5.4 Dispatch order and launch check
 
-Dispatch sorts the ready `ai:available` issues:
+Dispatch keeps today's order and today's `max_in_flight` cap. It does not read
+`priority:*` labels. It skips:
 
-1. By priority: `priority:P0` first, then P1, P2, and P3. An approved issue
-   with no priority label, such as a standalone issue, counts as P2. An issue
-   with more than one priority label uses the highest.
-2. Then by age: the oldest issue number first.
+- a Goal, and an issue that carries a planning label (§2.1, rule 3);
+- an item with a stage label that its type cannot carry (§2.1, rule 3), for
+  example an issue with `ai:available` and `ai:ready-for-human`, or a PR with
+  `ai:revised` and `ai:available`. Today's shared pickup rule admits both;
+- an item whose pickup label someone other than the operator added (D18,
+  below);
+- an issue that an open PR already closes (§2.4, issue row 8);
+- an issue whose verdict is not `ready` (§5.2).
 
-Dispatch starts issues in that order until it reaches `max_in_flight`, the
-operator's existing concurrency cap. Only implementation dispatch uses priority.
-Review and fix keep their current order. A high-priority issue does not raise
-the priority of its blocker. The plan skill gives all approved children of one
-Goal the same priority.
+These exclusions are part of the shared pickup rule, so reviewer and fixer
+admission skip a PR that carries a planning label or an issue stage label, or
+whose pickup label someone else added.
 
-Dispatch skips an issue that also carries `ai:planned` (§2.1, rule 4).
+**Who added the label (D18).** The pickup label is `ai:available` on an issue,
+`ai:implemented` or `ai:revised` on a PR for a reviewer, and
+`ai:changes-requested` for a fixer. `tick` reads the item's label events
+(GraphQL `timelineItems` with `LABELED_EVENT`): for an issue in the live read
+(§5.2), and for a PR at admission. The newest event that added the current
+pickup label decides. Its actor must be the operator login that the issue-author
+gate uses (tick README, "Admission gate: issue authors"). `tick` writes its own
+labels under that login, so its stage changes pass. Another login, a bot, a
+deleted account, or an event that the read does not find makes `tick` skip the
+item. It writes no label and logs the refusal, and the views show the item as
+Needs you: check labels, with the actor. The check covers the label that starts
+work. It does not check who removed a hold.
 
-**Launch check.** After the worktree is ready and before the engine starts,
-`tick` repeats the live read for that issue. If the verdict is no longer
-`ready`, or the read fails, `tick` cancels the launch through the existing
-launch-failure path and leaves the labels unchanged. The next tick decides
-again. A blocker added after the engine starts does not stop the engine. To
-stop it, the operator applies `ai:hold`.
+**Launch check.** Today `tick` checks the labels before it reads the issue body
+and prepares the worktree. The operator can change them during that setup. So,
+after the worktree is ready and before the engine starts, `tick` repeats the
+live read for that issue. It starts the engine only when the issue is still a
+dispatch candidate: it is open; it carries `ai:available`, added by the
+operator, and no hold, in-flight label, planning label, or PR stage label; it is
+not a Goal; no open PR closes it; and the verdict is `ready`. Otherwise, or when the read fails, `tick` refuses the launch. It
+removes the prepared worktree and its lease marker, writes no label, and logs
+the refusal. A refusal is not a launch failure: it does not use either route's
+launch-failure path, so it never escalates. (Today a Codex launch failure
+escalates to `ai:needs-human-decision`.) The next tick decides again.
+
+Reviewer and fixer launches get the same final check, because today their
+worktree setup also runs between admission and the engine start. Just before
+the engine starts, `tick` re-reads the PR's state and labels. It starts the
+engine only when the PR is open and still passes the shared pickup rule for
+that stage. A refusal writes no label and records no receipt, so a fixer's
+approved input stays usable for a later start.
+
+A blocker or a hold added after the engine starts does not stop the engine.
+`ai:needs-human-decision` stops `tick` from advancing the item, and the engine
+runs until it exits or reaches its deadline
+([component inventory §4.4](mission-control-components.md#44-flags), "Held,
+engine still running").
 
 ### 5.5 Goal auto-close
 
-Each full-queue tick reads the open `ai:goal` issues by the trusted author, with
+Each full-queue tick reads the open Goals by the trusted author (D6), with
 their sub-issues, in a bounded read:
 
 | Sub-issues | Action |
 |---|---|
 | None | Leave the Goal open |
 | One or more are open | Leave the Goal open |
-| All closed as `COMPLETED` | Close the Goal as completed, with a comment that lists the sub-issues |
-| All closed, and one or more not as `COMPLETED` | Leave the Goal open. The decision review asks the operator (§6.3). |
+| All closed, for any reason (D19) | Close the Goal as completed, with a comment that lists the sub-issues |
 
-`tick` leaves a Goal with a hold alone. A failed read changes nothing. Goal
-close is not cadence work: a failed close is tried again on the next tick.
+`tick` leaves a Goal with `ai:needs-human-decision` alone. A failed or
+incomplete read changes nothing. Goal close is not cadence work: a failed close
+is tried again on the next tick.
 
-An open owner task keeps its Goal open, as every open sub-issue does. A Goal
-that expects more work than it lists keeps a placeholder sub-issue open until
-that work is planned (§6.1).
+A Goal that expects more work than it lists keeps an open placeholder
+sub-issue, such as "Plan the …", until that work is drafted.
 
 ### 5.6 Scope, cadence, and restart
 
 **Scope**
 
 - `tick` may read any blocker, parent, or sibling.
-- Dispatch and the readiness report cover only items that the run may launch:
-  every candidate in a full queue, the listed issues for `--only`, and the
-  target issue for a positional target. Goal close runs only in a full-queue
-  tick.
+- Dispatch covers only items that the run may launch: every candidate in a full
+  queue, the listed issues for `--only`, and the target issue for a positional
+  target. Goal close runs only in a full-queue tick.
 - With `--only '#A'`, `tick` refuses `#A` while its blocker `#B` is open. It does
   not launch `#B` instead.
 - HARVEST, reconciliation, and admission keep their current scope.
 
-**Cadence.** An issue that waits for a blocker or for the operator is not work.
-A `ready` `ai:available` issue is work. An `unknown` verdict keeps the loop
-warm.
+**Cadence.** An item is work only when dispatch would start it: cadence
+applies every exclusion in §5.4, not only the verdict. So an issue that waits
+for a blocker or for the operator is not work, and neither is a Goal, an issue
+that an open PR closes, an item with a stage label that its type cannot carry,
+or an item whose pickup label someone else added. A `ready` `ai:available` issue that passes §5.4 is work. An `unknown`
+verdict keeps the loop warm.
 
 | The blocker is... | Loop behavior |
 |---|---|
 | Running an engine | The in-flight poll keeps the loop warm |
-| Waiting for a human merge at `ai:ready-for-human`, or for manual work | The quiescent heartbeats apply: one every 1800 seconds, three times by default. If the blocker closes in that window, the next heartbeat reports the dependent as ready. |
-| Closed while the loop is stopped | The next tick reports the dependent. Run `tick --loop` again after the merge. |
+| Waiting for a human merge at `ai:ready-for-human`, or for manual work | The quiescent heartbeats apply: one every 1800 seconds, three times by default. If the blocker closes in that window, the next heartbeat dispatches a waiting `ai:available` dependent. An `ai:planned` dependent waits for the operator. |
+| Closed while the loop is stopped | The next tick decides. Run `tick --loop` again after the merge. |
 
 After the operator confirms a start, the next tick dispatches the issue. A
 positional target that waits keeps polling, as every non-terminal target does
@@ -374,349 +553,152 @@ names the waiting issues.
 
 **Changes**
 
-- `pipeline.py`: add `LABEL_PLANNED`, `LABEL_OWNER_TASK`, `LABEL_GOAL`,
-  `LABEL_PROPOSED`, `LABEL_PLAN_CHANGES`, and `LABEL_PLAN_REVIEWED` to the
-  vocabulary, the dependency verdict and the precedence rules to the
-  eligibility decision, and the priority sort key. The plan review labels are
-  added in this phase, so that the precedence that keeps a plan in review from
-  dispatch exists before Phase 2 writes them.
-- `tick.py`: the `-is:blocked` filter, the shared live reader, the readiness
-  report and its notification record, Goal close, the launch check, and stop
-  notices that list both report groups.
-- `status.sh`: show a held item only under its hold, and show both report
-  groups, issues waiting for blockers, Goals that cannot close, and the plans
-  in review by their Goal's review stage.
+- `pipeline.py`: add `LABEL_GOAL`, `LABEL_PROPOSED`, and `LABEL_PLANNED` to the
+  vocabulary, and the dependency verdict, the precedence rules, the type check
+  for stage labels, and the label-actor check (D18) to the shared pickup rule.
+- `tick.py`: the shared live reader with label events, the label-event read
+  at PR admission, the paginated dispatch query, Goal close, the launch check,
+  and the final reviewer and fixer check.
+- The setup skill: provision the three planning labels.
+- `status.sh`: show the planning labels as planning labels, not as parked
+  items.
 - Docs: the tick README (cadence, target, and `--only`), the PR guidelines (the
   label rules in §2.1), internals, and architecture.
 
-**Verification.** The implementation issue lists the individual cases. These
+**Verification.** The implementation issues list the individual cases. These
 are the acceptance obligations:
 
-- On real GitHub issues: `-is:blocked` excludes a blocked issue and includes it
-  after its blocker closes. A blocker closed as `NOT_PLANNED` unblocks the
-  issue in search, but the live read returns `canceled`.
-- Unit tests: every verdict row, the precedence rules (including an
-  `ai:proposed` issue that also carries `ai:available`, which is not
-  dispatched), the priority order, and agreement between cadence and dispatch
-  on the same input.
-- Subprocess tests that run the real `tick.sh` with `gh` shims: each report
-  group and its single notification, a ready owner task that is reported and
-  never dispatched, no label write for any verdict, each Goal-close row, the
-  launch check against a reopened blocker, each run mode, and a restart after a
-  quiescent stop.
+- Unit tests: every verdict row, and the precedence rules, including an
+  `ai:proposed`, `ai:planned`, or `ai:goal` issue that also carries
+  `ai:available`, a Goal without `ai:goal` at `ai:available`, an issue that an
+  open PR closes, a PR with a planning label at `ai:revised`, an issue with
+  `ai:available` and `ai:ready-for-human`, and a PR with `ai:revised` and
+  `ai:available`, an issue whose `ai:available` another login or a bot added,
+  a PR whose `ai:revised` another login added, and a label event that the read
+  does not find. None is dispatched. A blocker closed as `NOT_PLANNED` gives
+  `ready`, and a Goal with a dropped sub-issue closes. Cadence and dispatch
+  agree on the same input.
+- Subprocess tests that run the real `tick.sh` with `gh` shims: no label write
+  for any verdict, each Goal-close row, a Goal without `ai:goal` that has
+  sub-issues, the launch check against a reopened blocker and against a hold or
+  `ai:planned` added during setup (no engine and no label write, on the Claude
+  and the Codex route), the launch check against an issue closed during setup,
+  a reviewer and a fixer launch against `ai:planned` added during setup (no
+  engine, no label write, and the approved input still unused), a ready issue
+  after 200 waiting issues, queues in which every issue waits, or holds only a
+  Goal or only an issue that an open PR closes (the loop reaches its quiescent
+  stop), each run mode, and a restart after a quiescent stop.
 - End to end on real GitHub: `A` is blocked by `B`, `B` has `ai:available`, and
-  `A` has `ai:planned`. `tick` starts `B`. After `B`'s PR merges, `tick` reports
-  `A` as ready and does not start it. After the operator confirms `A`, the next
-  tick starts `A`. After `A`'s PR merges, `tick` closes the Goal.
-- On this repository's trial board (§8): the first Phase 1 tick reports the
-  trial's ready issues and dispatches nothing except `ai:available` issues.
+  `A` has `ai:planned`. `tick` starts `B` and not `A`. After `B`'s PR merges,
+  `tick` still does not start `A`. After the operator moves `A` to
+  `ai:available`, the next tick starts `A`. After `A`'s PR merges, `tick` closes
+  the Goal. A second run gives `A` `ai:available` while `B` is open: `tick`
+  skips `A` until `B` closes. A third run adds `ai:available` to `A` from a
+  second account: `tick` does not start `A`.
+- On this repository's trial board (§8): the first Phase 1 tick dispatches only
+  `ai:available` issues whose verdict is `ready`, and starts no `ai:proposed`
+  or `ai:planned` issue.
 
-## 6. Phase 2: interactive `/pr-pipeline:plan`
+## 6. Planning in interactive sessions
 
-### 6.1 Workflow
+The interactive `/pr-pipeline:plan` skill of the earlier revision is cut: its
+publication procedure, its review stages and manifest, its confirmation
+records, and its decision review. Planning happens in the operator's
+interactive sessions, for example with Orca workers and an independent Codex
+review. GitHub holds the result, and the labels in §2.1 hold the decisions.
 
-1. **Intake.** The skill clarifies the scope and the acceptance criteria.
-2. **Reconnaissance.** The skill inspects the configured base ref and records
-   its SHA. It never assumes `main`. It also reads the open issues and Goals with
-   their labels, parents, and `blockedBy` edges, the `## File ownership`
-   sections, the files that open PRs change, and the open PRs that reference
-   each issue.
-3. **Draft.**
-   - The skill prefers independent vertical slices. It adds `blockedBy` only
-     for a real interface, schema, or sequencing dependency.
-   - A one-issue goal becomes one issue that follows the
-     [issue-creation guideline](pr-guidelines.md#issue-creation), with no Goal.
-   - A larger goal becomes a Goal issue (`ai:goal`, the rationale, the base SHA,
-     and a Mermaid graph) and bounded sub-issues with their `blockedBy` edges.
-   - A Goal is one outcome that can finish. A milestone, or a pool of
-     candidates that never completes as a whole, is not a Goal.
-   - The plan adopts an existing open issue when that issue already describes a
-     member's work (D14). It does not draft a second issue for the same work.
-   - Work that only the operator can do becomes an owner task
-     (`ai:owner-task`): for example, a deploy, a check on a real device, a legal
-     input, or a scope decision.
-   - `blockedBy` links issues only. A blocker that is not an issue becomes one:
-     a decision or an outside event becomes an owner task that the operator
-     closes, and a PR with no issue becomes the owner task "Merge PR #N".
-   - A blocker delays the start of an issue, not its finish. When one step of an
-     issue needs other work to complete first, such as a deploy check after
-     several features merge, that step becomes its own issue, blocked by all of
-     that work.
-   - When the Goal needs more work than the plan can draft now, the plan adds a
-     placeholder sub-issue in the backlog ("Plan the …"), blocked by the issues
-     it depends on. Without it, the Goal closes when its listed sub-issues
-     complete (§5.5).
-   - Each issue's `## Done when` section carries its definition of done: the
-     Phase A declaration (entry point and mode, invariant and owner, shared
-     boundary, and engine contract), or the line
-     `Definition of done: n/a — <reason>`.
-   - The draft has no priority labels. At confirmation, each approved issue
-     gets the priority label that the operator chooses. All approved children
-     of one Goal share it, and the Goal has it too. An issue or Goal in the
-     backlog has no priority label (D12).
-   - File-ownership overlaps between issues that can run at the same time are
-     shown as advisory warnings. A file that more than a quarter of the open
-     issues name would produce a warning on almost every pair. The skill lists
-     such a file once, with the number of issues that name it, instead of a
-     warning for each pair.
-4. **Agree the scope.** The skill shows the Goal and the list of issues, with
-   the purpose and the planned blockers of each. The operator agrees, or asks
-   for changes, which return to step 3. Agreement approves the list of issues to
-   publish. It approves no issue for implementation.
-5. **Publish the proposal** under the operator's login, through §6.2. The
-   existing author trust check depends on that login. The Goal and every new
-   issue get `ai:proposed`, and no issue gets a priority label (D15).
-6. **Independent review.** One read-only review covers the whole published
-   plan: the Goal, every member, the edges, the definitions of done, and the
-   base SHA. The skill reads them back from GitHub for the reviewer (see
-   **Reviewer route**). A subagent of the session that wrote the plan does not
-   count as independent. The reviewer has no GitHub write authority, so the
-   skill posts each result on the Goal as a comment. The Goal's stage then
-   follows the result (D16):
-   - **A blocker or a major finding:** the Goal moves to `ai:plan-changes`. The
-     skill fixes the issues and the edges on GitHub, redraws the Goal's Mermaid
-     graph from the live edges, and posts a revision note that answers each
-     finding. The Goal then returns to `ai:proposed`, and the review runs again.
-     A fix that adds or removes an issue changes the agreed scope, so the skill
-     asks the operator first.
-   - **No blocker and no major finding:** the Goal moves to `ai:plan-reviewed`.
-     The result comment records a manifest in a marker: each member, a digest
-     of its body, its `blockedBy` set, and the base SHA. The skill trusts a
-     manifest only in a comment that the operator's login posted.
-   - **The round limit is reached** and a blocker or a major finding remains:
-     the Goal also gets `ai:needs-human-decision`, and the skill stops. The
-     decision review shows the open findings (§6.3).
+### 6.1 The planning funnel
 
-   The session can stop at any stage. A later `/pr-pipeline:plan` run finds the
-   Goal by its stage label and continues (§6.3).
-7. **Confirm one by one.** The skill first compares the manifest with GitHub. If
-   a member's body, the member set, or an edge changed after the clean review,
-   the Goal returns to `ai:proposed`, and the review runs again. Otherwise the
-   skill shows each issue with its review result. The operator chooses one
-   answer per issue:
-   - **Start now:** the issue gets `ai:available`. The skill offers this answer
-     only when the live read finds no blocker that is still open or not
-     complete.
-   - **Approve, start later:** the issue gets `ai:planned`.
-   - **Owner task:** the issue gets `ai:owner-task`.
-   - **Backlog:** the issue gets `backlog` and no priority label. It is not
-     approved.
-   - **Edit:** the skill makes the change, and the Goal returns to
-     `ai:proposed` for another review round.
-   - **Drop:** the skill closes a new issue as not planned. An adopted issue
-     leaves the Goal: the skill removes its parent link and the edges that the
-     plan added, and the issue gets `backlog`.
+1. **Draft.** An agent in the operator's session drafts the Goal and its issues
+   on GitHub, under the operator's login, because `tick` trusts only issues by
+   that author:
+   - a Goal issue with the goal's purpose and its sub-issue links. `ai:goal` is
+     optional (D6);
+   - bounded sub-issues that follow the
+     [issue-creation guideline](pr-guidelines.md#issue-creation), each with its
+     `## Done when` section;
+   - `blockedBy` edges only for a real interface, schema, or sequencing
+     dependency. A blocker that is not an issue becomes one, for example "Merge
+     PR #N";
+   - existing open issues as sub-issues, when they already describe a member's
+     work (D14).
 
-   The operator chooses the plan's priority at the first approval, and each
-   approved issue gets it. When no member has `ai:proposed` any more, the skill
-   replaces the Goal's stage label with that priority label, or with `backlog`
-   if the operator approved no member.
+   The agent adds `ai:proposed` to each new draft, the Goal included. It does
+   not add `ai:proposed` to an issue that already carries another `ai:` label.
+2. **Review.** An independent reviewer, such as a Codex worker that did not
+   write the plan, checks the drafts and posts its findings as comments. The
+   agent fixes the issues and the edges on GitHub. No label records the review.
+3. **Approve.** The operator checks each draft. An approved issue gets
+   `ai:planned`, and then loses `ai:proposed` (D5). A rejected or deferred draft
+   loses `ai:proposed`, or the operator closes it as not planned. On an
+   approved Goal, the operator removes `ai:proposed`.
+4. **Start.** The operator moves each issue from `ai:planned` to `ai:available`
+   when it should start. The Goals view lists the candidates as Ready to start.
+   An issue with no open blocker can go straight to `ai:available`.
+5. **Run.** `tick` dispatches each `ai:available` issue after the dependency
+   check (§5.2), and closes the Goal when all of its sub-issues complete (§5.5).
 
-   An adopted issue that already has an `ai:` label other than `backlog` (an
-   approval label, an in-flight stage, or a hold) keeps it. The skill offers
-   only **Keep** or **Drop** for it.
+### 6.2 Rules for agents
 
-   The skill refuses to approve an issue whose planned blocker is in the backlog
-   or dropped, unless the operator removes or replaces that edge.
+An agent that acts for the operator in a session:
 
-A one-issue plan has no Goal. The issue itself carries the review stage labels,
-and its confirmation replaces them with the answer's label.
+- adds `ai:proposed` only to its own new drafts and to unlabeled issues that
+  no open PR closes;
+- never adds `ai:planned` or `ai:available`, and never removes `ai:proposed` or
+  `ai:needs-human-decision`. These are the operator's decisions;
+- never changes a label on an item under pipeline custody
+  ([PR guidelines](pr-guidelines.md#pipeline-label-authority));
+- before the operator starts an issue, checks that no open PR already closes it.
+  The Goals view also shows this case (§2.4, issue row 8).
 
-**Reviewer route.** The spec reviewer uses the PR reviewer's route and
-isolation: a scrubbed environment, a read-only sandbox, output accepted only
-against a schema, and no GitHub write authority. It receives only issue content
-that the operator wrote, as the `trusted_review_candidate` gate requires. Other
-open work appears only as its number, title, and file ownership. The plan is on
-GitHub during the review, so before each round the skill checks each member's
-author and last editor. It stops when either is not the operator. Today the
-review stage accepts only `codex` (`_VALID_ENGINES_BY_STAGE`), so the spec
-reviewer runs Codex until a second review engine exists. Adding one is a
-separate change, shared with the PR reviewer, because each engine needs its own
-read-only isolation.
+### 6.3 The cut Phase 2 issues
 
-### 6.2 Publication
+The cut removes the planned work of Goal #165 (#159 to #162, #173) and of Goal
+#169 (#167, #168), and #177 under Goal #147. The owner decides whether to close
+them. #158, which carries the definition-of-done declaration in each issue's
+`## Done when`, does not depend on the plan skill and can proceed on its own.
 
-GitHub has no multi-issue transaction. The skill relies on two facts instead of
-its own state:
-
-- `tick` acts only on issues with `ai:` labels. An issue without them is
-  outside the pipeline.
-- While the skill holds the tick lock (`.claude/worktrees/.tick.lock`), no tick
-  runs on this machine. A tick that starts meanwhile exits `5`, and the loop
-  retries on its short poll.
-
-The skill saves the agreed plan text to
-`.claude/worktrees/.plan-drafts/<plan-id>.md`, so that a rerun publishes the
-same text. The file holds content only. GitHub holds the state.
-
-**Steps.** The skill holds the tick lock for all of them.
-
-1. Create each new issue with `--title` and `--body` only. Every body carries
-   `<!-- pr-pipeline:plan=<plan-id> member=<key> -->`. Labels stay off, so the
-   issue stays outside the pipeline. The type, parent, and dependency flags stay
-   off too: in gh 2.94.0 they go in a second request after the create, and gh
-   prints the URL only after that request succeeds
-   ([source](https://github.com/cli/cli/blob/v2.94.0/pkg/cmd/issue/create/create.go#L409-L424)).
-   The skill does not create or edit an adopted issue. The Goal's body lists it,
-   and the Goal's marker identifies the plan.
-2. If a create fails without a URL, find the issue by its marker through the
-   REST issue list
-   (`GET /repos/{o}/{r}/issues?creator=<login>&state=all&sort=created`), not
-   through search, which lags. Retry the create only when no issue has the
-   marker.
-3. Add each parent and `blockedBy` relationship that does not exist yet. Then add
-   the Mermaid graph to the Goal body. If an adopted issue already has another
-   parent, stop and ask the operator. GitHub allows one parent for each issue,
-   and moving an issue to another Goal is the operator's decision.
-4. Read the whole plan back from GitHub. Each marker matches one issue, each
-   new issue's body is as drafted, the Goal's sub-issues are exactly the
-   planned issues, each issue's `blockedBy` set is exactly the planned set, no
-   new member has an `ai:` label, and each adopted member still has the labels
-   that reconnaissance read. If anything differs, stop and show the difference.
-5. Apply the proposal labels: `ai:goal` and `ai:proposed` on the Goal, and
-   `ai:proposed` on each new issue. An adopted issue with no `ai:` label, or
-   with only `backlog`, changes by D5: add `ai:proposed`, confirm, then remove
-   `backlog`. An adopted issue with any other `ai:` label keeps it. No issue
-   gets a priority label. Read each label back.
-6. Release the tick lock.
-
-A rerun repeats the same steps. Each step reads GitHub first and skips work that
-is already done, so a crash at any point needs no other recovery. `tick` never
-starts an `ai:proposed` issue (§2.1, rule 3), so a crash leaves nothing that
-can start early. The edges matter again at confirmation, which reads them live
-(§6.1). The skill asks the operator not to edit plan issues during publication
-and review.
-
-**Later writes.** The review stage changes, the fixes, and the confirmation
-answers (§6.1 steps 6 and 7) follow D5. The skill holds the tick lock while it
-writes, and it reads each label back.
-
-**Residual risk.** A create whose response was lost could land after the lookup
-in step 2. Step 4 then finds two issues with one marker, and it stops.
-
-### 6.3 Decision review
-
-Running `/pr-pipeline:plan` without a goal starts a decision review. The skill
-reads GitHub live, finds every question that waits for the operator, and asks
-them in this order:
-
-| Situation | Question | Answers |
-|---|---|---|
-| **Plan in review:** a Goal with `ai:proposed`, `ai:plan-changes`, or `ai:plan-reviewed` | The skill shows the Goal's stage, its latest review result, and its members. Continue the plan? | **Continue:** run the next step for the stage: a review round, the fixes, or the confirmation (§6.1). **Later:** no change. **Backlog:** each `ai:proposed` member gets `backlog`, and the Goal's stage label becomes `backlog`. **Drop:** close the Goal and its new issues as not planned. Adopted members leave the Goal and get `backlog`. |
-| **Ready:** an `ai:planned` issue whose blockers all closed as `COMPLETED` | Start it now? The skill lists all ready issues together, so the operator can start them all at once or one by one. | **Start:** add `ai:available`, confirm, remove `ai:planned`. **Not yet:** no change. **Backlog:** add `backlog`, confirm, remove `ai:planned` and the priority label. **Drop:** close the issue as not planned. |
-| **Not sure:** an `ai:planned` or skipped `ai:available` issue with a blocker that was canceled or cannot be read | The skill shows each such blocker, its `stateReason` or error, and its title. Start it anyway, or re-plan? | **Start anyway:** remove each canceled or unreadable blocker edge, because that dependency no longer applies. Then the issue gets `ai:available`, or keeps it. The dependency check then finds no unfinished blocker. **Re-plan:** replace the blocker edge with an edge to the issue that now does that work; the issue keeps or gets `ai:planned`. **Backlog** or **Drop**, as above. |
-| **Held:** an open issue, other than a Goal in review, with `ai:hold` or `ai:needs-human-decision` | The skill shows the latest hold or escalation comment, its age, and the state of the issue's blockers. A hold can outlive its cause: for example, a PR with no issue fixes the cause, and no blocker edge records that. Release the hold? | **Start** (only with no open blocker): add `ai:available`, confirm, remove the hold. **Later:** add `ai:planned`, confirm, remove the hold. **Keep:** no change. **Backlog** or **Drop**, as above. |
-| **Available while blocked:** an `ai:available` issue with an open blocker | It starts automatically when its blockers complete (§2.1). Keep that, or ask first? | **Keep:** no change. **Ask first:** add `ai:planned`, confirm, remove `ai:available`. |
-| **Interrupted change:** an issue with both `ai:planned` and `ai:available`, or with `ai:proposed` and an approval label | Which state is correct? | Keep one label and remove the other |
-| **Goal not sure:** a Goal whose sub-issues are all closed, but not all as `COMPLETED` | Close the Goal? | **Close as completed**, **close as not planned**, or **add work**, which returns to planning |
-
-The review also lists the ready owner tasks. It asks nothing about them: the
-operator closes each one when the work is done.
-
-A Goal that reached the review round limit carries `ai:needs-human-decision`
-and its stage label (§6.1). The skill shows its open findings. Releasing the
-hold returns the plan to **Continue**.
-
-Every label change follows D5. The skill holds the tick lock while it writes,
-and it reads each label back.
-
-**Duplicate-start guard.** Before it adds `ai:available`, the skill refuses an
-issue that already has an open or merged closing PR, so an answer never starts
-a second implementation. It also checks the open PRs in the same repository
-that reference the issue without closing it, such as a PR whose body says
-"Part of #N". GitHub lists them in the issue's timeline as
-`CrossReferencedEvent` items with `willCloseTarget: false`. For such a PR, the
-skill shows it and asks: continue that PR, or start the issue again. Merged
-references are not checked, because most of them only mention the issue. For
-example, on 2026-11-29 #19 had one open PR that implements part of it (#66) and
-six merged PRs that only mention it.
-
-### 6.4 Phase 2 changes and verification
-
-**Changes**
-
-- `skills/plan/SKILL.md`: the procedures in §6.1 to §6.3.
-- `skills/plan/lib/`: a standard-library helper for the tick lock, the marker
-  lookup, adoption, the relationship writes, the read-back, the label changes,
-  the review manifest, and the duplicate-start guard. The helper makes the publication and answer
-  rules testable against `gh` shims.
-- `skills/plan/prompts/spec-reviewer.txt` and its output schema.
-- `skills/definition-of-done/SKILL.md`: when the issue already carries a Phase A
-  declaration, the implementer checks it against the code before the first edit
-  and records any correction, instead of writing a new declaration. Phase B is
-  unchanged.
-- `docs/working/pr-guidelines.md`: the `## Done when` section carries the
-  declaration.
-
-**Verification**
-
-- Publication against `gh` shims: a lost create response, a relationship
-  failure, a crash between any two steps followed by a rerun, a rerun after full
-  success that makes no writes, a stop on a duplicate marker, an adopted issue
-  that keeps its body and its in-flight label, a stop on an adopted issue that
-  already has a parent, and proposal labels with no priority label on every
-  published member.
-- Review loop against `gh` shims: each Goal stage change, a fix that adds an
-  issue and asks the operator first, the round limit, a changed body or edge
-  after the clean review that returns the Goal to `ai:proposed`, a manifest in
-  a comment by another login that is ignored, a member edited by another login
-  that stops the review, and a stopped session that continues from the Goal's
-  stage label.
-- Confirmation and decision review: each answer, including **Drop** for a new
-  and for an adopted issue, the Goal's stage label replaced after the last
-  answer, each decision review situation and answer, a partial label change,
-  the refusal when a closing PR exists, and the question when an open PR
-  references the issue without closing it.
-- End to end on real GitHub: plan a two-issue goal where `A` is blocked by `B`,
-  publish it, run a review round, confirm both, and confirm the Phase 1
-  end-to-end result. The review loop's fix path is proved against `gh` shims
-  with recorded reviewer results, because a real reviewer's findings are not
-  repeatable.
-
-### 6.5 Lifecycle example
+### 6.4 Lifecycle example
 
 The operator plans Goal `G` with the sub-issues `A`, `B`, and `C`.
 
 | Event | Result |
 |---|---|
-| The operator agrees the scope, and the skill publishes the proposal | `G` has `ai:goal` and `ai:proposed`. `A`, `B`, and `C` have `ai:proposed`. No issue has a priority label. `tick` starts nothing. |
-| The review finds that `A` uses an interface that `B` adds | `G` moves to `ai:plan-changes`. The skill adds the edge "`A` is blocked by `B`", posts a revision note, and returns `G` to `ai:proposed`. |
-| The second review round is clean | `G` moves to `ai:plan-reviewed`, and the result comment records the manifest |
-| The operator starts `B` now, approves `A` to start later, and puts `C` in the backlog | `G` has `ai:goal` and its stage label is gone. `B` has `ai:available`, `A` has `ai:planned`, and `C` has `backlog`. `G`, `A`, and `B` have the same priority label. `C` has none. `tick` starts `B`. |
-| `B`'s PR reaches `ai:ready-for-human` | `A` waits, and the loop sends heartbeats (§5.6) |
-| The operator merges `B`'s PR, and `B` closes as `COMPLETED` | The next tick reports `A` as **ready** and sends a notification. Nothing starts. |
-| The operator runs the decision review and starts `A` | `A` gets `ai:available`. The next tick starts it. |
-| `B` closes as `NOT_PLANNED` instead | The next tick reports `A` as **not sure** and names `B`. The decision review offers start anyway, re-plan, backlog, or drop. |
-| `A` closes as `COMPLETED`, and the operator later approves `C`, gives it `G`'s priority, and completes it | `tick` closes `G` |
+| An agent drafts `G`, `A`, `B`, and `C`, with "`A` is blocked by `B`" | `G`, `A`, `B`, and `C` have `ai:proposed`. The Goals view shows them as Proposals. `tick` starts nothing. |
+| A Codex worker reviews the drafts and finds a missing edge | The agent adds the edge and answers the comment. No label changes. |
+| The operator approves `A` and `B`, and defers `C` | `A` and `B` have `ai:planned`. `C` has no `ai:` label: it is outside the pipeline, and `G`'s detail lists it in one line. The operator removes `ai:proposed` from `G`. |
+| The operator starts `B` | `B` gets `ai:available`. The next tick starts it. `A` shows as Blocked. |
+| `B`'s PR reaches `ai:ready-for-human` | The Goals view shows `B`'s PR as Needs you. `A` waits, and the loop sends heartbeats (§5.6). |
+| The operator merges `B`'s PR, and `B` closes as `COMPLETED` | `A` shows as Needs you: ready to start. Nothing starts. |
+| The operator moves `A` to `ai:available` | The next tick starts `A` |
+| The operator drops `B` instead, closed as not planned | `B` counts as completed and no longer shows (D19). `A` shows as Needs you: ready to start. |
+| `A` completes, and the operator completes or drops `C` | `tick` closes `G` |
 
 ## 7. Phase 3 (deferred)
 
-Phase 3 starts only after Phases 0 to 2 are proven in daily use.
+3A no longer waits for Phase 3. 3B needs its own design.
 
-- **3A. Read-only visualizer.** A separate tool shows sub-issues, `blockedBy`,
-  `stateReason`, labels, and overlap badges. It is needed only if the GitHub UI
-  and the Mermaid graphs are not enough. A future UI that changes state calls a
-  `pr-pipeline` command. It never writes workflow labels itself.
-- **3B. Unattended planning.** This includes `ai:plan-requested` intake. These
-  contracts come first:
-  1. Engine custody for the Goal review stages of Phase 2 (§6.1): in-flight
-     labels and markers in the stage tables, not reused PR review markers.
-  2. The Phase 2 review manifest, extended to approvals: a change to any member
-     makes the approvals of its siblings stale.
-  3. The §6.2 procedure without the human. Each write needs an operation
-     identity, and the two cases that Phase 2 gives to the operator need
-     automated rules: a lost create with no marker match, and a duplicate
-     marker.
-  4. The shared `max_in_flight` cap, provider cooldowns, round limits, and
-     plan-size limits.
-  5. Process-level probes: late holds, drift, a crash after the first write, a
-     lost create, mixed labels, and an edge inserted during a running
-     implementation.
+- **3A. Goals view in Mission Control.** GitHub's saved views show a Goal's
+  progress, but no field in them shows whether an issue is blocked. The
+  pipeline also cannot read or create a saved view. So the read-only visualizer
+  becomes the Goals view of Mission Control, not a separate tool. It applies
+  §2.4 in three views: a Goals board, a plan map of the `blockedBy` edges, and
+  the pipeline map with a Goal filter. It writes nothing.
+  [mission-control-goals-mockup.html](mission-control-goals-mockup.html) is a
+  visual sample with a snapshot of this repository. Its markup is not the
+  implementation reference. Goal #147 holds the work:
+  - #175 adds the Goals view to the
+    [Mission Control design](mission-control-design.md). The stage rules
+    already follow §2.4 (component inventory §4.2, rows 4, 5, and 13).
+  - #176 builds it, after #120, #155, and #157.
+- **3B. Unattended planning.** An engine that drafts, reviews, or promotes plans
+  without the operator. The contracts that the earlier revision built for it
+  were cut with the plan skill, so 3B starts from a new design.
 
 ## 8. Trial on this repository
 
 On 2026-11-29, this repository's open issues were grouped by hand into Goals,
-using the labels and links that this proposal defines. `tick` does not support
+using the labels and links of the earlier revision. `tick` does not support
 them yet.
 
 | Goal | Priority | Sub-issues | Blocked-by links |
@@ -727,23 +709,24 @@ them yet.
 | #149 Safe beyond one operator and one repository | `backlog` | #21, #31, #35, #36, #41 | #36 by #35. #31 by #21. |
 | #150 Reconciliation refactor | `backlog` | #28, #38, #145 | #145 by #28 and #38 |
 
-#145 is a new placeholder (§6.1). The other members are adopted issues. Four
-open issues are not in a Goal: #127 is in flight, and #26, #37, and #69 are in
-the backlog. #39 waits for the owner to close it (§4).
+On 6 Dec 2026, #146, #150, and #39 were closed, and no open issue or PR
+carried `ai:blocked`. Goals #163, #164, #165, and #169 held the proposal of
+this design, at `ai:proposed`. Under this revision, `backlog` and the
+`priority:*` labels on the trial issues are user labels, and they can stay.
 
 **How the current `tick` treats the trial**
 
-- `ai:planned` and `ai:goal` are unknown `ai:` labels. No dispatch query
-  selects an item that carries only unknown `ai:` labels, so these issues stay
-  parked.
-- `tick` dispatches only `ai:available` issues. #34 is the only one, as it was
-  before the trial.
+- `ai:planned`, `ai:proposed`, and `ai:goal` are unknown `ai:` labels. No
+  dispatch query selects an item that carries only unknown `ai:` labels, so
+  these issues stay parked.
+- `tick` dispatches only `ai:available` issues.
 - `tick` ignores `backlog`, the `priority:*` labels, sub-issues, and `blockedBy`
-  links. It sends no readiness report, and it closes no Goal.
+  links, and it closes no Goal.
 
 **Until Phase 1 ships**, the operator follows the trial on GitHub: the Goal
 pages, the Blocked badge, and the search
-`is:open label:ai:planned -is:blocked`, which lists the planned issues with no
-open blocker. To confirm a start, the operator adds `ai:available`, and then
-removes `ai:planned`. Today's `tick` does not check blockers, so the operator
-confirms only an issue that this search lists.
+`gh issue list --search 'is:open label:ai:planned -is:blocked'`, which lists the
+planned issues with no open blocker. On 6 Dec 2026 it listed #19, #77, #116,
+and #119. To confirm a start, the operator adds `ai:available` and then removes
+`ai:planned`. Today's `tick` does not check blockers, so the operator confirms
+only an issue that this search lists.
