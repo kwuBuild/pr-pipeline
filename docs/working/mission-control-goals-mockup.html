@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mission Control Goals</title>
+<style>
+/* VOICE calm instrument: quiet until something needs you
+   IDEA Mission Control direction D, re-cut by goal: a goals board, a plan map, the D pipeline
+   PICTURE one row per goal with its tasks sorted into six stages; lanes of dependency chains; D's station map
+   COLOUR graphite and white only; white = needs you; orange reserved for alarms
+   TYPE system UI (SF), system mono for IDs and readouts
+   LAYOUT glass toolbar with tabs, title with four readouts, one surface per view, glass sheet on the right */
+:root{color-scheme:dark;--rev:#A3ACFF;--bg:#0A0B0D;--surf:#121316;--ink:#F2F2F0;--mut:#A3A3A8;--faint:#6E6E74;--hair:rgba(255,255,255,.07);--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink)}
+body{font:14px/20px -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip;min-height:100vh;background-image:radial-gradient(1100px 520px at 18% -8%,rgba(255,255,255,.06),rgba(255,255,255,0) 62%);background-repeat:no-repeat}
+a{color:var(--ink);text-underline-offset:3px}a:hover{color:var(--mut)}
+button,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.wrap{max-width:1240px;margin:0 auto;padding:20px max(16px,3vw) 96px;display:flex;flex-direction:column;gap:28px}
+.glass{background:rgba(30,31,35,.55);backdrop-filter:blur(24px) saturate(160%);-webkit-backdrop-filter:blur(24px) saturate(160%);border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.07)}
+@supports not (backdrop-filter:blur(1px)){.glass{background:#1C1D21}}
+.bar{position:sticky;top:12px;z-index:10;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;padding:6px 6px 6px 16px;border-radius:999px}
+.brand{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.brand small{font:12px var(--mono);color:var(--faint);font-weight:400}
+.tabs{display:flex;gap:2px}
+.tabs a{min-height:36px;display:inline-flex;align-items:center;padding:0 14px;border-radius:999px;text-decoration:none;color:var(--mut);font-weight:500}
+.tabs a:hover{color:var(--ink)}
+.tabs a[aria-current=page]{background:rgba(255,255,255,.10);color:var(--ink)}
+.snap{font-size:12px;color:var(--faint);padding:0 10px}
+.hero{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:20px 40px;padding:8px 4px 0}
+h1{margin:0;font-size:40px;line-height:44px;font-weight:700;letter-spacing:-.025em}
+.reads{display:flex;flex-wrap:wrap;gap:8px 36px}
+.rd{display:flex;flex-direction:column;gap:2px}
+.rd b{font:500 28px/32px var(--mono);letter-spacing:-.02em}
+.rd b small{font-size:15px;color:var(--faint);font-weight:400}
+.rd span{font-size:12px;color:var(--mut)}
+.rd.you b{color:var(--ink)}
+.surf{background:var(--surf);border-radius:24px;box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
+.lbl{font-size:12px;line-height:16px;color:var(--mut);font-weight:500;margin:0}
+.n{font:12px var(--mono);color:var(--faint)}
+/* tokens: one quiet style; white means it is your turn */
+.tk{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:8px;background:rgba(255,255,255,.07);border:0;font:12px var(--mono);color:var(--ink);white-space:nowrap;text-decoration:none}
+button.tk:hover,a.tk:hover{background:rgba(255,255,255,.14);color:var(--ink)}
+.tk.q{background:transparent;color:var(--mut);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}
+.tk.you{background:var(--ink);color:#0A0B0D}
+button.tk.you:hover{background:#fff;color:#0A0B0D}
+.tk.bk{box-shadow:none;outline:1px dashed rgba(255,255,255,.2);outline-offset:-1px;color:var(--faint)}
+.tk.rv{color:var(--rev);box-shadow:inset 0 0 0 1px rgba(163,172,255,.38);background:rgba(163,172,255,.06)}
+.tk.more{background:transparent;color:var(--faint);padding:0 2px}
+.tk.sel{box-shadow:0 0 0 2px var(--ink)}
+.ring{width:7px;height:7px;border-radius:50%;border:1.5px solid currentColor;flex:none;opacity:.8}
+.sq{width:6px;height:6px;border-radius:1px;background:currentColor;flex:none}
+.tri{width:0;height:0;border-left:6px solid currentColor;border-top:3.5px solid transparent;border-bottom:3.5px solid transparent;flex:none}
+.toks{display:flex;flex-wrap:wrap;gap:6px}
+.dots{display:flex;flex-wrap:wrap;align-items:center;gap:5px;background:none;border:0;padding:4px 0;text-align:left}
+.dots i{width:7px;height:7px;border-radius:50%;display:block}
+.dots .p{box-shadow:inset 0 0 0 1.25px #5A5B60}
+.dots .d{background:#8E8F94}
+.dots .r{box-shadow:inset 0 0 0 1.25px var(--rev)}
+.dots .b{box-shadow:none;outline:1.25px dashed #4A4B50;outline-offset:-1.25px}
+.dots .x{box-shadow:inset 0 0 0 1.25px #3E3F44;position:relative}
+.dots .x::after{content:"";position:absolute;left:0;right:0;top:3px;height:1.25px;background:#55565B}
+.tk.dr{text-decoration:line-through;text-decoration-color:#55565B}
+.dots b{font:12px var(--mono);color:var(--mut);font-weight:400;margin-left:4px}
+/* goals board */
+.board{display:grid;grid-template-columns:minmax(210px,1.6fr) repeat(5,minmax(0,1fr));padding:8px 20px 12px}
+.sh{grid-column:1/-1;display:flex;align-items:baseline;gap:8px;padding:24px 4px 10px;font-size:13px;line-height:16px;font-weight:600;color:var(--ink)}
+.sh .n{font-weight:400}
+.sh.rev::before,.dring{content:"";width:8px;height:8px;flex:none;border-radius:50%;border:1.5px dashed var(--rev);align-self:center;display:inline-block}
+.hc .lbl.rev{color:var(--rev)}
+.gr.bk .cell.g,.gr.bk .cell.k-na,.gr.bk .cell.k-prop,.gr.bk .cell.k-done{opacity:.5;transition:opacity .15s}.gr.bk:hover .cell,.gr.bk:focus-within .cell{opacity:1}
+.gr{display:contents}
+.hc{padding:14px 8px 12px;display:flex;align-items:baseline;gap:8px}
+.cell{padding:14px 8px;border-top:1px solid var(--hair);display:flex;align-items:flex-start}
+.cell.g{padding-left:4px}
+.gbtn{display:flex;flex-direction:column;align-items:stretch;gap:8px;width:100%;background:none;border:0;padding:0;text-align:left}
+.gbtn .t{font-size:15px;line-height:20px;font-weight:600;letter-spacing:-.005em}
+.gbtn:hover .t{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--faint)}
+.meta{display:flex;align-items:center;gap:10px;font:12px var(--mono);color:var(--faint)}
+.line{flex:1;max-width:120px;height:2px;border-radius:1px;background:rgba(255,255,255,.10);position:relative;overflow:hidden}
+.line b{position:absolute;inset:0 auto 0 0;background:var(--ink)}
+/* plan map */
+.mhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 20px;padding:16px 20px 4px 24px}
+.legend{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;font-size:12px;color:var(--mut)}
+.legend span{display:inline-flex;align-items:center;gap:8px}
+.sw{width:18px;height:12px;border-radius:4px;display:inline-block}
+.pill{min-height:32px;padding:0 12px;border-radius:999px;background:rgba(255,255,255,.06);border:0;font-size:12px;font-weight:500;color:var(--mut)}
+.pill:hover{color:var(--ink)}
+.mapwrap{overflow-x:auto;padding:4px 0 12px}
+.mapwrap.more{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 72px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 72px),transparent)}
+#map{display:block}
+#map text{font-size:12.5px;fill:var(--ink)}
+#map .id{font:11px var(--mono);fill:var(--faint)}
+#map .gt{font-size:13px;font-weight:600}
+#map .stg{font-size:12px;fill:var(--mut)}
+#map .stg.rev{fill:var(--rev)}
+#map .node,#map .lane-h{cursor:pointer}
+#map .node:focus{outline:none}
+#map .node:focus-visible rect.b,#map .node.sel rect.b{stroke:#fff;stroke-width:2}
+#map .edge{fill:none;stroke:rgba(255,255,255,.22);stroke-width:1.5}
+#map .edge.hot{stroke:var(--ink);stroke-width:2}
+#map .dim{opacity:.12}
+#map .fade{opacity:.2}
+/* pipeline (D geometry, scaled to fit) */
+.phead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 20px;padding:18px 24px 0}
+.gsel{min-height:34px;padding:0 12px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.10);font-size:13px;max-width:280px}
+.pfit{padding:20px 24px 24px;overflow:hidden}
+.pmap{position:relative;width:1192px;height:408px;transform-origin:0 0}
+.stn{position:absolute;width:168px;height:140px;padding:12px 14px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.07);border-radius:16px;display:flex;flex-direction:column;gap:4px}
+.stn .top{display:flex;justify-content:space-between;align-items:baseline}
+.stn .nm{font-size:13px;font-weight:600}
+.stn .c{font:500 22px/24px var(--mono)}
+.stn .lb{font:10px/13px var(--mono);color:var(--faint)}
+.stn .toks{margin-top:8px}
+.stn.zero{background:transparent;border-style:dashed;border-color:rgba(255,255,255,.07)}
+.stn.zero .nm,.stn.zero .c{color:var(--faint)}
+.arw{position:absolute;overflow:visible;fill:none;stroke:rgba(255,255,255,.22);stroke-width:1.5;stroke-linecap:round}
+.alab{position:absolute;font-size:12px;line-height:15px;color:var(--faint)}
+.plist{display:none;list-style:none;margin:0;padding:8px 20px 16px}
+.plist li{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:center;padding:12px 0 12px 22px}
+.plist li::before{content:"";position:absolute;left:4px;top:0;bottom:0;width:1.5px;background:rgba(255,255,255,.12)}
+.plist li::after{content:"";position:absolute;left:0;top:17px;width:9.5px;height:9.5px;border-radius:50%;background:var(--surf);box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.28)}
+.plist li.on::after{background:var(--ink);box-shadow:none}
+.plist li:first-child::before{top:18px}.plist li.last::before{bottom:calc(100% - 18px)}
+.plist .nm{font-size:14px;font-weight:600}.plist .c{font:500 15px var(--mono)}
+.plist li.zero .nm,.plist li.zero .c{color:var(--faint);font-weight:500}
+.plist .toks{grid-column:1/-1}
+.plist .hd{padding:18px 0 4px;color:var(--faint);font-size:12px}.plist .hd::before,.plist .hd::after{content:none}
+@media(max-width:700px){.pfit{display:none}.plist{display:block}}
+.next{display:flex;flex-wrap:wrap;align-items:center;gap:10px 28px;padding:16px 24px 20px;border-top:1px solid var(--hair)}
+.next .grp{display:flex;align-items:center;gap:10px}
+/* sheet */
+.sheet{position:fixed;top:12px;right:12px;bottom:12px;width:min(400px,calc(100vw - 24px));border-radius:24px;overflow:auto;padding:22px 24px;display:none;z-index:20;background:rgba(22,23,27,.88)}
+.sheet.open{display:block}
+.sheet h2{margin:8px 0 14px;font-size:22px;line-height:28px;font-weight:600;letter-spacing:-.015em;padding-right:44px}
+.sheet .sec{margin-top:22px;display:flex;flex-direction:column;gap:10px}
+.x{position:absolute;top:16px;right:16px;width:36px;height:36px;border-radius:50%;border:0;background:rgba(255,255,255,.08);font-size:17px;line-height:1;color:var(--mut)}
+.x:hover{color:var(--ink)}
+.state{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600}
+.why{margin:4px 0 0;color:var(--mut)}
+.btn{min-height:38px;padding:0 16px;border-radius:999px;border:0;background:rgba(255,255,255,.08);font-size:13px;font-weight:500}
+.btn:hover{background:rgba(255,255,255,.14)}
+.btn.pri{background:var(--ink);color:#0A0B0D}
+.btn.pri:hover{background:#fff}
+.acts{display:flex;flex-wrap:wrap;gap:8px}
+.muted{color:var(--faint)}
+.foot{color:var(--faint);font-size:12px;padding:0 4px;margin:0}
+@media(max-width:980px){.board{display:block;padding:4px 18px 8px}.gr.hcs{display:none}.gr{display:block;border-top:1px solid var(--hair);padding:14px 0}.gr:first-of-type{border-top:0}.cell{border:0;min-height:0;padding:5px 0;display:grid;grid-template-columns:7em minmax(0,1fr);align-items:center}.cell::before{content:attr(data-l);font-size:12px;color:var(--faint)}.cell.g{display:block;padding:0 0 6px}.cell.g::before{content:none}.cell:empty{display:none}}
+@media(max-width:640px){h1{font-size:32px;line-height:36px}.bar{border-radius:20px}.tabs{order:3;width:100%}.tabs a{flex:1;justify-content:center}.snap{display:none}.reads{gap:8px 24px}.sheet{top:auto;left:8px;right:8px;bottom:8px;width:auto;max-height:84vh}}
+@media(prefers-reduced-motion:no-preference){.sheet.open{animation:rise .3s cubic-bezier(.32,.72,0,1)}@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="bar glass">
+<span class="brand"><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><circle cx="4" cy="11" r="2.5" fill="#A3A3A8"></circle><circle cx="11" cy="11" r="2.5" fill="#F2F2F0"></circle><circle cx="18" cy="11" r="2.2" fill="none" stroke="#6E6E74" stroke-width="1.4"></circle></svg>Mission Control <small>kwuBuild/pr-pipeline</small></span>
+<nav class="tabs" aria-label="Views"><a href="#goals" data-v="goals">Goals</a><a href="#plan-map" data-v="plan-map">Plan map</a><a href="#pipeline" data-v="pipeline">Pipeline</a></nav>
+<span class="snap">Sample · GitHub as of 6 Dec</span>
+</header>
+
+<section class="hero">
+<h1 id="h1">Goals</h1>
+<div class="reads" id="reads"></div>
+</section>
+
+<main id="view"></main>
+<p class="foot">Visual sample with a GitHub snapshot from 6 Dec 2026. It is read-only: it changes nothing, on this page or on GitHub. Each detail names the change to make on GitHub or in your session. It does not model failed or partial reads, so it never shows a goal as Unavailable or a task as Readiness unknown (planning design §2.4). A blocker outside the snapshot is not drawn as a node: an open one is named on its node, and a completed one is listed only in the task's detail. The snapshot's sub-issues and pull requests all belong to this repository, no pull request closes a goal, and it does not model who added each label or who opened each item; the live view handles each of these (planning design §2.4, §5.4).</p>
+</div>
+
+<aside class="sheet glass" id="sheet" role="dialog" aria-modal="false" aria-labelledby="stitle"></aside>
+
+<script>
+{
+const RAW = {"repo":"kwuBuild/pr-pipeline","at":"2026-12-06","goals":[{"n":147,"t":"Mission Control monitor","l":["ai:goal","priority:P1"]},{"n":148,"t":"Independence release gate","l":["ai:goal","priority:P2"]},{"n":149,"t":"Safe beyond one operator and one repository","l":["ai:goal","backlog"]},{"n":163,"t":"Rename the hold label to ai:hold","l":["ai:goal","ai:proposed"]},{"n":164,"t":"Dependency-aware tick","l":["ai:goal","ai:proposed"]},{"n":165,"t":"Interactive /pr-pipeline:plan","l":["ai:goal","ai:proposed"]},{"n":169,"t":"Confirm starts in a running loop and escalate material plan changes","l":["ai:goal","ai:proposed"]}],"tasks":[{"n":18,"t":"Add the pr-pipeline-setup skill","s":"OPEN","r":null,"l":["ai:planned","priority:P2"],"g":148,"b":[{"n":19,"s":"OPEN","r":null,"t":"Build and run the L0-L4 independence validation ladder"}],"prs":[]},{"n":19,"t":"Build and run the L0-L4 independence validation ladder","s":"OPEN","r":null,"l":["ai:planned","priority:P2"],"g":148,"b":[],"prs":[]},{"n":21,"t":"Widen the issue-author set and restore allow_touching = false","s":"OPEN","r":null,"l":["backlog"],"g":149,"b":[],"prs":[]},{"n":28,"t":"Port reconciliation characterization tests","s":"OPEN","r":null,"l":["enhancement"],"g":null,"b":[],"prs":[{"n":59,"t":"test: characterize reconciliation effects and custody","l":["ai:changes-requested"]}]},{"n":31,"t":"Consolidate opt-in pickup scope and all-stage trust policy","s":"OPEN","r":null,"l":["enhancement","ai:needs-human-decision","backlog"],"g":149,"b":[{"n":21,"s":"OPEN","r":null,"t":"Widen the issue-author set and restore allow_touching = false"}],"prs":[]},{"n":34,"t":"Add offline process-level loop smoke tests with GitHub and engine shims","s":"OPEN","r":null,"l":["enhancement","ai:available","priority:P2"],"g":148,"b":[],"prs":[]},{"n":35,"t":"Probe the actual production reviewer command in preflight","s":"OPEN","r":null,"l":["bug","backlog"],"g":149,"b":[],"prs":[]},{"n":36,"t":"Harden reviewer credentials and verify the production launch boundary","s":"OPEN","r":null,"l":["enhancement","backlog"],"g":149,"b":[{"n":35,"s":"OPEN","r":null,"t":"Probe the actual production reviewer command in preflight"}],"prs":[]},{"n":37,"t":"Port CI-gated review promotion with complete evidence and durable retries","s":"OPEN","r":null,"l":["enhancement","deferred","backlog"],"g":null,"b":[],"prs":[]},{"n":41,"t":"Bind persistent pipeline state to its repository before target changes","s":"OPEN","r":null,"l":["bug","backlog"],"g":149,"b":[],"prs":[]},{"n":69,"t":"Add operator-controlled retention for completed harvest archives","s":"OPEN","r":null,"l":["backlog"],"g":null,"b":[],"prs":[]},{"n":77,"t":"Define the reference boundary for prompt-bound guidance","s":"OPEN","r":null,"l":["ai:planned","priority:P2"],"g":148,"b":[],"prs":[]},{"n":116,"t":"Add a read-only JSON status snapshot for dashboards","s":"OPEN","r":null,"l":["enhancement","ai:planned","priority:P1"],"g":147,"b":[],"prs":[]},{"n":119,"t":"Project silent tick outcomes into the event feed","s":"OPEN","r":null,"l":["enhancement","ai:planned","priority:P1"],"g":147,"b":[],"prs":[]},{"n":120,"t":"Build a read-only Mission Control web monitor","s":"OPEN","r":null,"l":["enhancement","ai:planned","priority:P1"],"g":147,"b":[{"n":175,"s":"OPEN","r":null,"t":"Add the Goals view to the Mission Control design"},{"n":116,"s":"OPEN","r":null,"t":"Add a read-only JSON status snapshot for dashboards"},{"n":121,"s":"OPEN","r":null,"t":"Add the Mission Control design spec to the repository"}],"prs":[]},{"n":121,"t":"Add the Mission Control design spec to the repository","s":"OPEN","r":null,"l":["documentation","priority:P1"],"g":147,"b":[],"prs":[{"n":122,"t":"docs: define the Mission Control design and observable states","l":["ai:ready-for-human"]}]},{"n":124,"t":"Automate release evidence: tag integrity, upgrade smoke, and receiver-verified notifications","s":"OPEN","r":null,"l":["ai:planned","priority:P2"],"g":148,"b":[{"n":19,"s":"OPEN","r":null,"t":"Build and run the L0-L4 independence validation ladder"}],"prs":[]},{"n":153,"t":"Rename the ai:blocked hold label to ai:hold","s":"OPEN","r":null,"l":["ai:proposed"],"g":163,"b":[],"prs":[]},{"n":154,"t":"Add the planning labels, their precedence, and priority dispatch order","s":"OPEN","r":null,"l":["ai:proposed"],"g":164,"b":[{"n":153,"s":"OPEN","r":null,"t":"Rename the ai:blocked hold label to ai:hold"}],"prs":[]},{"n":155,"t":"Check live blocked-by links before dispatch and before launch","s":"OPEN","r":null,"l":["ai:proposed"],"g":164,"b":[{"n":171,"s":"OPEN","r":null,"t":"Record GitHub's blocked-by responses for the dependency check"}],"prs":[]},{"n":156,"t":"Report approved issues that can start, and notify the operator once","s":"OPEN","r":null,"l":["ai:proposed"],"g":164,"b":[{"n":155,"s":"OPEN","r":null,"t":"Check live blocked-by links before dispatch and before launch"},{"n":154,"s":"OPEN","r":null,"t":"Add the planning labels, their precedence, and priority dispatch order"}],"prs":[]},{"n":157,"t":"Close a Goal when all of its sub-issues are complete","s":"OPEN","r":null,"l":["ai:proposed"],"g":164,"b":[{"n":154,"s":"OPEN","r":null,"t":"Add the planning labels, their precedence, and priority dispatch order"}],"prs":[]},{"n":158,"t":"Carry the definition-of-done declaration in each issue's Done when","s":"OPEN","r":null,"l":["ai:proposed"],"g":165,"b":[],"prs":[]},{"n":159,"t":"Add /pr-pipeline:plan drafting and idempotent proposal publication","s":"OPEN","r":null,"l":["ai:proposed"],"g":165,"b":[{"n":154,"s":"OPEN","r":null,"t":"Add the planning labels, their precedence, and priority dispatch order"}],"prs":[]},{"n":160,"t":"Add the independent spec review loop for published plans","s":"OPEN","r":null,"l":["ai:proposed"],"g":165,"b":[{"n":159,"s":"OPEN","r":null,"t":"Add /pr-pipeline:plan drafting and idempotent proposal publication"}],"prs":[]},{"n":161,"t":"Confirm a reviewed plan one issue at a time, with a duplicate-start guard","s":"OPEN","r":null,"l":["ai:proposed"],"g":165,"b":[{"n":160,"s":"OPEN","r":null,"t":"Add the independent spec review loop for published plans"},{"n":155,"s":"OPEN","r":null,"t":"Check live blocked-by links before dispatch and before launch"}],"prs":[]},{"n":162,"t":"Add the /pr-pipeline:plan decision review for pending operator questions","s":"OPEN","r":null,"l":["ai:proposed"],"g":165,"b":[{"n":161,"s":"OPEN","r":null,"t":"Confirm a reviewed plan one issue at a time, with a duplicate-start guard"},{"n":156,"s":"OPEN","r":null,"t":"Report approved issues that can start, and notify the operator once"}],"prs":[]},{"n":166,"t":"Plan Phase 3 of the planning design: visualizer and unattended planning","s":"OPEN","r":null,"l":["backlog"],"g":null,"b":[{"n":165,"s":"OPEN","r":null,"t":"Goal: Interactive /pr-pipeline:plan"}],"prs":[]},{"n":167,"t":"Let the planner confirm a start while the native tick loop is running","s":"OPEN","r":null,"l":["ai:proposed"],"g":169,"b":[{"n":162,"s":"OPEN","r":null,"t":"Add the /pr-pipeline:plan decision review for pending operator questions"}],"prs":[]},{"n":168,"t":"Let implementers correct local plan errors and escalate material changes","s":"OPEN","r":null,"l":["ai:proposed"],"g":169,"b":[{"n":161,"s":"OPEN","r":null,"t":"Confirm a reviewed plan one issue at a time, with a duplicate-start guard"}],"prs":[]},{"n":170,"t":"Roll out the ai:hold rename on this repository","s":"OPEN","r":null,"l":["ai:proposed"],"g":163,"b":[{"n":153,"s":"OPEN","r":null,"t":"Rename the ai:blocked hold label to ai:hold"}],"prs":[]},{"n":171,"t":"Record GitHub's blocked-by responses for the dependency check","s":"OPEN","r":null,"l":["ai:proposed"],"g":164,"b":[],"prs":[]},{"n":172,"t":"Release Phase 1 and run its end-to-end check on real GitHub","s":"OPEN","r":null,"l":["ai:proposed"],"g":164,"b":[{"n":170,"s":"OPEN","r":null,"t":"Roll out the ai:hold rename on this repository"},{"n":157,"s":"OPEN","r":null,"t":"Close a Goal when all of its sub-issues are complete"},{"n":155,"s":"OPEN","r":null,"t":"Check live blocked-by links before dispatch and before launch"},{"n":156,"s":"OPEN","r":null,"t":"Report approved issues that can start, and notify the operator once"},{"n":154,"s":"OPEN","r":null,"t":"Add the planning labels, their precedence, and priority dispatch order"}],"prs":[]},{"n":173,"t":"Release Phase 2 and run its end-to-end check on real GitHub","s":"OPEN","r":null,"l":["ai:proposed"],"g":165,"b":[{"n":172,"s":"OPEN","r":null,"t":"Release Phase 1 and run its end-to-end check on real GitHub"},{"n":160,"s":"OPEN","r":null,"t":"Add the independent spec review loop for published plans"},{"n":159,"s":"OPEN","r":null,"t":"Add /pr-pipeline:plan drafting and idempotent proposal publication"},{"n":161,"s":"OPEN","r":null,"t":"Confirm a reviewed plan one issue at a time, with a duplicate-start guard"},{"n":158,"s":"OPEN","r":null,"t":"Carry the definition-of-done declaration in each issue's Done when"},{"n":162,"s":"OPEN","r":null,"t":"Add the /pr-pipeline:plan decision review for pending operator questions"}],"prs":[]},{"n":174,"t":"Record the Goals view and plan-state rules in the planning design","s":"OPEN","r":null,"l":["documentation","priority:P1"],"g":147,"b":[],"prs":[{"n":178,"t":"docs: plan the Goals view and its plan-state rules","l":["ai:ready-for-human"]}]},{"n":175,"t":"Add the Goals view to the Mission Control design","s":"OPEN","r":null,"l":["documentation","ai:planned","priority:P1"],"g":147,"b":[{"n":174,"s":"OPEN","r":null,"t":"Record the Goals view and plan-state rules in the planning design"},{"n":121,"s":"OPEN","r":null,"t":"Add the Mission Control design spec to the repository"}],"prs":[]},{"n":176,"t":"Build the read-only Goals view in Mission Control","s":"OPEN","r":null,"l":["enhancement","ai:planned","priority:P1"],"g":147,"b":[{"n":155,"s":"OPEN","r":null,"t":"Check live blocked-by links before dispatch and before launch"},{"n":157,"s":"OPEN","r":null,"t":"Close a Goal when all of its sub-issues are complete"},{"n":120,"s":"OPEN","r":null,"t":"Build a read-only Mission Control web monitor"}],"prs":[]},{"n":177,"t":"Plan the Goals view's plan-change hand-off","s":"OPEN","r":null,"l":["backlog"],"g":147,"b":[{"n":176,"s":"OPEN","r":null,"t":"Build the read-only Goals view in Mission Control"},{"n":161,"s":"OPEN","r":null,"t":"Confirm a reviewed plan one issue at a time, with a duplicate-start guard"},{"n":162,"s":"OPEN","r":null,"t":"Add the /pr-pipeline:plan decision review for pending operator questions"}],"prs":[]}],"prs":[{"n":66,"t":"test: add the independence validation ladder","l":["ai:needs-human-decision"]}]};
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const GH = 'https://github.com/' + RAW.repo + '/';
+const HOLD = 'ai:needs-human-decision';
+const PLAN = ['ai:goal','ai:proposed','ai:planned'];
+const APPROVAL = ['ai:planned','ai:available'];
+const KNOWN = [...PLAN, 'ai:available', 'ai:implementing', HOLD];
+const ISSUE_ONLY = [...PLAN, 'ai:available', 'ai:implementing'];
+const PR_ST = ['ai:max-iterations','ai:ready-for-human','ai:fixing','ai:reviewing','ai:changes-requested','ai:implemented','ai:revised'];
+const PR_PAIR = [['ai:reviewing','ai:implemented'],['ai:reviewing','ai:revised'],['ai:fixing','ai:changes-requested']];
+const COLS = [['prop','Proposals'],['blk','Blocked'],['pipe','In pipeline'],['you','Needs you'],['done','Done']];
+const CNAME = Object.assign(Object.fromEntries(COLS), {na: 'Outside the pipeline', drop: 'Dropped'});
+const YOU_ST = new Set(['Ready for you','Needs decision','Round limit','Check labels']);
+const CHECK = '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M2 6.5l2.6 2.6L10 3.4"></path></svg>';
+
+/* The sample only reads its snapshot. Nothing on this page changes a label, an edge, or an issue. */
+const S = {goals: RAW.goals, t: new Map(RAW.tasks.map(t => [t.n, t])), prs: RAW.prs};
+let sel = null, sheetFor = null, gFilter = 'all', mapFocus = null, hideDone = false;
+
+const prio = L => { const m = L.map(x => /^priority:P(\d)$/.exec(x)).find(Boolean); return m ? +m[1] : null; };
+/* A blocker is identified by repository and number. b.x names another repository; such a blocker never matches a task here. */
+const local = b => !b.x || b.x === RAW.repo;
+const bst = b => { const t = local(b) && S.t.get(b.n); return t ? {s: t.s, r: t.r} : {s: b.s, r: b.r}; };
+const openB = t => t.b.filter(b => bst(b).s === 'OPEN');
+const oddB = t => t.b.filter(b => { const x = bst(b); return x.s === 'CLOSED' && x.r !== 'COMPLETED'; });
+const badB = t => t.b.filter(b => !['OPEN','CLOSED'].includes(bst(b).s));
+const refs = a => a.map(b => (local(b) ? '#' : b.x + '#') + b.n).join(', ');
+const goalOf = n => S.goals.find(g => g.n === n) || null;
+/* Planning design §5.2, first match. The sample has no failed reads, so it never shows "unknown". */
+const loose = () => S.prs.map(p => ({p, st: prStage(p.l)})).filter(x => x.st);
+const looseYou = () => loose().filter(x => YOU_ST.has(x.st));
+/* A PR that closes several shown issues is one item: count it once (planning design §2.4). */
+const onePR = is => { const seen = new Set(); return is.filter(i => !i.pr || (seen.has(i.pr) ? false : seen.add(i.pr))); };
+const verdict = t => badB(t).length ? 'unresolvable' : openB(t).length ? 'waiting' : 'ready';
+
+/* A PR's stage, as the Mission Control component contract (§4.2) defines it, without ai:blocked. */
+function prStage(L){
+  const h = x => L.includes(x), ai = L.filter(l => l.startsWith('ai:'));
+  if (h(HOLD)) return 'Needs decision';
+  if (!ai.length) return null;
+  const st = ai.filter(l => PR_ST.includes(l));
+  if (ai.some(l => ISSUE_ONLY.includes(l)) || !st.length) return 'Check labels';
+  if (st.length > 1 && !(st.length === 2 && PR_PAIR.some(([a, b]) => st.includes(a) && st.includes(b)))) return 'Check labels';
+  if (h('ai:max-iterations')) return 'Round limit';
+  if (h('ai:ready-for-human')) return 'Ready for you';
+  if (h('ai:fixing')) return 'Fixing';
+  if (h('ai:reviewing')) return 'Reviewing';
+  if (h('ai:changes-requested')) return 'Waiting for fixer';
+  return 'Awaiting review';
+}
+/* An issue's state: planning design §2.4, issue table, first match. */
+function info(t){
+  const h = x => t.l.includes(x), ai = t.l.filter(l => l.startsWith('ai:')), nPR = t.prs.length, prl = t.prs.map(p => 'PR ' + p.n).join(' and ');
+  if (t.s === 'CLOSED') return t.r === 'COMPLETED' ? {b:'done', why:'Closed as completed.'} : {b:'drop', why:'Dropped. It counts as completed and is not shown.'};
+  if (h(HOLD)) return {b:'you', st:'Needs decision', why:'It waits for your decision, and the pipeline leaves it alone.', next:'Answer on GitHub, then remove ai:needs-human-decision.'};
+  const prSt = ai.filter(l => PR_ST.includes(l));
+  if (prSt.length) return {b:'you', st:'Check labels', why:'It has ' + prSt.join(', ') + '. An issue cannot carry a pull request stage, so tick does not start it.', next:'Fix the labels on GitHub.'};
+  if (!ai.length && nPR > 1) return {b:'you', st:'Check labels', why:prl + ' all close it.', next:'Keep one PR and close the others on GitHub.'};
+  if (!ai.length && nPR === 1){ const p = t.prs[0], ps = prStage(p.l);
+    if (ps) return {b: YOU_ST.has(ps) ? 'you' : 'pipe', st: ps, pr: p.n, why: ps === 'Check labels' ? 'PR ' + p.n + ' has labels that match no single stage: ' + p.l.filter(l => l.startsWith('ai:')).join(', ') + '.' : 'PR ' + p.n + ' is at ' + ps.toLowerCase() + '.', next: ps === 'Ready for you' ? 'Review and merge PR ' + p.n + ' on GitHub.' : ps === 'Round limit' ? 'Decide on PR ' + p.n + ': merge it, fix it by hand, or close it.' : ps === 'Needs decision' ? 'Answer on PR ' + p.n + '.' : ps === 'Check labels' ? 'Fix the labels of PR ' + p.n + ' on GitHub.' : null}; }
+  if (h('ai:implementing')) return {b:'pipe', st:'Implementing', why:'An engine is implementing it.'};
+  if (h('ai:available') && PLAN.some(h)) return {b:'you', st:'Check labels', why:'It has ai:available and ' + PLAN.filter(h).join(', ') + '. A label change stopped halfway, so tick does not start it.', next:'Keep one of the labels on GitHub.'};
+  if (ai.length && nPR){ const ap = APPROVAL.filter(h), prs = t.prs.map(p => 'PR ' + p.n + ' (' + (prStage(p.l) || 'outside the pipeline').toLowerCase() + ')').join(' and ');
+    return {b:'you', st:'Check labels', why: (ap.length ? 'It still has ' + ap.join(', ') + ', but ' : 'It has ' + ai.join(', ') + ', and ') + prs + (nPR > 1 ? ' close' : ' closes') + ' it.' + (ap.length ? ' A start would duplicate the work, so tick skips it.' : ' The label would hide the PR.'), next: ap.length ? 'Remove the approval label, or close the PR.' : 'Remove ' + ai.join(', ') + ' on GitHub so the PR shows, or close the PR.'}; }
+  if (h('ai:proposed')) return {b:'prop', st:'Proposal', why:'A draft that waits for your check. The pipeline never starts it.', next:'To approve it, add ai:planned, then remove ai:proposed. To reject it, remove ai:proposed or close the issue as not planned.'};
+  if (APPROVAL.some(h)){
+    const v = verdict(t), pl = h('ai:planned'), ob = openB(t);
+    if (v === 'waiting') return {b:'blk', why: pl ? 'Approved. It waits for ' + refs(ob) + '.' : 'Queued, but tick skips it until ' + refs(ob) + (ob.length > 1 ? ' complete.' : ' completes.')};
+    if (v !== 'ready') return {b:'you', st:'Not sure', why: refs(badB(t)) + ' cannot be read.', next:'Fix the access, or remove that blocker link on GitHub.'};
+    if (pl) return {b:'you', st:'Ready to start', why:'Approved, and nothing blocks it.', next:'To start it, add ai:available, then remove ai:planned.'};
+    return {b:'pipe', st:'Queued', why:'Queued for the next tick.'};
+  }
+  const odd = ai.filter(l => !KNOWN.includes(l));
+  if (odd.length) return {b:'you', st:'Check labels', why:'No rule matches its labels: ' + odd.join(', ') + '.', next:'Check the labels on GitHub.'};
+  return {b:'na', why:'Outside the pipeline: it has no ai: label, so tick never starts it. It still keeps its goal open.' + (nPR ? ' ' + prl + ' closes it outside the pipeline.' : '') + (h('backlog') ? ' Its backlog label is a user label.' : '')};
+}
+function goalInfo(g){
+  /* A standalone issue outside the pipeline is not shown (§2.4, issue row 16). */
+  const ts = [...S.t.values()].filter(t => t.g === (g ? g.n : null) && (g || info(t).b !== 'na'));
+  const by = {drop: [], na: []}; COLS.forEach(([k]) => by[k] = []);
+  ts.sort((a, b) => a.n - b.n).forEach(t => by[info(t).b].push(t));
+  const closed = !!g && ts.length > 0 && ts.every(t => t.s === 'CLOSED');
+  const r = {ts, by, total: ts.length - by.drop.length, done: by.done.length, p: g ? prio(g.l) : null, proposal: !!g && g.l.includes('ai:proposed'), hold: !!g && g.l.includes(HOLD), avail: !!g && g.l.includes('ai:available'), empty: !!g && !ts.length, complete: closed};
+  /* Goal attention: planning design §2.4, first match. */
+  r.todo = !g ? null : r.hold ? 'hold' : r.avail ? 'labels' : null;
+  r.active = by.blk.length + by.pipe.length + by.you.length;
+  r.sect = !g ? 'none' : (r.todo || r.active) ? 'active' : (r.proposal || by.prop.length) ? 'prop' : r.complete ? 'done' : 'na';
+  return r;
+}
+const SECT = [['active','Active'],['prop','Proposals'],['na','Not started'],['done','Complete']];
+function goalOrder(){
+  const rank = g => { const i = goalInfo(g); return SECT.findIndex(([k]) => k === i.sect) * 10 + (i.p ?? 5); };
+  return [...S.goals].sort((a, b) => rank(a) - rank(b) || a.n - b.n);
+}
+const todos = () => S.goals.filter(g => goalInfo(g).todo).length;
+const inGoal = (g, t) => g === 'all' || (g === 'none' ? t.g == null : t.g === +g);
+const goalWord = i => (i.hold ? 'Needs your decision' : i.avail ? 'Check labels' : i.complete ? 'Complete' : i.empty ? 'No sub-issues yet' : i.proposal ? 'Proposal' : i.sect === 'active' ? 'Active' : 'Not started') + (i.p != null ? ' · P' + i.p : '');
+const onePRt = ts => onePR(ts.map(t => ({t, pr: info(t).pr}))).map(x => x.t);
+const goalWhy = i => i.hold ? 'The goal has ai:needs-human-decision. tick leaves it alone until you answer.'
+  : i.avail ? 'The goal has ai:available. tick never starts a goal, so the label does nothing.'
+  : i.complete ? 'Every task is closed. tick closes the goal on its next full-queue run.'
+  : i.empty ? 'It has no sub-issues yet, so tick leaves it open.'
+  : i.proposal ? 'A proposed goal that waits for your check. You approve each task on GitHub.'
+  : i.sect === 'active' ? [onePRt(i.by.you).length ? onePRt(i.by.you).length + ' need you' : '', i.by.blk.length ? i.by.blk.length + ' blocked' : '', onePRt(i.by.pipe).length ? onePRt(i.by.pipe).length + ' in the pipeline' : '', i.by.prop.length ? i.by.prop.length + ' proposed' : '', i.by.na.length ? i.by.na.length + ' outside the pipeline' : ''].filter(Boolean).join(', ') + '.'
+  : 'No task is approved, so tick starts none of them.';
+const TODO = {hold: ['Needs decision', 'The goal has ai:needs-human-decision.'], labels: ['Check labels', 'The goal has ai:available, which does nothing on a goal.']};
+
+/* ---------- tokens ---------- */
+const prTok = (p, st) => '<a class="tk' + (YOU_ST.has(st) ? ' you' : '') + '" href="' + GH + 'pull/' + p.n + '" title="' + esc('PR ' + p.n + ' ' + p.t + ' · ' + st + ' · closes no issue') + '">' + (YOU_ST.has(st) ? '<span class="sq"></span>' : '<span class="ring"></span>') + 'PR ' + p.n + '</a>';
+function tok(t, opt = {}){
+  const i = info(t), id = opt.pr && i.pr ? 'PR ' + i.pr : '#' + t.n;
+  const cls = i.b === 'you' ? 'you' : i.b === 'na' ? 'q bk' : i.b === 'prop' ? 'rv' : i.b === 'drop' ? 'q dr' : (i.b === 'blk' || i.b === 'done') ? 'q' : '';
+  const mk = i.b === 'pipe' ? '<span class="ring"></span>' : i.b === 'you' ? (i.st === 'Ready for you' ? CHECK : i.st === 'Ready to start' ? '<span class="tri"></span>' : '<span class="sq"></span>') : i.b === 'done' ? CHECK : '';
+  const label = '#' + t.n + ' ' + t.t + ' · ' + (i.st ? i.st + '. ' : '') + i.why;
+  return '<button type="button" class="tk ' + cls + (sel === t.n ? ' sel' : '') + '" data-open="' + t.n + '" title="' + esc(label) + '" aria-label="' + esc(label) + '">' + mk + esc(id) + '</button>';
+}
+const toks = (arr, max, opt) => '<div class="toks">' + arr.slice(0, max).map(t => tok(t, opt)).join('') + (arr.length > max ? '<span class="tk more">+' + (arr.length - max) + '</span>' : '') + '</div>';
+const dots = (arr, k, g) => '<button type="button" class="dots"' + (g ? ' data-goal="' + g.n + '"' : '') + ' aria-label="' + arr.length + ' ' + CNAME[k].toLowerCase() + '" title="' + esc(arr.map(t => '#' + t.n + ' ' + t.t).join('\n')) + '">' + arr.slice(0, 12).map(() => '<i class="' + (k === 'done' ? 'd' : k === 'na' ? 'b' : k === 'prop' ? 'r' : k === 'drop' ? 'x' : 'p') + '"></i>').join('') + '<b>' + arr.length + '</b></button>';
+
+/* ---------- goals board ---------- */
+function viewGoals(){
+  const all = [...S.t.values()].map(info);
+  const heads = '<div class="gr hcs"><div class="hc"><span class="lbl">Goal</span></div>' + COLS.map(([k, n]) => '<div class="hc"><span class="lbl' + (k === 'prop' ? ' rev' : '') + '">' + n + '</span><span class="n">' + (onePR(all.filter(i => i.b === k)).length + (k === 'you' ? todos() + looseYou().length : k === 'pipe' ? loose().length - looseYou().length : 0)) + '</span></div>').join('') + '</div>';
+  const row = g => {
+    const i = goalInfo(g);
+    const pct = i.total ? 100 * i.done / i.total : 0;
+    const meta = g ? '#' + g.n + (i.proposal ? ' · Proposal' : '') + (i.p != null ? ' · P' + i.p : '') : '';
+    const inner = '<span class="t">' + esc(g ? g.t : 'Standalone issues') + '</span><span class="meta">' + (meta ? '<span>' + meta + '</span>' : '') + '<span class="line"><b style="width:' + pct + '%"></b></span><span>' + i.done + '/' + i.total + '</span></span>';
+    const gcell = '<div class="cell g">' + (g ? '<button type="button" class="gbtn" data-goal="' + g.n + '">' + inner + '</button>' : '<div class="gbtn">' + inner + '</div>') + '</div>';
+    const todo = i.todo ? '<button type="button" class="tk you" data-goal="' + g.n + '" title="' + TODO[i.todo][1] + '"><span class="sq"></span>' + TODO[i.todo][0] + '</button>' : '';
+    return '<div class="gr' + (i.sect === 'na' || i.sect === 'done' ? ' bk' : '') + '">' + gcell + COLS.map(([k, n]) => { const a = i.by[k]; const body = k === 'done' ? (a.length ? dots(a, k, g) : '') : !a.length ? '' : (k === 'na' || k === 'prop') ? dots(a, k, g) : toks(a, 6, {pr: true}); const lp = g ? '' : loose().filter(x => (k === 'you') === YOU_ST.has(x.st) && (k === 'you' || k === 'pipe')).map(x => prTok(x.p, x.st)).join(''); return '<div class="cell k-' + k + '" data-l="' + n + '">' + (k === 'you' && todo ? '<div class="toks">' + todo + '</div>' : '') + (lp ? '<div class="toks">' + lp + '</div>' : '') + body + '</div>'; }).join('') + '</div>';
+  };
+  let rows = SECT.map(([st, nm]) => { const gs = goalOrder().filter(g => goalInfo(g).sect === st); return gs.length ? '<div class="sh' + (st === 'prop' ? ' rev' : '') + '">' + nm + ' <span class="n">' + gs.length + '</span></div>' + gs.map(row).join('') : ''; }).join('');
+  const ng = goalInfo(null); if (ng.ts.length || loose().length) rows += '<div class="sh">No goal <span class="n">' + (ng.total + loose().length) + '</span></div>' + row(null);
+  return '<section class="surf"><div class="board">' + heads + rows + '</div></section>';
+}
+
+/* ---------- plan map ---------- */
+function viewMap(){
+  const sw = (f, st, d) => '<svg width="18" height="12" aria-hidden="true"><rect x=".5" y=".5" width="17" height="11" rx="3.5" fill="' + f + '" stroke="' + st + '"' + (d ? ' stroke-dasharray="' + d + '"' : '') + '></rect></svg>';
+  const lg = '<span>' + sw('rgba(163,172,255,.10)', 'rgba(163,172,255,.65)', '3 3') + 'Proposal</span><span>' + sw('none', 'rgba(255,255,255,.16)') + 'Blocked</span><span><span class="ring"></span>In pipeline</span><span>' + sw('#F2F2F0', 'none') + 'Needs you</span><span>' + CHECK + 'Done</span>';
+  return '<section class="surf"><div class="mhead"><div class="legend">' + lg + '</div><div style="display:flex;gap:6px">' + (mapFocus != null ? '<button class="pill" type="button" data-mapall>All goals</button>' : '') + '<button class="pill" type="button" data-hidedone aria-pressed="' + hideDone + '">' + (hideDone ? 'Show done' : 'Hide done') + '</button></div></div><div class="mapwrap"><svg id="map" role="img" aria-label="Plan map: one lane per goal. Arrows run from the task that must finish first."></svg></div></section>';
+}
+function wrap2(s, n){ const w = s.split(' '), l = ['']; w.forEach(x => { if ((l[l.length - 1] + ' ' + x).trim().length > n && l.length < 2) l.push(x); else l[l.length - 1] = (l[l.length - 1] + ' ' + x).trim(); }); if (l[1] && l[1].length > n + 1) l[1] = l[1].slice(0, n) + '…'; return l; }
+function drawMap(){
+  const svg = $('#map'); if (!svg) return;
+  const NW = 212, NH = 62, CG = 44, RG = 10, LW = 236, PAD = 18, X0 = LW + 4;
+  const all = [...S.t.values()].filter(t => !['drop', 'na'].includes(info(t).b) && !(hideDone && t.s === 'CLOSED'));
+  const ids = new Set(all.map(t => t.n)), lv = new Map();
+  const lvl = (t, seen) => { if (lv.has(t.n)) return lv.get(t.n); if (seen.has(t.n)) return 0; seen.add(t.n); let v = 0; t.b.forEach(b => { if (local(b) && ids.has(b.n)) v = Math.max(v, 1 + lvl(S.t.get(b.n), seen)); }); lv.set(t.n, v); return v; };
+  all.forEach(t => lvl(t, new Set()));
+  const maxL = Math.max(0, ...lv.values()), W = X0 + (maxL + 1) * (NW + CG) + 8;
+  const pos = new Map(); let y = 0, lanes = '', body = '';
+  [...goalOrder(), null].forEach(g => {
+    const ts = all.filter(t => t.g === (g ? g.n : null)); if (!ts.length) return;
+    const cols = []; for (let l = 0; l <= maxL; l++) cols.push([]);
+    ts.forEach(t => cols[lv.get(t.n)].push(t));
+    const rows = Math.max(...cols.map(c => c.length)), h = Math.max(112, rows * (NH + RG) - RG + PAD * 2);
+    cols.forEach((c, l) => {
+      const key = t => { const ys = t.b.filter(local).map(b => pos.get(b.n)).filter(Boolean).map(p => p.y); return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : 1e9 + t.n; };
+      c.sort((a, b) => key(a) - key(b) || a.n - b.n);
+      c.forEach((t, k) => pos.set(t.n, {x: X0 + l * (NW + CG), y: y + PAD + k * (NH + RG)}));
+    });
+    const i = goalInfo(g), f = mapFocus != null && mapFocus !== (g ? g.n : 0) ? ' fade' : '', ln = wrap2(g ? g.t : 'No goal', 26);
+    const sy = y + PAD + (ln[1] ? 52 : 34), my = sy + 14, pct = i.total ? i.done / i.total : 0;
+    lanes += '<g class="' + f + '"><line x1="0" x2="' + W + '" y1="' + y + '" y2="' + y + '" stroke="rgba(255,255,255,0.06)"></line>'
+      + '<g class="lane-h"' + (g ? ' data-goal="' + g.n + '" tabindex="0" role="button" aria-label="Goal #' + g.n + ' ' + esc(g.t) + '"' : '') + '><rect x="0" y="' + y + '" width="' + LW + '" height="' + h + '" fill="transparent"></rect>'
+      + '<text x="24" y="' + (y + PAD + 14) + '" class="gt">' + esc(ln[0]) + '</text>' + (ln[1] ? '<text x="24" y="' + (y + PAD + 32) + '" class="gt">' + esc(ln[1]) + '</text>' : '')
+      + (g ? '<text x="24" y="' + sy + '" class="stg' + (i.proposal ? ' rev' : '') + '">' + esc(goalWord(i)) + '</text>' : '')
+      + '<text x="24" y="' + (my + 6) + '" class="id">' + (g ? '#' + g.n + '  ' : '') + i.done + '/' + i.total + '</text><rect x="' + (g ? 104 : 64) + '" y="' + (my + 1) + '" width="80" height="2" rx="1" fill="rgba(255,255,255,0.10)"></rect><rect x="' + (g ? 104 : 64) + '" y="' + (my + 1) + '" width="' + (80 * pct) + '" height="2" rx="1" fill="#F2F2F0"></rect></g></g>';
+    y += h;
+  });
+  const up = new Set(), dn = new Set();
+  if (sel != null && pos.has(sel)){
+    const wu = n => (S.t.get(n)?.b || []).filter(local).forEach(b => { if (pos.has(b.n) && !up.has(b.n)){ up.add(b.n); wu(b.n); } });
+    const wd = n => all.forEach(t => { if (t.b.some(b => local(b) && b.n === n) && !dn.has(t.n)){ dn.add(t.n); wd(t.n); } });
+    wu(sel); wd(sel);
+  }
+  const lit = n => sel == null || n === sel || up.has(n) || dn.has(n);
+  const fadeOf = t => mapFocus != null && mapFocus !== (t.g ?? 0);
+  all.forEach(t => t.b.filter(local).forEach(b => { const a = pos.get(b.n), d = pos.get(t.n); if (!a || !d) return;
+    const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = d.x - 3, y2 = d.y + NH / 2, mx = x2 - CG / 2;
+    const on = sel != null && ((t.n === sel || up.has(t.n)) ? (b.n === sel || up.has(b.n)) : (dn.has(t.n) && (b.n === sel || dn.has(b.n))));
+    const r = Math.min(10, Math.abs(y2 - y1) / 2);
+    const path = Math.abs(y1 - y2) < 1 ? 'M' + x1 + ' ' + y1 + 'L' + x2 + ' ' + y2 : 'M' + x1 + ' ' + y1 + 'L' + (mx - r) + ' ' + y1 + 'Q' + mx + ' ' + y1 + ' ' + mx + ' ' + (y1 + Math.sign(y2 - y1) * r) + 'L' + mx + ' ' + (y2 - Math.sign(y2 - y1) * r) + 'Q' + mx + ' ' + y2 + ' ' + (mx + r) + ' ' + y2 + 'L' + x2 + ' ' + y2;
+    body += '<path class="edge' + (on ? ' hot' : sel != null ? ' dim' : '') + (fadeOf(t) && fadeOf(S.t.get(b.n)) ? ' fade' : '') + '" d="' + path + '" marker-end="url(#' + (on ? 'ah' : 'a') + ')"></path>';
+  }));
+  const STY = {na:['transparent','rgba(255,255,255,0.14)','2 4','#6E6E74'], prop:['rgba(163,172,255,0.07)','rgba(163,172,255,0.6)','4 4','#C9CEFF'], blk:['transparent','rgba(255,255,255,0.10)','','#A3A3A8'], pipe:['rgba(255,255,255,0.09)','transparent','','#F2F2F0'], you:['#F2F2F0','transparent','','#0A0B0D'], done:['transparent','transparent','','#6E6E74'], drop:['transparent','rgba(255,255,255,0.10)','2 3','#55565B']};
+  all.forEach(t => { const p = pos.get(t.n), i = info(t), st = STY[i.b], ln = wrap2(t.t, 30);
+    const mk = i.b === 'pipe' ? '<circle cx="17" cy="19" r="3.2" fill="none" stroke="#A3A3A8" stroke-width="1.5"></circle>' : (i.b === 'done' || (i.b === 'you' && i.st === 'Ready for you')) ? '<path d="M12 19.5l2.6 2.6L19.6 16.6" fill="none" stroke="' + (i.b === 'you' ? '#0A0B0D' : '#6E6E74') + '" stroke-width="1.8" stroke-linecap="round"></path>' : (i.b === 'you' && i.st === 'Ready to start') ? '<path d="M14 15.5v7l6-3.5z" fill="#0A0B0D"></path>' : i.b === 'you' ? '<rect x="14" y="16" width="6" height="6" rx="1" fill="#0A0B0D"></rect>' : '';
+    const ix = mk ? 27 : 12;
+    body += '<g class="node' + (t.n === sel ? ' sel' : '') + (lit(t.n) ? '' : ' dim') + (fadeOf(t) ? ' fade' : '') + '" data-open="' + t.n + '" tabindex="0" role="button" aria-label="' + esc('#' + t.n + ' ' + t.t + ', ' + (i.st || CNAME[i.b])) + '" transform="translate(' + p.x + ' ' + p.y + ')"><title>' + esc(i.why) + '</title><rect class="b" width="' + NW + '" height="' + NH + '" rx="12" fill="' + st[0] + '" stroke="' + st[1] + '"' + (st[2] ? ' stroke-dasharray="' + st[2] + '"' : '') + '></rect>' + mk
+      + '<text x="' + ix + '" y="23" class="id" style="fill:' + (i.b === 'you' ? '#55565B' : i.b === 'prop' ? '#8890D6' : '#6E6E74') + '">' + (i.pr && i.b !== 'done' ? 'PR ' + i.pr : '#' + t.n) + esc(t.b.filter(b => !(local(b) && ids.has(b.n)) && !(bst(b).s === 'CLOSED')).map(b => ' · after ' + (!local(b) ? b.x + '#' : goalOf(b.n) ? 'Goal #' : '#') + b.n).join('')) + '</text>'
+      + ln.map((s, k) => '<text x="12" y="' + (41 + k * 15) + '" style="fill:' + st[3] + (i.b === 'drop' ? ';text-decoration:line-through' : '') + '">' + esc(s) + '</text>').join('') + '</g>';
+  });
+  /* Fade the right edge while more of the map is off to the right. */
+  const mw = svg.parentElement, more = () => mw.classList.toggle('more', mw.scrollLeft + mw.clientWidth < mw.scrollWidth - 2);
+  mw.onscroll = more; requestAnimationFrame(more);
+  svg.setAttribute('width', W); svg.setAttribute('height', y); svg.setAttribute('viewBox', '0 0 ' + W + ' ' + y);
+  svg.innerHTML = '<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8z" fill="#55565B"></path></marker><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8z" fill="#F2F2F0"></path></marker></defs>' + lanes + body;
+}
+
+/* ---------- pipeline (D map) ---------- */
+const STN = [
+  ['Queued','ai:available',0,16],['Implementing','ai:implementing',256,16],['Awaiting review','ai:implemented · ai:revised',512,16],['Reviewing','ai:reviewing',768,16],['Ready for you','ai:ready-for-human',1024,16],
+  ['Needs decision','ai:needs-human-decision',0,252],['Fixing','ai:fixing',512,252],['Waiting for fixer','ai:changes-requested',768,252],['Round limit','ai:max-iterations',1024,252]];
+const arrow = (x, y, w, h, d, label) => '<svg class="arw" role="img" aria-label="' + esc(label) + '" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" style="left:' + x + 'px;top:' + y + 'px"><defs><marker id="m' + x + '_' + y + '" orient="auto" markerWidth="5" markerHeight="5" refX="2" refY="2" overflow="visible"><path d="M0 0 L4 2 L0 4 Z" fill="#55565B" stroke="none"></path></marker></defs><path d="' + d + '" marker-end="url(#m' + x + '_' + y + ')"></path></svg>';
+function viewPipe(){
+  const items = [];
+  const seen = new Set();
+  S.t.forEach(t => { if (t.s !== 'OPEN' || !inGoal(gFilter, t)) return; const i = info(t); if (!i.st || !STN.some(x => x[0] === i.st)) return; if (i.pr){ if (seen.has(i.pr)) return; seen.add(i.pr); } items.push({t, st: i.st}); });
+  if (gFilter === 'all' || gFilter === 'none') S.prs.forEach(p => { const st = prStage(p.l); if (st) items.push({pr: p, st}); });
+  const stn = STN.map(([n, lab, x, y]) => {
+    const its = items.filter(i => i.st === n);
+    const tk = its.slice(0, 4).map(i => i.t ? tok(i.t, {pr: true}) : prTok(i.pr, i.st)).join('') + (its.length > 4 ? '<span class="tk more">+' + (its.length - 4) + '</span>' : '');
+    return '<div class="stn' + (its.length ? '' : ' zero') + '" style="left:' + x + 'px;top:' + y + 'px"><span class="top"><span class="nm">' + esc(n) + '</span><span class="c">' + its.length + '</span></span><span class="lb">' + esc(lab) + '</span><div class="toks">' + tk + '</div></div>';
+  }).join('');
+  const arrows = arrow(168, 82, 87, 8, 'M 0 4 L 83 4', 'Queued to Implementing') + arrow(424, 82, 87, 8, 'M 0 4 L 83 4', 'Implementing to Awaiting review') + arrow(680, 82, 87, 8, 'M 0 4 L 83 4', 'Awaiting review to Reviewing') + arrow(936, 82, 87, 8, 'M 0 4 L 83 4', 'Reviewing to Ready for you') + arrow(848, 156, 8, 95, 'M 4 0 L 4 91', 'Reviewing to Waiting for fixer') + arrow(681, 318, 87, 8, 'M 87 4 L 4 4', 'Waiting for fixer to Fixing') + arrow(592, 157, 8, 95, 'M 4 95 L 4 4', 'Fixing back to Awaiting review');
+  const labels = '<div class="alab" style="left:948px;top:60px;width:64px;text-align:center">approved</div><div class="alab" style="left:864px;top:190px;width:80px">changes<br>requested</div><div class="alab" style="left:696px;top:336px;width:56px;text-align:center">fixer<br>starts</div><div class="alab" style="left:520px;top:198px;width:64px;text-align:right">revised</div><div class="alab" style="left:0;top:226px;width:424px">A decision hold can stop a task at any stage</div>';
+  const pre = {start: [], blk: [], prop: [], na: []}; [...S.t.values()].sort((a, b) => a.n - b.n).forEach(t => { if (t.s === 'OPEN' && inGoal(gFilter, t)){ const i = info(t); if (i.st === 'Ready to start') pre.start.push(t); else if (i.b in pre) pre[i.b].push(t); } });
+  const opts = '<option value="all">All goals</option>' + SECT.map(([st, nm]) => { const gs = goalOrder().filter(g => goalInfo(g).sect === st); return gs.length ? '<optgroup label="' + nm + '">' + gs.map(g => '<option value="' + g.n + '"' + (String(g.n) === gFilter ? ' selected' : '') + '>#' + g.n + ' ' + esc(g.t) + '</option>').join('') + '</optgroup>' : ''; }).join('') + '<option value="none"' + (gFilter === 'none' ? ' selected' : '') + '>No goal</option>';
+  const li = (n, last) => { const its = items.filter(i => i.st === n); return '<li class="' + (its.length ? 'on' : 'zero') + (last ? ' last' : '') + '"><span class="nm">' + esc(n) + '</span><span class="c">' + its.length + '</span>' + (its.length ? '<div class="toks">' + its.map(i => i.t ? tok(i.t, {pr: true}) : prTok(i.pr, i.st)).join('') + '</div>' : '') + '</li>'; };
+  const list = '<ul class="plist">' + ['Queued','Implementing','Awaiting review','Reviewing'].map(n => li(n)).join('') + li('Ready for you', true) + '<li class="hd">Changes requested loop</li>' + li('Waiting for fixer') + li('Fixing', true) + '<li class="hd">Stopped for you</li>' + li('Needs decision') + li('Round limit', true) + '</ul>';
+  return '<section class="surf"><div class="phead"><span class="lbl">From start to merge, by GitHub label</span><label style="display:flex;align-items:center;gap:8px"><span class="lbl">Goal</span><select class="gsel" id="gsel">' + opts + '</select></label></div><div class="pfit" id="pfit"><div class="pmap" id="pmap">' + arrows + stn + labels + '</div></div>' + list
+    + '<div class="next"><span class="grp"><span class="lbl">Ready to start</span>' + (pre.start.length ? toks(pre.start, 8) : '<span class="n">0</span>') + '</span><span class="grp"><span class="lbl">Blocked</span><span class="n" style="color:var(--mut)">' + pre.blk.length + '</span></span><span class="grp"><span class="lbl">Proposals</span><span class="n" style="color:var(--mut)">' + pre.prop.length + '</span></span></div></section>';
+}
+function fitPipe(){
+  const f = $('#pfit'), m = $('#pmap'); if (!f || !m) return;
+  const k = Math.min(1, Math.max(0.55, (f.clientWidth - 48) / 1192));
+  m.style.transform = 'scale(' + k + ')'; f.style.height = (408 * k + 44) + 'px'; f.style.overflowX = (f.clientWidth - 48) / 1192 < 0.55 ? 'auto' : 'hidden';
+}
+const ro = new ResizeObserver(() => fitPipe()); ro.observe(document.body);
+
+/* ---------- sheet: read-only details, with the change to make on GitHub ---------- */
+function taskSheet(n){
+  const t = S.t.get(n); if (!t) return '';
+  const i = info(t), g = goalOf(t.g);
+  const deps = [...S.t.values()].filter(x => x.b.some(b => local(b) && b.n === n)).sort((a, b) => a.n - b.n);
+  const waits = t.b.map(b => { const bt = local(b) && S.t.get(b.n); if (bt) return tok(bt); const x = bst(b); return '<a class="tk q" href="' + (local(b) ? GH : 'https://github.com/' + esc(b.x) + '/') + 'issues/' + b.n + '" title="' + esc(b.t) + '">' + (!local(b) ? esc(b.x) + '#' : goalOf(b.n) ? 'Goal #' : '#') + b.n + (x.s === 'OPEN' ? ' · open' : x.s === 'CLOSED' ? ' ✓' : ' · cannot be read') + '</a>'; }).join('');
+  const mk = i.b === 'pipe' ? '<span class="ring"></span>' : i.b === 'you' ? (i.st === 'Ready to start' ? '<span class="tri"></span>' : '<span class="sq"></span>') : i.b === 'done' ? CHECK : i.b === 'prop' ? '<span class="dring"></span>' : '';
+  const labels = t.l.length ? t.l.map(l => '<span class="tk q">' + esc(l) + '</span>').join('') : '<span class="muted">None</span>';
+  return '<button type="button" class="x" data-close aria-label="Close">×</button><span class="n">#' + t.n + (g ? ' · <button type="button" data-goal="' + g.n + '" style="background:none;border:0;padding:0;font:inherit;color:inherit;text-decoration:underline;text-underline-offset:3px">' + esc(g.t) + '</button>' : '') + '</span>'
+    + '<h2 id="stitle">' + esc(t.t) + '</h2><div class="state">' + mk + esc(i.st || CNAME[i.b]) + '</div><p class="why">' + esc(i.why) + '</p>'
+    + (i.next ? '<div class="sec"><span class="lbl">Next step, on GitHub or in your session</span><p class="why" style="margin:0;color:var(--ink)">' + esc(i.next) + '</p></div>' : '')
+    + '<div class="sec"><span class="lbl">Labels</span><div class="toks">' + labels + '</div></div>'
+    + (t.prs.length ? '<div class="sec"><span class="lbl">Pull request' + (t.prs.length > 1 ? 's' : '') + '</span><div class="toks">' + t.prs.map(p => '<a class="tk" href="' + GH + 'pull/' + p.n + '">PR ' + p.n + '</a>').join('') + '</div></div>' : '')
+    + '<div class="sec"><span class="lbl">Waits for</span><div class="toks">' + (waits || '<span class="muted">Nothing</span>') + '</div></div>'
+    + '<div class="sec"><span class="lbl">Unblocks</span><div class="toks">' + (deps.length ? deps.map(d => tok(d)).join('') : '<span class="muted">Nothing</span>') + '</div></div>'
+    + '<p style="margin-top:26px"><a class="lbl" href="' + GH + 'issues/' + t.n + '">Open on GitHub</a></p>';
+}
+function goalSheet(n){
+  const g = goalOf(n); if (!g) return '';
+  const i = goalInfo(g), pct = i.total ? 100 * i.done / i.total : 0;
+  const parts = [...COLS, ['na', 'Outside the pipeline']].filter(([k]) => i.by[k].length).map(([k, nm]) => { const ts = onePRt(i.by[k]); return '<div class="sec"><span class="lbl">' + nm + ' <span class="n">' + ts.length + '</span></span>' + toks(ts, 99, {pr: true}) + '</div>'; }).join('');
+  const next = i.hold ? 'Answer on GitHub, then remove ai:needs-human-decision.' : i.avail ? 'Remove ai:available from the goal on GitHub.' : i.proposal ? 'Approve or reject each proposed task. When you approve the goal, remove its ai:proposed.' : '';
+  return '<button type="button" class="x" data-close aria-label="Close">×</button><span class="n">Goal #' + g.n + '</span><h2 id="stitle">' + esc(g.t) + '</h2>'
+    + '<div class="state">' + esc(goalWord(i)) + '</div><p class="why">' + esc(goalWhy(i)) + '</p>'
+    + (next ? '<div class="sec"><span class="lbl">Next step, on GitHub or in your session</span><p class="why" style="margin:0;color:var(--ink)">' + esc(next) + '</p></div>' : '')
+    + '<div class="meta" style="gap:12px;margin-top:16px"><span class="line" style="max-width:none"><b style="width:' + pct + '%"></b></span><span>' + i.done + '/' + i.total + '</span></div>'
+    + parts + '<div class="sec"><div class="acts"><button class="btn" data-mapgoal="' + n + '">Plan map</button><button class="btn" data-pipegoal="' + n + '">Pipeline</button></div></div><p style="margin-top:26px"><a class="lbl" href="' + GH + 'issues/' + g.n + '">Open on GitHub</a></p>';
+}
+function openSheet(kind, n){ sheetFor = {kind, n}; if (kind === 't') sel = n; $('#sheet').innerHTML = kind === 't' ? taskSheet(n) : goalSheet(n); $('#sheet').classList.add('open'); render(); $('#sheet .x')?.focus(); }
+function closeSheet(){ sheetFor = null; sel = null; $('#sheet').classList.remove('open'); render(); }
+
+/* ---------- events: navigation only ---------- */
+document.addEventListener('click', e => {
+  const q = s => e.target.closest(s); let el;
+  if ((el = q('#map .node'))){ const n = +el.dataset.open; if (sel === n){ closeSheet(); return; } openSheet('t', n); return; }
+  if ((el = q('[data-open]'))){ openSheet('t', +el.dataset.open); return; }
+  if ((el = q('[data-goal]'))){ openSheet('g', +el.dataset.goal); return; }
+  if (q('[data-close]')){ closeSheet(); return; }
+  if ((el = q('[data-mapgoal]'))){ mapFocus = +el.dataset.mapgoal; closeSheet(); location.hash = '#plan-map'; return; }
+  if ((el = q('[data-pipegoal]'))){ gFilter = el.dataset.pipegoal; closeSheet(); location.hash = '#pipeline'; return; }
+  if (q('[data-mapall]')){ mapFocus = null; render(); return; }
+  if (q('[data-hidedone]')){ hideDone = !hideDone; render(); return; }
+});
+document.addEventListener('change', e => { if (e.target.id === 'gsel'){ gFilter = e.target.value; render(); } });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && sheetFor){ closeSheet(); return; }
+  const n = e.target.closest && e.target.closest('#map .node, #map .lane-h');
+  if (n && (e.key === 'Enter' || e.key === ' ')){ e.preventDefault(); n.dispatchEvent(new MouseEvent('click', {bubbles: true})); }
+});
+window.addEventListener('hashchange', () => render());
+
+/* ---------- render ---------- */
+function render(){
+  const v = (location.hash || '#goals').slice(1), view = ['goals','plan-map','pipeline'].includes(v) ? v : 'goals';
+  document.querySelectorAll('.tabs a').forEach(a => { if (a.dataset.v === view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  $('#h1').textContent = view === 'goals' ? 'Goals' : view === 'plan-map' ? 'Plan map' : 'Pipeline';
+  const all = [...S.t.values()].map(info), c = k => onePR(all.filter(i => i.b === k)).length, tot = all.length - c('drop') - c('na');
+  $('#reads').innerHTML = '<div class="rd you"><b>' + (c('you') + todos() + looseYou().length) + '</b><span>Needs you</span></div><div class="rd"><b>' + all.filter(i => i.st === 'Ready to start').length + '</b><span>Ready to start</span></div><div class="rd"><b>' + c('prop') + '</b><span>Proposals</span></div><div class="rd"><b>' + (c('pipe') + loose().length - looseYou().length) + '</b><span>In pipeline</span></div><div class="rd"><b>' + c('done') + '<small>/' + tot + '</small></b><span>Done</span></div>';
+  $('#view').innerHTML = view === 'goals' ? viewGoals() : view === 'plan-map' ? viewMap() : viewPipe();
+  if (view === 'plan-map') drawMap();
+  if (view === 'pipeline') fitPipe();
+}
+render();
+}
+</script>
+</body>
+</html>
