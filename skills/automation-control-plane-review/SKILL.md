@@ -98,6 +98,18 @@ Check these invariants explicitly:
    - If the authority changed, preserve evidence and stop or escalate; never
      overwrite the newer state with a stale planned mutation.
 
+11. **Recovery justified by observed events**
+   - Before building or extending recovery that acts without the operator
+     (requeue, cleanup, escalation, custody inference), count how often the path
+     fired in the tick logs (`.claude/worktrees/.tick-log/`), and how many of
+     those firings were true positives and how many were false positives.
+   - State that count in the PR body. Record the decision and the condition for
+     revisiting it in the design document, not only in the code.
+   - When the count shows zero true positives, make the path a no-op that
+     surfaces the state to the operator. Do not build a stronger proof so the
+     automation can keep acting. See
+     [Why custody is not inferred, and not yet proven](../../docs/architecture.md#why-custody-is-not-inferred-and-not-yet-proven).
+
 ## Required Probe Matrix
 
 For control-plane changes, check these concrete surfaces explicitly:
@@ -215,5 +227,7 @@ Structure the review in these buckets:
 - A mutation authorized from dispatch-time state rather than authority re-read at
   the moment of the remote write
 - Targeted mode mutating unrelated labels or stale state
+- Recovery automation built from an imagined failure, without a count of how often
+  the path fired and how many firings were correct
 - Empty CI rollup treated as passing
 - Docs, `SKILL.md`, or test names claiming side effects the orchestrator does not ship

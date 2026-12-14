@@ -238,14 +238,24 @@ Workflow:
    REVIEW_FILE=tmp/ai-review-pr<number>.md
    # write review content to $REVIEW_FILE
    gh pr comment <number> --body-file "$REVIEW_FILE"
-   # Remove prior AI workflow labels, then add the terminal label from step 4
+   # Add the terminal label from step 4 and remove every other AI workflow
+   # label. Never list the terminal label in --remove-label (see Transitions).
+   # Verdict ai:changes-requested:
+   gh pr edit <number> \
+     --remove-label "ai:implemented" \
+     --remove-label "ai:reviewing" \
+     --remove-label "ai:revised" \
+     --remove-label "ai:ready-for-human" \
+     --add-label "ai:changes-requested"
+   # Verdict ai:ready-for-human:
    gh pr edit <number> \
      --remove-label "ai:implemented" \
      --remove-label "ai:reviewing" \
      --remove-label "ai:revised" \
      --remove-label "ai:changes-requested" \
-     --remove-label "ai:ready-for-human" \
-     --add-label "<terminal-label>"
+     --add-label "ai:ready-for-human"
+   # Confirm that the terminal label is the only AI workflow label
+   gh pr view <number> --json labels -q '.labels[].name'
    ```
    Clean up the temp file after posting.
 6. Report the comment URL back to the user.
@@ -413,7 +423,16 @@ These commands are for humans and interactive agents. If you are a dispatched
 pipeline engine, run none of them — see
 [Pipeline label authority](#pipeline-label-authority).
 
-Each transition is an explicit add + remove. Never rely on "swapping" — always issue both the `--add-label` and `--remove-label` as separate, deliberate steps.
+Each transition is an explicit add + remove. Never rely on "swapping": name the
+new label in `--add-label` and each old label in `--remove-label`.
+
+Never name the same label in both `--add-label` and `--remove-label`. `gh` sends
+the add and the remove as separate requests that run at the same time, so the
+result depends on which one GitHub applies last. On PR #122 a review added and
+removed `ai:changes-requested` in the same second, and the PR was left with no
+workflow label, which hides it from every dispatch query. After a transition,
+check the result with `gh pr view <number> --json labels` or
+`gh issue view <number> --json labels`.
 
 - **When picking up a task — label it first:**
   ```bash
