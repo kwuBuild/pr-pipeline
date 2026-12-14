@@ -966,7 +966,11 @@ an in-flight label, a planning label, and a stage label that the item's type
 cannot carry (`ENTITY_STAGE_LABELS`). Then it requires exactly one pickup
 label for the entity. The first refusal names the `reason` and the
 `blocking` labels that the dispatch `skip` log records. The rule ignores
-labels outside the vocabulary.
+labels outside the vocabulary. Harvest does not use this rule:
+`tick._converge_pipeline_labels` sets the target label on marker-owned work
+and removes every other `ai:` label, planning labels included. Only a hold
+label stops it. So a planning label refuses a pickup but does not hold work
+that a dispatch marker already owns.
 
 `pipeline.resolve_pickup_label_actor` is the label-actor policy of planning
 design D18. It is pure: given an item's label events (GraphQL `timelineItems`
@@ -974,7 +978,11 @@ nodes), the current pickup label, and the operator login, it allows the label
 only when the newest `LabeledEvent` for that label has a `User` actor whose
 login equals the operator login. Another login, a bot, the `ghost` account of
 a deleted user, an actor that is not a user, a missing actor, a missing event,
-and an unreadable list or event each refuse. The verdict carries the actor for
+and an unreadable list or event each refuse. The policy skips a node only when
+its `__typename` is a GraphQL type name other than `LabeledEvent`. A node with
+a missing or malformed `__typename`, and a `LabeledEvent` with an empty label
+name or a timestamp without a zone, refuse the whole decision, because such a
+node can be a newer add by someone else. The verdict carries the actor for
 the refusal log. No caller reads label events yet: #155 applies the policy to
 issue dispatch and #179 to PR admission.
 

@@ -812,6 +812,11 @@ def resolve_pickup_eligibility(
 # GitHub shows a deleted account's events as this placeholder user.
 _DELETED_ACCOUNT_LOGIN = "ghost"
 
+# A GraphQL type name (GraphQL spec, "Names"). A timeline node is skipped as
+# "not an add" only when its __typename is such a name; anything else cannot
+# prove which event the node records.
+_GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+
 
 @dataclass(frozen=True)
 class PickupLabelActor:
@@ -854,13 +859,17 @@ def resolve_pickup_label_actor(
     a deleted account, an actor that is not a user account, a missing actor, a
     missing event, and a list or event that cannot be read. A list that cannot
     be read refuses as a whole, because an unreadable node can be a newer add
-    by someone else.
+    by someone else. A node is unreadable when it is not an object, when its
+    ``__typename`` is missing or is not a GraphQL type name, or, for a
+    ``LabeledEvent``, when its label name is missing or empty or its
+    ``createdAt`` is not a timestamp with a zone.
 
     Args:
         events: The item's label events: a list of GraphQL ``timelineItems``
             nodes, each with ``__typename``, ``createdAt``,
-            ``actor { __typename login }``, and ``label { name }``. Nodes whose
-            ``__typename`` is not ``LabeledEvent`` are ignored.
+            ``actor { __typename login }``, and ``label { name }``. A node
+            whose ``__typename`` names another event type, such as
+            ``UnlabeledEvent``, is skipped.
         label: The pickup label that the item carries now.
         operator_login: The operator login that the issue-author gate uses.
             Logins compare exactly, as in that gate.
@@ -881,12 +890,15 @@ def resolve_pickup_label_actor(
     for event in events:
         if not isinstance(event, dict):
             return refuse("malformed label event")
-        if event.get("__typename") != "LabeledEvent":
+        kind = event.get("__typename")
+        if not isinstance(kind, str) or not _GRAPHQL_NAME.fullmatch(kind):
+            return refuse("malformed label event: no readable event type")
+        if kind != "LabeledEvent":
             continue
         event_label = event.get("label")
         name = event_label.get("name") if isinstance(event_label, dict) else None
         created_at = _parse_event_time(event.get("createdAt"))
-        if not isinstance(name, str) or created_at is None:
+        if not isinstance(name, str) or not name or created_at is None:
             return refuse("malformed label event")
         if name != label:
             continue

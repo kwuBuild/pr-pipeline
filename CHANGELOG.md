@@ -17,7 +17,10 @@ Before 1.0.0, a minor version can contain breaking changes.
 - The label vocabulary includes three planning labels: `ai:goal`,
   `ai:proposed`, and `ai:planned`. Setup provisions them. The status
   dashboard lists items that carry one under **PLANNING ITEMS**, not as parked
-  items. The tick never adds or removes a planning label.
+  items. The tick never adds a planning label. A planning label is not a hold:
+  when the tick harvests work that it already holds, its label convergence
+  removes a planning label as it removes any other `ai:` label except the
+  stage's target.
 
 ### Changed
 
@@ -56,8 +59,22 @@ Before 1.0.0, a minor version can contain breaking changes.
   missing labels. Provisioning creates only the missing labels and keeps
   existing ones unchanged.
 - An issue that carries a planning label and `ai:available` is no longer
-  dispatched. To start it, remove the planning label. The status dashboard's
-  **PLANNING ITEMS** section shows each such item with all of its labels.
+  dispatched. The status dashboard's **PLANNING ITEMS** section shows each such
+  item with all of its labels. Repair each one by its planning label, as the
+  [PR guidelines](docs/working/pr-guidelines.md#which-label-wins) describe. On
+  a Goal, keep `ai:goal` and remove `ai:available`. Remove `ai:planned` only to
+  start an approved issue, and decide on a draft's approval before you remove
+  `ai:proposed`.
+- Before you start the loop, check **PLANNING ITEMS** for an item with an
+  in-flight label (`ai:implementing`, `ai:reviewing`, or `ai:fixing`) beside a
+  planning label. An earlier release dispatched such an item. A planning label
+  does not hold it: harvest removes the planning label at the next stage
+  change. A transient engine failure, for example, returns the item to its
+  pickup label without the planning label, so a later tick dispatches it
+  again. If the operator did not mean to start that work, add
+  `ai:needs-human-decision` to the item. The
+  [PR guidelines](docs/working/pr-guidelines.md#planning-labels) explain this
+  behavior.
 
 ## [0.3.0] - 2026-11-15
 

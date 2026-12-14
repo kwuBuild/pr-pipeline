@@ -380,9 +380,23 @@ An issue being actively implemented MUST carry `ai:implementing`. The label tran
 Three planning labels sit upstream of `ai:available`. They record a draft, an
 approval, and a Goal on GitHub, so no pipeline component keeps planning state.
 They are part of the label vocabulary, but they are not stage labels: `tick`
-never adds or removes one, and never picks up an item that carries one. The
+never adds one, and never picks up an item that carries one. The
 [planning design](planning-and-dependency-design.md#21-label-rules) gives the
 reasons.
+
+**A planning label is not a hold.** It stops a pickup. It does not stop work
+that `tick` already holds under a dispatch marker (see
+[Pipeline label authority](#pipeline-label-authority)). When `tick` harvests
+that work, its label convergence adds the stage's target label and removes
+every other `ai:` label, a planning label included. Only a hold label stops
+this convergence. So a planning label that is added to an item under pipeline
+custody, or that stays on an issue that an earlier release dispatched, is
+removed at the next stage change. For example, a transient engine failure
+returns such an issue to `ai:available` without `ai:planned`, so the issue is a
+dispatch candidate again after the cooldown. To stop work on an item under
+pipeline custody, add `ai:needs-human-decision`, as for any emergency stop.
+The **Removed by** column below names who removes a label by decision. This
+harvest convergence is the one exception to it.
 
 | Label | Meaning | Added by | Removed by |
 |---|---|---|---|
@@ -418,6 +432,24 @@ command never runs, the extra planning label keeps the item out of dispatch.
 One `gh issue edit` with both `--add-label` and `--remove-label` sends both
 changes at the same time, so it does not keep this order.
 
+To repair an issue that carries `ai:available` and a planning label, the
+operator first decides what the issue is. The repair depends on the planning
+label, and a planning label is removed only to record that decision. Never
+remove `ai:goal` to start work.
+
+| Planning label | Operator's decision | Repair |
+|---|---|---|
+| `ai:goal` | None: a Goal is never implemented | Keep `ai:goal`. Remove `ai:available`. |
+| `ai:planned` | Start the approved issue now | Remove `ai:planned`. |
+| `ai:planned` | Do not start it yet | Remove `ai:available`. |
+| `ai:proposed` | Approve the draft and start it now | Remove `ai:proposed`. |
+| `ai:proposed` | Approve the draft, or reject it, but do not start it | Remove `ai:available`, then follow the [issue lifecycle](#issue-lifecycle). |
+
+When the issue carries `ai:goal` and another planning label, it is a Goal: use
+the `ai:goal` row. Before you remove `ai:planned` or `ai:proposed` to start an
+issue, check that the issue has no sub-issues. An issue with sub-issues is a
+Goal even without `ai:goal`, and `tick` does not refuse such a Goal until #155.
+
 Planning Phase 1 adds two more checks that need a GitHub read: a Goal is never
 dispatched even without `ai:goal` (an open issue with sub-issues), and a pickup
 label starts work only when the operator's login added it.
@@ -437,6 +469,7 @@ PRs. Until then, `tick` reads no label events.
 | No `ai:` label | `ai:available` | Operator | The operator approves and starts an issue at once. This is the behavior for a standalone issue. |
 | `ai:planned` or `ai:available` | No `ai:` label | Operator | The operator withdraws the approval |
 | `ai:available` | `ai:implementing`, then the PR pipeline | `tick` | Dispatch by the shared pickup rule |
+| No `ai:` label, or `ai:available` | `ai:implementing` | An agent in the operator's session | The operator asks the agent to implement the issue itself, by the manual pickup under [Transitions](#transitions). The agent adds no other label first. |
 
 For example, the operator approves a draft with two commands, in this order:
 
@@ -451,15 +484,16 @@ An agent that drafts or plans work for the operator in an interactive session:
 
 - adds `ai:proposed` only to its own new drafts, and to unlabeled issues that
   no open PR closes;
-- never adds `ai:planned`, never adds `ai:available` to start an issue for
-  `tick`, and never removes `ai:proposed` or `ai:needs-human-decision`. These
-  are the operator's decisions;
+- never adds `ai:planned` or `ai:available`, and never removes `ai:proposed` or
+  `ai:needs-human-decision`. These are the operator's decisions;
 - never changes a label on an item under pipeline custody (see
   [Pipeline label authority](#pipeline-label-authority));
 - before the operator starts an issue, checks that no open PR already closes it.
 
-These rules do not change the manual pickup under [Transitions](#transitions),
-where an agent takes an issue itself and moves it to `ai:implementing` at once.
+An agent that implements an issue itself follows the manual pickup under
+[Transitions](#transitions). That pickup moves the issue to `ai:implementing`
+directly. It never adds `ai:available` first, because `tick` can dispatch an
+issue at `ai:available` before the second command runs.
 
 ### PR states (review pipeline)
 
@@ -554,9 +588,17 @@ Check the result with `gh pr view <number> --json labels` or
   ```
   This is the first implementation step. Do it before writing code.
   Discover available tasks with `gh issue list --label ai:available`.
-  If the issue has no `ai:` label, add `ai:available` first to make it visible
-  to discovery, then immediately transition to `ai:implementing` — this preserves
-  the audit trail so the label history shows the issue was never unlabeled.
+  If the issue has no `ai:` label, pick it up only when the operator has asked
+  you to implement it, and add `ai:implementing` directly:
+  ```bash
+  gh issue edit <number> --add-label ai:implementing
+  ```
+  Never add `ai:available` first. That label makes the issue a dispatch
+  candidate, so a `tick` that runs at the same time can start an implementer
+  for it, and an interrupted change leaves it in the queue without the
+  operator's decision to start it. Do not pick up an issue that carries a
+  planning label (`ai:goal`, `ai:proposed`, or `ai:planned`); the operator
+  starts it first (see [Planning labels](#planning-labels)).
   If the issue is already `ai:blocked`, unblock it first
   (the label transition signals that the block is resolved).
 - **If blocked before a PR exists:** Add `ai:blocked`, remove the current issue label, and comment with what is waiting:

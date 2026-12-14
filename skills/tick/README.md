@@ -131,7 +131,10 @@ pages of open issues and PRs.
 
 The vocabulary includes three planning labels: `ai:goal`, `ai:proposed`, and
 `ai:planned`. The operator sets them upstream of `ai:available`; the tick
-never adds or removes one. The shared pickup rule,
+never adds one. A planning label is not a hold: when the tick harvests work
+that it already holds under a dispatch marker, its label convergence still
+removes every `ai:` label except the stage's target, a planning label
+included. Only a hold label stops that convergence. The shared pickup rule,
 `pipeline.resolve_pickup_eligibility`, never picks up an issue or a PR that
 carries a planning label, whatever other labels it carries. It also refuses an
 item with a stage label that its type cannot carry: a PR stage label on an

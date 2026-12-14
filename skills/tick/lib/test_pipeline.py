@@ -5706,6 +5706,75 @@ def test_label_actor_refuses_an_unreadable_event_list(events: object) -> None:
     assert "malformed" in verdict.reason or "unreadable" in verdict.reason
 
 
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        {},
+        {k: v for k, v in labeled_event("someone-else", "ai:available",
+                                        "2026-12-06T11:00:00Z").items()
+         if k != "__typename"},
+        {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
+         "__typename": None},
+        {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
+         "__typename": ""},
+        {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
+         "__typename": 7},
+        {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
+         "__typename": "Labeled Event"},
+        labeled_event("someone-else", "", "2026-12-06T11:00:00Z"),
+        {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
+         "label": {"name": ""}},
+    ],
+    ids=[
+        "empty-node", "typename-missing", "typename-null", "typename-empty",
+        "typename-not-a-string", "typename-not-a-graphql-name",
+        "label-name-empty", "label-name-empty-on-newer-add",
+    ],
+)
+@pytest.mark.parametrize(
+    "label", sorted(set().union(*pipeline.ENTITY_PICKUP_LABELS.values())),
+)
+def test_label_actor_refuses_an_unidentifiable_node_beside_an_older_operator_add(
+    unreadable: dict, label: str,
+) -> None:
+    """A node that cannot be identified refuses, even beside a valid older add.
+
+    Only a node whose ``__typename`` names another event type is positively
+    not an add. A node without a readable type or label name can be a newer
+    add by someone else, so the operator's older add stays unproven.
+    """
+    older = labeled_event(OPERATOR, label, "2026-12-06T10:00:00Z")
+    node = json.loads(json.dumps(unreadable).replace("ai:available", label))
+
+    for events in ([older, node], [node, older]):
+        verdict = pipeline.resolve_pickup_label_actor(
+            events, label=label, operator_login=OPERATOR,
+        )
+
+        assert verdict.allowed is False
+        assert "malformed" in verdict.reason
+
+
+def test_label_actor_skips_nodes_that_name_another_event_type() -> None:
+    """A node whose type names another event is not an add, so it is skipped.
+
+    This is the control for the refusal above: a well-formed ``UnlabeledEvent``
+    or other timeline node beside the operator's add does not refuse.
+    """
+    events = [
+        labeled_event(OPERATOR, "ai:available", "2026-12-06T10:00:00Z"),
+        {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
+         "__typename": "UnlabeledEvent"},
+        {"__typename": "AssignedEvent", "createdAt": "2026-12-06T12:00:00Z"},
+    ]
+
+    verdict = pipeline.resolve_pickup_label_actor(
+        events, label="ai:available", operator_login=OPERATOR,
+    )
+
+    assert verdict == pipeline.PickupLabelActor(allowed=True, reason="", actor=OPERATOR)
+
+
 def test_label_actor_refuses_without_an_operator_login() -> None:
     """An empty operator login must not match an empty or missing actor."""
     event = labeled_event(OPERATOR, "ai:available")
