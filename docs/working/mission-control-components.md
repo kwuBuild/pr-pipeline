@@ -1,8 +1,13 @@
 # Mission Control: component inventory
 
-Status: draft 6 for review in #121. Implementation is tracked in #120. This
-document owns the component list and the status vocabulary. [The design document](mission-control-design.md) owns the visual design
-language and links here for every status rule.
+This document owns the components, their sources and the pipeline status
+vocabulary. The [design document](mission-control-design.md) owns the layout
+and visual language. [Planning design §2.4][plan-state] owns plan state.
+
+Issue #120 builds the monitor, including the planning inputs for
+[§4.2](#42-stage-github-labels), rows 4, 5 and 13. Issue #176 adds the
+[Goals components](#3d-goals-view) and extends that collector after #120,
+#155 and #157 ([planning design §7, 3A](planning-and-dependency-design.md#7-phase-3-deferred)).
 
 The data gaps in section 6 map to these issues:
 
@@ -18,7 +23,7 @@ The data gaps in section 6 map to these issues:
 The other gaps have no issue. Gaps 3, 4, 9 and 11 are by design: the heartbeat
 stores only an mtime, no engine narrative is kept, history is bounded, and engines
 on other machines are not visible. Gaps 10 and 12 are read from GitHub by the
-monitor itself. #116 and the corrected design are prerequisites for #120.
+monitor itself. #116 and the Goals design (#175) are prerequisites for #120.
 #115, #117, #118 and #123 have shipped. A consumer still treats their fields
 as optional observations: a marker written before #115 can lack `stall_seconds` (the shared helper then applies the shipped default thresholds),
 and an older retained event can lack the #118 counts. Other signal issues remain
@@ -27,8 +32,9 @@ invocation and does not prove an existing loop's applied settings.
 
 The cut list in section 7 names the early design mockups (`Main`,
 `InstrumentPanel`) where each removed element appeared. Those mockups are not in
-the repository. [The static mockup](mission-control-mockup.html) shows the
-current direction.
+the repository. The [monitor](mission-control-mockup.html) and
+[Goals](mission-control-goals-mockup.html) mockups are visual samples only.
+Use the component contracts here for semantics and accessibility.
 
 ## Purpose and scope
 
@@ -40,8 +46,7 @@ This document does not describe colors, fonts, or materials.
 - Mission Control is a read-only monitor. It makes no writes and uses no model
   tokens. It reads GitHub, local files, and existing read-only commands. The
   operator acts on GitHub or in an interactive session
-  ([planning design §2.4](planning-and-dependency-design.md#24-how-a-view-shows-plan-state)).
-  The "Phase" column below says 1 for every component that remains.
+  ([planning design §2.4][plan-state]).
 - The Phase 2 actions of earlier drafts are withdrawn (sections 3c and 5).
   Loop stopping is not planned; neither #117 nor #120 implements a stop control.
 
@@ -102,23 +107,24 @@ count toward section 4.2, row 5, or toward Parked items (C12).
 | 9 | What just happened across the pipeline? | Situational awareness without a terminal. | Event feed (C13) |
 | 10 | Which provider cooldowns were recorded? | Shows observed provider constraints without predicting a queued item's eligibility. | Cooldown banner (C14) |
 | 11 | What did a task cost and how long did it take? | Spend awareness. | Cost and duration readout (S10) |
+| 12 | How far has each Goal progressed? What can start, what blocks it and what needs me? | Connects the plan to the tasks at each station. | Goals board (G1), Goal and item details (G2, G3), Plan map (G4), Goal filter (G5) |
 
 ## 2. Information architecture
 
 The design document owns the page order
 ([Page layout](mission-control-design.md#page-layout)). This section maps each
-component to a region of that layout. The page has one monitor view.
+component to a region of that layout. The three work views share one page.
 
 | Design region | Components |
 |---|---|
-| Toolbar | Header and scope bar (C1), Loop status (C2), Freshness stamp (S9) |
+| Toolbar | Header and scope bar (C1), Loop status (C2), Freshness stamp (S9). In #176, links to Goals, Plan map and Pipeline mark the current view with `aria-current`. |
 | Large title and summary | Summary counters (C5), written as one sentence |
-| Alarm strip | Alarm strip (C3). It sits above the map, so triage comes first whenever an alarm exists. |
-| Pipeline map | Pipeline map (C7) with Stage stations (S6) and Task tokens (S2). Selecting a station opens the Task list (C8) for that station. |
+| Alarm strip | Alarm strip (C3) above all three work views. |
+| Work views | Pipeline map (C7) with Stage stations (S6) and Task tokens (S2). Selecting a station opens its Task list (C8). #176 adds the Goal filter (G5) and two alternative views, the Goals board (G1) and Plan map (G4). |
 | Running on this machine, and Your turn | Running here (C6), including Unattributed in-flight items (C11) as "Custody unknown" rows; Your turn list (C4) |
 | Recent events | Event feed (C13), Cooldown banner (C14) |
 | Source health | Source health (C15), Parked items (C12) |
-| On selection | Task detail (C10), a side panel, so the surrounding context stays visible |
+| On selection | Task detail (C10), Goal detail (G2) or item detail (G3) in a sheet over the current view |
 
 "The machinery is broken" (an alarm) and "it is your turn" need different
 responses, so the Alarm strip and the Your turn list stay separate regions.
@@ -195,6 +201,60 @@ Earlier drafts planned C16 to C22: a work picker, a run list builder, run
 controls, a hold control, a guidance composer, a confirmation dialog and an
 action result. They are withdrawn because Mission Control is read-only. Their
 IDs are not reused.
+
+### 3d. Goals view
+
+Issue #176 uses the [work region and navigation](mission-control-design.md#goals-view)
+and the [shared collector](#server-boundary-applies-to-every-region).
+All three views use the same in-memory GitHub snapshot on the collector's
+existing schedule. Changing views, opening details and filtering are local
+operations. Keep the monitor GET-only. Link to GitHub for changes to
+labels, dependencies and issue state.
+
+#### Collector inputs
+
+Follow [§2.4, Sources, Scope and Complete reads][plan-state]. Read every
+page, including nested connections, and check the results against GitHub's
+counts. Record failures by source in C15. A missing page cannot establish
+an empty result.
+
+Join items by repository and number. Read each item's URL, title and state,
+each issue's `stateReason`, and authors and labels for the items the view
+classifies. Use the monitor invocation's [`operator_login`](../../skills/status/CONFIG.md)
+for [§2.4 scope][plan-state]. An unresolved login leaves that scope
+Unavailable. Gap 13 still applies to existing loops.
+
+| Input | Source and fields |
+|---|---|
+| Goal and standalone candidates | Reuse the [§4.2 open-item read](#42-stage-github-labels), including issue `sub_issues_summary.total`. Apply [§2.4 scope and Goal identification][plan-state] before grouping. |
+| Goal membership and progress | GitHub `Issue.subIssues` for every Goal. Read open and closed children with `stateReason`, author, labels and sub-issue count. Keep the parent link. The count alone cannot supply progress. |
+| Closing PRs | For each shown open issue, including Goals, use `Issue.closedByPullRequestsReferences` for all open closing PRs and their labels. Include unlabeled PRs and PRs in other repositories. C8's retained handoffs and PR-side links cannot prove absence. |
+| Label actor | Read each issue's GraphQL `timelineItems` for `ai:available` (`LABELED_EVENT`, label, actor login and event order). Use the latest addition per [planning §5.4, D18](planning-and-dependency-design.md#54-dispatch-order-and-launch-check). Keep the actor separate from the author. Gap 13 covers PR pickup labels. |
+| Dependency links and readiness | For each shown issue, read `Issue.blockedBy` with each blocker's state and `stateReason`. For [§2.4 approval labels][plan-state], use the shared verdict from #155 ([planning §5.2](planning-and-dependency-design.md#52-dependency-check)). Preserve the verdict separately from the completeness of the edge list. The map never infers readiness from the arrows. |
+
+#### Components
+
+[Planning design §2.4][plan-state] supplies the states, precedence, counts
+and section membership below. [§4.2](#42-stage-github-labels) supplies each
+PR's stage and class. Use [§4.7](#47-unknown-and-stale-data) for dependent
+totals and freshness and [Goal markers and counts](mission-control-design.md#goal-markers-and-counts)
+for the visible examples.
+
+| ID and component | Data source and state owner | Interaction and accessibility | Unavailable presentation |
+|---|---|---|---|
+| G1 Goals board | Candidates, G2 and G3, grouped by [§2.4, Board columns and Goal sections][plan-state]. Optional sort uses existing `priority:*` labels. | Associate each count with its heading, including the separate Unknown count. Keep **No goal** after the Goal sections. | Mark the affected scope or section **Unavailable** and dependent totals unknown. Retain each known Goal's row. |
+| G2 Goal row and detail | Goal identity, labels, membership, child states and closing PRs. Use [§2.4, What counts as a Goal and Goal attention][plan-state] for nested Goals, the Proposal marker, progress and PR counts. | The row heading opens the sheet. Give the fraction a text equivalent. Show the author, attention, closing PRs, links to both maps and the [issue row 16][plan-state] entries. | Show **Unavailable** in place of progress and attention when the sub-issue read is incomplete. Name the missing input in the sheet. |
+| G3 Issue and PR tokens and detail | Child or standalone item, labels, closing PRs, label actor and shared verdict. Use [§2.4, issue state and PR counting][plan-state]. | Extend S2 and C10 with the reason, exact labels, label actor and each closing PR with its stage. List all related issues in a shared PR's sheet. | Mark an incomplete closing PR or label event read **Unavailable**. For [issue rows 10 and 12][plan-state], show the failed read with **Readiness unknown** or the unreadable blockers with **Not sure**. |
+| G4 Plan map and blocker endpoints | Goal lanes from G1, issue nodes from G2 and G3 and the `blockedBy` links. Use [§2.4, Complete reads and D19][plan-state] for endpoints. | Give nodes keyboard focus. Offer the same links in **Waits for** and **Unblocks** lists. Label outside endpoints with repository, number, title and state. | Mark the affected edge set **Unavailable**. Keep known blocker identities visible. |
+| G5 Pipeline Goal filter | G1 membership, G2 and G3 closing links and [§2.4 PR counts][plan-state] applied to C7 and C8. | Label the selector **Goal**. Offer **All goals**, named Goals and **No goal**. Announce the scope with station counts and the list. | If membership is incomplete, keep the selection and mark filtered results **Unavailable**. Allow an explicit return to the unfiltered map. |
+
+Use C10's focus and Escape behavior in both sheets. For an item from another
+repository, include its repository in the visible ID and accessible name.
+Show its title and state and link to its own URL. For an inaccessible item,
+show **cannot be read** beside its known identity. Local engine and event
+evidence belongs only to the target repository.
+
+[plan-state]: planning-and-dependency-design.md#24-how-a-view-shows-plan-state
 
 ## 4. Status vocabulary
 
@@ -472,9 +532,9 @@ links each item to GitHub.
 | 7 | Confirmed requeue and held-result publication are absent from the feed | Recovery can be missing from history and attention can remain open. | #119 projects `revert_confirmed` as `requeued` and confirmed `held_result_published`, with attention recovery. Retention observations and raw decisions stay diagnostic-only. |
 | 8 | Tick summaries are internal records | A consumer cannot rely on raw summary format or equate cadence with success. | #116 exports completed status, distinct tick times, cadence and separate recorded action counts. No new tick event is required. |
 | 9 | History is bounded and local: 50 retained tick logs plus the newest, this machine only. | Timelines are incomplete for older tasks and for other machines' work. | None required. Show the bound. (Issue #69 tracks harvest-evidence archive retention, which is a separate store.) |
-| 10 | Issue-to-PR linkage is in retained `pr_handoff` events only. | Older tasks need a GitHub read to group issue and PR. | None in the tick. The server reads `closingIssuesReferences` (read-only GraphQL). |
+| 10 | Local issue-to-PR linkage is in retained `pr_handoff` events only. | Older tasks need a GitHub read to group issue and PR. | C8 reads PR-side `closingIssuesReferences` for grouping. Use issue-side `closedByPullRequestsReferences` for C8's stage checks and the [Goals view](#collector-inputs). |
 | 11 | Other machines' engines are invisible. | An in-flight label with no local marker shows "custody unknown". | None in scope. This is the documented design. |
-| 12 | Time at the current label is not available. | The UI cannot say "at `ai:implementing` for 3 days". | The server reads labeled-event timeline items for C11 items only. |
+| 12 | Time at the current label is not available. | The UI cannot say "at `ai:implementing` for 3 days". | Only C11 reads label events for duration. C8 and the [Goals view](#collector-inputs) read issue label events for the actor. |
 | 13 | No safe configuration export, and standalone defaults do not prove an existing loop's applied settings | Initial Phase 1 defers the definitive author-eligibility flag, who added a PR's pickup label ([planning design D18](planning-and-dependency-design.md#3-decisions)), and per-item provider applicability; show unknown when needed. A PR whose pickup label someone else added shows its stage, although `tick` skips it. | #123 (shipped: `tick config --json`) exports its own standalone invocation context for configured values. Definitive existing-loop claims would need a separate tick-owned applied-configuration snapshot; #123 does not make them available. |
 | 14 | Shipped (#118): `finding_counts` (`blocker`, `major`, `minor`) is in `review_handoff` details, or `null`. | Severity counts (for example "1 blocker, 1 major") are shown from a non-null count of the newest review, with the head it describes. A discarded review's counts describe the discarded result. | None. See gap 6. |
 

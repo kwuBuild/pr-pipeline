@@ -1,22 +1,17 @@
 # Mission Control Design
 
-Mission Control is a planned local web page that shows what pr-pipeline is
-doing: the stage of every task, the alarms, the items that wait for the
-operator, and the engines that run on this machine. This document owns its
-visual design language, its page layout and the meaning of its pipeline map.
+Mission Control is a planned local web page. It shows the operator how far
+each Goal has progressed, what blocks the work and where tasks are in the
+pipeline. Alarms and local engines remain visible across views.
 
-Status: draft 6, for review in #121. Implementation is tracked in #120.
+This document owns the layout and visual language. The [component
+inventory](mission-control-components.md) owns the data sources, pipeline
+stages and accessibility requirements. [Planning design §2.4][plan-state]
+owns all Goal and issue states, grouping and counts.
 
-Related owners:
-
-- [The component inventory](mission-control-components.md) owns the
-  components, their states, the status vocabulary rules and the data gaps. This document links to it for every status rule and does
-  not restate one.
-- [The static mockup](mission-control-mockup.html) shows the design with sample
-  data. Open it in a browser. It needs no build and no network.
-- [`skills/status/SKILL.md`](../../skills/status/SKILL.md) and
-  [`skills/status/EVENTS.md`](../../skills/status/EVENTS.md) own the state
-  sources that the page reads.
+Open the [monitor sample](mission-control-mockup.html) or the
+[Goals sample](mission-control-goals-mockup.html) directly in a browser.
+Both are visual samples with fixed data. Neither needs a build or network.
 
 ## Scope
 
@@ -24,20 +19,25 @@ Mission Control is a read-only monitor. It spends no model tokens and makes no
 writes. The operator acts on GitHub or in an interactive session. The actions
 of earlier drafts are withdrawn
 ([component inventory, section 5](mission-control-components.md#5-withdrawn-actions)).
-Planning labels and Goals are shown by the rules in
-[planning design §2.4](planning-and-dependency-design.md#24-how-a-view-shows-plan-state).
 
-The page must be faithful to the pipeline: it shows only data that pr-pipeline
-records today, in the pipeline's own classifications. The component inventory
-owns the rules that make this true: unknown and stale data
+Issue #120 builds the page, shared collector and unfiltered pipeline map,
+including the [stage reads](mission-control-components.md#42-stage-github-labels)
+for planning labels. Issue #176 adds the [Goals view](#goals-view) and its
+GitHub reads to that same page and collector after #120, #155 and #157
+([planning design §7, 3A](planning-and-dependency-design.md#7-phase-3-deferred)).
+
+The page uses GitHub data and the pipeline's own classifications from
+[`skills/status/SKILL.md`](../../skills/status/SKILL.md) and
+[`skills/status/EVENTS.md`](../../skills/status/EVENTS.md).
+The component inventory covers unknown and stale data
 ([section 4.7](mission-control-components.md#47-unknown-and-stale-data)) and
 the signals that do not exist yet
 ([section 6](mission-control-components.md#6-data-gaps)).
 
 ## Principles
 
-1. **Truth before polish.** Show only what the pipeline records. Missing or
-   old data says "Unknown".
+1. **Truth before polish.** Name missing or old evidence. Keep it distinct
+   from a confirmed empty result.
 2. **Calm until it matters.** Normal states use graphite and white. Signal
    orange marks alarms only, when the machinery needs a look. Items that wait
    for the operator use white markers.
@@ -62,14 +62,115 @@ The regions appear in this order, top to bottom:
 | 1 | Toolbar | It names the repository, states "Engines: this machine only", shows the last tick outcome separately from scheduling and process evidence, the data freshness and the Pause motion control. Every reading below depends on these facts. |
 | 2 | Large title and summary | One sentence of counts: tasks, alarms, items waiting for the operator, engines on this machine. |
 | 3 | Alarm strip | Shown when an alarm exists, or when a failed source prevents an alarm check ("Cannot check"). With no alarm and every source current, it is hidden; it never shows "No alarms" text. A missed alarm costs the most. |
-| 4 | Pipeline map | Every labeled task, counted at its station, with a bounded preview of task tokens. Selecting a station opens that station's task list below the map. The owner asked for the map near the top. |
+| 4 | Work views | The pipeline map occupies this region by default. Selecting a station opens its Task list below the map. The Goals board and plan map use the same space, one view at a time. |
 | 5 | Running on this machine, and Your turn | Side by side. Local engines with their progress verdict and deadline. Items that wait for the operator, grouped by reason. |
 | 6 | Recent events | The newest events from the local event log. |
 | 7 | Source health | The freshness of each source and the start of the retained history. |
 
-Because the alarm strip sits above the map, triage comes first whenever an
-alarm exists. The component inventory maps each component to these regions
+The toolbar switches the work region between **Goals**, **Plan map** and
+**Pipeline**. Mark the current view. Only region 4 changes, so the summary
+and alarm strip always cover the repository. The component inventory maps
+each component to these regions
 ([section 2](mission-control-components.md#2-information-architecture)).
+
+## Goals view
+
+Use the [Goals sample](mission-control-goals-mockup.html) for the board,
+lanes and detail sheets. Its snapshot omits cases such as incomplete reads
+and external endpoints. Use [planning design §2.4][plan-state] for every
+state and the [Goals components](mission-control-components.md#3d-goals-view)
+for the inputs and accessible interactions.
+
+1. Open **Goals** to compare progress. Select a Goal heading to open its
+   detail sheet, or a token to inspect the issue or PR.
+2. From Goal detail, choose **Plan map** to highlight that Goal's lane and
+   follow its dependencies, or **Pipeline** to select it in the Goal filter.
+3. Choose **All goals** on either map to clear its selection. **Goals**
+   returns to the board. Closing a sheet returns focus to the opener.
+
+### Goals board
+
+Read the board across for one Goal and down for one kind of work. Follow
+[§2.4, Board columns and Goal sections][plan-state] for placement and totals.
+
+- Across the top, put the Goal heading first, then **Proposals**, **Blocked**,
+  **In pipeline**, **Needs you** and **Done**, each with its count.
+- Down the page, group Goal rows under **Active**, **Proposals**, **Complete**
+  and **Not started**, in that order. Follow with **No goal** for the
+  [standalone issues and PRs][plan-state]. An optional sort by an existing
+  `priority:*` label orders Goals within a section and issues within a cell.
+  It leaves dispatch order alone.
+- Put the Goal number, title, Proposal marker, attention and closing PRs in
+  the row heading as applicable. Pair a thin progress bar with a numeric
+  sub-issue fraction. Use [§2.4's progress and PR counts][plan-state] for
+  the row, column headings and detail. For example, Goal #147 in the
+  sample shows **0/8** with seven tokens. Its sheet accounts for the
+  eighth sub-issue under **Outside the pipeline**.
+- Group compact tokens in each cell. The sheet expands them into titled
+  items with reasons and GitHub links. Keep the Goal's own attention
+  distinct from the reasons on its children. On phones, stack a Goal's
+  cells in reading order and repeat their column names.
+
+### Plan map
+
+Give each Goal a horizontal lane in board order. Place standalone issues in
+the last lane. Apply [§2.4, Scope and D19][plan-state] before layout so
+dropped issues leave no node, endpoint or arrow.
+
+Draw each `blockedBy` link **from the blocker to the issue it blocks**, even
+across lanes. Place each issue at its depth in the displayed graph. Start
+at column zero and put a dependent one column beyond its deepest blocker.
+For example, with A → B → C and A → C, C sits at depth two. A closing PR
+can appear on the issue's node without adding a dependency.
+
+Give a blocker outside the shown items its own endpoint at the left of the
+graph. Label it with its repository and number, title and state, and link
+to its own GitHub issue. Keep these endpoints separate from board totals.
+For example, the sample annotates issue #31 with "after #21". The live
+design draws `kwuBuild/pr-pipeline#21` → `#31`.
+
+If an [incomplete read][plan-state] prevents placement, keep the affected
+issues visible beside the lane heading with the
+[missing data marker](#goal-markers-and-counts). Do not assign them depth zero.
+
+Selecting a node highlights its incoming and outgoing paths. Keep links
+across a highlighted lane legible. The sheet lists **Waits for** and
+**Unblocks** so the operator can follow the same links without tracing
+arrows or scrolling across a wide map.
+
+### Goal filter on the pipeline map
+
+Put a **Goal** selector above the [existing stations](#pipeline-map).
+**All goals** restores the unfiltered map. Choosing a Goal selects its
+work and associated closing PRs. **No goal** selects standalone work.
+Update station counts, token previews, "+N more" and the open Task list
+together. Keep the station positions and arrows fixed.
+
+Use [§2.4][plan-state] for membership, readiness and shared PR counts.
+Keep the [§4.2 stations](mission-control-components.md#42-stage-github-labels)
+for pipeline stages. Below the stations, show **Ready to start**, **Blocked**
+and **Proposals** for the same selection in a separate strip. A dependency
+adds no station. The repository's **Your turn** list keeps its stage-based
+scope when the operator filters the map.
+
+### Goal markers and counts
+
+Use the [status grammar](#status-grammar) on both maps, the board and the
+sheets. Use a dashed outline for a Proposal, a quiet outline for Blocked,
+a ring for In pipeline, a white square with a reason for Needs you and a
+check for Done. Pair each with text. Reserve orange for alarms.
+
+The examples below illustrate [§2.4, Complete reads, issue rows 10 and 12
+and Board columns][plan-state]. The first row concerns missing data. The
+other two show issue states and can appear alongside a missing edge set.
+
+| Result | Visible treatment | Count example |
+|---|---|---|
+| Unavailable | Keep the affected Goal or section heading. Replace missing progress and attention with a dotted ring and **Unavailable**. Label a missing edge set **Edges unavailable**. Name the failed read in detail. | Use **— unknown** for each affected total per [inventory §4.7](mission-control-components.md#47-unknown-and-stale-data). Leave independent counts visible. |
+| Readiness unknown | In Blocked, show a dotted ring with **?** and **Unknown**. Detail shows **Readiness unknown**, the labels and the failed read. | **Blocked 3 · Unknown 1** keeps the fourth item separate from blocked, ready and queued totals. |
+| Not sure | In Needs you, show the white square and **Not sure**. Identify each unreadable blocker as **cannot be read** with the available identity. | **Needs you 2** includes a Not sure item and one other item. |
+
+[plan-state]: planning-and-dependency-design.md#24-how-a-view-shows-plan-state
 
 ## Pipeline map
 
@@ -77,8 +178,9 @@ The map has one station for each stage in the
 [component inventory, section 4.2](mission-control-components.md#42-stage-github-labels),
 which owns the label for each stage. Each station shows its exact GitHub label
 names, the exact count of its tasks, and a bounded preview of their tokens
-([Crowded stations](#crowded-stations)). Unsupported-label, conflicting-label
-and parked items are not stations; section 4.2 places them.
+([Crowded stations](#crowded-stations)). Section 4.2 places unsupported,
+conflicting and parked items outside the stations. Its Planning row points
+to the [Goals board](#goals-board).
 
 The stations sit on a grid of five columns and two rows:
 
@@ -199,9 +301,10 @@ so curves stay parallel. Spacing steps are 4, 8, 12, 16, 24 and 32.
 
 ### Status grammar
 
-Each state has one marker shape and one word. This table owns only the visual
-treatment. The [component inventory, section 4](mission-control-components.md#4-status-vocabulary)
-owns the states, their rules and their words, and
+Each state has a marker shape and a word. For [planning states][plan-state],
+see [Goal markers and counts](#goal-markers-and-counts). The
+[component inventory, section 4](mission-control-components.md#4-status-vocabulary)
+owns the pipeline states, their rules and their words, and
 [section 4.6](mission-control-components.md#46-what-counts-as-an-alarm) owns
 which states are alarms.
 
@@ -253,13 +356,10 @@ work along the map's edges, so the map must not suggest that it does.
   criterion 2.5.8. The same task opens from its station's task list, whose
   rows meet the 36px rule.
 - Updates are announced once, when a state changes, never on every poll.
-- The map keeps its size and scrolls horizontally on a narrow screen. The lists
-  stack.
-- The static mockup shows the visual design only. Its markup is not the
-  semantic reference: for example, its stations are not buttons, its running
-  list is not a table with row headers, and its times are not `<time>`
-  elements. The implementation follows the accessibility column of the
-  [component inventory](mission-control-components.md#3-component-inventory).
+- On a narrow screen, scroll wide maps inside the work region. Stack lists
+  and open detail as a bottom sheet.
+- Both mockups are visual samples only. Build the semantics and keyboard
+  interactions from the [component inventory](mission-control-components.md#3-component-inventory).
 
 ### Avoid
 
