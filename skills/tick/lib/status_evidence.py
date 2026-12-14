@@ -130,17 +130,24 @@ def summary_fields(summary: dict[str, object]) -> tuple[dict[str, dict[str, obje
     # An explicit unknown takes precedence even when the other input is busy.
     state = fields["tick_state"]
     in_flight, queue, quiescent = state["in_flight"], state["queue"], state["quiescent"]
-    # compute_next_wake retries unknown inputs before checking terminal
-    # targets. Unknown quiescence proves at least one input was unknown
-    # even if an older summary omitted that input.
-    if fields["cadence"]["stop"] is True and "unknown" in (in_flight, queue, quiescent):
-        malformed = True
+    # Compare decimal strings without converting unbounded counts to int.
+    occupied = isinstance(in_flight, str) and bool(in_flight.strip("0"))
+    if fields["cadence"]["stop"] is True:
+        # compute_next_wake retries unknown inputs. No stop allows queued
+        # work, even if only zero occupancy and false quiescence reveal it.
+        malformed |= "unknown" in (in_flight, queue, quiescent) or queue == "true"
+        if quiescent == "false" and in_flight is not None and not occupied:
+            malformed = True
+        # A terminal target can stop with unrelated workers only at zero
+        # seconds. A missing legacy interval still permits that decision.
+        interval = fields["cadence"]["next_wake_seconds"]
+        if isinstance(interval, int) and interval > 0:
+            malformed |= occupied or quiescent == "false"
     if quiescent is not None:
         if "unknown" in (in_flight, queue):
             malformed |= quiescent != "unknown"
         else:
-            # Compare decimal strings without converting unbounded counts to int.
-            busy = queue == "true" or (isinstance(in_flight, str) and bool(in_flight.strip("0")))
+            busy = queue == "true" or occupied
             if in_flight is not None and queue is not None:
                 malformed |= quiescent != ("false" if busy else "true")
             elif busy:

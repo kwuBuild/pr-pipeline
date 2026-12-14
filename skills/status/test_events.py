@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -895,7 +896,32 @@ def test_both_readers_check_quiescence_before_crediting_recovery(
     assert_summary_recovery(consumer, {"tick_state": recorded}, valid)
 
 
+@pytest.mark.parametrize("workers,queued", [(1, False), (0, True)])
+def test_both_readers_check_stop_against_controller_retry(consumer, workers, queued):
+    import pipeline
+
+    state = pipeline.derive_tick_state(
+        status="ok", in_flight_count=workers, has_actionable_queue=queued, held_count=0,
+    )
+    decision = pipeline.compute_next_wake(
+        in_flight_count=workers, has_actionable_queue=queued, is_quiescent=state.quiescent == "true",
+    )
+    assert not decision.stop and decision.next_wake_seconds > 0
+    details = {"tick_state": asdict(state), "cadence": asdict(decision)}
+    details["cadence"]["stop"] = True
+    assert_summary_recovery(consumer, details, False)
+
+
 @pytest.mark.parametrize("state,cadence,valid", [
+    ({"queue": "true"}, {"stop": True, "next_wake_seconds": 0}, False),
+    ({"queue": "true"}, {"stop": True}, False),
+    ({"in_flight": "0", "quiescent": "false"}, {"stop": True}, False),
+    ({"in_flight": "1"}, {"stop": True, "next_wake_seconds": 270}, False),
+    ({"quiescent": "false"}, {"stop": True, "next_wake_seconds": 270}, False),
+    ({"quiescent": "true"}, {"stop": True, "next_wake_seconds": 900}, True),
+    ({"in_flight": "1"}, {"stop": True}, True),
+    ({"quiescent": "false"}, {"stop": True, "next_wake_seconds": 0}, True),
+    ({"queue": "true"}, {"next_wake_seconds": 270}, True),
     ({"in_flight": "unknown", "queue": "false", "quiescent": "unknown"}, {"stop": True}, False),
     ({"in_flight": "1", "queue": "unknown"}, {"stop": True}, False),
     ({"quiescent": "unknown"}, {"stop": True}, False),

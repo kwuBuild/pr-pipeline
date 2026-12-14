@@ -158,10 +158,15 @@ example, a positive count rules out `"true"` even if the queue is missing.
 The controller retries when either input is unknown, even for a terminal
 target. A recorded `stop=true` therefore conflicts with `"unknown"` in
 `in_flight`, `queue` or `quiescent`. Unknown quiescence means at least one
-input was unknown. Omission alone does not imply this. A terminal target
-can stop with a known positive count of unrelated engines. Both readers
-flag contradictions as malformed. The snapshot retains the recorded values
-for diagnosis, but the summary cannot establish recovery.
+input was unknown. Omission alone does not imply this.
+
+A stop requires an empty actionable queue. Zero workers and
+`quiescent="false"` prove queued work even if the queue field is absent.
+A positive interval on a stop requires quiescence. A terminal target can
+stop with unrelated workers in flight at zero seconds. A missing interval
+still permits that case. Both readers flag contradictions as malformed.
+The snapshot retains the recorded values for diagnosis, but the summary
+cannot establish recovery.
 
 `coverage` includes `retained_logs` (file count, null on enumeration failure),
 `oldest_retained_at` and `newest_retained_at` across readable records.

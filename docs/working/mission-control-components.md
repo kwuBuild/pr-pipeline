@@ -18,10 +18,9 @@ The data gaps in section 6 map to these issues:
 The other gaps have no issue. Gaps 3, 4, 9 and 11 are by design: the heartbeat
 stores only an mtime, no engine narrative is kept, history is bounded, and engines
 on other machines are not visible. Gaps 10 and 12 are read from GitHub by the
-monitor itself. #120 will consume the version 1 interfaces from #116.
-A consumer treats fields from earlier writers as optional observations.
-A marker written before #115 can lack `stall_seconds` (the shared helper
-then applies the shipped default thresholds),
+monitor itself. #116 and the corrected design are prerequisites for #120.
+#115, #117, #118 and #123 have shipped. A consumer still treats their fields
+as optional observations: a marker written before #115 can lack `stall_seconds` (the shared helper then applies the shipped default thresholds),
 and an older retained event can lack the #118 counts. Other signal issues remain
 unavailable until implemented. #123 has shipped; its export describes a standalone
 invocation and does not prove an existing loop's applied settings.
