@@ -208,7 +208,7 @@ Required transitions:
 - **When an AI reviews the PR:** The reviewer picks the terminal label based on verdict (see [AI review posting](#ai-review-posting)):
   - If the review has blocker/major findings or open questions requiring code changes → `ai:changes-requested`
   - Otherwise (no blockers/majors) → `ai:ready-for-human` directly; do not stop at an intermediate label
-  - Remove any prior AI workflow label before adding the terminal label so the PR ends with exactly one current AI workflow label
+  - Confirm that the chosen label is the only AI workflow label on the PR.
 - **When an AI responds to review comments and pushes a new revision:** Comment with what changed, push the revision, and replace the PR's AI workflow label with `ai:revised`:
   ```bash
   gh pr edit <pr-number> --remove-label "ai:implemented" --remove-label "ai:reviewing" --remove-label "ai:changes-requested" --remove-label "ai:ready-for-human" --add-label "ai:revised"
@@ -221,7 +221,8 @@ Do not use `ai:ready-for-human` if there are unresolved `blocker` or `major` rev
 
 When an agent reviews a PR, this section covers finding the diff, formatting the output, picking the right terminal label, and posting. It does NOT prescribe review methodology or depth — that is the reviewing agent's judgment.
 
-The review output MUST be posted to the PR as a comment, and the PR MUST move to the correct terminal label. Do not just print the review into the chat.
+Interactive reviewers must post the review as a PR comment. Apply the verdict
+when [label authority](#pipeline-label-authority) permits it.
 
 Workflow:
 1. Identify the target PR. If not given, use `gh pr view --json number` on the current branch.
@@ -232,33 +233,55 @@ Workflow:
    - Blocker/major findings or open questions requiring code changes → `ai:changes-requested`
    - No blockers/majors → `ai:ready-for-human`
    Nits alone do not warrant `ai:changes-requested`.
-5. Write the review body to a local file, post it as a PR comment, and set the terminal label:
+5. Replace `<number>` with the PR number in each example. Write the review
+   to a local file and post it as a PR comment.
+
    ```bash
    mkdir -p tmp
-   REVIEW_FILE=tmp/ai-review-pr<number>.md
+   REVIEW_FILE="tmp/ai-review-pr<number>.md"
    # write review content to $REVIEW_FILE
    gh pr comment <number> --body-file "$REVIEW_FILE"
-   # Add the terminal label from step 4 and remove every other AI workflow
-   # label. Never list the terminal label in --remove-label (see Transitions).
-   # Verdict ai:changes-requested:
+   ```
+
+   Clean up the temp file after posting.
+
+6. After the comment posts, recheck [label authority](#pipeline-label-authority)
+   and the current labels. If the pipeline owns the PR, a hold is present, or
+   ownership is unclear, skip to step 8. Otherwise, run **exactly one** of the
+   following commands for the verdict from step 4. See [Transitions](#transitions).
+
+   **Changes requested**
+
+   ```bash
    gh pr edit <number> \
      --remove-label "ai:implemented" \
      --remove-label "ai:reviewing" \
      --remove-label "ai:revised" \
      --remove-label "ai:ready-for-human" \
      --add-label "ai:changes-requested"
-   # Verdict ai:ready-for-human:
+   ```
+
+   **Ready for human review**
+
+   ```bash
    gh pr edit <number> \
      --remove-label "ai:implemented" \
      --remove-label "ai:reviewing" \
      --remove-label "ai:revised" \
      --remove-label "ai:changes-requested" \
      --add-label "ai:ready-for-human"
-   # Confirm that the terminal label is the only AI workflow label
+   ```
+
+7. Confirm that the chosen label is the only AI workflow label, even if the
+   edit reported an error. If the check fails or the labels differ, recheck
+   ownership and holds before retrying.
+
+   ```bash
    gh pr view <number> --json labels -q '.labels[].name'
    ```
-   Clean up the temp file after posting.
-6. Report the comment URL back to the user.
+
+8. Report the comment URL to the user. Explain any skipped or unconfirmed
+   label change.
 
 Use the [reviewer report contract](reviewer-report-contract.md) for report
 content and examples. Manual reviewers can write Markdown directly; dispatched
@@ -423,15 +446,15 @@ These commands are for humans and interactive agents. If you are a dispatched
 pipeline engine, run none of them — see
 [Pipeline label authority](#pipeline-label-authority).
 
-Each transition is an explicit add + remove. Never rely on "swapping": name the
-new label in `--add-label` and each old label in `--remove-label`.
+When replacing a label, use `--add-label` for the new label and `--remove-label`
+for each old one. **Never put the same label in both lists.**
+[GitHub CLI 2.101.0](https://github.com/cli/cli/blob/v2.101.0/pkg/cmd/pr/shared/editable_http.go#L12-L35)
+sends the requests concurrently, so GitHub can remove the label it just added.
+On [PR #122](https://github.com/kwuBuild/pr-pipeline/pull/122), GitHub added
+and removed `ai:changes-requested` in the same second. Until someone restored
+it, the fixer queue could not find the PR.
 
-Never name the same label in both `--add-label` and `--remove-label`. `gh` sends
-the add and the remove as separate requests that run at the same time, so the
-result depends on which one GitHub applies last. On PR #122 a review added and
-removed `ai:changes-requested` in the same second, and the PR was left with no
-workflow label, which hides it from every dispatch query. After a transition,
-check the result with `gh pr view <number> --json labels` or
+Check the result with `gh pr view <number> --json labels` or
 `gh issue view <number> --json labels`.
 
 - **When picking up a task — label it first:**
@@ -455,20 +478,12 @@ check the result with `gh pr view <number> --json labels` or
   gh pr edit <pr-number> --add-label ai:implemented
   gh issue edit <issue-number> --remove-label ai:implementing
   ```
-- **When an AI reviews the PR:** The reviewer picks the terminal label based on verdict (see [AI review posting](#ai-review-posting)):
-  - Blocker/major findings or open questions requiring code changes → add `ai:changes-requested`, remove `ai:implemented`
-  - No blockers/majors → add `ai:ready-for-human`, remove `ai:implemented`
-  - Nits alone do not warrant `ai:changes-requested`
-  ```bash
-  gh pr edit <number> --add-label <terminal-label> --remove-label ai:implemented
-  ```
+- **When reviewing a PR:** Follow [AI review posting](#ai-review-posting) to
+  replace `ai:implemented` on the first review or `ai:revised` on a re-review
+  with the verdict label.
 - **When an AI pushes fixes in response to review:** Comment with what changed, push the revision, then add `ai:revised` and remove the current PR label:
   ```bash
   gh pr edit <pr-number> --add-label ai:revised --remove-label ai:changes-requested
-  ```
-- **When re-reviewing after revision:** Same as the initial review — pick terminal label, remove `ai:revised`:
-  ```bash
-  gh pr edit <number> --add-label <terminal-label> --remove-label ai:revised
   ```
 
 Do not use `ai:ready-for-human` if there are unresolved `blocker` or `major` review findings, failing required checks, known test failures, or open questions that require code changes.

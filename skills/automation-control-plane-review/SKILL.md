@@ -98,16 +98,21 @@ Check these invariants explicitly:
    - If the authority changed, preserve evidence and stop or escalate; never
      overwrite the newer state with a stale planned mutation.
 
-11. **Recovery justified by observed events**
-   - Before building or extending recovery that acts without the operator
-     (requeue, cleanup, escalation, custody inference), count how often the path
-     fired in the tick logs (`.claude/worktrees/.tick-log/`), and how many of
-     those firings were true positives and how many were false positives.
-   - State that count in the PR body. Record the decision and the condition for
-     revisiting it in the design document, not only in the code.
-   - When the count shows zero true positives, make the path a no-op that
-     surfaces the state to the operator. Do not build a stronger proof so the
-     automation can keep acting. See
+11. **Evidence for unattended recovery**
+   - If a proposal would requeue, clean up, or escalate work that appears
+     abandoned, check the retained tick logs (`.claude/worktrees/.tick-log/`).
+     In the PR body, report the period covered and counts of confirmed orphans,
+     false alarms, and unresolved cases. If logs are missing, report the gap
+     instead of counting it as zero incidents.
+     Record the decision and when to revisit it in the design document.
+   - With no confirmed orphans, prefer to surface the state to the operator.
+     Incident counts never prove custody of an individual item. Always leave
+     markerless in-flight work unchanged.
+   - For work the pipeline owns, a failure test can justify a safeguard before
+     the first incident. Show the harm it prevents and the evidence authorizing
+     that specific action. For example, a valid `launching` marker on an item
+     still in custody can justify escalation if a paid engine may still be
+     running. See
      [Why custody is not inferred, and not yet proven](../../docs/architecture.md#why-custody-is-not-inferred-and-not-yet-proven).
 
 ## Required Probe Matrix
@@ -227,7 +232,7 @@ Structure the review in these buckets:
 - A mutation authorized from dispatch-time state rather than authority re-read at
   the moment of the remote write
 - Targeted mode mutating unrelated labels or stale state
-- Recovery automation built from an imagined failure, without a count of how often
-  the path fired and how many firings were correct
+- Inferring custody from past incidents or rejecting a demonstrated safeguard
+  solely because the logs contain no prior incident
 - Empty CI rollup treated as passing
 - Docs, `SKILL.md`, or test names claiming side effects the orchestrator does not ship
