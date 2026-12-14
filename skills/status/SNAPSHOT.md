@@ -149,6 +149,13 @@ actions. If recorded, `reconcile_ok` must be boolean. A failed reconciliation
 ends the tick before dispatch, so `false` conflicts with `ok` or `PARTIAL`.
 Older records can omit these fields.
 
+Both readers check `quiescent` against the recorded inputs. If either input
+is explicitly `"unknown"`, the result must be `"unknown"`. With both inputs
+known, only zero `in_flight` and `queue="false"` give `"true"`. An omitted
+input leaves the result open unless the other input rules it out. For
+example, a positive count rules out `"true"` even if the queue is missing.
+The snapshot keeps the recorded values and flags a contradiction as malformed.
+
 `coverage` includes `retained_logs` (file count, null on enumeration failure),
 `oldest_retained_at` and `newest_retained_at` across readable records.
 `complete` requires readable, finished retained input and a known status for

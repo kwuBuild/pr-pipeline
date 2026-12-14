@@ -126,6 +126,21 @@ def summary_fields(summary: dict[str, object]) -> tuple[dict[str, dict[str, obje
         }),
         "action_counts": project(details, {key: count for key in _ACTION_COUNTS}),
     }
+    # Check derive_tick_state without filling in omitted legacy observations.
+    # An explicit unknown takes precedence even when the other input is busy.
+    state = fields["tick_state"]
+    in_flight, queue, quiescent = state["in_flight"], state["queue"], state["quiescent"]
+    if quiescent is not None:
+        if "unknown" in (in_flight, queue):
+            malformed |= quiescent != "unknown"
+        else:
+            # Compare decimal strings without converting unbounded counts to int.
+            busy = queue == "true" or (isinstance(in_flight, str) and bool(in_flight.strip("0")))
+            if in_flight is not None and queue is not None:
+                malformed |= quiescent != ("false" if busy else "true")
+            elif busy:
+                malformed |= quiescent == "true"
+
     # _log_tick_summary counts distinct actions within the same log. The
     # total can also include actions that have no counter in the snapshot.
     if "total_entries" in details:

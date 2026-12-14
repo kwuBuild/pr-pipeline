@@ -868,6 +868,51 @@ def test_both_readers_report_ambiguous_and_invalid_internal_records(consumer, re
     assert scope["tick_state"]["status"] == "PARTIAL"
 
 
+@pytest.mark.parametrize("in_flight,queued,quiescent,valid", [
+    ("1", "true", "true", False),
+    ("1", "false", "unknown", False),
+    ("0", "true", "true", False),
+    ("0", "false", "false", False),
+    ("unknown", "true", "false", False),
+    ("0", "unknown", "true", False),
+    (None, "true", "true", False),
+    ("1", None, "true", False),
+    ("unknown", None, "false", False),
+    ("1", "true", "false", True),
+    ("0", "false", "true", True),
+    ("unknown", "true", "unknown", True),
+    ("1", "unknown", "unknown", True),
+    (None, "false", "true", True),
+    ("0", None, "unknown", True),
+    ("1", "true", None, True),
+    (None, None, None, True),
+])
+def test_both_readers_check_quiescence_before_crediting_recovery(
+    consumer, in_flight, queued, quiescent, valid,
+):
+    repo, _ = consumer
+    state = {"status": "ok", "in_flight": in_flight, "queue": queued, "quiescent": quiescent}
+    first = append(repo, "tick-a.jsonl", row("tick_crash", ts=100))
+    append(repo, "tick-b.jsonl", row("tick_complete", ts=130, details={
+        "tick_state": {key: value for key, value in state.items() if value is not None},
+    }))
+    append(repo, "tick-c.jsonl", row("tick_complete", ts=140,
+           details={"tick_state": {"status": "PARTIAL"}}))
+
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0 and json.loads(result.stdout)["event"] == "crash"
+    health = json.loads(result.stderr)
+    scope = json.loads(subprocess.check_output([
+        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
+        "--log-dir", str(first.parent), "--json",
+    ], cwd=repo))
+    assert scope["tick_state"]["status"] == "PARTIAL"
+    assert scope["last_completed_tick_at"] == 140
+    assert scope["last_successful_tick_completion_at"] == (130 if valid else None)
+    assert scope["coverage"]["complete"] is health["history_complete"] is valid
+    assert scope["source_health"]["status"] == health["status"] == ("ok" if valid else "degraded")
+
+
 def test_invalid_optional_observations_keep_events_with_incomplete_health(consumer):
     repo, _ = consumer
     append(repo, "tick-a.jsonl", row("engine_result_summary", stage="review", number=27,
