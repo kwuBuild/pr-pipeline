@@ -932,7 +932,12 @@ dispatch continue to use the actual PR base, including stacked PRs.
 
 ## 8. Label vocabulary and setup
 
-`pipeline.WORKFLOW_LABELS` derives from the `LABEL_*` constants. The installed
+`pipeline.WORKFLOW_LABELS` derives from the `LABEL_*` constants. It has three
+groups. `HOLD_LABELS` are the holds. `PLANNING_LABELS` are `ai:goal`,
+`ai:proposed`, and `ai:planned`. `STAGE_LABELS` are all the others, and
+`ENTITY_STAGE_LABELS` splits them by item type: an issue carries only
+`ai:available` and `ai:implementing`, and every other stage label is a PR
+label. The installed
 `skills/tick/lib/labels.py provision` command resolves the canonical local Git
 target, reads all repository label pages with an explicit GitHub host, and
 creates only missing vocabulary labels. Existing metadata is preserved; no
@@ -949,14 +954,39 @@ or unreadable vocabulary emit `startup_labels_invalid`, failed tick state, and
 exit 3; no workflow transition occurs. The error names missing labels and the
 installed provisioning command. Each loop tick repeats the check; unknown
 labels are tolerated. This is a startup check, not a lock against an operator
-deleting a label during a tick.
+deleting a label during a tick. So a repository provisioned before a release
+that adds a label, such as the planning labels, refuses every tick until the
+operator runs `labels.py provision` again.
+
+`pipeline.resolve_pickup_eligibility` is the one pickup rule. Dispatch
+(`tick._resolve_dispatchable_pickup_label`) and every cadence probe
+(`tick._any_dispatchable_item`, `tick._observe_target_state`, and
+`tick._observe_only_state`) call it. It refuses, in this order: a hold label,
+an in-flight label, a planning label, and a stage label that the item's type
+cannot carry (`ENTITY_STAGE_LABELS`). Then it requires exactly one pickup
+label for the entity. The first refusal names the `reason` and the
+`blocking` labels that the dispatch `skip` log records. The rule ignores
+labels outside the vocabulary.
+
+`pipeline.resolve_pickup_label_actor` is the label-actor policy of planning
+design D18. It is pure: given an item's label events (GraphQL `timelineItems`
+nodes), the current pickup label, and the operator login, it allows the label
+only when the newest `LabeledEvent` for that label has a `User` actor whose
+login equals the operator login. Another login, a bot, the `ghost` account of
+a deleted user, an actor that is not a user, a missing actor, a missing event,
+and an unreadable list or event each refuse. The verdict carries the actor for
+the refusal log. No caller reads label events yet: #155 applies the policy to
+issue dispatch and #179 to PR admission.
 
 `status.sh` reads all open items from the paginated REST issues endpoint, which
 includes PRs, and uses `labels.py vocabulary` to obtain the installed known set.
 Its parked rows contain items with at least one unknown `ai:` label and no
-known workflow label. The raw label sections remain usable without Python;
-classification or GitHub read failures render as unavailable, never as no
-parked items. Status remains read-only.
+known workflow label. Its planning rows, from `labels.py planning`, list each
+item that carries a planning label with all of its `ai:` labels; the
+pipeline-state rows then omit the planning labels. The raw label sections remain
+usable without Python, and then keep the planning labels; classification or
+GitHub read failures render as unavailable, never as no parked or planning
+items. Status remains read-only.
 
 ## Source references
 

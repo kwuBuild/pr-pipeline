@@ -271,6 +271,14 @@ workflow does not.
   as happening *between* labels, but the orchestrator must see that an engine is
   in-flight); `ai:needs-human-decision` and `ai:max-iterations` (escalation
   terminals with no human-workflow equivalent).
+- **Planning labels, upstream of the pipeline:** `ai:goal`, `ai:proposed`, and
+  `ai:planned` (see the
+  [planning design](working/planning-and-dependency-design.md#21-label-rules)).
+  They are vocabulary labels, so setup provisions them and status shows them in
+  their own group, but they are not stage labels. Only the operator, or an
+  agent in the operator's session, sets them, and the tick never picks up an
+  item that carries one. An approval that stops halfway therefore leaves an
+  extra label that starts no work.
 
 Adopting this design means creating the four new labels and adding them (plus
 their transitions) to `pr-guidelines.md` so the two documents stay in sync.
@@ -397,7 +405,9 @@ dispatch marker}` and folds the current label into a single tested decision
   eligibility proofs, so before anything mutates — scratch, setup, or a paid
   launch — dispatch point-reads the candidate's complete label set and judges
   it with one pure predicate, `pipeline.resolve_pickup_eligibility`: no hold,
-  no in-flight label, and **exactly one pickup label counted across every
+  no in-flight label, no planning label, no stage label that the item's type
+  cannot carry (a PR stage label on an issue, or `ai:available` on a PR), and
+  **exactly one pickup label counted across every
   stage** for that entity, which must be the calling stage's. Counting within
   one stage is not enough: a PR at `ai:implemented` + `ai:changes-requested`
   shows review exactly one of its labels and fix exactly one of its own, so
@@ -1313,7 +1323,8 @@ there.
 **Reviewer dispatch marker lifecycle:**
 0. Label eligibility, before the marker is even read: dispatch point-reads the
    candidate's complete label set and requires exactly one pickup label across
-   all stages — this stage's — with no hold and no in-flight label, rejecting
+   all stages — this stage's — with no hold, no in-flight label, no planning
+   label, and no issue stage label on the PR, rejecting
    identities already in the tick's shared authoritative in-flight set first.
    The marker scan below answers "did *this* machine already launch?"; only the
    label set can answer "did *any* machine?", and a partial transition elsewhere

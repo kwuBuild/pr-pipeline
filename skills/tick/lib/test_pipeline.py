@@ -26,6 +26,9 @@ import pytest
 # lowered, leaving a ceiling nothing could reach).
 _FIX_COMMENT_FRAMING = 500
 
+# The operator login for the label-actor policy tests.
+OPERATOR = "test-owner"
+
 
 # --- decide_loop_cadence ---
 
@@ -4066,6 +4069,18 @@ def test_cli_tick_log_tail_returns_entries_json(
 # --- Helpers ---
 
 
+def labeled_event(
+    login: str, label: str, created_at: str = "2026-12-06T10:00:00Z",
+) -> dict:
+    """Return one GraphQL ``timelineItems`` node in which ``login`` added ``label``."""
+    return {
+        "__typename": "LabeledEvent",
+        "createdAt": created_at,
+        "actor": {"__typename": "User", "login": login},
+        "label": {"name": label},
+    }
+
+
 def operator_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str,
 ) -> Path:
@@ -5397,14 +5412,147 @@ def test_pickup_eligibility_without_a_stage_answers_for_any_stage() -> None:
     assert ambiguous.label == ""
 
 
-def test_pickup_eligibility_ignores_the_other_entitys_labels() -> None:
-    """A PR label stranded on an issue is not one of the issue's pickups."""
+@pytest.mark.parametrize(
+    ("entity", "stage", "labels", "wrong_type"),
+    [
+        # Planning design §5.4's two named cases.
+        ("issue", "implement",
+         [pipeline.LABEL_AVAILABLE, pipeline.LABEL_READY_FOR_HUMAN],
+         pipeline.LABEL_READY_FOR_HUMAN),
+        ("pr", "review",
+         [pipeline.LABEL_REVISED, pipeline.LABEL_AVAILABLE],
+         pipeline.LABEL_AVAILABLE),
+        # Every other PR stage label stranded beside an issue's pickup label.
+        ("issue", "implement",
+         [pipeline.LABEL_AVAILABLE, pipeline.LABEL_IMPLEMENTED],
+         pipeline.LABEL_IMPLEMENTED),
+        ("issue", "implement",
+         [pipeline.LABEL_AVAILABLE, pipeline.LABEL_MAX_ITERATIONS],
+         pipeline.LABEL_MAX_ITERATIONS),
+        ("pr", "fix",
+         [pipeline.LABEL_CHANGES_REQUESTED, pipeline.LABEL_AVAILABLE],
+         pipeline.LABEL_AVAILABLE),
+    ],
+)
+def test_pickup_eligibility_rejects_a_stage_label_the_type_cannot_carry(
+    entity: str, stage: str, labels: list[str], wrong_type: str,
+) -> None:
+    """A stage label on the wrong item type is a broken state, not a pickup.
+
+    Before planning Phase 1 the rule ignored the other entity's labels, so an
+    issue at ``ai:available`` + ``ai:ready-for-human`` was implemented and a PR
+    at ``ai:revised`` + ``ai:available`` was reviewed. Neither state is one that
+    the tick produces, so neither proves the item is free.
+    """
+    for asked in (stage, ""):
+        verdict = pipeline.resolve_pickup_eligibility(labels, entity=entity, stage=asked)
+
+        assert verdict.label == ""
+        assert "cannot carry" in verdict.reason
+        assert verdict.blocking == (wrong_type,)
+
+
+@pytest.mark.parametrize(
+    "planning",
+    [pipeline.LABEL_GOAL, pipeline.LABEL_PROPOSED, pipeline.LABEL_PLANNED],
+)
+@pytest.mark.parametrize(
+    ("entity", "stage", "pickup"),
+    [
+        ("issue", "implement", pipeline.LABEL_AVAILABLE),
+        ("pr", "review", pipeline.LABEL_IMPLEMENTED),
+        ("pr", "review", pipeline.LABEL_REVISED),
+        ("pr", "fix", pipeline.LABEL_CHANGES_REQUESTED),
+    ],
+)
+def test_pickup_eligibility_never_picks_up_a_planning_label(
+    planning: str, entity: str, stage: str, pickup: str,
+) -> None:
+    """A planning label wins over every pickup label (design §2.1, rule 3).
+
+    An approval that stops halfway leaves ``ai:planned`` beside the new
+    ``ai:available`` (D5). That leftover must never start work the operator
+    did not confirm, and a PR that carries a planning label gets no reviewer
+    or fixer either.
+    """
+    for asked in (stage, ""):
+        verdict = pipeline.resolve_pickup_eligibility(
+            [pickup, planning], entity=entity, stage=asked,
+        )
+
+        assert verdict.label == ""
+        assert "planning label" in verdict.reason
+        assert verdict.blocking == (planning,)
+
+
+def test_pickup_eligibility_names_every_planning_label_it_found() -> None:
+    """The skip log names each planning label, so the operator sees them all."""
     verdict = pipeline.resolve_pickup_eligibility(
-        [pipeline.LABEL_AVAILABLE, pipeline.LABEL_IMPLEMENTED],
-        entity="issue", stage="implement",
+        [pipeline.LABEL_AVAILABLE, pipeline.LABEL_PLANNED, pipeline.LABEL_PROPOSED],
+        entity="issue",
     )
 
-    assert verdict.label == pipeline.LABEL_AVAILABLE
+    assert verdict.label == ""
+    assert verdict.blocking == (pipeline.LABEL_PLANNED, pipeline.LABEL_PROPOSED)
+
+
+def test_pickup_eligibility_applies_the_design_precedence_order() -> None:
+    """Hold, then in-flight, then planning and type, then the pickup count.
+
+    Each rule refuses the item, so only the reason and the blocking labels
+    change. They must name the rule that matched first (design §2.1), so a
+    skip log on a held item says "hold" even when other rules also match.
+    """
+    held = pipeline.resolve_pickup_eligibility(
+        [pipeline.LABEL_AVAILABLE, pipeline.LABEL_IMPLEMENTING,
+         pipeline.LABEL_PLANNED, pipeline.LABEL_NEEDS_HUMAN],
+        entity="issue",
+    )
+    in_flight = pipeline.resolve_pickup_eligibility(
+        [pipeline.LABEL_AVAILABLE, pipeline.LABEL_IMPLEMENTING, pipeline.LABEL_PLANNED],
+        entity="issue",
+    )
+    planning = pipeline.resolve_pickup_eligibility(
+        [pipeline.LABEL_AVAILABLE, pipeline.LABEL_READY_FOR_HUMAN, pipeline.LABEL_GOAL],
+        entity="issue",
+    )
+
+    assert "hold label" in held.reason
+    assert held.blocking == (pipeline.LABEL_NEEDS_HUMAN,)
+    assert "in-flight label" in in_flight.reason
+    assert "planning label" in planning.reason
+
+
+def test_planning_labels_are_vocabulary_but_not_stage_labels() -> None:
+    """Provisioning, verification and status know the planning labels.
+
+    They are not stage labels: no stage picks them up or claims an item with
+    them, and they never count as a stage label on either item type.
+    """
+    assert pipeline.PLANNING_LABELS == {"ai:goal", "ai:proposed", "ai:planned"}
+    assert pipeline.PLANNING_LABELS <= pipeline.WORKFLOW_LABELS
+    assert not pipeline.PLANNING_LABELS & pipeline.STAGE_LABELS
+    assert not pipeline.PLANNING_LABELS & pipeline.HOLD_LABELS
+    for labels in pipeline.STAGE_PICKUP_LABELS.values():
+        assert not pipeline.PLANNING_LABELS & set(labels)
+
+
+def test_entity_stage_labels_partition_the_stage_labels() -> None:
+    """Each stage label belongs to exactly one item type."""
+    issue = pipeline.ENTITY_STAGE_LABELS["issue"]
+    pr = pipeline.ENTITY_STAGE_LABELS["pr"]
+
+    assert issue == {pipeline.LABEL_AVAILABLE, pipeline.LABEL_IMPLEMENTING}
+    assert pr == {
+        pipeline.LABEL_IMPLEMENTED, pipeline.LABEL_REVISED, pipeline.LABEL_REVIEWING,
+        pipeline.LABEL_CHANGES_REQUESTED, pipeline.LABEL_FIXING,
+        pipeline.LABEL_READY_FOR_HUMAN, pipeline.LABEL_MAX_ITERATIONS,
+    }
+    assert issue | pr == pipeline.STAGE_LABELS
+    assert not issue & pr
+    assert pipeline.STAGE_LABELS == (
+        pipeline.WORKFLOW_LABELS - pipeline.HOLD_LABELS - pipeline.PLANNING_LABELS
+    )
 
 
 def test_pickup_eligibility_rejects_an_unknown_entity() -> None:
@@ -5421,6 +5569,155 @@ def test_stage_pickup_labels_cover_every_in_flight_stage() -> None:
     to one and forgotten in the other."""
     assert set(pipeline.STAGE_PICKUP_LABELS) == set(pipeline.STAGE_IN_FLIGHT_LABELS)
     assert set(pipeline.STAGE_ENTITIES) == set(pipeline.STAGE_IN_FLIGHT_LABELS)
+
+
+# --- resolve_pickup_label_actor ---
+
+
+def test_label_actor_admits_the_operators_event() -> None:
+    verdict = pipeline.resolve_pickup_label_actor(
+        [labeled_event(OPERATOR, "ai:available")],
+        label="ai:available", operator_login=OPERATOR,
+    )
+
+    assert verdict == pipeline.PickupLabelActor(allowed=True, reason="", actor=OPERATOR)
+
+
+@pytest.mark.parametrize(
+    ("actor", "reason", "logged"),
+    [
+        ({"__typename": "User", "login": "someone-else"}, "another login", "someone-else"),
+        ({"__typename": "Bot", "login": "github-actions"}, "bot", "github-actions"),
+        ({"__typename": "User", "login": "renovate[bot]"}, "bot", "renovate[bot]"),
+        ({"__typename": "User", "login": "ghost"}, "deleted account", "ghost"),
+        (None, "missing actor", ""),
+        ({"__typename": "User"}, "missing actor", ""),
+        ({"__typename": "User", "login": ""}, "missing actor", ""),
+        ({"__typename": "Mannequin", "login": OPERATOR}, "not a user account", OPERATOR),
+        ({"login": OPERATOR}, "not a user account", OPERATOR),
+    ],
+)
+def test_label_actor_refuses_every_actor_but_the_operator(
+    actor: object, reason: str, logged: str,
+) -> None:
+    """D18: only the operator's login may start work with a pickup label.
+
+    Anyone with triage access, and any bot with a write token, can add a label.
+    A deleted account shows as ``ghost`` or as no actor at all. The verdict
+    carries the actor so that the refusal can name it.
+    """
+    event = labeled_event(OPERATOR, "ai:revised")
+    event["actor"] = actor
+    if actor is None:
+        del event["actor"]
+
+    verdict = pipeline.resolve_pickup_label_actor(
+        [event], label="ai:revised", operator_login=OPERATOR,
+    )
+
+    assert verdict.allowed is False
+    assert reason in verdict.reason
+    assert verdict.actor == logged
+
+
+def test_label_actor_refuses_when_no_event_added_the_label() -> None:
+    """A label with no event that the read found is unproven, so it refuses.
+
+    Events for another label, and removals of this one, do not count.
+    """
+    events = [
+        labeled_event(OPERATOR, "ai:implemented"),
+        {**labeled_event(OPERATOR, "ai:available"), "__typename": "UnlabeledEvent"},
+    ]
+
+    for read in ([], events):
+        verdict = pipeline.resolve_pickup_label_actor(
+            read, label="ai:available", operator_login=OPERATOR,
+        )
+
+        assert verdict.allowed is False
+        assert "no label event" in verdict.reason
+        assert verdict.actor == ""
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "allowed"),
+    [(OPERATOR, "someone-else", False), ("someone-else", OPERATOR, True)],
+)
+def test_label_actor_lets_the_newest_adding_event_decide(
+    first: str, second: str, allowed: bool,
+) -> None:
+    """With two events for one label, the newer one added the current label.
+
+    GitHub returns the timeline oldest first, but the decision reads each
+    event's time and does not trust the order of the list.
+    """
+    older = labeled_event(first, "ai:available", "2026-12-06T10:00:00Z")
+    newer = labeled_event(second, "ai:available", "2026-12-06T11:00:00Z")
+
+    for events in ([older, newer], [newer, older]):
+        verdict = pipeline.resolve_pickup_label_actor(
+            events, label="ai:available", operator_login=OPERATOR,
+        )
+
+        assert verdict.allowed is allowed
+        assert verdict.actor == second
+
+
+def test_label_actor_breaks_a_time_tie_by_timeline_position() -> None:
+    """Two adds in one second keep GitHub's timeline order: the later wins."""
+    stamp = "2026-12-06T10:00:00Z"
+    other = labeled_event("someone-else", "ai:available", stamp)
+    mine = labeled_event(OPERATOR, "ai:available", stamp)
+
+    later_is_mine = pipeline.resolve_pickup_label_actor(
+        [other, mine], label="ai:available", operator_login=OPERATOR,
+    )
+    later_is_other = pipeline.resolve_pickup_label_actor(
+        [mine, other], label="ai:available", operator_login=OPERATOR,
+    )
+
+    assert later_is_mine.allowed is True
+    assert later_is_other.allowed is False
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        None,
+        {"nodes": []},
+        ["not-an-event"],
+        # The operator's own add stays unproven beside a node that the
+        # decision cannot read: that node may be a newer add by someone else.
+        [labeled_event(OPERATOR, "ai:available"),
+         {"__typename": "LabeledEvent", "createdAt": "2026-12-06T11:00:00Z"}],
+        [{**labeled_event(OPERATOR, "ai:available"), "createdAt": "yesterday"}],
+        [{**labeled_event(OPERATOR, "ai:available"), "createdAt": "2026-12-06T10:00:00"}],
+        [{**labeled_event(OPERATOR, "ai:available"), "createdAt": None}],
+    ],
+)
+def test_label_actor_refuses_an_unreadable_event_list(events: object) -> None:
+    """A malformed read cannot prove who added the label, so it refuses."""
+    verdict = pipeline.resolve_pickup_label_actor(
+        events, label="ai:available", operator_login=OPERATOR,
+    )
+
+    assert verdict.allowed is False
+    assert "malformed" in verdict.reason or "unreadable" in verdict.reason
+
+
+def test_label_actor_refuses_without_an_operator_login() -> None:
+    """An empty operator login must not match an empty or missing actor."""
+    event = labeled_event(OPERATOR, "ai:available")
+    event["actor"] = {"__typename": "User", "login": ""}
+
+    for events in ([event], [labeled_event(OPERATOR, "ai:available")]):
+        verdict = pipeline.resolve_pickup_label_actor(
+            events, label="ai:available", operator_login="",
+        )
+
+        assert verdict.allowed is False
+        assert "operator login" in verdict.reason
 
 
 # --- Operator config location ---

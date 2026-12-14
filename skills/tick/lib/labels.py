@@ -66,10 +66,14 @@ def verify(repo: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["vocabulary", "provision"])
+    parser.add_argument("command", choices=["vocabulary", "planning", "provision"])
     args = parser.parse_args(argv)
     if args.command == "vocabulary":
         print(json.dumps(sorted(pipeline.WORKFLOW_LABELS)))
+        return 0
+    if args.command == "planning":
+        # The status dashboard shows items with these labels in their own group.
+        print(json.dumps(sorted(pipeline.PLANNING_LABELS)))
         return 0
     try:
         target = pipeline.resolve_target()

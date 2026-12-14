@@ -189,6 +189,11 @@ Escalation and hold states:
 - `ai:max-iterations` — review/fix cycles exceeded threshold
 - `ai:blocked` — human-set: waiting on a dependency or decision
 
+Planning states (issues only, before `ai:available`; see [Planning labels](#planning-labels)):
+- `ai:goal` — a Goal issue: a container that is never implemented
+- `ai:proposed` — a draft that the operator has not checked yet
+- `ai:planned` — approved by the operator, but not started
+
 Required transitions:
 - **Before starting work:** Run `gh issue list --label "ai:available"` to see open tasks.
 - **When picking up a task:** Replace `ai:available` with `ai:implementing` on the issue:
@@ -369,6 +374,92 @@ An issue being actively implemented MUST carry `ai:implementing`. The label tran
 | `ai:available` | Ready for implementation | Agent picks it up |
 | `ai:implementing` | Agent working on it | PR opens → label removed |
 | `ai:blocked` | Waiting on dependency / decision | Owner unblocks |
+
+### Planning labels
+
+Three planning labels sit upstream of `ai:available`. They record a draft, an
+approval, and a Goal on GitHub, so no pipeline component keeps planning state.
+They are part of the label vocabulary, but they are not stage labels: `tick`
+never adds or removes one, and never picks up an item that carries one. The
+[planning design](planning-and-dependency-design.md#21-label-rules) gives the
+reasons.
+
+| Label | Meaning | Added by | Removed by |
+|---|---|---|---|
+| `ai:goal` | A Goal issue: a container that is never implemented. It also marks a Goal that has no sub-issues yet. | Operator; an agent in the operator's session | Nobody. It stays after the Goal closes. |
+| `ai:proposed` | A draft Goal or issue that the operator has not checked yet | An agent in the operator's session; operator | Operator only: at approval, or to reject the draft |
+| `ai:planned` | Approved by the operator, but not started | Operator only | Operator only |
+
+The `ai:` prefix is reserved for the pipeline. Every other label, such as
+`backlog` or `priority:*`, belongs to the user, and `tick` ignores it.
+
+#### Which label wins
+
+`tick` applies the first rule that matches an item's `ai:` labels.
+`pipeline.resolve_pickup_eligibility` owns rules 1 to 4, and dispatch and
+cadence share it, so they always agree:
+
+1. A hold label wins over everything (see the hold states above). `tick`
+   leaves the item alone.
+2. An in-flight label means that an engine holds the item.
+3. `tick` never picks up an item that carries `ai:goal`, `ai:proposed`, or
+   `ai:planned`, whatever other labels it carries. This applies to an issue
+   and to a PR: `tick` starts no reviewer or fixer for a PR that carries a
+   planning label. Nor does `tick` pick up an item with a stage label that its
+   type cannot carry: a PR stage label on an issue (for example
+   `ai:available` with `ai:ready-for-human`), or `ai:available` on a PR.
+4. Exactly one pickup label makes the item a dispatch candidate.
+5. Any other `ai:` label is unknown. Status lists an item that carries only
+   unknown `ai:` labels as parked.
+
+Rule 3 makes a label change that stops halfway safe. Each change adds the new
+label first and then removes the old label, in two commands. If the second
+command never runs, the extra planning label keeps the item out of dispatch.
+One `gh issue edit` with both `--add-label` and `--remove-label` sends both
+changes at the same time, so it does not keep this order.
+
+Planning Phase 1 adds two more checks that need a GitHub read: a Goal is never
+dispatched even without `ai:goal` (an open issue with sub-issues), and a pickup
+label starts work only when the operator's login added it.
+`pipeline.resolve_pickup_label_actor` decides the second check from the label
+events. #155 applies both checks to issues and #179 applies the actor check to
+PRs. Until then, `tick` reads no label events.
+
+#### Issue lifecycle
+
+| From | To | Actor | When |
+|---|---|---|---|
+| No `ai:` label | `ai:proposed` | An agent in the operator's session, or the operator | A draft Goal or issue is ready for the operator's check |
+| `ai:proposed` | `ai:planned` | Operator | The operator approves the issue |
+| `ai:proposed` | No `ai:` label, or closed as not planned | Operator | The operator rejects or defers the draft |
+| No `ai:` label | `ai:planned` | Operator | The operator approves an existing issue |
+| `ai:planned` | `ai:available` | Operator | The operator confirms the start |
+| No `ai:` label | `ai:available` | Operator | The operator approves and starts an issue at once. This is the behavior for a standalone issue. |
+| `ai:planned` or `ai:available` | No `ai:` label | Operator | The operator withdraws the approval |
+| `ai:available` | `ai:implementing`, then the PR pipeline | `tick` | Dispatch by the shared pickup rule |
+
+For example, the operator approves a draft with two commands, in this order:
+
+```bash
+gh issue edit <number> --add-label ai:planned
+gh issue edit <number> --remove-label ai:proposed
+```
+
+#### Rules for agents that plan
+
+An agent that drafts or plans work for the operator in an interactive session:
+
+- adds `ai:proposed` only to its own new drafts, and to unlabeled issues that
+  no open PR closes;
+- never adds `ai:planned`, never adds `ai:available` to start an issue for
+  `tick`, and never removes `ai:proposed` or `ai:needs-human-decision`. These
+  are the operator's decisions;
+- never changes a label on an item under pipeline custody (see
+  [Pipeline label authority](#pipeline-label-authority));
+- before the operator starts an issue, checks that no open PR already closes it.
+
+These rules do not change the manual pickup under [Transitions](#transitions),
+where an agent takes an issue itself and moves it to `ai:implementing` at once.
 
 ### PR states (review pipeline)
 

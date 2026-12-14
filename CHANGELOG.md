@@ -12,8 +12,24 @@ Before 1.0.0, a minor version can contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- The label vocabulary includes three planning labels: `ai:goal`,
+  `ai:proposed`, and `ai:planned`. Setup provisions them. The status
+  dashboard lists items that carry one under **PLANNING ITEMS**, not as parked
+  items. The tick never adds or removes a planning label.
+
 ### Changed
 
+- The tick never picks up an issue or a pull request that carries a planning
+  label, whatever other labels it carries. An approval that stops halfway,
+  with `ai:planned` and `ai:available` on one issue, no longer starts an
+  implementer.
+- The tick no longer picks up an item with a stage label that its type cannot
+  carry: an issue with `ai:available` and a pull request label such as
+  `ai:ready-for-human`, or a pull request with `ai:available`. Earlier releases
+  dispatched both. Dispatch and the loop's cadence apply the same rule, so such
+  an item also does not keep the loop awake.
 - Reviewers now publish the same advisory output-recency heartbeat as
   implementers and fixers. Status and stall notifications use the resolved
   stall threshold and startup grace. Heartbeat write failures do not change
@@ -31,6 +47,17 @@ Before 1.0.0, a minor version can contain breaking changes.
   `review_timeout_seconds = 1200` is incompatible. Raise the configured review
   deadline or lower the stall threshold (which must remain greater than 600).
   Startup does not change either explicit value or disable reviewer stalls.
+- After the upgrade and before you start the loop, provision the labels again
+  on each target repository. Run
+  `~/.claude/pr-pipeline/bin/pr-pipeline labels provision` from the target
+  checkout, or run `/pr-pipeline:setup` for it. Each tick checks the
+  vocabulary at startup. While `ai:goal`, `ai:proposed`, or `ai:planned` is
+  missing, every tick exits 3 with `startup_labels_invalid` and names the
+  missing labels. Provisioning creates only the missing labels and keeps
+  existing ones unchanged.
+- An issue that carries a planning label and `ai:available` is no longer
+  dispatched. To start it, remove the planning label. The status dashboard's
+  **PLANNING ITEMS** section shows each such item with all of its labels.
 
 ## [0.3.0] - 2026-11-15
 

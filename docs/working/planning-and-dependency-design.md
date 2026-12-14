@@ -1,6 +1,10 @@
 # Planning and Dependency Design
 
-**Status: proposal.** Nothing here is shipped. For current runtime behavior, see
+**Status: proposal, partly shipped.** Phase 1 has started: the three planning
+labels are in the vocabulary, and the shared pickup rule applies §2.1
+precedence rules 1 to 5 (#154). The pure label-actor policy (D18) exists, but
+no caller reads label events yet. The rest of this document is not shipped.
+For current runtime behavior, see
 [architecture](../architecture.md), [internals](pr-pipeline-internals.md), and the
 [tick README](../../skills/tick/README.md).
 
