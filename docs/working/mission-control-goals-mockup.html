@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mission Control Goals</title>
+<title>Mission Control Goals · Visual sample</title>
 <style>
 /* VOICE calm instrument: quiet until something needs you
    IDEA Mission Control direction D, re-cut by goal: a goals board, a plan map, the D pipeline
-   PICTURE one row per goal with its tasks sorted into six stages; lanes of dependency chains; D's station map
+   PICTURE one row per goal with five columns, dependency lanes and the pipeline station map
    COLOUR graphite and white only; white = needs you; orange reserved for alarms
    TYPE system UI (SF), system mono for IDs and readouts
-   LAYOUT glass toolbar with tabs, title with four readouts, one surface per view, glass sheet on the right */
-:root{color-scheme:dark;--rev:#A3ACFF;--bg:#0A0B0D;--surf:#121316;--ink:#F2F2F0;--mut:#A3A3A8;--faint:#6E6E74;--hair:rgba(255,255,255,.07);--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
+   LAYOUT glass toolbar with tabs, title with five readouts, one surface per view, glass sheet on the right */
+:root{color-scheme:dark;--bg:#0A0B0D;--surf:#131417;--ink:#F2F2F0;--mut:#A3A3A8;--rev:var(--ink);--faint:var(--mut);--hair:rgba(255,255,255,.07);--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
 *{box-sizing:border-box;min-width:0}
 html,body{margin:0;background:var(--bg);color:var(--ink)}
 body{font:14px/20px -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip;min-height:100vh;background-image:radial-gradient(1100px 520px at 18% -8%,rgba(255,255,255,.06),rgba(255,255,255,0) 62%);background-repeat:no-repeat}
@@ -29,7 +29,8 @@ button{cursor:pointer}
 .tabs a{min-height:36px;display:inline-flex;align-items:center;padding:0 14px;border-radius:999px;text-decoration:none;color:var(--mut);font-weight:500}
 .tabs a:hover{color:var(--ink)}
 .tabs a[aria-current=page]{background:rgba(255,255,255,.10);color:var(--ink)}
-.snap{font-size:12px;color:var(--faint);padding:0 10px}
+.snap{font-size:12px;color:var(--mut);padding:0 10px;text-align:right}
+.snap strong{color:var(--ink);font-weight:500}
 .hero{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:20px 40px;padding:8px 4px 0}
 h1{margin:0;font-size:40px;line-height:44px;font-weight:700;letter-spacing:-.025em}
 .reads{display:flex;flex-wrap:wrap;gap:8px 36px}
@@ -48,7 +49,7 @@ button.tk:hover,a.tk:hover{background:rgba(255,255,255,.14);color:var(--ink)}
 .tk.you{background:var(--ink);color:#0A0B0D}
 button.tk.you:hover{background:#fff;color:#0A0B0D}
 .tk.bk{box-shadow:none;outline:1px dashed rgba(255,255,255,.2);outline-offset:-1px;color:var(--faint)}
-.tk.rv{color:var(--rev);box-shadow:inset 0 0 0 1px rgba(163,172,255,.38);background:rgba(163,172,255,.06)}
+.tk.rv{color:var(--rev);outline:1px dashed var(--mut);outline-offset:-1px;background:transparent}
 .tk.more{background:transparent;color:var(--faint);padding:0 2px}
 .tk.sel{box-shadow:0 0 0 2px var(--ink)}
 .ring{width:7px;height:7px;border-radius:50%;border:1.5px solid currentColor;flex:none;opacity:.8}
@@ -71,7 +72,7 @@ button.tk.you:hover{background:#fff;color:#0A0B0D}
 .sh .n{font-weight:400}
 .sh.rev::before,.dring{content:"";width:8px;height:8px;flex:none;border-radius:50%;border:1.5px dashed var(--rev);align-self:center;display:inline-block}
 .hc .lbl.rev{color:var(--rev)}
-.gr.bk .cell.g,.gr.bk .cell.k-na,.gr.bk .cell.k-prop,.gr.bk .cell.k-done{opacity:.5;transition:opacity .15s}.gr.bk:hover .cell,.gr.bk:focus-within .cell{opacity:1}
+.gr.bk .gbtn .t{color:var(--mut)}
 .gr{display:contents}
 .hc{padding:14px 8px 12px;display:flex;align-items:baseline;gap:8px}
 .cell{padding:14px 8px;border-top:1px solid var(--hair);display:flex;align-items:flex-start}
@@ -90,7 +91,7 @@ button.tk.you:hover{background:#fff;color:#0A0B0D}
 .pill{min-height:32px;padding:0 12px;border-radius:999px;background:rgba(255,255,255,.06);border:0;font-size:12px;font-weight:500;color:var(--mut)}
 .pill:hover{color:var(--ink)}
 .mapwrap{overflow-x:auto;padding:4px 0 12px}
-.mapwrap.more{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 72px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 72px),transparent)}
+.mapwrap.more{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent)}
 #map{display:block}
 #map text{font-size:12.5px;fill:var(--ink)}
 #map .id{font:11px var(--mono);fill:var(--faint)}
@@ -135,6 +136,8 @@ button.tk.you:hover{background:#fff;color:#0A0B0D}
 /* sheet */
 .sheet{position:fixed;top:12px;right:12px;bottom:12px;width:min(400px,calc(100vw - 24px));border-radius:24px;overflow:auto;padding:22px 24px;display:none;z-index:20;background:rgba(22,23,27,.88)}
 .sheet.open{display:block}
+.sheet>.n{display:flex;align-items:baseline;gap:6px;padding-right:44px;line-height:18px;white-space:nowrap}
+.sheet>.n button{white-space:normal;overflow-wrap:anywhere;text-align:left}
 .sheet h2{margin:8px 0 14px;font-size:22px;line-height:28px;font-weight:600;letter-spacing:-.015em;padding-right:44px}
 .sheet .sec{margin-top:22px;display:flex;flex-direction:column;gap:10px}
 .x{position:absolute;top:16px;right:16px;width:36px;height:36px;border-radius:50%;border:0;background:rgba(255,255,255,.08);font-size:17px;line-height:1;color:var(--mut)}
@@ -147,9 +150,14 @@ button.tk.you:hover{background:#fff;color:#0A0B0D}
 .btn.pri:hover{background:#fff}
 .acts{display:flex;flex-wrap:wrap;gap:8px}
 .muted{color:var(--faint)}
-.foot{color:var(--faint);font-size:12px;padding:0 4px;margin:0}
+.foot{color:var(--mut);font-size:12px;padding:0 4px}
+.foot p{margin:8px 0 0;max-width:96ch}
+.examples{display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px}
+.examples span{display:inline-flex;align-items:center;gap:6px;color:var(--ink)}
+.unknown::before{content:"?";display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;border:1px dotted currentColor;font:11px var(--mono)}
 @media(max-width:980px){.board{display:block;padding:4px 18px 8px}.gr.hcs{display:none}.gr{display:block;border-top:1px solid var(--hair);padding:14px 0}.gr:first-of-type{border-top:0}.cell{border:0;min-height:0;padding:5px 0;display:grid;grid-template-columns:7em minmax(0,1fr);align-items:center}.cell::before{content:attr(data-l);font-size:12px;color:var(--faint)}.cell.g{display:block;padding:0 0 6px}.cell.g::before{content:none}.cell:empty{display:none}}
-@media(max-width:640px){h1{font-size:32px;line-height:36px}.bar{border-radius:20px}.tabs{order:3;width:100%}.tabs a{flex:1;justify-content:center}.snap{display:none}.reads{gap:8px 24px}.sheet{top:auto;left:8px;right:8px;bottom:8px;width:auto;max-height:84vh}}
+@media(max-width:900px){.bar{border-radius:20px}.tabs{order:3;width:100%}.tabs a{flex:1;justify-content:center;padding:0 4px}}
+@media(max-width:640px){h1{font-size:32px;line-height:36px}.brand{display:grid;grid-template-columns:auto 1fr;gap:0 8px}.brand svg{grid-row:span 2}.brand small{font-size:11px}.snap strong{display:block}.reads{display:grid;grid-template-columns:repeat(3,1fr);gap:12px 8px;width:100%}.sheet{top:auto;left:8px;right:8px;bottom:8px;width:auto;max-height:84vh}.phead label{width:100%}.phead label span{flex:none}.gsel{flex:1}.examples{align-items:flex-start;flex-direction:column}}
 @media(prefers-reduced-motion:no-preference){.sheet.open{animation:rise .3s cubic-bezier(.32,.72,0,1)}@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
 </style>
 </head>
@@ -158,7 +166,7 @@ button.tk.you:hover{background:#fff;color:#0A0B0D}
 <header class="bar glass">
 <span class="brand"><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><circle cx="4" cy="11" r="2.5" fill="#A3A3A8"></circle><circle cx="11" cy="11" r="2.5" fill="#F2F2F0"></circle><circle cx="18" cy="11" r="2.2" fill="none" stroke="#6E6E74" stroke-width="1.4"></circle></svg>Mission Control <small>kwuBuild/pr-pipeline</small></span>
 <nav class="tabs" aria-label="Views"><a href="#goals" data-v="goals">Goals</a><a href="#plan-map" data-v="plan-map">Plan map</a><a href="#pipeline" data-v="pipeline">Pipeline</a></nav>
-<span class="snap">Sample · GitHub as of 6 Dec</span>
+<span class="snap"><strong>Visual sample</strong> <time datetime="2026-12-06">6 Dec 2026</time></span>
 </header>
 
 <section class="hero">
@@ -167,7 +175,15 @@ button.tk.you:hover{background:#fff;color:#0A0B0D}
 </section>
 
 <main id="view"></main>
-<p class="foot">Visual sample with a GitHub snapshot from 6 Dec 2026. It is read-only: it changes nothing, on this page or on GitHub. Each detail names the change to make on GitHub or in your session. It does not model failed or partial reads, so it never shows a goal as Unavailable or a task as Readiness unknown (planning design §2.4). A blocker outside the snapshot is not drawn as a node: an open one is named on its node, and a completed one is listed only in the task's detail. The snapshot's sub-issues and pull requests all belong to this repository, no pull request closes a goal, and it does not model who added each label or who opened each item; the live view handles each of these (planning design §2.4, §5.4).</p>
+<footer class="foot">
+  <div class="examples">Marker examples outside this snapshot
+    <span class="unknown">Unavailable</span>
+    <span class="unknown">Readiness unknown</span>
+    <span><i class="sq" aria-hidden="true"></i>Not sure</span>
+  </div>
+  <p>Read-only visual sample from a GitHub snapshot. Use <a href="planning-and-dependency-design.md#24-how-a-view-shows-plan-state">planning design §2.4</a> for state rules and the <a href="mission-control-components.md#3d-goals-view">component inventory</a> for semantics and accessibility.</p>
+  <p>The snapshot omits failed and partial reads, authors, label actors, cross-repository children and PRs, and PRs that close Goals. The sample annotates outside blockers in the task or its detail. The <a href="mission-control-design.md#plan-map">plan map design</a> gives each its own endpoint.</p>
+</footer>
 </div>
 
 <aside class="sheet glass" id="sheet" role="dialog" aria-modal="false" aria-labelledby="stitle"></aside>
@@ -264,7 +280,7 @@ function goalInfo(g){
   r.sect = !g ? 'none' : (r.todo || r.active) ? 'active' : (r.proposal || by.prop.length) ? 'prop' : r.complete ? 'done' : 'na';
   return r;
 }
-const SECT = [['active','Active'],['prop','Proposals'],['na','Not started'],['done','Complete']];
+const SECT = [['active','Active'],['prop','Proposals'],['done','Complete'],['na','Not started']];
 function goalOrder(){
   const rank = g => { const i = goalInfo(g); return SECT.findIndex(([k]) => k === i.sect) * 10 + (i.p ?? 5); };
   return [...S.goals].sort((a, b) => rank(a) - rank(b) || a.n - b.n);
@@ -278,7 +294,7 @@ const goalWhy = i => i.hold ? 'The goal has ai:needs-human-decision. tick leaves
   : i.complete ? 'Every task is closed. tick closes the goal on its next full-queue run.'
   : i.empty ? 'It has no sub-issues yet, so tick leaves it open.'
   : i.proposal ? 'A proposed goal that waits for your check. You approve each task on GitHub.'
-  : i.sect === 'active' ? [onePRt(i.by.you).length ? onePRt(i.by.you).length + ' need you' : '', i.by.blk.length ? i.by.blk.length + ' blocked' : '', onePRt(i.by.pipe).length ? onePRt(i.by.pipe).length + ' in the pipeline' : '', i.by.prop.length ? i.by.prop.length + ' proposed' : '', i.by.na.length ? i.by.na.length + ' outside the pipeline' : ''].filter(Boolean).join(', ') + '.'
+  : i.sect === 'active' ? [onePRt(i.by.you).length ? onePRt(i.by.you).length + ' waiting for you' : '', i.by.blk.length ? i.by.blk.length + ' blocked' : '', onePRt(i.by.pipe).length ? onePRt(i.by.pipe).length + ' in the pipeline' : '', i.by.prop.length ? i.by.prop.length + ' proposed' : '', i.by.na.length ? i.by.na.length + ' outside the pipeline' : ''].filter(Boolean).join(', ') + '.'
   : 'No task is approved, so tick starts none of them.';
 const TODO = {hold: ['Needs decision', 'The goal has ai:needs-human-decision.'], labels: ['Check labels', 'The goal has ai:available, which does nothing on a goal.']};
 
@@ -302,7 +318,7 @@ function viewGoals(){
     const i = goalInfo(g);
     const pct = i.total ? 100 * i.done / i.total : 0;
     const meta = g ? '#' + g.n + (i.proposal ? ' · Proposal' : '') + (i.p != null ? ' · P' + i.p : '') : '';
-    const inner = '<span class="t">' + esc(g ? g.t : 'Standalone issues') + '</span><span class="meta">' + (meta ? '<span>' + meta + '</span>' : '') + '<span class="line"><b style="width:' + pct + '%"></b></span><span>' + i.done + '/' + i.total + '</span></span>';
+    const inner = '<span class="t">' + esc(g ? g.t : 'Standalone work') + '</span><span class="meta">' + (meta ? '<span>' + meta + '</span>' : '') + '<span class="line"><b style="width:' + pct + '%"></b></span><span>' + i.done + '/' + i.total + '</span></span>';
     const gcell = '<div class="cell g">' + (g ? '<button type="button" class="gbtn" data-goal="' + g.n + '">' + inner + '</button>' : '<div class="gbtn">' + inner + '</div>') + '</div>';
     const todo = i.todo ? '<button type="button" class="tk you" data-goal="' + g.n + '" title="' + TODO[i.todo][1] + '"><span class="sq"></span>' + TODO[i.todo][0] + '</button>' : '';
     return '<div class="gr' + (i.sect === 'na' || i.sect === 'done' ? ' bk' : '') + '">' + gcell + COLS.map(([k, n]) => { const a = i.by[k]; const body = k === 'done' ? (a.length ? dots(a, k, g) : '') : !a.length ? '' : (k === 'na' || k === 'prop') ? dots(a, k, g) : toks(a, 6, {pr: true}); const lp = g ? '' : loose().filter(x => (k === 'you') === YOU_ST.has(x.st) && (k === 'you' || k === 'pipe')).map(x => prTok(x.p, x.st)).join(''); return '<div class="cell k-' + k + '" data-l="' + n + '">' + (k === 'you' && todo ? '<div class="toks">' + todo + '</div>' : '') + (lp ? '<div class="toks">' + lp + '</div>' : '') + body + '</div>'; }).join('') + '</div>';
@@ -315,7 +331,7 @@ function viewGoals(){
 /* ---------- plan map ---------- */
 function viewMap(){
   const sw = (f, st, d) => '<svg width="18" height="12" aria-hidden="true"><rect x=".5" y=".5" width="17" height="11" rx="3.5" fill="' + f + '" stroke="' + st + '"' + (d ? ' stroke-dasharray="' + d + '"' : '') + '></rect></svg>';
-  const lg = '<span>' + sw('rgba(163,172,255,.10)', 'rgba(163,172,255,.65)', '3 3') + 'Proposal</span><span>' + sw('none', 'rgba(255,255,255,.16)') + 'Blocked</span><span><span class="ring"></span>In pipeline</span><span>' + sw('#F2F2F0', 'none') + 'Needs you</span><span>' + CHECK + 'Done</span>';
+  const lg = '<span>' + sw('#1C1D20', '#A3A3A8', '3 3') + 'Proposal</span><span>' + sw('none', 'rgba(255,255,255,.16)') + 'Blocked</span><span><span class="ring"></span>In pipeline</span><span>' + sw('#F2F2F0', 'none') + 'Needs you</span><span>' + CHECK + 'Done</span>';
   return '<section class="surf"><div class="mhead"><div class="legend">' + lg + '</div><div style="display:flex;gap:6px">' + (mapFocus != null ? '<button class="pill" type="button" data-mapall>All goals</button>' : '') + '<button class="pill" type="button" data-hidedone aria-pressed="' + hideDone + '">' + (hideDone ? 'Show done' : 'Hide done') + '</button></div></div><div class="mapwrap"><svg id="map" role="img" aria-label="Plan map: one lane per goal. Arrows run from the task that must finish first."></svg></div></section>';
 }
 function wrap2(s, n){ const w = s.split(' '), l = ['']; w.forEach(x => { if ((l[l.length - 1] + ' ' + x).trim().length > n && l.length < 2) l.push(x); else l[l.length - 1] = (l[l.length - 1] + ' ' + x).trim(); }); if (l[1] && l[1].length > n + 1) l[1] = l[1].slice(0, n) + '…'; return l; }
@@ -362,12 +378,12 @@ function drawMap(){
     const path = Math.abs(y1 - y2) < 1 ? 'M' + x1 + ' ' + y1 + 'L' + x2 + ' ' + y2 : 'M' + x1 + ' ' + y1 + 'L' + (mx - r) + ' ' + y1 + 'Q' + mx + ' ' + y1 + ' ' + mx + ' ' + (y1 + Math.sign(y2 - y1) * r) + 'L' + mx + ' ' + (y2 - Math.sign(y2 - y1) * r) + 'Q' + mx + ' ' + y2 + ' ' + (mx + r) + ' ' + y2 + 'L' + x2 + ' ' + y2;
     body += '<path class="edge' + (on ? ' hot' : sel != null ? ' dim' : '') + (fadeOf(t) && fadeOf(S.t.get(b.n)) ? ' fade' : '') + '" d="' + path + '" marker-end="url(#' + (on ? 'ah' : 'a') + ')"></path>';
   }));
-  const STY = {na:['transparent','rgba(255,255,255,0.14)','2 4','#6E6E74'], prop:['rgba(163,172,255,0.07)','rgba(163,172,255,0.6)','4 4','#C9CEFF'], blk:['transparent','rgba(255,255,255,0.10)','','#A3A3A8'], pipe:['rgba(255,255,255,0.09)','transparent','','#F2F2F0'], you:['#F2F2F0','transparent','','#0A0B0D'], done:['transparent','transparent','','#6E6E74'], drop:['transparent','rgba(255,255,255,0.10)','2 3','#55565B']};
+  const STY = {na:['transparent','rgba(255,255,255,0.14)','2 4','#6E6E74'], prop:['#1C1D20','#A3A3A8','4 4','#F2F2F0'], blk:['#131417','rgba(255,255,255,0.16)','','#A3A3A8'], pipe:['#28292C','transparent','','#F2F2F0'], you:['#F2F2F0','transparent','','#0A0B0D'], done:['#131417','transparent','','#A3A3A8'], drop:['transparent','rgba(255,255,255,0.10)','2 3','#55565B']};
   all.forEach(t => { const p = pos.get(t.n), i = info(t), st = STY[i.b], ln = wrap2(t.t, 30);
     const mk = i.b === 'pipe' ? '<circle cx="17" cy="19" r="3.2" fill="none" stroke="#A3A3A8" stroke-width="1.5"></circle>' : (i.b === 'done' || (i.b === 'you' && i.st === 'Ready for you')) ? '<path d="M12 19.5l2.6 2.6L19.6 16.6" fill="none" stroke="' + (i.b === 'you' ? '#0A0B0D' : '#6E6E74') + '" stroke-width="1.8" stroke-linecap="round"></path>' : (i.b === 'you' && i.st === 'Ready to start') ? '<path d="M14 15.5v7l6-3.5z" fill="#0A0B0D"></path>' : i.b === 'you' ? '<rect x="14" y="16" width="6" height="6" rx="1" fill="#0A0B0D"></rect>' : '';
     const ix = mk ? 27 : 12;
     body += '<g class="node' + (t.n === sel ? ' sel' : '') + (lit(t.n) ? '' : ' dim') + (fadeOf(t) ? ' fade' : '') + '" data-open="' + t.n + '" tabindex="0" role="button" aria-label="' + esc('#' + t.n + ' ' + t.t + ', ' + (i.st || CNAME[i.b])) + '" transform="translate(' + p.x + ' ' + p.y + ')"><title>' + esc(i.why) + '</title><rect class="b" width="' + NW + '" height="' + NH + '" rx="12" fill="' + st[0] + '" stroke="' + st[1] + '"' + (st[2] ? ' stroke-dasharray="' + st[2] + '"' : '') + '></rect>' + mk
-      + '<text x="' + ix + '" y="23" class="id" style="fill:' + (i.b === 'you' ? '#55565B' : i.b === 'prop' ? '#8890D6' : '#6E6E74') + '">' + (i.pr && i.b !== 'done' ? 'PR ' + i.pr : '#' + t.n) + esc(t.b.filter(b => !(local(b) && ids.has(b.n)) && !(bst(b).s === 'CLOSED')).map(b => ' · after ' + (!local(b) ? b.x + '#' : goalOf(b.n) ? 'Goal #' : '#') + b.n).join('')) + '</text>'
+      + '<text x="' + ix + '" y="23" class="id" style="fill:' + (i.b === 'you' ? '#55565B' : '#A3A3A8') + '">' + (i.pr && i.b !== 'done' ? 'PR ' + i.pr : '#' + t.n) + esc(t.b.filter(b => !(local(b) && ids.has(b.n)) && !(bst(b).s === 'CLOSED')).map(b => ' · after ' + (!local(b) ? b.x + '#' : goalOf(b.n) ? 'Goal #' : '#') + b.n).join('')) + '</text>'
       + ln.map((s, k) => '<text x="12" y="' + (41 + k * 15) + '" style="fill:' + st[3] + (i.b === 'drop' ? ';text-decoration:line-through' : '') + '">' + esc(s) + '</text>').join('') + '</g>';
   });
   /* Fade the right edge while more of the map is off to the right. */
