@@ -349,6 +349,44 @@ that crashes (`tick_crash`, exit 4) also ends `--loop` before the next wait, so
 a persistent exception reaches the operator instead of retrying in the
 background.
 
+### HTTPS for unattended runs
+
+Use `--git-https` when the launch environment can use your GitHub CLI login
+but cannot reliably access an SSH key. A successful `gh` API call can open a
+PR even when Git cannot fetch its base for review. Check the active account
+with `gh auth status --hostname github.com` in the environment that will run
+the loop. From the target checkout, run for example
+
+```bash
+~/.claude/pr-pipeline/bin/pr-pipeline tick --git-https --loop --only '#42,pr:77'
+```
+
+1. The tick resolves the target and verifies its fetch and push destinations.
+   It then uses Git's process configuration to select GitHub HTTPS and
+   `gh auth git-credential` for the selected URLs. It leaves saved remotes and
+   credential settings unchanged. Omit the flag to use your existing transport.
+2. Before the first harvest or dispatch, the controller runs
+   `git ls-remote --exit-code <remote> HEAD` with terminal prompts disabled.
+   It repeats this check if the loop selects a different target. A failed
+   check, a timeout after 30 seconds or an invalid HEAD stops startup with
+   exit 3. Check the remote URLs, remote HEAD and GitHub login, then restart
+   with the flag. The check needs a repository with a commit.
+3. The controller uses HTTPS for its fetches and supplies the settings to
+   new implementers and fixers. They still push to the same named remote
+   and branch. The read-only reviewer gets no Git credential settings.
+
+A successful check proves read access at that time. Public repositories
+can allow anonymous reads. A later push can still fail because of permissions,
+branch rules or unavailable credentials. The local setup probe still pushes
+only to a disposable server. The tick never switches transports after a
+failure or releases an existing hold because a check passed.
+
+Use Git with `GIT_CONFIG_COUNT` support. For Codex writers, start without
+existing numbered Git settings in the environment. A core-only Codex shell
+can discard those entries, and the controller cannot safely copy arbitrary
+operator settings to command arguments. The tick rejects that combination
+before launch. See [Git transport details](../../docs/working/pr-pipeline-internals.md#7-operator-configuration-resolution).
+
 ### Deadlines, stall limits, routing and cadence
 
 These keys tune paid engine lifetimes, review effort, engine routes, and loop

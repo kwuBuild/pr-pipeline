@@ -5403,7 +5403,7 @@ def test_parse_cli_args_reads_review_model_and_effort_flags() -> None:
         "target": None, "only": "", "impl_engine": "", "model": "",
         "fix_engine": "", "fix_model": "", "effort": "", "fix_effort": "",
         "review_model": "", "review_effort": "",
-        "permission_mode": "", "loop": False,
+        "permission_mode": "", "loop": False, "git_https": False,
     }
 
     spaced = parse_cli_args(

@@ -60,6 +60,11 @@ not work around it.
       different branch. Report `config_errors`, if any, before continuing.
       If inspection exits 3, stop this repository's setup and resolve the
       failed GitHub read or malformed manifest before proposing grants.
+      For unattended runs, ask whether the launch environment can use the
+      repository's Git credentials without a prompt. If SSH access is
+      uncertain, offer [`tick --git-https`](../tick/README.md#https-for-unattended-runs).
+      Pass it on the requested run when selected. Setup does not change
+      remotes or verify a network push.
    2. `setup.sh labels <owner/name>`. This creates only the missing `ai:`
       labels. Report `unknown_ai_labels` with its `note`. Never delete, rename,
       or edit a label.

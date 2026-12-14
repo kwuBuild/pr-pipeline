@@ -773,6 +773,23 @@ conditional includes and worktree configuration while preserving startup's
 shared main-checkout identity. Configuration must stay stable during an engine
 run; the checks do not pin future Git transport.
 
+With [`--git-https`](../../skills/tick/README.md#https-for-unattended-runs),
+`tick.main` owns one `_HttpsGit` instance while holding the mutex. It probes
+read access once per selected target. `_fetch` and `_writer_git_settings`
+validate the original remote in the actual execution context, then validate
+the effective URLs again with the generated settings. A conflicting rewrite
+fails closed. Git's `insteadOf` rules match URL prefixes. They apply to Git
+subprocesses in the writer environment, so a worker must still use the
+named remote and authorized ref. These settings confer no additional push
+authority.
+
+Controller fetches and writer processes receive numbered Git configuration
+entries and `GIT_TERMINAL_PROMPT=0`. A Codex writer also receives these
+generated values through per-command `shell_environment_policy.set` entries
+so a shell with core-only inheritance uses the same route. No credential
+value or inherited Git configuration goes into the Codex arguments.
+The reviewer environment and the dashboard are unchanged.
+
 [`pipeline.resolve_config`][pipeline] owns parsing and layering; Python callers
 consume its `ResolvedConfig` rather than raw tables. This is one resolver, not
 necessarily one resolution per tick: keeping one validated snapshot through all
