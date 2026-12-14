@@ -103,32 +103,24 @@ def git(*args: str, env: Mapping[str, str] | None = None) -> str:
     return result.stdout.strip()
 
 
-class _HttpsGit:
-    """One invocation's opt-in transport. Never edit the operator's Git files."""
+class _GitTransportConflict(ValueError):
+    """A fixed, operator-safe diagnosis. Never include URLs or command values."""
 
-    checked: pipeline.ResolvedTarget | None = None
 
-    @staticmethod
-    def settings(
-        target: pipeline.ResolvedTarget, cwd: str, env: Mapping[str, str],
-    ) -> dict[str, str]:
+class _GitTransport(NamedTuple):
+    """A resolved Git route shared by the controller and both writers."""
+
+    target: pipeline.ResolvedTarget
+    protocol: str
+
+    def settings(self, cwd: str, env: Mapping[str, str]) -> dict[str, str]:
+        target = self.target
         # Validate the original destinations first. A rewrite must never
         # repair a mismatch or grant an unrelated repository credentials.
-        pipeline.validate_target_context(target, cwd=cwd, env=env)
+        urls = pipeline.validate_target_context(target, cwd=cwd, env=env)
 
-        def urls(context: Mapping[str, str]) -> set[str]:
-            result = set()
-            for direction in ([], ["--push"]):
-                output = subprocess.check_output(
-                    ["git", "remote", "get-url", *direction, "--all", target.remote],
-                    cwd=cwd, env=context, stderr=subprocess.DEVNULL, text=True,
-                ).splitlines()
-                if not output:
-                    raise ValueError("missing remote URL")
-                result.update(output)
-            return result
-
-        settings = {"GIT_TERMINAL_PROMPT": "0"}
+        # Git can still invoke an askpass program with terminal prompts off.
+        settings = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
         count = int(env.get("GIT_CONFIG_COUNT") or "0")
 
         def append(key: str, value: str) -> None:
@@ -137,48 +129,71 @@ class _HttpsGit:
             settings[f"GIT_CONFIG_VALUE_{count}"] = value
             count += 1
 
+        def require_inputs(*names: str) -> str:
+            # Git runs helpers and SSH commands in the writer's shell context.
+            # If a restricted shell dropped an account input, stop there. Only
+            # the variable names can appear in the generated Codex arguments.
+            return "".join(f': "${{{name}:?}}" && ' for name in names if env.get(name))
+
+        if self.protocol == "ssh":
+            custom = subprocess.run(
+                ["git", "config", "--get", "core.sshCommand"], cwd=cwd, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if "GIT_SSH_COMMAND" in env or "GIT_SSH" in env or custom.returncode != 1:
+                raise _GitTransportConflict(
+                    "Cannot replace GIT_SSH_COMMAND, GIT_SSH or core.sshCommand. "
+                    "Configure the SSH identity in ~/.ssh/config or use HTTPS."
+                )
+            settings["GIT_SSH_COMMAND"] = require_inputs("SSH_AUTH_SOCK") + "ssh -o BatchMode=yes"
+
         expected = set()
-        for url in sorted(urls(env)):
+        for url in sorted(urls):
             # Keep spelling and the optional .git suffix. Only the scp form
             # lacks a scheme. In ssh:// URLs :22 belongs to the authority.
             path = (urlsplit(url).path.lstrip("/") if "://" in url
                     else url.removeprefix("git@github.com:"))
-            https = f"https://github.com/{path}"
-            expected.add(https)
-            if url != https:
-                append(f"url.{https}.insteadOf", url)
-            append(f"credential.{https}.helper", "")
-            append(f"credential.{https}.helper", "!gh auth git-credential")
+            if self.protocol == "https":
+                destination = f"https://github.com/{path}"
+                guard = require_inputs("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME")
+                append(f"credential.{destination}.helper", "")
+                append(f"credential.{destination}.helper", f"!{guard}gh auth git-credential")
+            else:
+                destination = (url if url.startswith(("git@", "ssh://"))
+                               else f"git@github.com:{path}")
+            expected.add(destination)
+            if url != destination:
+                append(f"url.{destination}.insteadOf", url)
+        # Git applies a single longest-prefix rewrite to the saved URL. A
+        # shorter host-wide rule may already have rewritten it to SSH. Pin
+        # both directions to the validated destination for this process.
+        for destination in sorted(expected):
+            append(f"url.{destination}.insteadOf", destination)
+            append(f"url.{destination}.pushInsteadOf", destination)
         settings["GIT_CONFIG_COUNT"] = str(count)
         context = {**env, **settings}
-        pipeline.validate_target_context(target, cwd=cwd, env=context)
-        if urls(context) != expected:
-            raise ValueError("effective Git URLs do not match HTTPS selection")
+        if pipeline.validate_target_context(target, cwd=cwd, env=context) != expected:
+            raise _GitTransportConflict("Check Git insteadOf and pushInsteadOf rules.")
         return settings
 
-    def check(self, target: pipeline.ResolvedTarget) -> None:
-        """Check the selected remote once, before the first tick on that target."""
-        if self.checked == target:
-            return
-        env = {**os.environ, **self.settings(target, os.getcwd(), os.environ)}
+    def check(self) -> None:
+        """Read HEAD through the same transport that will fetch the base."""
+        env = {**os.environ, **self.settings(os.getcwd(), os.environ)}
         head = subprocess.check_output(
-            ["git", "ls-remote", "--exit-code", target.remote, "HEAD"],
+            ["git", "ls-remote", "--exit-code", self.target.remote, "HEAD"],
             stderr=subprocess.DEVNULL, env=env, timeout=30,
         )
         if not re.fullmatch(rb"[0-9a-f]{40}\tHEAD\n", head):
             raise ValueError("invalid remote HEAD")
-        self.checked = target
 
 
 def _fetch(cwd: str, ref: str) -> None:
     args = ("-C", cwd, "fetch", "--quiet", TARGET_REMOTE, ref)
-    if _https_git is None:
+    if _checked_git is None:
         git(*args)
         return
     try:
-        settings = _https_git.settings(
-            pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE), cwd, os.environ,
-        )
+        settings = _checked_git.settings(cwd, os.environ)
     except (ValueError, OSError) as exc:
         # Preserve the caller's existing fetch-failure policy (including
         # retaining completed reviewer evidence for retry during harvest).
@@ -187,14 +202,14 @@ def _fetch(cwd: str, ref: str) -> None:
 
 
 def _writer_git_settings(cwd: str, env: dict[str, str]) -> dict[str, str]:
-    target = pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE)
-    if _https_git is None:
+    if _checked_git is None:
+        target = pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE)
         pipeline.validate_target_context(target, cwd=cwd, env=env)
         return {}
     try:
-        return _https_git.settings(target, cwd, env)
+        return _checked_git.settings(cwd, env)
     except subprocess.SubprocessError as exc:
-        raise ValueError("cannot verify HTTPS Git settings") from exc
+        raise ValueError("cannot verify Git transport settings") from exc
 
 
 def repo_root() -> str:
@@ -362,7 +377,7 @@ _SHIPPED_CONFIG = pipeline.ResolvedConfig(
 )
 TRUSTED_HEAD_REPO = ""
 TARGET_REMOTE = ""
-_https_git: _HttpsGit | None = None
+_checked_git: _GitTransport | None = None
 TRUSTED_REVIEW_AUTHOR = _IMPORT_CONFIG.login if _IMPORT_CONFIG is not None else ""
 _PR_BODY_SOURCE_FILE = ".pr-body.md"
 _PR_CREATE_BODY_FILE = ".pr-create-body.md"
@@ -13436,7 +13451,6 @@ def main(
     review_effort: str = "",
     permission_mode: str = "",
     loop: bool = False,
-    git_https: bool = False,
     effort: str = "",
     fix_effort: str = "",
 ) -> int:
@@ -13451,7 +13465,6 @@ def main(
 
     Args:
         target: Optional targeting argument (``"pr:N"``, ``"#N"``).
-        git_https: Probe Git read access and use HTTPS for this invocation.
         only: Optional ordered dispatch list (``"#598,pr:660"``). It bounds
             new launches only; HARVEST, stale reconciliation, and occupancy
             stay global. Empty means no list. Mutually exclusive with
@@ -13538,8 +13551,7 @@ def main(
         sys.stderr.flush()
         return LOCK_HELD_EXIT_CODE
 
-    global _https_git
-    _https_git = _HttpsGit() if git_https else None
+    global _checked_git
     try:
         if loop:
             return _run_loop_locked(
@@ -13554,7 +13566,7 @@ def main(
             only=parsed_only, effort=effort, fix_effort=fix_effort,
         ).exit_code
     finally:
-        _https_git = None
+        _checked_git = None
         tick_lock.release()
 
 
@@ -13753,10 +13765,10 @@ def _run_single_tick_locked(
     # Core-only Codex shells drop inherited numbered Git entries. Passing
     # them on argv would disclose arbitrary operator configuration. Appending
     # after missing indices would break every Git command in that shell.
-    if (_https_git is not None and "codex" in (config.impl_engine, config.fix_engine)
+    if ("codex" in (config.impl_engine, config.fix_engine)
             and os.environ.get("GIT_CONFIG_COUNT") not in (None, "", "0")):
         config_errors.append(
-            "--git-https with Codex writers requires a launch environment "
+            "Git transport with Codex writers requires a launch environment "
             "without pre-existing numbered Git settings (GIT_CONFIG_COUNT)"
         )
     if config.scan_repos is not None and not any(
@@ -13860,13 +13872,18 @@ def _run_single_tick_locked(
         sys.stderr.flush()
         return TickOutcome(3)
 
-    if _https_git is not None:
+    global _checked_git
+    transport = _GitTransport(resolved_target, config.git_transport)
+    if transport != _checked_git:
         try:
-            _https_git.check(resolved_target)
-        except (OSError, ValueError, subprocess.SubprocessError):
+            transport.check()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             # Neither transport stderr nor configured URLs are safe to publish.
-            msg = (f"tick: HTTPS Git access check failed for {TRUSTED_HEAD_REPO}. "
-                   "Check the remote URLs, gh auth status and remote HEAD.")
+            auth = "gh auth status" if config.git_transport == "https" else "SSH key access"
+            hint = (str(exc) if isinstance(exc, _GitTransportConflict)
+                    else f"Check the remote URLs, {auth} and remote HEAD.")
+            msg = (f"tick: {config.git_transport.upper()} Git access check failed for "
+                   f"{TRUSTED_HEAD_REPO}. {hint}")
             print(msg, file=sys.stderr)
             if tick_log is not None:
                 tick_log.log(pr=None, phase="startup", stage="",
@@ -13875,6 +13892,7 @@ def _run_single_tick_locked(
             _log_tick_summary(tick_log, reconcile_ok=False, tick_state=tick_state)
             print(tick_state.format_line(), file=sys.stderr)
             return TickOutcome(3)
+        _checked_git = transport
 
     # Harvest can relabel too. Verify before either phase, on every loop tick,
     # without creating or modifying any repository labels here.
@@ -16308,7 +16326,6 @@ class CliArgs(TypedDict):
     review_effort: str
     permission_mode: str
     loop: bool
-    git_https: bool
 
 
 # Flags that take a value, mapped to their CliArgs key.
@@ -16331,7 +16348,7 @@ _VALUE_FLAGS = {
 def parse_cli_args(argv: list[str]) -> CliArgs:
     """Parse tick CLI arguments.
 
-    Supports ``--loop``, ``--git-https``, the value flags in :data:`_VALUE_FLAGS` in both
+    Supports ``--loop``, the value flags in :data:`_VALUE_FLAGS` in both
     ``--flag value`` and ``--flag=value`` form, and at most one positional
     target. ``--only`` and a positional target are mutually exclusive.
 
@@ -16358,7 +16375,6 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
     alias_values: dict[str, str] = {}
     target: str | None = None
     loop = False
-    git_https = False
 
     def set_value(flag: str, value: str) -> None:
         # Repeating one spelling keeps its last-value behavior. Different
@@ -16384,10 +16400,6 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
         arg = argv[i]
         if arg == "--loop":
             loop = True
-            i += 1
-            continue
-        if arg == "--git-https":
-            git_https = True
             i += 1
             continue
 
@@ -16472,7 +16484,6 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
         "review_effort": values["review_effort"],
         "permission_mode": permission_mode,
         "loop": loop,
-        "git_https": git_https,
     }
 
 
@@ -16500,6 +16511,5 @@ if __name__ == "__main__":  # pragma: no cover
             review_effort=cli_args["review_effort"],
             permission_mode=cli_args["permission_mode"],
             loop=cli_args["loop"],
-            git_https=cli_args["git_https"],
         )
     )

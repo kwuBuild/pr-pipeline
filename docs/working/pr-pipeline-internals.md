@@ -773,19 +773,30 @@ conditional includes and worktree configuration while preserving startup's
 shared main-checkout identity. Configuration must stay stable during an engine
 run; the checks do not pin future Git transport.
 
-With [`--git-https`](../../skills/tick/README.md#https-for-unattended-runs),
-`tick.main` owns one `_HttpsGit` instance while holding the mutex. It probes
-read access once per selected target. `_fetch` and `_writer_git_settings`
-validate the original remote in the actual execution context, then validate
-the effective URLs again with the generated settings. A conflicting rewrite
-fails closed. Git's `insteadOf` rules match URL prefixes. They apply to Git
+[`git_transport`](../../skills/tick/README.md#git-access-at-startup)
+defaults to HTTPS with the GitHub CLI credential helper. Operators can select
+SSH in their defaults or repository section. Before harvest or dispatch,
+`_run_single_tick_locked` checks remote HEAD and retains the successful
+`_GitTransport` only while `main` holds the mutex. A change of target, remote
+name or protocol on the next tick requires a new check.
+
+`_fetch` and `_writer_git_settings` build settings from the exact fetch and
+push URLs returned by `pipeline.validate_target_context` in the actual working
+directory. They validate the URLs again with those settings. Repository URL
+rules take precedence over shorter host prefixes. If the result still differs
+from the expected destinations, the operation stops. Git's `insteadOf` and
+`pushInsteadOf` rules match URL prefixes. They apply to Git
 subprocesses in the writer environment, so a worker must still use the
 named remote and authorized ref. These settings confer no additional push
 authority.
 
 Controller fetches and writer processes receive numbered Git configuration
-entries and `GIT_TERMINAL_PROMPT=0`. A Codex writer also receives these
-generated values through per-command `shell_environment_policy.set` entries
+entries, `GIT_TERMINAL_PROMPT=0` and an empty `GIT_ASKPASS`. The generated
+credential helper checks for the presence of GitHub token and configuration
+variables that were set at launch. The SSH command checks for a previously
+present agent socket variable. These checks catch a shell dropping an input.
+They cannot prove that the value or account stays the same. A Codex writer
+also receives the settings through per-command `shell_environment_policy.set` entries
 so a shell with core-only inheritance uses the same route. No credential
 value or inherited Git configuration goes into the Codex arguments.
 The reviewer environment and the dashboard are unchanged.

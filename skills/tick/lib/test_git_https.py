@@ -1,4 +1,4 @@
-"""Exercise the HTTPS option through the installed tick entry point and real Git."""
+"""Exercise HTTPS and SSH through the installed tick entry point and real Git."""
 
 import os
 from pathlib import Path
@@ -7,10 +7,11 @@ import sys
 
 import pytest
 
+import tick
 from test_review_reports import (  # noqa: F401
     REPORT_GH_SHIM, install_reviewer_shim, report, wait_for_artifact,
 )
-from test_smoke_loop import ENGINE_SHIM, GH_SHIM, make_loop_repo
+from test_smoke_loop import ENGINE_SHIM, GH_SHIM, cadence_lines, make_loop_repo, wait_for
 
 
 @pytest.fixture
@@ -36,11 +37,13 @@ def https_repo(tmp_path):
 
 def test_https_refusal_stops_loop_before_dispatch(https_repo):
     repo, env = https_repo
-    result = run_tick(repo, env, "--git-https", "--loop", "--only", "#7")
+    (Path(env["PATH"].split(os.pathsep)[0]) / "git").unlink()
+    result = run_tick(repo, env, "--loop", "--only", "#7")
     assert result.returncode == 3, result.stderr
     assert "HTTPS" in result.stderr and "private-diagnostic" not in result.stderr
     assert (repo / "transport").read_text().splitlines() == ["https://github.com/example/loop.git"]
     assert (repo / "label").read_text() == "ai:available"
+    assert not (repo / "calls.jsonl").exists()
     assert not (repo / "engine-started").exists()
     assert not (repo / ".claude/worktrees/.tick-state/loop.json").exists()
     assert "private-diagnostic" not in "".join(
@@ -65,29 +68,144 @@ def test_https_check_uses_selected_remote_in_linked_checkout(https_repo, url):
                  ["worktree", "add", "--detach", str(linked)]):
         subprocess.run([git, *args], cwd=repo, capture_output=True, check=True)
     (repo / "label").write_text("ai:ready-for-human")
-    result = run_tick(linked, env, "pr:7", "--loop", "--git-https")
+    result = run_tick(linked, env, "pr:7", "--loop")
     assert result.returncode == 0, result.stderr
     assert (repo / "transport").read_text().splitlines() == [
         "https://github.com/example/loop" + (".git" if url.endswith(".git") else "")
     ]
 
 
+@pytest.mark.parametrize("rewrite", ["insteadOf", "pushInsteadOf"])
+def test_default_https_overrides_same_repo_ssh_prefix(https_repo, rewrite):
+    repo, env = https_repo
+    git = env["LOOP_TEST_GIT"]
+    for args in (["remote", "set-url", "origin", "https://github.com/example/loop.git"],
+                 ["config", f"url.git@github.com:.{rewrite}", "https://github.com/"]):
+        subprocess.run([git, *args], cwd=repo, check=True)
+    local_transport(repo, env)
+    env["LOOP_TEST_STAGE"] = "fix"
+    (repo / "label").write_text("ai:ready-for-human")
+    result = run_tick(repo, env, "pr:7")
+    assert result.returncode == 0, result.stderr
+    assert (repo / "transport").read_text().splitlines() == ["https://github.com/example/loop.git"]
+    assert subprocess.check_output([git, "remote", "get-url", "--push", "origin"],
+                                   cwd=repo, text=True).strip() == "git@github.com:example/loop.git"
+
+
 def test_https_does_not_repair_mismatched_push_target(https_repo):
     repo, env = https_repo
     subprocess.run([env["LOOP_TEST_GIT"], "remote", "set-url", "--push",
                     "origin", "git@github.com:other/project"], cwd=repo, check=True)
-    result = run_tick(repo, env, "--git-https", "#7")
+    result = run_tick(repo, env, "#7")
     assert result.returncode == 3
     assert "push destination" in result.stderr
     assert not (repo / "transport").exists()
     assert not (repo / "calls.jsonl").exists()
 
 
+def test_invalid_transport_stops_before_git_or_github_access(https_repo):
+    repo, env = https_repo
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write('git_transport="auto"\n')
+    result = run_tick(repo, env, "#7")
+    assert result.returncode == 3 and "git_transport" in result.stderr
+    assert not (repo / "transport").exists()
+    assert not (repo / "calls.jsonl").exists()
+
+
+def test_loop_rechecks_when_operator_selects_ssh(https_repo):
+    repo, env = https_repo
+    local_transport(repo, env)  # Only HTTPS is available.
+    (repo / "label").write_text("ai:blocked")
+    log = repo / "loop.stderr"
+    with log.open("w") as output:
+        proc = subprocess.Popen(
+            ["bash", str(Path(__file__).parents[1] / "tick.sh"), "--loop"],
+            cwd=repo, env=env, stdout=output, stderr=output,
+        )
+        try:
+            wait_for(lambda: cadence_lines(log), proc, log, timeout=60)
+            before = (repo / "calls.jsonl").read_bytes()
+            with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+                config.write('git_transport="ssh"\n')
+            (repo / ".claude/worktrees/.tick-state/wake-request").touch()
+            assert proc.wait(timeout=30) == 3, log.read_text()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+    assert "SSH Git access check failed" in log.read_text()
+    assert (repo / "calls.jsonl").read_bytes() == before
+    assert (repo / "transport").read_text().splitlines() == ["https://github.com/example/loop.git"]
+
+
+@pytest.mark.real_target
+@pytest.mark.parametrize("missing", ["gh", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"])
+def test_https_cannot_fall_back_to_other_credentials(https_repo, missing):
+    repo, env = https_repo
+    local_transport(repo, env)
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    ask = bin_dir / "askpass"
+    ask.write_text('#!/bin/sh\ntouch "$LOOP_TEST_ROOT/asked"\necho unintended\n')
+    ask.chmod(0o755)
+    env["GIT_ASKPASS"] = str(ask)
+    if missing == "gh":
+        (bin_dir / "gh").write_text("#!/bin/sh\nexit 1\n")
+    else:
+        env[missing] = "private-operator-value"
+    route = tick._GitTransport(tick.resolve_target(repo), "https")
+    settings = route.settings(str(repo), env)
+    assert "private-operator-value" not in str(settings)
+    # A restricted writer loses the selected account input. The fixture gh
+    # would still succeed with the default account if Git invoked it.
+    env.pop(missing, None)
+    result = subprocess.run(
+        ["git", "credential", "fill"], cwd=repo, env={**env, **settings},
+        input="url=https://github.com/example/loop.git\n\n", text=True, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert not (repo / "asked").exists()
+
+
+@pytest.mark.parametrize("source", ["GIT_SSH_COMMAND", "GIT_SSH", "core.sshCommand"])
+def test_ssh_does_not_override_operator_identity(https_repo, source):
+    repo, env = https_repo
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write('git_transport="ssh"\n')
+    local_transport(repo, env)
+    install_ssh(env)
+    if source == "core.sshCommand":
+        subprocess.run(["git", "config", source, "ssh -i private-key"], cwd=repo, check=True)
+    else:
+        env[source] = "private-key"
+    env["LOOP_TEST_STAGE"] = "fix"
+    (repo / "label").write_text("ai:ready-for-human")
+    result = run_tick(repo, env, "pr:7")
+    assert result.returncode == 3 and "SSH" in result.stderr
+    assert "private-key" not in result.stderr
+    assert not (repo / "transport").exists()
+    assert not (repo / "calls.jsonl").exists()
+
+
+@pytest.mark.real_target
+def test_ssh_writer_without_selected_agent_cannot_use_a_different_key(https_repo):
+    repo, env = https_repo
+    local_transport(repo, env)
+    install_ssh(env)
+    route = tick._GitTransport(tick.resolve_target(repo), "ssh")
+    settings = route.settings(str(repo), {**env, "SSH_AUTH_SOCK": "/private/agent.sock"})
+    assert "/private/agent.sock" not in str(settings)
+    result = subprocess.run(["git", "ls-remote", "origin", "HEAD"], cwd=repo,
+                            capture_output=True, env={**env, **settings})
+    assert result.returncode != 0
+    assert not (repo / "transport").exists()
+
+
 def test_https_codex_refuses_unforwardable_parent_settings(https_repo):
     repo, env = https_repo
     env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="fixture.private",
                GIT_CONFIG_VALUE_0="not-for-command-lines")
-    result = run_tick(repo, env, "--git-https", "--fix-engine", "codex", "#7")
+    result = run_tick(repo, env, "--fix-engine", "codex", "#7")
     assert result.returncode == 3 and "GIT_CONFIG_COUNT" in result.stderr
     assert not (repo / "transport").exists()
     assert not (repo / "engine-started").exists()
@@ -103,7 +221,7 @@ def test_https_review_dispatch_and_harvest(https_repo, report):
     server = local_transport(repo, env)
     subprocess.run([env["LOOP_TEST_GIT"], "update-ref", "refs/pull/7/head", "main"],
                    cwd=server, check=True)
-    result = run_tick(repo, env, "--git-https", "--loop", "pr:7")
+    result = run_tick(repo, env, "--loop", "pr:7")
     assert result.returncode == 0, result.stderr
     assert (repo / "label").read_text() == "ai:ready-for-human", result.stderr
     assert "shell_environment_policy.set" not in (repo / "reviewer-argv.json").read_text()
@@ -113,11 +231,23 @@ def test_https_review_dispatch_and_harvest(https_repo, report):
     ] * 4
 
 
-@pytest.mark.parametrize("stage,engine", [("implement", "codex"), ("fix", "claude")])
-def test_https_fetch_and_worker_push(https_repo, stage, engine):
+@pytest.mark.parametrize("stage,engine,transport", [
+    ("implement", "codex", "https"), ("fix", "claude", "https"),
+    ("implement", "codex", "ssh"),
+])
+def test_fetch_and_worker_push(https_repo, stage, engine, transport):
     repo, env = https_repo
     env.update(LOOP_TEST_STAGE=stage, LOOP_TEST_ENGINE=engine)
     server = local_transport(repo, env)
+    if transport == "ssh":
+        env["SSH_AUTH_SOCK"] = "/fixture/agent.sock"
+        with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+            config.write('git_transport="ssh"\n')
+        subprocess.run([env["LOOP_TEST_GIT"], "remote", "set-url", "origin",
+                        "https://github.com/example/loop.git"], cwd=repo, check=True)
+        install_ssh(env)
+    else:
+        env["GH_TOKEN"] = "fixture-not-a-credential"
     branch = "agent/issue-7" if stage == "implement" else "fix"
     push = "HEAD" if stage == "implement" else "HEAD:refs/heads/fix"
     if stage == "fix":
@@ -130,24 +260,31 @@ if engine == "codex":
     # A core-only Codex shell drops the controller's Git environment. Replay
     # only explicit non-secret shell settings sent to the actual CLI.
     for key in list(os.environ):
-        if key.startswith("GIT_CONFIG_") or key == "GIT_TERMINAL_PROMPT":
+        if key.startswith("GIT_CONFIG_") or key in ("GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND", "GIT_ASKPASS"):
             del os.environ[key]
     for arg in sys.argv[1:]:
         if arg.startswith("shell_environment_policy.set."):
             os.environ.update(tomllib.loads(arg)["shell_environment_policy"]["set"])
 prompt = sys.stdin.read()
 assert "git push origin {push}" in prompt, prompt
+assert "fixture-not-a-credential" not in str(sys.argv)
+assert "/fixture/agent.sock" not in str(sys.argv)
+assert os.environ["GIT_ASKPASS"] == ""
 subprocess.run(["git", "commit", "--allow-empty", "-m", "worker"], check=True, capture_output=True)
 subprocess.run(["git", "push", "origin", "{push}"], check=True, capture_output=True)
 (root / "pushed").write_bytes(subprocess.check_output(["git", "rev-parse", "HEAD"]))
 '''))
     (repo / "engine-exit").touch()
     before = (repo / ".git/config").read_bytes()
-    result = run_tick(repo, env, "--git-https", "--impl-engine", engine,
+    result = run_tick(repo, env, "--impl-engine", engine,
                       "#7" if stage == "implement" else "pr:7")
     assert result.returncode == 0, result.stderr
-    assert (repo / "transport").read_text().count("https://github.com/example/loop.git") >= 2, result.stderr
     wait_for_artifact(repo / "pushed")
+    calls = (repo / "transport").read_text().splitlines()
+    if transport == "ssh":
+        assert calls == ["git-upload-pack", "git-upload-pack", "git-receive-pack"]
+    else:
+        assert len(calls) >= 3 and set(calls) == {"https://github.com/example/loop.git"}
     remote = subprocess.check_output([env["LOOP_TEST_GIT"], "rev-parse", branch], cwd=server)
     assert remote == (repo / "pushed").read_bytes()
     assert remote.decode().strip() != env["LOOP_TEST_SHA"]
@@ -164,7 +301,7 @@ def local_transport(repo, env):
     subprocess.run([git, "init", "--bare", "-b", "main", str(server)], check=True, capture_output=True)
     subprocess.run([git, "push", str(server), "main", "main:fix"], cwd=repo, check=True, capture_output=True)
     bin_dir = Path(env["PATH"].split(os.pathsep)[0])
-    (bin_dir / "git").unlink()  # Use real Git for both fetch and push.
+    (bin_dir / "git").unlink()  # Real Git for the probe, fetches and pushes.
     (bin_dir / "gh").write_text(f"#!{sys.executable}\n" + '''
 import sys
 if sys.argv[1:3] == ["auth", "git-credential"]:
@@ -185,6 +322,25 @@ echo "$2" >> "$LOOP_TEST_ROOT/transport"
 exec "$REMOTE_EXT" "$1" "git %s $SERVER"
 ''')
     return server
+
+
+def install_ssh(env):
+    env.update(GIT_ALLOW_PROTOCOL="ssh", GIT_SSH_VARIANT="ssh")
+    ssh = Path(env["PATH"].split(os.pathsep)[0]) / "ssh"
+    ssh.write_text(f"#!{sys.executable}\n" + '''
+import os, shlex, sys
+assert "BatchMode=yes" in sys.argv
+assert sys.argv[-2] == "git@github.com"
+assert os.environ["GIT_TERMINAL_PROMPT"] == "0"
+assert "gh auth git-credential" not in str(os.environ)
+command, path = shlex.split(sys.argv[-1])
+assert path.lstrip("/") == "example/loop.git"
+assert command in ("git-upload-pack", "git-receive-pack")
+with open(os.environ["LOOP_TEST_ROOT"] + "/transport", "a") as log:
+    print(command, file=log)
+os.execlp(command, command, os.environ["SERVER"])
+''')
+    ssh.chmod(0o755)
 
 
 def run_tick(repo, env, *args):

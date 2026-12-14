@@ -544,11 +544,16 @@ def isolate_target_resolution(request, monkeypatch):
     monkeypatch.setattr(tick, "TRUSTED_HEAD_REPO", f"{TRUSTED_AUTHOR}/test-repo")
     monkeypatch.setattr(tick, "TARGET_REMOTE", "origin")
     monkeypatch.setattr(tick, "TRUSTED_REVIEW_AUTHOR", TRUSTED_AUTHOR)
+    # In-process ticks never open a network connection. The CLI transport
+    # tests run the startup check against a local Git server in a subprocess.
+    monkeypatch.setattr(tick, "_checked_git", None)
+    monkeypatch.setattr(tick._GitTransport, "check", lambda self: None)
     if request.node.get_closest_marker("real_target") is None:
         monkeypatch.setattr(tick, "resolve_target", lambda: pipeline.ResolvedTarget(
             f"{TRUSTED_AUTHOR}/test-repo", "origin",
         ))
         monkeypatch.setattr(pipeline, "validate_target_context", lambda *args, **kwargs: None)
+        monkeypatch.setattr(tick._GitTransport, "settings", lambda *args: {})
 
 
 @pytest.fixture(autouse=True)

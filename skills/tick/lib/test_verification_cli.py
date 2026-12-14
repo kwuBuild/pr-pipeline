@@ -35,6 +35,9 @@ def offline_tick(tmp_path):
     write_peer(bin_dir / "git", f'''
 import os, sys
 args = sys.argv[1:]
+if args == ["ls-remote", "--exit-code", "origin", "HEAD"]:
+    print("{head}\\tHEAD")
+    raise SystemExit(0)
 if "fetch" in args:
     raise SystemExit(0)  # offline origin/main is already seeded
 os.execv({real_git!r}, [{real_git!r}, *args])
