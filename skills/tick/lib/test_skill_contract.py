@@ -169,16 +169,16 @@ _CARVE_OUT_CLOSER = "#pipeline-label-authority)"
 _ORDERING_SCOPE = "reports an engine result, or fires before one was launched"
 
 # The tick's entire publishing surface. Only these two functions may run
-# `gh <entity> comment`: the reviewer harvest posts its verdict directly and
-# gates the relabel on it, and everything else goes through the receipted helper
+# `gh <entity> comment`: reviews and limit notices use authenticated PR
+# history for replay. Everything else goes through the receipted helper
 # under one of the kinds below. Every other route to a terminal label is silent.
 _PUBLISH_HELPER = "_post_harvest_comment"
-_COMMENT_POSTING_FUNCTIONS = frozenset({"_harvest_one_reviewer", _PUBLISH_HELPER})
+_COMMENT_POSTING_FUNCTIONS = frozenset({"_post_review_comment", _PUBLISH_HELPER})
 _PUBLISHED_COMMENT_KINDS = frozenset({
     "_FIX_COMMENT_KIND",  # implementer escalate, fixer recheck/escalate
     "_CAP_COMMENT_KIND",  # attempt cap
     "_ESCALATION_COMMENT_KIND",  # transient exhaustion, counter-write failure
-    "_DISPATCH_COMMENT_KIND",  # every pre-launch dispatch escalation
+    "_DISPATCH_COMMENT_KIND",  # setup, policy and ambiguous-marker escalations
 })
 
 # The helpers that move an item's pipeline label. `relabel` is the raw edit,
@@ -276,7 +276,7 @@ class _OrderingSurface(NamedTuple):
         path: The document.
         section_start: Raw-text literal that opens its publication-ordering
             section. The member check reads that section rather than the whole
-            file — `_harvest_one_reviewer` and `_post_harvest_comment` are named
+            file — publishing helpers can be named
             elsewhere in these documents for unrelated reasons, and a whole-file
             scan reads those mentions as the ordering surface naming its
             publishing set.

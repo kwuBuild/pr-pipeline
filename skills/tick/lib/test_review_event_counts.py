@@ -21,6 +21,7 @@ def event_repo(comment_cli):
     source = peer.read_text().replace(
         'elif args[:2] == ["pr", "comment"]:',
         'elif args[:2] == ["pr", "comment"]:\n'
+        '    if s.get("fail_notice") and s.get("posted"): raise SystemExit(1)\n'
         '    if s.get("fail_comment"): raise SystemExit(1)')
     post = 's.setdefault("posted", []).append(pathlib.Path(args[args.index("--body-file") + 1]).read_text())'
     source = source.replace(post, post + '\n    s["history"].append({"id": "posted-" + str(len(s["posted"])), "body": s["posted"][-1], "author": {"login": "operator"}})')
@@ -71,10 +72,32 @@ def test_cli_review_handoff_exports_validated_counts(
     if expected_label == pipeline.LABEL_MAX_ITERATIONS:
         assert terminal["details"]["rounds"] == reserved + 1
         assert terminal["details"]["max_iterations"] == cap
+    posted = json.loads(state.read_text())["posted"]
+    assert len(posted) == 1 + int(expected_label == pipeline.LABEL_MAX_ITERATIONS)
+    if expected_label == pipeline.LABEL_MAX_ITERATIONS:
+        assert f"{reserved + 1}/{cap}" in posted[-1]
+        assert pipeline.fixer_input_handoff(posted[0])["version"] == (version or 1)
+    else:
+        assert "ai:max-iterations" not in posted[0]
     assert "explanation" not in json.dumps(events)
 
 
-@pytest.mark.parametrize("failure", ["fail_pr_label", "fail_comment"])
+def test_review_limit_explains_stop_without_changing_fixer_input(event_repo, report):
+    root, state, env = event_repo
+    prepare_review(event_repo, report, version=2, reserved=4, cap=5)
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == [pipeline.LABEL_MAX_ITERATIONS]
+    review, notice = data["posted"]
+    assert "ai:max-iterations" in notice and "5/5" in notice
+    assert "requested changes" in notice and "fixer" in notice and "owner" in notice
+    history = [comment(body, "operator") for body in (review, notice)]
+    selected = pipeline.fixer_input_comment(history, trusted_author="operator")
+    assert selected["kind"] == "review" and selected["comment"]["body"] == review
+    assert pipeline.count_review_rounds(history, trusted_author="operator") == 1
+
+
+@pytest.mark.parametrize("failure", ["fail_pr_label", "fail_comment", "fail_notice"])
 def test_cli_review_publication_retry_does_not_increment_observed_rounds(event_repo, report, failure):
     root, state, env = event_repo
     scratch = prepare_review(event_repo, report, version=2, reserved=1, cap=2)
@@ -85,6 +108,10 @@ def test_cli_review_publication_retry_does_not_increment_observed_rounds(event_r
     assert (scratch / "dispatch.json").exists()
     assert not [e for e in read_events(root, env) if e["event"] in {"review_handoff", "terminal"}]
     data = json.loads(state.read_text())
+    if failure == "fail_notice":
+        review, = data["posted"]
+        assert review.startswith(pipeline.REVIEW_MARKER)
+        assert data["pr_labels"] == [pipeline.LABEL_REVIEWING]
     data[failure] = False
     state.write_text(json.dumps(data))
     run_comment_tick(root, env)
@@ -92,7 +119,9 @@ def test_cli_review_publication_retry_does_not_increment_observed_rounds(event_r
     assert handoff["details"]["rounds"] == 2
     assert handoff["details"]["max_iterations"] == 2
     assert handoff["details"]["finding_counts"] == {"blocker": 0, "major": 1, "minor": 0}
-    assert len(json.loads(state.read_text())["posted"]) == 1
+    review, notice = json.loads(state.read_text())["posted"]
+    assert review.startswith(pipeline.REVIEW_MARKER)
+    assert notice.startswith(pipeline.ITERATION_LIMIT_MARKER) and "2/2" in notice
     assert not (scratch / "dispatch.json").exists()
 
 
@@ -135,8 +164,89 @@ def test_cli_fixer_admission_and_answered_hold_emit_only_confirmed_caps(event_re
         assert event["details"] == {"label": pipeline.LABEL_MAX_ITERATIONS, "reason": None,
                                     "rounds": 2, "max_iterations": 2}
         assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_MAX_ITERATIONS]
+    notice, = json.loads(state.read_text())["posted"]
+    assert "2/2" in notice and "ai:max-iterations" in notice
     assert json.loads(receipt.read_text()) == ["id:old-1", "id:old-2"]
     assert not (receipt.parent.parent / "pr-12/dispatch.json").exists()
+
+
+@pytest.mark.parametrize("label", [pipeline.LABEL_NEEDS_HUMAN, pipeline.LABEL_CHANGES_REQUESTED])
+@pytest.mark.parametrize("failure", ["fail_pr_label", "fail_comment"])
+def test_admission_limit_keeps_pending_input_through_retry(event_repo, label, failure):
+    root, state, env = event_repo
+    configure_cap(env, 1)
+    data = json.loads(state.read_text())
+    pending = {**comment("Please repair this.", "operator"), "id": "pending"}
+    data.update(pr_labels=[label], history=[pending], **{failure: True})
+    state.write_text(json.dumps(data))
+    receipt = root / ".claude/worktrees/.receipts/pr-12-approved-inputs.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps(["id:old"]))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == [label]
+    assert not [e for e in read_events(root, env) if e["event"] == "terminal"]
+    assert len(data.get("posted", [])) == int(failure == "fail_pr_label")
+    data[failure] = False
+    if failure == "fail_pr_label":
+        # GitHub can return CRLF even when the controller sent LF.
+        landed = data["history"][-1]
+        landed["body"] = landed["body"].replace("\n", "\r\n")
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == [pipeline.LABEL_MAX_ITERATIONS]
+    notice, = data["posted"]
+    assert "1/1" in notice and "ai:max-iterations" in notice and "fixer" in notice
+    history = [pending, comment(notice, "operator")]
+    selected = pipeline.fixer_input_comment(history, trusted_author="operator")
+    assert selected == {"kind": "approved", "comment": pending}
+    assert pipeline.count_review_rounds(history, trusted_author="operator") == 0
+    assert json.loads(receipt.read_text()) == ["id:old"]
+    assert not (receipt.parent.parent / "pr-12/dispatch.json").exists()
+
+
+def test_only_a_matching_trusted_notice_suppresses_a_post(event_repo):
+    root, state, env = event_repo
+    configure_cap(env, 1)
+    data = json.loads(state.read_text())
+    notice = pipeline.render_iteration_limit_notice(stage="fix", source="current", rounds=1, limit=1)
+    previous = pipeline.render_iteration_limit_notice(stage="fix", source="earlier", rounds=1, limit=1)
+    data.update(pr_labels=[pipeline.LABEL_CHANGES_REQUESTED], history=[
+        {**comment("Please fix this.", "operator"), "id": "current"},
+        comment(notice, "outsider"), comment(previous, "operator"),
+    ])
+    state.write_text(json.dumps(data))
+    receipt = root / ".claude/worktrees/.receipts/pr-12-approved-inputs.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps(["id:reserved"]))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["posted"] == [notice]
+    assert data["pr_labels"] == [pipeline.LABEL_MAX_ITERATIONS]
+
+
+def test_dispatch_limit_cannot_retry_an_unpostable_notice_forever(event_repo):
+    root, state, env = event_repo
+    configure_cap(env, 1)
+    data = json.loads(state.read_text())
+    data.update(pr_labels=[pipeline.LABEL_CHANGES_REQUESTED], fail_comment=True,
+                history=[comment("Please fix this.", "operator")])
+    state.write_text(json.dumps(data))
+    worktrees = root / ".claude/worktrees"
+    receipts = worktrees / ".receipts"
+    receipts.mkdir(parents=True)
+    (receipts / "pr-12-approved-inputs.json").write_text(json.dumps(["id:reserved"]))
+    attempts = worktrees / "12-attempts"
+    attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == [pipeline.LABEL_MAX_ITERATIONS]
+    assert not data.get("posted") and not attempts.exists()
+    assert not (worktrees / "pr-12/dispatch.json").exists()
+    assert any(json.loads(line)["action"] == "escalation_comment_failed"
+               for log in (worktrees / ".tick-log").glob("*.jsonl")
+               for line in log.read_text().splitlines())
 
 
 @pytest.mark.parametrize("review", [None, {}, {"verdict": "ready_for_human"},

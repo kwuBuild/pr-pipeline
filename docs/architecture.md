@@ -497,18 +497,16 @@ logged as `escalation_comment_failed`.
 **Silent escalations, stated by complement.** The publishing surface is small and
 closed. Exactly two functions in `tick.py` run `gh <entity> comment`:
 
-- `_harvest_one_reviewer` posts the reviewer's verdict directly and gates the
-  relabel on it. This one carries no receipt, unlike every other post: if the
-  post lands and the relabel then fails, the harvest retains the scratch and the
-  next tick reposts the same verdict. The cost is a duplicate comment rather than
-  a wrong label, which is why it has not been receipted — but it is the one
-  publishing path where at-least-once is unbounded rather than bounded to one
-  extra.
+- `_post_review_comment` posts review verdicts and review-limit notices.
+  The authenticated PR history supplies replay evidence for both. A separate
+  notice leaves the report's size limit, exact text and finding references
+  intact. This also covers fixer admission, where there is no new review.
+  A retry checks each post independently before attempting the label change.
 - `_post_harvest_comment` posts everything else, under one of four receipted
   kinds: `fix-comment` (implementer `escalate`, fixer `recheck` and `escalate`),
   `cap-escalation` (the attempt cap), `transient-escalation` (exhaustion and the
-  counter-write failure), and `dispatch-escalation` (every pre-launch dispatch
-  escalation).
+  counter-write failure), and `dispatch-escalation` (setup, policy and ambiguous-marker
+  escalations).
 
 **Every other terminal transition publishes nothing.**
 
@@ -662,17 +660,14 @@ The intent write is a required gate — a transition whose decision cannot be
 durably recorded is not started at all, because one that starts without a record
 and then fails its archive move leaves the next tick with nothing to resume.
 
-**Iteration counter.** The fix-iteration count is the runaway-spend safety
-valve, so it must survive worktree loss. Its durable source is GitHub-visible:
-each completed review round posts exactly one pipeline-authored review comment,
-so the count is `gh pr view <N> --json comments` filtered to the pipeline's
-review-comment marker (a fixed header string the reviewer harvest always emits).
-`iter.txt` in the worktree is a *cache* of that count for fast reads; if it is
-missing or the worktree was recreated, the harvest reconstructs it from the PR
-comment history before bumping. Crossing the threshold (default 5) routes to
-`ai:max-iterations` instead of `ai:revised`. Because the authority is the PR
-itself, a cleaned-up or moved worktree cannot silently reset the counter and let
-the loop keep spending.
+**Iteration counter.** The controller counts trusted review rounds and
+distinct approved inputs, including local reservations for unpublished
+attempts. The [round accounting rules](../skills/tick/README.md#comment-trust-and-incomplete-history)
+define this shared budget. A review requesting changes at the limit, or
+an attempt to start a fixer with no budget left, routes to
+`ai:max-iterations`. A clean review can still advance. Only the controller
+knows the effective limit and final count. Its notice has its own marker
+so it cannot become a new request or consume the pending one.
 
 The comment-derived count has one blind spot the fixer harvest must close: a
 round whose comment is replay-suppressed does not increment it. If a fixer
@@ -719,8 +714,8 @@ dispatch marker. The wrapper preserves
 that field. Review identity includes this pinned token alongside the existing
 base/head identity: a new no-change fixer run earns a new review comment even
 when the SHAs are unchanged. A replay of the same result, including duplicate
-fixer-comment publication after receipt loss, retains the same token. Only
-review comments count toward the cap; repeated rejected no-change cycles
+fixer-comment publication after receipt loss, retains the same token. Each new
+review counts once. Repeated rejected no-change cycles
 therefore terminate at `ai:max-iterations` without charging a retried harvest
 twice. Existing markers without `fix_round` retain their previous identity.
 
@@ -745,11 +740,10 @@ and produced **two** false positives. Every `escalate` and `cleanup` event
 actually recorded was semantic — an engine emitting `NEEDS_HUMAN_DECISION`, or
 dying on an expired credential — not a custody event.
 
-The cost is not the two relabels. Every custody escalation in the tick routes to
-`ai:needs-human-decision` — `ai:max-iterations` is reachable only from the
-reviewer's iteration cap — so that one label carries the whole stop channel; a
-signal that fires on healthy work stops being believed, and then it cannot stop
-anything.
+Every custody escalation in the tick routes to `ai:needs-human-decision`.
+The controller reserves `ai:max-iterations` for the shared review and fixer
+budget. False alarms on healthy work make real custody failures harder to
+recognize.
 
 **Why the fix is a no-op rather than a better proof.** A GitHub-side dispatch
 receipt was designed and built once: dispatch posts a
@@ -1845,8 +1839,9 @@ output. Mitigation: fall back to conservative sentinel interpretation
 `claude -p --output-format json` reliably produces parseable output.
 
 **Runaway review/fix loops:** Reviewer and fixer disagree endlessly.
-Mitigation: iteration cap (default 5). At threshold, label transitions to
-`ai:max-iterations` and the developer intervenes.
+The shared limit defaults to five rounds. If changes are still needed at
+the limit, the controller explains the stop and applies `ai:max-iterations`
+for owner intervention.
 
 **Stale, failed, and hung dispatches:** An engine may crash mid-run without a valid
 dispatch-bound failure envelope or wedge while still alive. Mitigation: the tick

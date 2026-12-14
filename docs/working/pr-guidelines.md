@@ -423,8 +423,10 @@ anything; the runbook is in the `pr-pipeline:tick` skill README under
 "Markerless in-flight items". Stranding is still cheaper than the alternative,
 which relabelled healthy work and burned down the
 credibility of `ai:needs-human-decision` — the label every custody escalation in
-the tick routes to, `ai:max-iterations` being reachable only from the reviewer's
-iteration cap below. See
+the tick routes to. The controller reserves `ai:max-iterations` for the shared
+review and fixer budget and publishes a separate
+[limit notice](../../skills/tick/README.md#comment-trust-and-incomplete-history).
+See
 `docs/architecture.md` → "Why custody is not inferred, and
 not yet proven".
 
@@ -435,6 +437,7 @@ pr:ai:implemented / ai:revised ──[dispatch reviewer]──▶ pr:ai:reviewin
 pr:ai:reviewing ──[verdict ready_for_human]──▶ pr:ai:ready-for-human
 pr:ai:reviewing ──[verdict changes_requested]──▶ pr:ai:changes-requested
 pr:ai:reviewing ──[changes_requested at iteration cap]──▶ pr:ai:max-iterations
+pr:ai:changes-requested / ai:needs-human-decision ──[fixer admission at limit]──▶ pr:ai:max-iterations
 pr:ai:changes-requested ──[dispatch fixer]──▶ pr:ai:fixing
 pr:ai:fixing ──[fixes pushed]──▶ pr:ai:revised
 any ──[scope/design question]──▶ ai:needs-human-decision

@@ -363,7 +363,7 @@ activity. Each one can be set in `[defaults]` and overridden in
 | `review_timeout_seconds` | seconds | 3600 | integer ≥ 60, greater than `engine_stall_seconds` | reviewer dispatch, recorded as the marker `deadline` |
 | `engine_stall_seconds` | seconds | 1800 | integer > 600 and less than all three engine deadlines | all three stage dispatchers, recorded in the marker for stall detection |
 | `engine_stall_startup_grace_seconds` | seconds | 300 | integer ≥ 0 | all three stage dispatchers, recorded in the marker |
-| `max_iterations` | review/fix rounds | 5 | integer ≥ 1 | reviewer harvest: the round that reaches it gets `ai:max-iterations` |
+| `max_iterations` | review/fix rounds | 5 | integer ≥ 1 | [shared budget](#comment-trust-and-incomplete-history) for change requests and fixer admission |
 | `impl_engine` | — | `"claude"` | `"claude"`, `"claude-ds"`, or `"codex"` | implementer launch |
 | `impl_model` | — | `""` | blank, or a model id not starting with `-` | implementer `--model` (`ANTHROPIC_MODEL` for claude-ds) |
 | `fix_engine` | — | `""` | blank (the implementer's engine), `"claude"`, `"claude-ds"`, or `"codex"` | fixer launch |
@@ -1967,7 +1967,9 @@ Fixer input is one approved source, selected as follows:
    The newest approved input after the last action wins. Without one, the
    latest operator pipeline review is the fixer input. Submitted reviews use
    `submittedAt`, not draft creation time; comments use `createdAt`. A pipeline
-   action wins a same-timestamp tie with a submitted review.
+   action wins a same-timestamp tie with a submitted review. The informational
+   review-limit notice below is the exception. It leaves the pending input
+   eligible for a retry.
 4. Each approved input is one finding, `C1`. Dispatch pins both its body SHA-256
    and the SHA-256 of `id:<GraphQL source ID>`. Harvest publishes the latter as
    `pr-pipeline:approved-input` in its controller header. Each distinct source
@@ -1991,8 +1993,22 @@ the tick checks `max_iterations` before replacing the human hold with
 `ai:changes-requested`. Every direct fixer dispatch, including one selected from
 a pipeline review, applies the same budget check. Reviewer harvest uses the same
 combined round count before choosing the next label.
-At the cap, the tick sets `ai:max-iterations` and launches no fixer. This covers
-repeated fix → human decision → reply cycles and subsequent re-review. An approved
+
+When changes are still needed at the limit, the controller posts a separate
+**Review limit reached** comment before applying `ai:max-iterations`. It
+shows counted rounds and the configured limit, explains why no fixer starts,
+and asks the PR owner to decide how to proceed. A clean review can still
+advance to `ai:ready-for-human`. The count includes approved inputs, so it
+can exceed the number of reviewer runs and even the configured limit.
+
+The notice uses the reserved first line `<!-- pr-pipeline:iteration-limit -->`.
+It neither counts as a review nor answers or replaces a pending fixer input.
+The tick leaves the original report and its finding references intact. It
+checks trusted PR history for the same notice on retry. A plain comment from
+the operator can become new fixer input. Use the controller notice to
+explain the stop and reserve ordinary replies for actual instructions.
+
+The limit also covers repeated fix → human decision → reply cycles and subsequent re-review. An approved
 candidate uses an available round; its optional review marker does not make it a
 previously spent round. Historical controller reviews retain their existing count.
 `ai:blocked`, `ai:max-iterations`, and in-flight labels keep the hold. The loop
@@ -2053,7 +2069,8 @@ transition except where the table states a bounded or best-effort exception:
 |---|---|---|
 | implementer result `escalate` → `ai:needs-human-decision` (`_harvest_one_implementer` → `_complete_escalate_transition`) | yes, and bounded | label held, scratch retained; repeated post failure reaches the attempt cap |
 | protocol 2 reviewer human-decision, invalid, or oversized result → `ai:needs-human-decision` | yes, and bounded | source and manifest retained; notice and terminal transition retried |
-| reviewer verdict → `ai:max-iterations` (`_harvest_one_reviewer`) | yes, and bounded | verdict post retried; repeated failure reaches the attempt cap |
+| reviewer requests changes at the limit → `ai:max-iterations` | yes, and bounded | retry the missing verdict or limit notice before relabeling. Repeated failures reach the harvest attempt cap. |
+| direct fixer admission or answered hold at the limit → `ai:max-iterations` | yes, and bounded | keep the pending input and retry the notice. Exhaustion or an unwritable attempt counter permits the label and logs `escalation_comment_failed`. |
 | fixer `recheck` → `ai:revised` | yes | label held, scratch retained, retried next tick |
 | fixer `escalate` → `ai:needs-human-decision` | yes | same |
 | transient retries exhausted → `ai:needs-human-decision` | yes, and bounded | label held; the failure burns an attempt, so repeated failure walks into the cap |
@@ -2090,8 +2107,8 @@ a PR merged under an unexplained `ai:needs-human-decision`. If a post can never
 succeed — a locked or archived item — the operator's own hold removal is the
 release, not another tick.
 
-The **pre-launch dispatch escalations** in the table above are gated and bounded
-the same way, against the same counter. Nothing is spent when they fire — no
+The **pre-launch dispatch escalations**, including fixer admission at the
+review limit, use the same retry counter. Nothing is spent when they fire — no
 engine, no admission slot — so a failed post costs only a held label, and the
 item sits at its ordinary pickup label until the next tick retries. That is also
 why they need the bound: a permanently unpostable comment would leave the item
@@ -2109,8 +2126,9 @@ marker and therefore leaves the counter to whoever still owns it.
 
 Exactly two functions run `gh … comment`. The publication owners are
 `_post_harvest_comment` (implementer/fixer result,
-cap, transient, held-result, and dispatch comments) and `_harvest_one_reviewer`
-(review verdicts). `_publish_dispatch_escalation` serves setup failures,
+attempt-cap, transient, held-result, and setup escalation comments) and
+`_post_review_comment` (review verdicts and review-limit notices).
+`_publish_dispatch_escalation` serves setup failures,
 review-policy checks, and ambiguous markers. `_complete_terminal_escalation`
 owns the attempt-cap comment; `_complete_transient_exhaustion` owns transient
 exhaustion, and `_handle_transient_engine_result` publishes counter-write failures;
@@ -2673,8 +2691,8 @@ So the tick **never acts on a markerless in-flight item**. No relabel, no
 cleanup, no escalation. An earlier rule did escalate on marker absence and
 mass-relabelled healthy work with it; the credibility of
 `ai:needs-human-decision` is worth more than the automation it bought. Every
-custody escalation the tick can raise routes to that one label — the reviewer's
-iteration cap is the only path to `ai:max-iterations` — so a signal that fires on
+custody escalation the tick can raise routes to that one label — the shared review
+budget is the only path to `ai:max-iterations` — so a signal that fires on
 healthy work degrades the pipeline's whole stop channel, not one corner of it.
 
 What you give up: an engine that dies without writing a result leaves its item at
