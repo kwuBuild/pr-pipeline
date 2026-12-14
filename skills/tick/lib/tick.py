@@ -63,7 +63,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, TypedDict, cast
+from typing import Any, Literal, NamedTuple, TypedDict, cast, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import claude_stream_wrapper
@@ -76,6 +76,7 @@ import pipeline
 import process_control
 import reviewer_observability
 from pipeline import resolve_target
+from status_evidence import entry_present
 
 # --- Repo anchoring (must precede the constants that derive from it) ---
 
@@ -3221,7 +3222,7 @@ class TickLog:
     """Per-tick audit trail logging.
 
     Wraps ``pipeline.open_tick_log`` / ``pipeline.append_tick_entry`` /
-    ``pipeline.read_latest_tick_log`` with a convenience interface. Logging
+    ``pipeline.read_tick_log`` with a convenience interface. Logging
     is non-fatal: a write failure must never abort a tick or leave a PR in
     an inconsistent state.
     """
@@ -3295,7 +3296,12 @@ class TickLog:
 
     def tail(self) -> list[dict[str, object]]:
         """Return parsed entries from this log file."""
-        return pipeline.tick_log_tail(log_dir=os.path.dirname(self.path))
+        # Another invocation can open a later log before it tries TickLock.
+        # Its actions must never contribute to this tick's summary.
+        try:
+            return pipeline.read_tick_log(self.path)
+        except FileNotFoundError:
+            return []  # The bound log was pruned.
 
     @staticmethod
     def tail_dir(log_dir: str) -> list[dict[str, object]]:
@@ -3491,7 +3497,8 @@ def _artifact_stat(
         info = os.stat(path)
     except OSError as exc:
         if health is not None:
-            health[source] = "absent" if isinstance(exc, FileNotFoundError) else "unreadable"
+            missing = isinstance(exc, FileNotFoundError) and entry_present(path) is False
+            health[source] = "absent" if missing else "unreadable"
         return None
     if health is not None:
         health[source] = "ok" if stat.S_ISREG(info.st_mode) else "malformed"
@@ -3630,13 +3637,27 @@ def _terminate_marker_engine(
 _WRAPPER_ENVELOPE_STAGES = frozenset({"review"})
 
 
+@overload
+def _classify_marker(
+    wt_dir: str, marker: dict[str, object], *, result_file: str | None = None,
+    health: None = None,
+) -> tuple[str, str, bool]: ...
+
+
+@overload
+def _classify_marker(
+    wt_dir: str, marker: dict[str, object], *, result_file: str | None = None,
+    health: dict[str, str],
+) -> tuple[str | None, str, bool]: ...
+
+
 def _classify_marker(
     wt_dir: str,
     marker: dict[str, object],
     *,
     result_file: str | None = None,
     health: dict[str, str] | None = None,
-) -> tuple[str, str, bool]:
+) -> tuple[str | None, str, bool]:
     """Classify a dispatch marker's state from its liveness facts.
 
     Performs identity-verified liveness, envelope validation, deadline
@@ -3653,7 +3674,8 @@ def _classify_marker(
     Returns:
         A tuple of ``(classify_state, identity, engine_alive_bool)`` where
         ``engine_alive_bool`` is true when the recorded PID or its process
-        group remains alive.
+        group remains alive. Only a snapshot can return a null state when
+        parsing would have stopped harvest before it reached a verdict.
     """
     pid = marker.get("pid")
     recorded_start = marker.get("start_time")
@@ -3690,6 +3712,7 @@ def _classify_marker(
     stage = marker.get("stage")
     envelope_valid = False
     failure_envelope_valid = False
+    classification_available = True
     completion_path = os.path.join(wt_dir, "completion.json")
     dispatch_id = marker.get("dispatch_id")
     if stage in _WRAPPER_ENVELOPE_STAGES and isinstance(dispatch_id, str):
@@ -3714,8 +3737,10 @@ def _classify_marker(
             except (ValueError, RecursionError, OverflowError) as exc:
                 # Only the observer can turn a previously fatal read into
                 # unavailable evidence. Preserve harvest's exception boundary.
-                if health is None and not isinstance(exc, json.JSONDecodeError):
-                    raise
+                if not isinstance(exc, json.JSONDecodeError):
+                    if health is None:
+                        raise
+                    classification_available = False
                 if health is not None:
                     health["completion"] = "malformed"
             else:
@@ -3740,6 +3765,10 @@ def _classify_marker(
         result_exists = _nonempty_file(os.path.join(wt_dir, result_file), health)
     else:
         result_exists = _nonempty_file(review_path) or _nonempty_file(write_path)
+
+    if not classification_available:
+        # The result stat and identity above are still useful on their own.
+        return None, identity, pid_alive
 
     # Implementers and fixers run wrapperless and therefore have no verified
     # process exit status. Proven process death plus a non-empty result is enough
@@ -14162,7 +14191,10 @@ def classify_loop_process(wt_root: str | None = None) -> dict[str, object]:
         # before embedding the record in either read-only response.
         json.dumps(record, allow_nan=False)
     except FileNotFoundError:
-        result["record_present"] = False
+        result["record_present"] = entry_present(path)
+        if result["record_present"] is not False:
+            result["reason"] = "record_unreadable"
+            health["record"] = "unreadable"
         return result
     except (ValueError, RecursionError):
         result.update(record_present=True, reason="record_malformed")
@@ -14555,9 +14587,10 @@ def _dispatch_marker_reads(root: str, *, metadata: bool = False) -> Iterator[_Ma
         if not name.startswith(("pr-", "issue-")):
             continue
         wt_dir = os.path.join(root, name)
+        path = os.path.join(wt_dir, "dispatch.json")
         mtime = None
         try:
-            with open(os.path.join(wt_dir, "dispatch.json"), encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 if metadata:
                     # A path stat can silently pair a lease with the replacement
                     # marker's timestamp when dispatch publishes its PID.
@@ -14567,6 +14600,8 @@ def _dispatch_marker_reads(root: str, *, metadata: bool = False) -> Iterator[_Ma
                         pass  # Still try to read the marker itself.
                 marker = json.load(fh)
         except (FileNotFoundError, NotADirectoryError):
+            if metadata and entry_present(path) is not False:
+                yield _MarkerRead(wt_dir, None, "unreadable", mtime)
             continue  # Idle worktree or an issue-N-attempts counter.
         except OSError:
             yield _MarkerRead(wt_dir, None, "unreadable", mtime)
@@ -15061,9 +15096,12 @@ def _engine_snapshot_row(read: _MarkerRead, now: float) -> dict[str, Any]:
     if not clock_known:
         # Keep harvest's verdict but never export a failed stat as startup silence.
         progress = None
-    verdict_known = clock_known and status == "ok" and all(
+    verdict_known = state is not None and clock_known and status == "ok" and all(
         health[key] not in ("unreadable", "malformed") for key in ("completion", "result")
     )
+    # A heartbeat can advance during the process probe. Preserve both observed
+    # timestamps, but never report negative silence for progress during the scan.
+    age_at = max(now, progress.at) if progress else now
     return {
         "name": name, "observed_at": now, "source_health": health,
         "marker_mtime": mtime,
@@ -15072,10 +15110,10 @@ def _engine_snapshot_row(read: _MarkerRead, now: float) -> dict[str, Any]:
             "stall_seconds", "stall_startup_grace_seconds",
         )},
         "classification": state, "identity": identity,
-        "label": _progress_label(progress, now, lambda: state == "live") if verdict_known else "?",
+        "label": _progress_label(progress, age_at, lambda: state == "live") if verdict_known else "?",
         "progress_source": progress.source if progress else ("none" if clock_known else None),
         "progress_at": progress.at if progress else None,
-        "progress_age_seconds": now - progress.at if progress else None,
+        "progress_age_seconds": age_at - progress.at if progress else None,
         "effective_threshold_seconds": progress.threshold if progress else None,
     }
 
@@ -15093,10 +15131,11 @@ def engine_progress_snapshot(wt_root: str) -> dict[str, Any]:
                 health["status"] = "degraded"
             elif health["status"] == "empty":
                 health["status"] = "ok"
-    except FileNotFoundError:
-        health["status"] = "absent"
     except OSError as exc:
-        health.update(status="unreadable", error=type(exc).__name__)
+        if isinstance(exc, FileNotFoundError) and entry_present(wt_root) is False:
+            health["status"] = "absent"
+        else:
+            health.update(status="unreadable", error=type(exc).__name__)
     return {
         "schema_version": 1, "observed_at": now, "source_health": health,
         "engines": sorted(engines, key=lambda row: row["name"]),

@@ -88,6 +88,64 @@ def test_retained_recovery_and_newer_incomplete_tick_are_separate(tmp_path, midd
     assert pipeline.dispatch_scope_snapshot(str(tmp_path), now=1931)["evidence_state"] == "STALE"
 
 
+def test_earlier_tick_finishes_after_concurrent_prelock_failure(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tick, "repo_root", lambda: str(tmp_path))
+    now = 100
+    monkeypatch.setattr(time, "time", lambda: now)
+    lock = tick.TickLock(tick.TICK_LOCK_PATH)
+    assert lock.acquire()
+    try:
+        running = tick.TickLog.open(tick.TICK_LOG_DIR)
+        tick._log_requested_scope(running, ("pr", 7), None)
+        running.log(pr=7, phase="dispatch", stage="review", action="launch", reason="")
+        now = 105
+        assert tick.main(**tick.parse_cli_args(["pr:bad"])) == 1
+        failed = Path(pipeline.latest_tick_log_path(tick.TICK_LOG_DIR))
+        assert failed.name != Path(running.path).name
+        now = 130
+        tick._log_tick_summary(running, True, pipeline.derive_tick_state(status="ok"),
+                               pipeline.CadenceDecision(90, False, "busy"))
+    finally:
+        lock.release()
+    result = pipeline.dispatch_scope_snapshot(tick.TICK_LOG_DIR, now=140)
+    assert (result["source_log"], result["tick_completed_at"]) == (failed.name, 105)
+    assert result["last_completed_tick_at"] == result["last_successful_tick_completion_at"] == 130
+    assert result["completion_source_log"] == result["success_source_log"] == Path(running.path).name
+    assert result["tick_state"]["status"] == "ok"
+    assert result["action_counts"]["launched"] == 1
+    assert result["cadence"] == {"next_wake_seconds": 90, "stop": False, "reason": "busy"}
+    assert result["coverage"]["complete"]
+    assert tick.TickLog.tail_dir(tick.TICK_LOG_DIR)[-1]["details"]["tick_state"]["status"] == "FAILED"
+
+
+def test_pruned_log_handle_cannot_read_another_ticks_actions(tmp_path, monkeypatch):
+    now = 100
+    monkeypatch.setattr(time, "time", lambda: now)
+    first = tick.TickLog.open(str(tmp_path))
+    now = 105
+    second = tick.TickLog.open(str(tmp_path), keep=0)
+    assert not Path(first.path).exists()
+    second.log(pr=8, phase="dispatch", stage="review", action="launch", reason="")
+    assert first.tail() == []
+    assert second.tail() == tick.TickLog.tail_dir(str(tmp_path))
+
+
+def test_completion_and_success_use_time_then_file_and_record_order(tmp_path):
+    append(tmp_path, "tick-a.jsonl", record(150, "tick_complete", tick_state={"status": "ok"}),
+           record(160, "tick_complete", tick_state={"status": "PARTIAL"}, launched=1))
+    append(tmp_path, "tick-b.jsonl", record(150, "tick_complete", tick_state={"status": "ok"}),
+           record(160, "tick_complete", tick_state={"status": "PARTIAL"}, launched=2),
+           record(160, "tick_complete", tick_state={"status": "FAILED"}, launched=3),
+           record(120, "tick_complete", tick_state={"status": "ok"}, launched=4))
+    result = pipeline.dispatch_scope_snapshot(str(tmp_path), now=170)
+    assert result["success_source_log"] == result["completion_source_log"] == "tick-b.jsonl"
+    assert result["last_successful_tick_completion_at"] == 150
+    assert result["last_completed_tick_at"] == result["tick_completed_at"] == 160
+    assert result["action_counts"]["launched"] == 3
+    assert result["tick_state"]["status"] == "FAILED"
+
+
 def test_legacy_summary_does_not_infer_success_start_or_counts(tmp_path):
     append(tmp_path, "tick-001.jsonl", record(123, "tick_complete", reconcile_ok=True))
     result = pipeline.dispatch_scope_snapshot(str(tmp_path), now=130)
@@ -128,6 +186,32 @@ def test_schedule_stop_and_failed_outcome_are_independent(tmp_path):
     assert result["tick_state"]["status"] == "ok"
     assert result["cadence"]["stop"] is False
     assert result["last_successful_tick_completion_at"] == 122
+
+
+@pytest.mark.parametrize("field,invalid,state,banner", [
+    ("next_wake_seconds", None, "ended", "STALE"),
+    ("next_wake_seconds", -1, "ended", "ended"),
+    ("stop", None, "STALE", "active"),
+    ("stop", "false", "STALE", "active"),
+    ("reason", None, "ended", "ended"),
+])
+def test_partial_stopping_cadence_never_advertises_a_wake(tmp_path, field, invalid, state, banner):
+    decision = pipeline.compute_next_wake(in_flight_count=0, is_quiescent=True,
+                                          heartbeat_seconds=900, quiescent_stop_after=1)
+    assert decision.stop and decision.next_wake_seconds == 900
+    cadence = {"stop": decision.stop, "next_wake_seconds": decision.next_wake_seconds,
+               "reason": decision.reason}
+    if invalid is None:
+        del cadence[field]
+    else:
+        cadence[field] = invalid
+    append(tmp_path, "tick-a.jsonl", record(110, "tick_complete", tick_state={"status": "ok"},
+                                           cadence=cadence))
+    snapshot = pipeline.dispatch_scope_snapshot(str(tmp_path), now=120)
+    assert snapshot["cadence"][field] is None
+    assert snapshot["evidence_state"] == state and snapshot["next_wake_at"] is None
+    assert snapshot["source_health"]["status"] == ("ok" if invalid is None else "degraded")
+    assert f"log evidence {banner}:" in pipeline.dispatch_scope_report(str(tmp_path), now=120)
 
 
 def test_scope_storage_health_distinguishes_absence_empty_and_scan_failure(tmp_path, monkeypatch):
@@ -239,6 +323,56 @@ def test_malformed_only_expansion_preserves_requested_items_in_banner_and_json(t
     assert result["source_health"]["status"] == "degraded"
     assert result["scope"] == {"mode": "only", "targets": ["#7", "pr:12"],
                                "items": None, "resolution": "malformed"}
+
+
+@pytest.mark.parametrize("mode,selection", [("target", {"target": "pr:7"}), ("only", {"only": ["pr:7"]})])
+def test_damaged_resolution_keeps_the_explicit_request(tmp_path, mode, selection):
+    name = "tick-a.jsonl"
+    append(tmp_path, name, record(100, "tick_scope_requested", mode=mode, **selection),
+           record(110, f"{mode}_scope_resolved", scope=["pr:7"]))
+    result = pipeline.dispatch_scope_snapshot(str(tmp_path), now=120)
+    assert result["scope"] == {"mode": mode, "targets": ["pr:7"], "items": ["pr:7"],
+                               "resolution": "malformed"}
+    assert result["source_health"]["malformed_records"] == {name: 1}
+    assert not result["coverage"]["complete"]
+
+
+@pytest.mark.parametrize("mode,selection,action,resolved", [
+    ("target", {"target": "pr:7"}, "target_scope_resolved", {"target": "pr:7", "scope": ["pr:8"]}),
+    ("target", {"target": "pr:7"}, "target_scope_resolved", {"target": "pr:8", "scope": ["pr:8"]}),
+    ("only", {"only": ["pr:7"]}, "only_scope_resolved", {"only": ["pr:7"], "scope": ["pr:8"]}),
+    ("only", {"only": ["pr:7"]}, "only_scope_unreadable", {"only": ["#8"]}),
+    ("only", {"only": ["pr:7"]}, "target_scope_resolved", {"target": "pr:7", "scope": ["pr:7"]}),
+])
+def test_contradictory_scope_never_overrides_the_requested_selection(
+    tmp_path, mode, selection, action, resolved,
+):
+    name = "tick-a.jsonl"
+    append(tmp_path, name, record(100, "tick_scope_requested", mode=mode, **selection),
+           record(110, action, **resolved))
+    result = pipeline.dispatch_scope_snapshot(str(tmp_path), now=120)
+    assert result["scope"] == {"mode": mode, "targets": ["pr:7"], "items": None,
+                               "resolution": "malformed"}
+    assert result["source_health"]["malformed_records"] == {name: 1}
+    assert not result["coverage"]["complete"]
+
+
+@pytest.mark.parametrize("targets,items,valid", [
+    (["pr:7"], ["pr:7", "pr:8"], False),
+    (["#5"], ["#5", "#6"], False),
+    (["#5"], ["#5", "pr:6", "pr:7"], False),
+    (["#5", "#6"], ["#6", "#5"], False),
+    (["#5", "pr:7"], ["#5", "pr:7", "pr:7"], False),
+    (["#5", "pr:7", "pr:9"], ["#5", "pr:9", "pr:7"], True),
+])
+def test_expansion_obeys_controller_order_and_first_occurrence(tmp_path, targets, items, valid):
+    append(tmp_path, "tick-a.jsonl", record(100, "tick_scope_requested", mode="full"))
+    append(tmp_path, "tick-b.jsonl", record(110, "only_scope_resolved", only=targets, scope=items))
+    result = pipeline.dispatch_scope_snapshot(str(tmp_path), now=120)
+    assert result["scope"]["targets"] == targets  # No request carried across logs.
+    assert result["scope"]["items"] == (items if valid else None)
+    assert result["scope"]["resolution"] == ("resolved" if valid else "malformed")
+    assert result["source_health"]["status"] == ("ok" if valid else "degraded")
 
 
 def test_empty_resolved_target_keeps_legacy_banner_but_degrades_json(tmp_path):

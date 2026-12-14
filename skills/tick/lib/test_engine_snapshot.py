@@ -102,6 +102,24 @@ def test_snapshot_matches_harvest_and_text(tmp_path, marker, monkeypatch, stage,
                 row["effective_threshold_seconds"]) == ("start_time", 1000, 300, 180)
 
 
+def test_heartbeat_during_identity_probe_has_no_negative_silence(tmp_path, marker, monkeypatch):
+    worktree = tmp_path / "pr-7"
+    worktree.mkdir()
+    (worktree / "dispatch.json").write_text(json.dumps(marker))
+    monkeypatch.setattr(tick.time, "time", lambda: 1300)
+
+    def probe(pid):
+        beat = worktree / "heartbeat"
+        beat.touch()
+        os.utime(beat, (1300.02, 1300.02))
+        return 1000
+
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", probe)
+    row, = tick.engine_progress_snapshot(str(tmp_path))["engines"]
+    assert row["progress_at"] > row["observed_at"]
+    assert row["progress_age_seconds"] == 0 and row["label"] == "quiet-0m"
+
+
 def test_engine_snapshot_distinguishes_enumeration_outcomes(tmp_path, monkeypatch):
     root = tmp_path / "worktrees"
     assert tick.engine_progress_snapshot(str(root))["source_health"]["status"] == "absent"
@@ -146,6 +164,51 @@ def test_engine_snapshot_preserves_named_failures_and_good_rows(tmp_path, marker
         tick.ENGINE_STALL_SECONDS + tick.ENGINE_STALL_STARTUP_GRACE_SECONDS
     )
     assert good["stall_seconds"] is good["stall_startup_grace_seconds"] is None
+
+
+def test_dangling_marker_and_loop_record_are_identifiable_read_failures(tmp_path):
+    worktree = tmp_path / "pr-7"
+    worktree.mkdir()
+    (worktree / "dispatch.json").symlink_to("missing")
+    state = tmp_path / ".tick-state"
+    state.mkdir()
+    (state / "loop.json").symlink_to("missing")
+    snapshot = tick.engine_progress_snapshot(str(tmp_path))
+    assert snapshot["source_health"]["status"] == "degraded"
+    row, = snapshot["engines"]
+    assert (row["name"], row["source_health"]["marker"], row["label"]) == ("pr-7", "unreadable", "?")
+    assert row["classification"] is row["marker_mtime"] is None
+    assert tick.engine_progress_report(str(tmp_path)) == []
+    loop = snapshot["loop_process"]
+    assert loop["record_present"] is True and loop["reason"] == "record_unreadable"
+
+
+@pytest.mark.parametrize("stage", ["review", "fix", "implement"])
+def test_dangling_nested_artifacts_do_not_establish_startup_silence(tmp_path, marker, monkeypatch, stage):
+    monkeypatch.setattr(tick.time, "time", lambda: 1300)
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
+    marker.update(stage=stage, pre_label={"review": "ai:implemented", "fix": "ai:changes-requested",
+                                          "implement": "ai:available"}[stage])
+    path = tmp_path / ("issue-7" if stage == "implement" else "pr-7")
+    path.mkdir()
+    (path / "dispatch.json").write_text(json.dumps(marker))
+    result = tick._stage_result_file(stage)
+    for artifact in ("heartbeat", "completion.json", result):
+        (path / artifact).symlink_to("missing")
+    snapshot = tick.engine_progress_snapshot(str(tmp_path))
+    assert snapshot["source_health"]["status"] == "degraded"
+    row, = snapshot["engines"]
+    assert row["source_health"]["heartbeat"] == row["source_health"]["result"] == "unreadable"
+    assert row["source_health"]["completion"] == ("unreadable" if stage == "review" else "not_applicable")
+    assert row["label"] == "?" and row["progress_source"] is row["progress_at"] is None
+    assert row["classification"] == tick._classify_marker(str(path), marker, result_file=result)[0] == "live"
+
+
+def test_dangling_worktree_root_is_unreadable(tmp_path):
+    root = tmp_path / "worktrees"
+    root.symlink_to("missing")
+    snapshot = tick.engine_progress_snapshot(str(root))
+    assert snapshot["source_health"] == {"status": "unreadable", "error": "FileNotFoundError"}
 
 
 @pytest.mark.parametrize("source,path,operation", [
@@ -215,10 +278,15 @@ def test_missing_optional_artifacts_are_distinct_from_corrupt_envelope(tmp_path,
         "marker": "ok", "marker_mtime": "ok", "heartbeat": "absent",
         "result": "absent", "completion": "absent",
     }
-    (worktree / "completion.json").write_bytes(b"\xff")
+    (worktree / "completion.json").write_bytes(b"{")
     snapshot = tick.engine_progress_snapshot(str(tmp_path))
     assert snapshot["source_health"]["status"] == "degraded"
-    assert snapshot["engines"][0]["source_health"]["completion"] == "malformed"
+    row, = snapshot["engines"]
+    assert row["source_health"]["completion"] == "malformed"
+    assert row["classification"] == tick._classify_marker(
+        str(worktree), marker, result_file="review.json",
+    )[0]
+    assert row["label"] == "?"
 
 
 def test_versioned_reviewer_admission_cannot_use_stray_write_result(tmp_path, marker, monkeypatch):
@@ -257,18 +325,29 @@ def test_duplicate_json_option_does_not_become_the_worktree_path(capsys):
     assert not capsys.readouterr().out
 
 
-def test_unparseable_envelope_does_not_relax_harvest_or_stop_observation(tmp_path, marker, monkeypatch):
+@pytest.mark.parametrize("payload,error", [
+    (b"\xff", UnicodeDecodeError),
+    (b"[" * 100_000, RecursionError),
+], ids=["invalid-utf8", "too-deep"])
+def test_unparseable_envelope_does_not_relax_harvest_or_stop_observation(
+    tmp_path, marker, monkeypatch, payload, error,
+):
     monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
     path = tmp_path / "pr-7"
     path.mkdir()
+    marker["report_protocol_version"] = tick.pipeline.review_reports.VERSION
     (path / "dispatch.json").write_text(json.dumps(marker))
-    (path / "completion.json").write_bytes(b"\xff")
-    # The legacy harvest raises on invalid UTF-8. A status-only change must
-    # not make that condition newly actionable as e.g. a stale revert.
-    with pytest.raises(UnicodeDecodeError):
+    (path / "completion.json").write_bytes(payload)
+    (path / "review.json").touch()
+    with pytest.raises(error):
         tick._classify_marker(str(path), marker, result_file="review.json")
     result = tick.engine_progress_snapshot(str(tmp_path))
-    assert result["engines"][0]["source_health"]["completion"] == "malformed"
+    row, = result["engines"]
+    assert result["source_health"]["status"] == "degraded"
+    assert row["source_health"]["completion"] == "malformed"
+    assert row["classification"] is None and row["label"] == "?"
+    assert row["source_health"]["result"] == "ok"
+    assert row["identity"] == "matched" and row["progress_at"] == 1000
 
 
 def test_unbound_marker_keeps_progress_without_granting_harvest_authority(tmp_path, marker, monkeypatch):

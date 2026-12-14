@@ -37,6 +37,8 @@ linkage can therefore omit PR history from an issue-filtered view.
 
 The reader resolves state through the target's Git common directory, like
 `status`. Installed code and consumer state can live in different directories.
+The launcher checks remote names and destinations in memory, including on
+Bash 3.2. Target resolution needs no temporary file.
 The reader takes no tick lock and writes no labels, markers, caches, or logs.
 Its only write is the milestone cursor file named by `--mark` or `--cursor`,
 outside the repository's pipeline state. It can run while a tick writes events. It does not change notifications,
@@ -71,8 +73,8 @@ scheduling, engine prompts, or spending limits.
    history may be incomplete.
 
 Incomplete final lines remain pending during follow mode. A one-shot read warns
-and omits them. Malformed or oversized records (over 1 MiB) are skipped with a
-warning. An unreadable log or directory reports history unavailable and exits 1
+and omits them. The reader warns and skips records it cannot decode or identify
+and records over 1 MiB. An unreadable log or directory reports history unavailable and exits 1
 except during JSON follow, which retries. Invalid arguments or target resolution
 exit 2; an unavailable supported Python interpreter exits 3. Ctrl-C exits
 normally. Diagnostics use stderr; JSON stdout contains only event objects.
@@ -96,15 +98,25 @@ text diagnostics. Check the exit status too.
 | `status` | `ok`, `absent` (no directory), `empty` (no retained logs), `pending` (waiting for an append), `degraded` (incomplete logs) or `unreadable` (poll failed). |
 | `history_complete` | True only for `ok`. Refers to the retained local window only. It cannot establish completeness across pruning, failed writes or hosts. |
 | `oldest_retained_at` | Earliest readable record time in Unix seconds, including internal records and records outside the filter. Null without usable evidence or on a failed poll. |
-| `incomplete_logs`, `pending_logs` | The first list names files that disappeared during the scan, changed generation or contained skipped records. The second names empty files or files with an incomplete tail. The lists can overlap. |
+| `incomplete_logs`, `pending_logs` | The first list names files that disappeared during the scan, changed generation or contained invalid records or observations. The second names empty files or files with an incomplete tail. The lists can overlap. |
 | `read_failure` | Null after a successful scan. Otherwise an object with `error` (exception class) and `source_log` (basename, null for directory enumeration). |
 | `notices` | Human-readable retention notice and new warnings. Use structured fields for decisions. |
 
+The event and scope readers check the common record fields before filtering
+actions. They skip duplicate JSON keys at any depth by rejecting the entire
+line. A missing timestamp or action, or a non-object `details` field, also
+invalidates the line. Non-finite numbers anywhere in the record degrade
+health. An invalid optional event observation can still yield a usable event
+with a null field. Missing or explicitly null optional observations in older
+events are expected.
+
 A one-shot JSON read emits failure health before exit 1. With `--json --follow`
-the reader retries after one second without reporting an incomplete batch or
-advancing a milestone file. A successful retry clears `read_failure`. A consumer
-can detect an idle, working reader by its advancing poll timestamp. Text mode
-keeps the existing output and error exits.
+the reader retries after one second. A failed scan leaves the previous successful
+window, file identities and delivery positions intact. It emits no partial batch
+and advances no milestone file. A retry recognizes renamed files even if their
+old names now refer to replacements. A successful retry clears `read_failure`.
+A consumer can detect an idle, working reader by its advancing poll timestamp.
+Text mode keeps the existing output and error exits for readable history.
 
 ## Events and confirmation
 

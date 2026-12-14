@@ -62,6 +62,7 @@ from typing import Literal, TypedDict, cast
 import native_skills
 import review_reports
 import fixer_reports
+from status_evidence import decode_tick_record, entry_present
 
 
 @dataclass(frozen=True)
@@ -6107,8 +6108,13 @@ def read_latest_tick_log(log_dir: str) -> list[dict[str, object]]:
     latest = latest_tick_log_path(log_dir)
     if latest is None:
         return []
+    return read_tick_log(latest)
+
+
+def read_tick_log(path: str) -> list[dict[str, object]]:
+    """Read one specific tick's entries in order, skipping invalid JSON lines."""
     entries: list[dict[str, object]] = []
-    with open(latest) as fh:
+    with open(path) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -6186,6 +6192,49 @@ def _scope_fields(entry: dict[str, object]) -> _Scope:
     return _Scope(mode=mode, targets=targets, items=items, resolution=resolution)
 
 
+def _possible_expansion(targets: list[str], items: list[str]) -> bool:
+    """Check the order produced by _resolve_only_scope without looking up PRs.
+
+    Each issue can add one closing PR. A PR listed later may therefore
+    already have appeared. Both lists keep only the first occurrence.
+    """
+    seen: set[str] = set()
+    index = 0
+    for target in targets:
+        if target in seen:
+            continue
+        if index == len(items) or items[index] != target:
+            return False
+        seen.add(target)
+        index += 1
+        if target.startswith("#") and index < len(items) and items[index].startswith("pr:"):
+            seen.add(items[index])
+            index += 1
+    return index == len(items) == len(seen)
+
+
+def _snapshot_scope(entry: dict[str, object], request: _Scope | None) -> _Scope:
+    """Preserve the tick's explicit request even if its resolution is damaged."""
+    scope = _scope_fields(entry)
+    for field in ("items", "targets"):
+        tokens = scope[field] or []
+        if len(tokens) != len(set(tokens)) or any(
+            not re.fullmatch(r"(?:#|pr:)[1-9][0-9]*", token) for token in tokens
+        ):
+            scope[field] = None
+            scope["resolution"] = "malformed"
+    if request is not None and request["targets"] is not None:
+        if scope["mode"] != request["mode"] or (
+            scope["targets"] is not None and scope["targets"] != request["targets"]
+        ):
+            return _Scope(mode=request["mode"], targets=request["targets"],
+                          items=None, resolution="malformed")
+        scope["targets"] = request["targets"]
+    if scope["targets"] and scope["items"] and not _possible_expansion(scope["targets"], scope["items"]):
+        scope.update(items=None, resolution="malformed")
+    return scope
+
+
 def _select_scope(entries: list[dict[str, object]]) -> _Scope | None:
     # Resolution supersedes the request. Only an explicit request proves full queue.
     for actions in (_SCOPE_ACTIONS, {_SCOPE_REQUEST_ACTION}):
@@ -6222,7 +6271,7 @@ def _describe_scope(entries: list[dict[str, object]]) -> str:
 
 def _scope_timing(
     now: float, started: float | None, summary: dict[str, object] | None,
-    stop: dict[str, object] | None,
+    stop: dict[str, object] | None, *, legacy_banner: bool = False,
 ) -> tuple[str, float | None]:
     """Classify scheduling evidence for both the banner and the JSON snapshot."""
     if stop is not None:
@@ -6236,10 +6285,15 @@ def _scope_timing(
     if not isinstance(cadence, dict) or not isinstance(ts, (int, float)):
         return "STALE", None
     interval = cadence.get("next_wake_seconds")
-    if not isinstance(interval, int):
-        return "STALE", None
-    if cadence.get("stop") is True:
+    stopping = cadence.get("stop")
+    if legacy_banner:
+        # The text banner historically requires an interval to honor a stop
+        # and treats a missing stop flag as a continuing cadence.
+        stopping = isinstance(interval, int) and stopping is True
+    if stopping is True:
         return "ended", None
+    if stopping is not False or not isinstance(interval, int):
+        return "STALE", None
     due = float(ts) + interval
     return ("active" if now <= due + SCOPE_EVIDENCE_GRACE_SECONDS else "STALE"), due
 
@@ -6320,7 +6374,7 @@ def dispatch_scope_report(log_dir: str, *, now: float) -> str:
             if isinstance(e.get("ts"), (int, float)) and not isinstance(e.get("ts"), bool)
         ]
         started = min(timestamps) if timestamps else 0.0
-        state, due = _scope_timing(now, started, summary, stop)
+        state, due = _scope_timing(now, started, summary, stop, legacy_banner=True)
         if summary is None:
             if state == "active":
                 return f"{scope} · log evidence active: tick in progress since {_clock(started)}"
@@ -6396,7 +6450,7 @@ class _LogHealth(TypedDict):
     pending_logs: list[str]
 
 
-def _snapshot_records(path: Path, health: _LogHealth) -> Iterable[dict[str, object]]:
+def _snapshot_records(path: Path, health: _LogHealth) -> Iterable[tuple[dict[str, object], bool]]:
     """A newline commits one record. A bad line must not hide its neighbors."""
     malformed = health["malformed_records"]
     try:
@@ -6406,17 +6460,11 @@ def _snapshot_records(path: Path, health: _LogHealth) -> Iterable[dict[str, obje
                     health["pending_logs"].append(path.name)
                     break
                 try:
-                    entry = json.loads(line)
-                    if not isinstance(entry, dict):
-                        raise ValueError
-                    ts, action = entry.get("ts"), entry.get("action")
-                    if (type(ts) not in (int, float) or not 0 <= ts <= 253402300799
-                            or not isinstance(action, str) or not action):
-                        raise ValueError
+                    record = decode_tick_record(line)
                 except (ValueError, RecursionError, OverflowError):
                     malformed[path.name] = malformed.get(path.name, 0) + 1
                     continue
-                yield entry
+                yield record
             if stream.tell() == 0:
                 # TickLog.open creates the file before its first append.
                 health["pending_logs"].append(path.name)
@@ -6431,27 +6479,27 @@ def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
     try:
         names = sorted(name for name in os.listdir(log_dir)
                        if name.startswith("tick-") and name.endswith(".jsonl"))
-    except FileNotFoundError:
-        names, health["status"] = [], "absent"
     except OSError as exc:
         names = []
-        health.update(status="unreadable", error=type(exc).__name__)
+        if isinstance(exc, FileNotFoundError) and entry_present(log_dir) is False:
+            health["status"] = "absent"
+        else:
+            health.update(status="unreadable", error=type(exc).__name__)
 
     oldest = newest = None
     complete = bool(names)
     source = completion_source = success_source = None
     started = completed = last_completed = success = first_evidence = None
-    scope = summary = loop_stop = None
+    request = scope = summary = loop_stop = None
     latest, _ = _summary_fields({})
     # File order is tick order, including same-second starts. Keep only the
     # current observations, never entire log files or unprojected payloads.
     for name in names:
-        for entry in _snapshot_records(Path(log_dir) / name, health):
+        for entry, malformed in _snapshot_records(Path(log_dir) / name, health):
             ts = cast(float, entry["ts"])
             oldest = ts if oldest is None else min(oldest, ts)
             newest = ts if newest is None else max(newest, ts)
             action = entry["action"]
-            malformed = not isinstance(entry.get("details", {}), dict)
             if action in _LOOP_STOP_ACTIONS:
                 reason = entry.get("reason")
                 if reason is not None and not isinstance(reason, str):
@@ -6460,7 +6508,8 @@ def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
             elif action in _TICK_OBSERVATIONS:
                 # A lock refusal or a stop notice cannot displace the last tick.
                 if source != name or action == "startup_context":
-                    source, scope, started, completed, summary = name, None, None, None, None
+                    source = name
+                    request = scope = started = completed = summary = None
                     first_evidence = ts
                 loop_stop = None
                 if action == "startup_context":
@@ -6468,25 +6517,28 @@ def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
                     # writer's environment fields belong in the snapshot.
                     started = ts
                 elif action == "tick_complete":
-                    completed = last_completed = ts
-                    completion_source = name
-                    latest, malformed = _summary_fields(entry)
-                    summary = {"ts": ts, "details": latest}
-                    status = latest["tick_state"]["status"]
-                    if status == "ok":
+                    # A pre-lock failure can finish before an earlier tick.
+                    # File and record order break ties at the same timestamp.
+                    fields, bad_fields = _summary_fields(entry)
+                    malformed |= bad_fields
+                    if completed is None or ts >= completed:
+                        completed = ts
+                        summary = {"ts": ts, "details": fields}
+                    if last_completed is None or ts >= last_completed:
+                        last_completed, completion_source, latest = ts, name, fields
+                    status = fields["tick_state"]["status"]
+                    if status == "ok" and not malformed and (success is None or ts >= success):
                         success, success_source = ts, name
                     elif status is None:
                         complete = False
                 else:
-                    if action == _SCOPE_REQUEST_ACTION and started is None:
-                        started = ts
-                    scope = _scope_fields(entry)
-                    for field in ("items", "targets"):
-                        if any(not re.fullmatch(r"(?:#|pr:)[1-9][0-9]*", token)
-                               for token in scope[field] or []):
-                            scope[field] = None
-                            scope["resolution"] = "malformed"
-                    malformed = scope["resolution"] == "malformed"
+                    if action == _SCOPE_REQUEST_ACTION:
+                        if started is None:
+                            started = ts
+                        request = scope = _snapshot_scope(entry, None)
+                    else:
+                        scope = _snapshot_scope(entry, request)
+                    malformed |= scope["resolution"] == "malformed"
             if malformed:
                 counts = health["malformed_records"]
                 counts[name] = counts.get(name, 0) + 1

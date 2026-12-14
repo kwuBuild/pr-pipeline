@@ -12,9 +12,14 @@ import re
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tick" / "lib"))
+from status_evidence import decode_tick_record, entry_present
 
 MAX_LINE_BYTES = 1024 * 1024
 POLL_SECONDS = 1
@@ -83,28 +88,20 @@ def timestamp(value: object) -> str:
     return dt.datetime.fromtimestamp(numeric, dt.timezone.utc).isoformat(timespec="seconds") if numeric is not None else "unknown"
 
 
-def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
-    """Project allowlisted observations; never interpret harvest intent as success."""
-    if not isinstance(entry, dict) or number(entry.get("ts")) is None:
-        raise ValueError("malformed event record")
-    action = entry.get("action")
-    if not isinstance(action, str):
-        raise ValueError("malformed event action")
+def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str, Any] | None, bool]:
+    """Project a decoded record and report invalid optional observations."""
+    action = entry["action"]
     kind = KINDS.get(action)
     if kind is None:
-        return None
+        return None, False
     details = entry.get("details", {})
-    if not isinstance(details, dict):
-        raise ValueError("malformed event details")
     # Convergence also serves nonterminal handoffs. Only terminal targets
     # enter the milestone feed, and an unreadable confirmation proves neither
     # that the label landed nor that the item kept its earlier label.
     if (action == "label_convergence_unverified"
             and clean(details.get("target_label")) not in TERMINAL_LABELS):
-        return None
-    item = identity(entry.get("pr"))
-    if entry.get("pr") is not None and item is None:
-        raise ValueError("malformed item identity")
+        return None, False
+    item = entry.get("pr")
     stage = clean(entry.get("stage"))
     if stage not in {"implement", "review", "fix", ""}:
         raise ValueError("malformed stage")
@@ -129,22 +126,34 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
             raise ValueError("malformed terminal identity")
         entity = terminal_entity
     data: dict[str, Any] = {}
+    malformed = False
+
+    def optional_text(value: object) -> str | None:
+        nonlocal malformed
+        if value is not None and not isinstance(value, str):
+            malformed = True
+        return clean(value) or None
+
     actor = {"implement": "implementer", "review": "reviewer", "fix": "fixer"}.get(stage, "engine")
     if kind in {"launch", "_model"}:
-        data = {"model": clean(details.get("model")) or None, "effort": clean(details.get("effort")) or None}
+        data = {"model": optional_text(details.get("model")), "effort": optional_text(details.get("effort"))}
         message = f"{actor} launched" if kind == "launch" else "model resolved"
     elif kind == "result":
-        usage = details.get("usage") if isinstance(details.get("usage"), dict) else {}
+        usage = details.get("usage")
+        if not isinstance(usage, dict):
+            malformed = usage is not None
+            usage = {}
         cost = usage.get("reported_cost")
         reported_cost = None
         if isinstance(cost, dict) and cost.get("unit") == "USD" and number(cost.get("amount"), 1e12) is not None:
             reported_cost = {"amount": cost["amount"], "unit": "USD"}
         data = {"reported_cost": reported_cost, "duration_ms": number(details.get("duration_ms"), 2**63 - 1),
-                "usage_status": clean(usage.get("status")) or "unavailable",
-                "proposed_action": clean(details.get("harvest_action")) or None}
+                "usage_status": optional_text(usage.get("status")) or "unavailable",
+                "proposed_action": optional_text(details.get("harvest_action"))}
         for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
-            value = usage.get(key)
-            data[key] = value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+            data[key] = count(usage.get(key))
+            malformed |= usage.get(key) is not None and data[key] is None
+        malformed |= cost is not None and reported_cost is None
         message = f"{actor} result reported"
     elif kind == "pr_handoff":
         issue, pr = identity(details.get("issue_number")), identity(details.get("pr_number"))
@@ -154,8 +163,8 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
         verb = "opened" if data["created"] else "linked"
         message = f"PR #{pr} {verb}; implementation handoff confirmed"
     elif kind in {"review_handoff", "revision_handoff"}:
-        data = {"label": clean(details.get("label")), "outcome": clean(details.get("outcome")) or None,
-                "head_sha": clean(details.get("head_sha")) or None}
+        data = {"label": clean(details.get("label")), "outcome": optional_text(details.get("outcome")),
+                "head_sha": optional_text(details.get("head_sha"))}
         if kind == "review_handoff":
             data.update(rounds=count(details.get("rounds")),
                         max_iterations=count(details.get("max_iterations")))
@@ -169,8 +178,8 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
             )
         message = f"{'review' if kind == 'review_handoff' else 'revision'} handoff confirmed: {data['label']}"
     elif kind in {"retry", "cooldown"}:
-        data = {"domain": clean(details.get("domain")) or None,
-                "failure_class": clean(details.get("failure_class")) or None,
+        data = {"domain": optional_text(details.get("domain")),
+                "failure_class": optional_text(details.get("failure_class")),
                 "cooldown_until": number(details.get("cooldown_until"))}
         message = "retry queued" if kind == "retry" else "dispatch waiting on cooldown"
         if data["failure_class"]:
@@ -207,11 +216,18 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
         message = {"stopped": "loop stopped", "startup_failure": "startup failed", "crash": "tick crashed"}[kind]
         if data["reason"]:
             message += f": {data['reason']}"
-    return {"schema_version": 1, "id": event_id, "repo": repo, "ts": entry["ts"],
-            "event": kind, "entity": entity, "number": item, "stage": stage,
-            "engine": clean(entry.get("engine")) or None,
-            "dispatch_id": clean(entry.get("dispatch_id")) or None,
-            "details": data, "message": message}
+    # Missing or explicitly null observations are normal in older logs.
+    # A supplied value that failed projection still makes history incomplete.
+    malformed |= any(data[key] is None and details.get(key) is not None for key in (
+        "duration_ms", "rounds", "max_iterations", "finding_counts", "cooldown_until",
+        "progress_age_seconds", "seconds_to_deadline",
+    ) if key in data)
+    event = {"schema_version": 1, "id": event_id, "repo": repo, "ts": entry["ts"],
+             "event": kind, "entity": entity, "number": item, "stage": stage,
+             "engine": clean(entry.get("engine")) or None,
+             "dispatch_id": clean(entry.get("dispatch_id")) or None,
+             "details": data, "message": message}
+    return event, malformed
 
 
 @dataclass
@@ -240,7 +256,7 @@ class EventReader:
         self.log_dir, self.repo, self.target = log_dir, repo, target
         self.files: dict[Path, Cursor] = {}
         self.consumed: set[str] = set()
-        self.warnings: set[str] = set()
+        self.warnings: dict[str, str | None] = {}
         self.notices: list[str] | None = None
         self.absent = False
         self.reading_log: str | None = None
@@ -255,7 +271,7 @@ class EventReader:
                 print(f"events: {text}", file=sys.stderr, flush=True)
             else:
                 self.notices.append(text)
-            self.warnings.add(text)
+            self.warnings[text] = self.reading_log
 
     def report_health(self, error: OSError | None = None) -> None:
         """Keep JSON stdout exclusively for version 1 domain events."""
@@ -293,16 +309,16 @@ class EventReader:
         }, allow_nan=False), file=sys.stderr, flush=True)
         self.notices = []
 
-    def read(self, path: Path, known: dict[tuple[int, int], Cursor]) -> None:
+    def read(self, path: Path, known: dict[tuple[int, int], Cursor],
+             delivered: set[str]) -> Cursor | None:
+        """Stage this file without advancing the last successful poll."""
         try:
             # Open before stat: rotation between discovery and open is harmless.
             with path.open("rb") as stream:
                 stat = os.fstat(stream.fileno())
                 file_identity = (stat.st_dev, stat.st_ino)
-                cursor = self.files.get(path)
-                if cursor is None or cursor.identity != file_identity:
-                    # Renames retain the cursor and record IDs of the same inode.
-                    cursor = known.get(file_identity, cursor)
+                # Renames retain the cursor and record IDs of the same inode.
+                cursor = known.get(file_identity, self.files.get(path))
                 if cursor is not None and cursor.identity == file_identity and cursor.expected is not None:
                     cursor = self.resume(stream, path, cursor)
                 modified = (stat.st_mtime_ns, stat.st_ctime_ns)
@@ -326,8 +342,12 @@ class EventReader:
                     if cursor:
                         self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
                     cursor = Cursor(file_identity, generation)
-                self.files[path] = cursor
-                known[file_identity] = cursor
+                elif cursor.modified == modified and stat.st_size == cursor.offset:
+                    return cursor
+                else:
+                    # Only the list and hash mutate while scanning. The joins
+                    # that enrich events run after every file has succeeded.
+                    cursor = replace(cursor, digest=cursor.digest.copy(), events=cursor.events.copy())
                 cursor.modified = modified
                 stream.seek(cursor.offset)
                 cursor.partial = False
@@ -355,23 +375,24 @@ class EventReader:
                     cursor.digest.update(line)
                     event_id = f"{stat.st_dev}:{stat.st_ino}:{cursor.generation}:{offset}"
                     try:
-                        entry = json.loads(line)
-                        event = normalize(entry, event_id, self.repo)
+                        entry, malformed = decode_tick_record(line)
+                        event, bad_fields = normalize(entry, event_id, self.repo)
                     except (ValueError, UnicodeError, RecursionError, OverflowError):
                         cursor.incomplete = True
                         self.warn(f"malformed record skipped in {path.name}; history is incomplete")
                         continue
+                    cursor.incomplete |= malformed or bad_fields
                     # Include internal records and records outside the target filter.
                     if cursor.oldest_at is None or entry["ts"] < cursor.oldest_at:
                         cursor.oldest_at = entry["ts"]
                     if event is not None:
                         if offset < cursor.delivered and offset not in cursor.undelivered:
-                            self.consumed.add(event_id)
+                            delivered.add(event_id)
                         cursor.events.append(event)
+                return cursor
         except FileNotFoundError:
-            self.files.pop(path, None)
             self.vanished.append(path.name)
-            return  # A concurrent tick pruned this file.
+            return None  # A concurrent tick pruned this file.
         except OSError as exc:
             raise OSError(f"cannot read {path.name}: {exc.strerror}") from exc
 
@@ -404,8 +425,13 @@ class EventReader:
         try:
             paths = sorted(p for p in self.log_dir.iterdir() if p.name.startswith("tick-") and p.suffix == ".jsonl")
         except FileNotFoundError:
+            if entry_present(self.log_dir) is not False:
+                raise
             paths = []
             self.absent = True
+        retained = {path.name for path in paths}
+        self.warnings = {text: name for text, name in self.warnings.items()
+                         if name is None or name in retained}
         if not paths:
             self.warn("no retained tick logs found; history is unavailable")
         # Keep the old inode map for the whole scan: a new file can reuse the
@@ -413,13 +439,20 @@ class EventReader:
         known = {cursor.identity: cursor for cursor in self.files.values()}
         for file_identity, cursor in self.restored.items():
             known.setdefault(file_identity, cursor)
+        scanned = {}
+        delivered: set[str] = set()
         for path in paths:
             self.reading_log = path.name
-            self.read(path, known)
+            cursor = self.read(path, known, delivered)
+            if cursor is not None:
+                scanned[path] = known[cursor.identity] = cursor
         self.reading_log = None
+        # An I/O failure above leaves the entire previous window available
+        # for retry, even when a replacement preceded its renamed predecessor.
+        self.files = scanned
+        self.consumed.update(delivered)
         # A restored position whose file is gone has nothing left to read.
         self.restored.clear()
-        self.files = {path: cursor for path, cursor in self.files.items() if path in paths}
         # Timestamps have second precision. Break ties by file and numeric
         # record position, never by the decimal offset embedded in an opaque ID.
         ordered = [(event["ts"], path.name, index, event)

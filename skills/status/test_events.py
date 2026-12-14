@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from events import EventReader
+
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "skills/tick/pr-pipeline.sh"
 
@@ -91,7 +93,9 @@ sys.addaudithook(audit)
             [*launcher, "tick", "engine-progress", "--json", "--wt-root", ".claude/worktrees"],
             [sys.executable, str(tick_dir / "lib/pipeline.py"), "dispatch-scope",
              "--json", "--log-dir", ".claude/worktrees/.tick-log"],
-            [*launcher, "events", "--json"],
+            # Cover the shell before Python starts. Bash 3.2 writes even short
+            # here-strings to disk. A zero file size limit still permits pipes.
+            ["bash", "-c", 'ulimit -f 0 && exec "$@"', "observer", *launcher, "events", "--json"],
         ):
             result = subprocess.run(command, cwd=repo, env=env, text=True, capture_output=True, timeout=15)
             assert result.returncode == 0, (command, result.stderr)
@@ -184,6 +188,8 @@ def test_events_old_or_invalid_review_observations_remain_unknown(consumer, obse
         assert event["details"]["rounds"] is None
         assert event["details"]["max_iterations"] is None
     assert handoff["details"]["finding_counts"] is None
+    health = json.loads(result.stderr)
+    assert health["status"] == ("degraded" if observations.get("rounds") is not None else "ok")
 
 
 @pytest.mark.parametrize("deadline, expected", [(1200, 1200), (None, None), ("soon", None)])
@@ -773,6 +779,62 @@ def test_json_health_covers_non_events_and_filtered_records(consumer):
     assert "bad record" not in result.stderr
 
 
+@pytest.mark.parametrize("reader", ["scope", "events"])
+def test_both_readers_report_ambiguous_and_invalid_internal_records(consumer, reader):
+    repo, _ = consumer
+    first = append(repo, "tick-001.jsonl", row("tick_crash", ts=100))
+    damaged = [
+        '{"tick_state":{"status":"FAILED","status":"ok"}}',
+        '{"tick_state":{},"tick_state":{"status":"ok"}}',
+        '{"tick_state":{"status":"ok"},"total_entries":NaN}',
+        '{"tick_state":{"status":"ok"},"unused":[{"value":-Infinity}]}',
+        '{"tick_state":{"status":"ok"},"unused":1e400}',
+        '[]',
+    ]
+    names = []
+    for i, details in enumerate(damaged):
+        name = f"tick-bad-{i}.jsonl"
+        names.append(name)
+        first.with_name(name).write_text(
+            '{"action":"tick_complete","ts":110,"details":' + details + '}\n'
+        )
+    names.append("tick-bad-header.jsonl")
+    append(repo, names[-1], {"action": "tick_complete", "ts": 111, "reason": [],
+                             "details": {"tick_state": {"status": "ok"}}})
+    append(repo, "tick-last.jsonl",
+           row("target_scope_resolved", stage="all", ts=115,
+               details={"target": "pr:7", "scope": ["pr:7"]}),
+           row("tick_complete", ts=120, details={"tick_state": {"status": "PARTIAL"}}))
+    if reader == "events":
+        result = run_events(consumer, "--json")
+        assert result.returncode == 0 and json.loads(result.stdout)["event"] == "crash"
+        health = json.loads(result.stderr)
+        assert health["incomplete_logs"] == names
+        assert health["status"] == "degraded" and not health["history_complete"]
+        return
+    scope = json.loads(subprocess.check_output([
+        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
+        "--log-dir", str(first.parent), "--json",
+    ], cwd=repo))
+    assert scope["last_successful_tick_completion_at"] is scope["success_source_log"] is None
+    assert scope["source_health"]["malformed_records"] == dict.fromkeys(names, 1)
+    assert not scope["coverage"]["complete"]
+    assert scope["tick_state"]["status"] == "PARTIAL"
+
+
+def test_invalid_optional_observations_keep_events_with_incomplete_health(consumer):
+    repo, _ = consumer
+    append(repo, "tick-a.jsonl", row("engine_result_summary", stage="review", number=27,
+           details={"duration_ms": 42, "usage": {"reported_cost": {"unit": "USD", "amount": float("nan")}}}))
+    append(repo, "tick-b.jsonl", row("launch", stage="review", number=28,
+           details={"model": [], "effort": "high"}))
+    result = run_events(consumer, "--json")
+    summary, launch = map(json.loads, result.stdout.splitlines())
+    assert summary["details"]["reported_cost"] is None and summary["details"]["duration_ms"] == 42
+    assert launch["details"] == {"model": None, "effort": "high"}
+    assert json.loads(result.stderr)["incomplete_logs"] == ["tick-a.jsonl", "tick-b.jsonl"]
+
+
 def test_optional_attention_entity_keeps_legacy_stage_fallback(consumer):
     repo, _ = consumer
     append(repo, "tick-001.jsonl",
@@ -804,6 +866,21 @@ def test_event_health_marks_failed_directory_enumeration(consumer):
     assert json.loads(result.stderr)["read_failure"] == {
         "source_log": None, "error": "NotADirectoryError",
     }
+
+
+def test_dangling_log_directory_is_unreadable_in_both_readers(consumer):
+    repo, _ = consumer
+    logs = repo / ".claude/worktrees/.tick-log"
+    logs.parent.mkdir(parents=True)
+    logs.symlink_to("missing")
+    result = run_events(consumer, "--json")
+    scope = json.loads(subprocess.check_output([
+        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
+        "--log-dir", str(logs), "--json",
+    ], cwd=repo))
+    assert json.loads(result.stderr)["status"] == scope["source_health"]["status"] == "unreadable"
+    assert result.returncode == 1 and not result.stdout
+    assert scope["coverage"]["retained_logs"] is None
 
 
 def test_empty_and_disappearing_logs_do_not_certify_a_complete_window(consumer):
@@ -865,6 +942,56 @@ def test_json_follow_emits_idle_health_and_recovers_without_replaying(consumer):
         assert json.loads(events.get(timeout=10))["number"] == 17
         assert json.loads(health.get(timeout=10))["status"] == "ok"
         assert events.empty()
+
+
+@pytest.mark.parametrize("already_delivered", [False, True], ids=["lost", "replayed"])
+def test_failed_poll_between_replacement_and_rename_preserves_generation(consumer, already_delivered):
+    repo, _ = consumer
+    a = append(repo, "tick-a.jsonl", row("launch", stage="review", number=27, ts=1))
+    reader = EventReader(a.parent, "example/consumer")
+    delivered = reader.poll()
+    second = row("launch", stage="review", number=28, ts=2)
+    if already_delivered:
+        append(repo, "replacement", second).replace(a)
+        delivered.extend(reader.poll())  # A generation above zero must survive the rename.
+    else:
+        a.write_text(json.dumps(second) + "\n")  # Same inode, new bytes at a consumed offset.
+    a.rename(a.with_name("tick-c.jsonl"))
+    append(repo, a.name, row("launch", stage="review", number=29, ts=3))
+    broken = a.with_name("tick-b.jsonl")
+    broken.mkdir()
+    with pytest.raises(OSError, match=broken.name):
+        reader.poll()
+    broken.rmdir()
+    delivered.extend(reader.poll())
+    assert [event["number"] for event in delivered] == [27, 28, 29]
+    assert len({event["id"] for event in delivered}) == 3
+    assert reader.poll() == []
+
+
+def test_repeated_failed_polls_keep_only_the_last_successful_window(consumer, tmp_path):
+    repo, _ = consumer
+    path = append(repo, "tick-a.jsonl", row("launch", number=27))
+    reader = EventReader(path.parent, "example/consumer")
+    reader.poll()
+    saved = tmp_path / "position"
+    reader.save(saved)
+    before = saved.read_bytes()
+    append(repo, path.name, row("launch", number=28))
+    broken = path.with_name("tick-z.jsonl")
+    broken.mkdir()
+    for n in range(5):
+        rotating = append(repo, f"tick-b{n}.jsonl", row("launch", number=n + 1))
+        with rotating.open("a") as stream:
+            stream.write("bad\n")
+        with pytest.raises(OSError):
+            reader.poll()
+        rotating.unlink()
+    reader.save(saved)
+    assert saved.read_bytes() == before
+    assert len(reader.warnings) == 1  # Do not retain warnings for pruned files either.
+    broken.rmdir()
+    assert [event["number"] for event in reader.poll()] == [28]
 
 
 def test_events_skips_oversized_and_unsafe_records_without_leaking_payloads(consumer):
