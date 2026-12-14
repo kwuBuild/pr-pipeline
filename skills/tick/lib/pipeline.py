@@ -62,7 +62,7 @@ from typing import Literal, TypedDict, cast
 import native_skills
 import review_reports
 import fixer_reports
-from status_evidence import decode_tick_record, entry_present
+from status_evidence import decode_tick_record, entry_present, summary_fields
 
 
 @dataclass(frozen=True)
@@ -6396,52 +6396,6 @@ def dispatch_scope_report(log_dir: str, *, now: float) -> str:
     return "no tick evidence"
 
 
-_ACTION_COUNTS = ("launched", "harvested", "skipped", "escalated", "reverted")
-
-
-def _summary_fields(summary: dict[str, object]) -> tuple[dict[str, dict[str, object]], bool]:
-    """Null absent or invalid fields individually. Only invalid data degrades a read."""
-    malformed = False
-
-    def project(source: object, rules: dict[str, Callable[[object], bool]]) -> dict[str, object]:
-        nonlocal malformed
-        if not isinstance(source, dict):
-            malformed = True
-            source = {}
-        result = {}
-        for key, valid in rules.items():
-            value = source.get(key)
-            if key in source and not valid(value):
-                value, malformed = None, True
-            result[key] = value
-        return result
-
-    def count(value: object) -> bool:
-        return type(value) is int and 0 <= value <= 2**63 - 1
-
-    def occupancy(value: object) -> bool:
-        return value == "unknown" or (isinstance(value, str) and value.isascii() and value.isdecimal())
-
-    def flag(value: object) -> bool:
-        return value in ("true", "false", "unknown")
-
-    details = summary.get("details", {})
-    if not isinstance(details, dict):
-        details, malformed = {}, True
-    fields = {
-        "tick_state": project(details.get("tick_state", {}), {
-            "status": lambda v: v in ("ok", "FAILED", "PARTIAL"),
-            "in_flight": occupancy, "queue": flag, "quiescent": flag, "held": occupancy,
-        }),
-        "cadence": project(details.get("cadence", {}), {
-            "next_wake_seconds": count, "stop": lambda v: type(v) is bool,
-            "reason": lambda v: isinstance(v, str),
-        }),
-        "action_counts": project(details, {key: count for key in _ACTION_COUNTS}),
-    }
-    return fields, malformed
-
-
 class _LogHealth(TypedDict):
     status: str
     error: str | None
@@ -6491,7 +6445,7 @@ def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
     source = completion_source = success_source = None
     started = completed = last_completed = success = first_evidence = None
     request = scope = summary = loop_stop = None
-    latest, _ = _summary_fields({})
+    latest, _ = summary_fields({})
     # File order is tick order, including same-second starts. Keep only the
     # current observations, never entire log files or unprojected payloads.
     for name in names:
@@ -6519,7 +6473,7 @@ def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
                 elif action == "tick_complete":
                     # A pre-lock failure can finish before an earlier tick.
                     # File and record order break ties at the same timestamp.
-                    fields, bad_fields = _summary_fields(entry)
+                    fields, bad_fields = summary_fields(entry)
                     malformed |= bad_fields
                     if completed is None or ts >= completed:
                         completed = ts

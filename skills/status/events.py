@@ -19,7 +19,7 @@ from typing import Any
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tick" / "lib"))
-from status_evidence import decode_tick_record, entry_present
+from status_evidence import decode_tick_record, entry_present, summary_fields
 
 MAX_LINE_BYTES = 1024 * 1024
 POLL_SECONDS = 1
@@ -91,38 +91,46 @@ def timestamp(value: object) -> str:
 def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str, Any] | None, bool]:
     """Project a decoded record and report invalid optional observations."""
     action = entry["action"]
+    if action == "tick_complete":
+        _, malformed = summary_fields(entry)
+        return None, malformed
     kind = KINDS.get(action)
     if kind is None:
         return None, False
     details = entry.get("details", {})
+    item = entry.get("pr")
+    stage = clean(entry.get("stage"))
+    if stage not in {"implement", "review", "fix", ""}:
+        raise ValueError("malformed stage")
+    # Only repository-wide events may reach every target. The common record
+    # decoder checks a supplied number, but item events also require one.
+    if kind in {"startup_failure", "crash", "stopped"}:
+        entity, item = "pipeline", None
+    elif item is None:
+        raise ValueError("missing item identity")
+    else:
+        entity = "issue" if stage == "implement" else "pr"
     # Convergence also serves nonterminal handoffs. Only terminal targets
     # enter the milestone feed, and an unreadable confirmation proves neither
     # that the label landed nor that the item kept its earlier label.
     if (action == "label_convergence_unverified"
             and clean(details.get("target_label")) not in TERMINAL_LABELS):
         return None, False
-    item = entry.get("pr")
-    stage = clean(entry.get("stage"))
-    if stage not in {"implement", "review", "fix", ""}:
-        raise ValueError("malformed stage")
     confirmed_stage = {"pr_handoff": "implement", "review_handoff": "review", "revision_handoff": "fix"}.get(kind)
-    if confirmed_stage and (stage != confirmed_stage or item is None):
+    if confirmed_stage and stage != confirmed_stage:
         raise ValueError("malformed handoff identity")
     if kind in {"review_handoff", "revision_handoff", "terminal"} and not clean(details.get("label")):
         raise ValueError("malformed transition label")
-    entity = "issue" if stage == "implement" else "pr" if item else "pipeline"
-    if kind in {"startup_failure", "crash", "stopped"}:
-        entity, item = "pipeline", None
     if kind == "attention":
         # A missing or null optional identity uses the stage as before.
         recorded = details.get("entity")
         if isinstance(recorded, (list, dict)):
             raise ValueError("malformed attention identity")
-        if recorded in ("pr", "issue") and item is not None:
+        if recorded in ("pr", "issue"):
             entity = recorded
     if kind == "terminal":
         terminal_entity = details.get("entity")
-        if not isinstance(terminal_entity, str) or terminal_entity not in {"pr", "issue"} or item is None:
+        if not isinstance(terminal_entity, str) or terminal_entity not in {"pr", "issue"}:
             raise ValueError("malformed terminal identity")
         entity = terminal_entity
     data: dict[str, Any] = {}
@@ -313,8 +321,14 @@ class EventReader:
              delivered: set[str]) -> Cursor | None:
         """Stage this file without advancing the last successful poll."""
         try:
-            # Open before stat: rotation between discovery and open is harmless.
-            with path.open("rb") as stream:
+            try:
+                opened = path.open("rb")
+            except FileNotFoundError:
+                if entry_present(path) is not False:
+                    raise  # An unresolved link or failed lookup cannot prove pruning.
+                self.vanished.append(path.name)
+                return None
+            with opened as stream:
                 stat = os.fstat(stream.fileno())
                 file_identity = (stat.st_dev, stat.st_ino)
                 # Renames retain the cursor and record IDs of the same inode.
@@ -390,9 +404,6 @@ class EventReader:
                             delivered.add(event_id)
                         cursor.events.append(event)
                 return cursor
-        except FileNotFoundError:
-            self.vanished.append(path.name)
-            return None  # A concurrent tick pruned this file.
         except OSError as exc:
             raise OSError(f"cannot read {path.name}: {exc.strerror}") from exc
 
@@ -418,27 +429,39 @@ class EventReader:
         self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
         return Cursor(saved.identity, saved.generation + 1)
 
-    def poll(self) -> list[dict[str, Any]]:
+    def _log_paths(self) -> list[Path]:
         self.reading_log = None
-        self.vanished.clear()
         self.absent = False
         try:
-            paths = sorted(p for p in self.log_dir.iterdir() if p.name.startswith("tick-") and p.suffix == ".jsonl")
+            return sorted(p for p in self.log_dir.iterdir()
+                          if p.name.startswith("tick-") and p.suffix == ".jsonl")
         except FileNotFoundError:
             if entry_present(self.log_dir) is not False:
                 raise
-            paths = []
             self.absent = True
+            return []
+
+    def _same_window(self, scanned: dict[Path, Cursor]) -> bool:
+        """Before retiring identities, check for a rename during discovery."""
+        if self._log_paths() != list(scanned):
+            return False
+        # A rename can also replace a name already visited in this scan.
+        for path, cursor in scanned.items():
+            self.reading_log = path.name
+            stat = path.stat()
+            if (stat.st_dev, stat.st_ino) != cursor.identity:
+                return False
+        self.reading_log = None
+        return True
+
+    def _scan(self, known: dict[tuple[int, int], Cursor]) -> tuple[dict[Path, Cursor], set[str]]:
+        self.vanished.clear()
+        paths = self._log_paths()
         retained = {path.name for path in paths}
         self.warnings = {text: name for text, name in self.warnings.items()
                          if name is None or name in retained}
         if not paths:
             self.warn("no retained tick logs found; history is unavailable")
-        # Keep the old inode map for the whole scan: a new file can reuse the
-        # original pathname before the renamed old file is visited.
-        known = {cursor.identity: cursor for cursor in self.files.values()}
-        for file_identity, cursor in self.restored.items():
-            known.setdefault(file_identity, cursor)
         scanned = {}
         delivered: set[str] = set()
         for path in paths:
@@ -447,6 +470,20 @@ class EventReader:
             if cursor is not None:
                 scanned[path] = known[cursor.identity] = cursor
         self.reading_log = None
+        return scanned, delivered
+
+    def poll(self) -> list[dict[str, Any]]:
+        # Keep the old inode map until a scan can account for each identity.
+        # A replacement opened after enumeration may have moved its predecessor
+        # to a name we have not seen yet. Retry once before reporting churn.
+        previous = self.restored | {c.identity: c for c in self.files.values()}
+        for _ in range(2):
+            scanned, delivered = self._scan(previous.copy())
+            retiring = previous.keys() - {c.identity for c in scanned.values()}
+            if not retiring or self._same_window(scanned):
+                break
+        else:
+            raise BlockingIOError("retained tick logs changed during scan")
         # An I/O failure above leaves the entire previous window available
         # for retry, even when a replacement preceded its renamed predecessor.
         self.files = scanned

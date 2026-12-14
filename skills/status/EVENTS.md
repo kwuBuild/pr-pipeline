@@ -78,8 +78,11 @@ and records over 1 MiB. An unreadable log or directory reports history unavailab
 except during JSON follow, which retries. Invalid arguments or target resolution
 exit 2; an unavailable supported Python interpreter exits 3. Ctrl-C exits
 normally. Diagnostics use stderr; JSON stdout contains only event objects.
-Terminal-label records require an entity of `issue` or `pr` and a positive item
-number. An invalid or missing identity follows the malformed-record warning path.
+Every item event requires a positive issue or PR number. Terminal-label
+records also require an explicit entity of `issue` or `pr`. The reader warns
+and skips unidentifiable records before it applies a target filter. For
+example, an unnumbered stall in the tick log makes history incomplete.
+It cannot appear as a repository-wide event under an unrelated target.
 
 ## Reader health version 1
 
@@ -110,13 +113,24 @@ health. An invalid optional event observation can still yield a usable event
 with a null field. Missing or explicitly null optional observations in older
 events are expected.
 
+Both readers also check [completed summaries](SNAPSHOT.md#dispatch-scope-and-tick-evidence).
+Even though a summary produces no event, a damaged summary makes the
+retained history incomplete.
+
 A one-shot JSON read emits failure health before exit 1. With `--json --follow`
 the reader retries after one second. A failed scan leaves the previous successful
 window, file identities and delivery positions intact. It emits no partial batch
-and advances no milestone file. A retry recognizes renamed files even if their
-old names now refer to replacements. A successful retry clears `read_failure`.
+and advances no milestone file. A successful retry clears `read_failure`.
 A consumer can detect an idle, working reader by its advancing poll timestamp.
 Text mode keeps the existing output and error exits for readable history.
+
+If a listed file disappears before the reader opens it, the reader checks
+the directory entry. Confirmed removal degrades that scan. A dangling link
+or a failed check makes the poll `unreadable`. Before discarding a previous
+or restored file identity, the reader checks the names and file identities
+again. If a rotation changed them, it rescans once using the original
+positions. Continued instability fails the poll. This prevents a renamed
+log from replaying a stop that a milestone watch already consumed.
 
 ## Events and confirmation
 

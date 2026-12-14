@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Callable
 from typing import Any
 
 
@@ -18,18 +19,14 @@ def entry_present(path: str | os.PathLike[str]) -> bool | None:
     return True
 
 
-def decode_tick_record(line: bytes) -> tuple[dict[str, Any], bool]:
-    """Reject ambiguous records. Flag invalid numbers even in unprojected fields.
-
-    Keep non-finite values visible to the field validators. For example, an
-    invalid cost becomes null without hiding the rest of a result event.
-    """
+def _decode_evidence(raw: str) -> tuple[Any, bool]:
+    """Reject duplicate keys and flag non-finite numbers at any depth."""
     malformed = False
 
-    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result = dict(pairs)
         if len(result) != len(pairs):
-            raise ValueError("duplicate tick record field")
+            raise ValueError("duplicate evidence field")
         return result
 
     def numeric(token: str) -> float:
@@ -39,8 +36,38 @@ def decode_tick_record(line: bytes) -> tuple[dict[str, Any], bool]:
             malformed = True
         return value
 
-    entry = json.loads(line.decode("utf-8"), object_pairs_hook=unique,
-                       parse_float=numeric, parse_constant=numeric)
+    value = json.loads(raw, object_pairs_hook=fields, parse_float=numeric, parse_constant=numeric)
+    return value, malformed
+
+
+def decode_artifact(raw: str) -> Any:
+    """Require unambiguous JSON before using an artifact as evidence."""
+    value, malformed = _decode_evidence(raw)
+    if malformed:
+        raise ValueError("non-finite evidence field")
+    return value
+
+
+def observe_envelope(raw: str) -> tuple[Any, bool]:
+    """Give the classifier its ordinary decode and check the same bytes independently.
+
+    Extra decoder hooks can raise even when the ordinary decoder succeeds.
+    Only an exception from the first parse can prevent a harvest verdict.
+    """
+    envelope = json.loads(raw)
+    try:
+        decode_artifact(raw)
+    except (ValueError, RecursionError, OverflowError):
+        return envelope, True
+    return envelope, False
+
+
+def decode_tick_record(line: bytes) -> tuple[dict[str, Any], bool]:
+    """Keep invalid numeric observations visible to the field validators.
+
+    For example, an invalid cost becomes null without hiding a result event.
+    """
+    entry, malformed = _decode_evidence(line.decode("utf-8"))
     if not isinstance(entry, dict):
         raise ValueError("expected a tick record")
     ts, action, item = entry.get("ts"), entry.get("action"), entry.get("pr")
@@ -54,3 +81,63 @@ def decode_tick_record(line: bytes) -> tuple[dict[str, Any], bool]:
            for key in ("phase", "reason", "engine", "dispatch_id")):
         malformed = True
     return entry, malformed
+
+
+_ACTION_COUNTS = ("launched", "harvested", "skipped", "escalated", "reverted")
+
+
+def summary_fields(summary: dict[str, object]) -> tuple[dict[str, dict[str, object]], bool]:
+    """Project usable tick_complete fields and check the whole summary for both readers."""
+    malformed = False
+
+    def project(source: object, rules: dict[str, Callable[[object], bool]]) -> dict[str, object]:
+        nonlocal malformed
+        if not isinstance(source, dict):
+            malformed = True
+            source = {}
+        result = {}
+        for key, valid in rules.items():
+            value = source.get(key)
+            if key in source and not valid(value):
+                value, malformed = None, True
+            result[key] = value
+        return result
+
+    def count(value: object) -> bool:
+        return type(value) is int and 0 <= value <= 2**63 - 1
+
+    def occupancy(value: object) -> bool:
+        return value == "unknown" or (isinstance(value, str) and value.isascii() and value.isdecimal())
+
+    def flag(value: object) -> bool:
+        return value in ("true", "false", "unknown")
+
+    details = summary.get("details", {})
+    if not isinstance(details, dict):
+        details, malformed = {}, True
+    fields = {
+        "tick_state": project(details.get("tick_state", {}), {
+            "status": lambda v: v in ("ok", "FAILED", "PARTIAL"),
+            "in_flight": occupancy, "queue": flag, "quiescent": flag, "held": occupancy,
+        }),
+        "cadence": project(details.get("cadence", {}), {
+            "next_wake_seconds": count, "stop": lambda v: type(v) is bool,
+            "reason": lambda v: isinstance(v, str),
+        }),
+        "action_counts": project(details, {key: count for key in _ACTION_COUNTS}),
+    }
+    # _log_tick_summary counts distinct actions within the same log. The
+    # total can also include actions that have no counter in the snapshot.
+    if "total_entries" in details:
+        total = details["total_entries"]
+        observed = sum(n for n in fields["action_counts"].values() if type(n) is int)
+        if not count(total) or total < observed:
+            malformed = True
+    if "reconcile_ok" in details:
+        reconciled = details["reconcile_ok"]
+        # A failed reconciliation ends the tick before dispatch.
+        if type(reconciled) is not bool or (
+            not reconciled and fields["tick_state"]["status"] in ("ok", "PARTIAL")
+        ):
+            malformed = True
+    return fields, malformed

@@ -80,6 +80,10 @@ the validated source object, or null when unavailable. Extra fields may be
 added without changing version 1; consumers must check the version and handle
 unrecognized versions as unavailable evidence.
 
+Duplicate keys and non-finite numbers anywhere in the record, including
+extension fields, give `record_malformed`. The classifier retains evidence
+that the file exists and skips the process probes.
+
 | Evidence | `state` | `record_present` | `reason` |
 |---|---|---|---|
 | No record at the observed path | `unavailable` | false | `record_missing` |

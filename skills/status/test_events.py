@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from events import EventReader
+import events
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "skills/tick/pr-pipeline.sh"
@@ -650,6 +650,40 @@ def test_events_rejects_terminal_transition_without_item_identity(consumer):
     assert "malformed record skipped" in result.stderr
 
 
+def test_unnumbered_stalls_and_launches_never_become_pipeline_events(consumer, monkeypatch):
+    import tick
+
+    repo, _ = consumer
+    logs = repo / ".claude/worktrees/.tick-log"
+    monkeypatch.setattr(tick, "TICK_LOG_DIR", str(logs))
+    monkeypatch.setattr(tick, "_emit_operator_notification", lambda **kwargs: None)
+    for stage in ("implement", "review", "fix"):
+        tick._report_engine_stalled(marker={"stage": stage}, age=300,
+                                    source="start_time", identity="matched")
+    stalls, = logs.glob("tick-*.jsonl")
+    assert [json.loads(line)["pr"] for line in stalls.read_text().splitlines()] == [None] * 3
+    launches = append(repo, "tick-launches.jsonl",
+                      {"ts": 1, "stage": "implement", "action": "launch"},
+                      row("launch", stage="review"), row("launch", stage="fix"))
+    other = append(repo, "tick-other.jsonl", row("engine_result_summary", stage="fix"),
+                   row("cooldown_skip", stage="review"), row("transient_revert", stage="implement"),
+                   row("kill_failed", stage="review"))
+    append(repo, "tick-valid.jsonl", row("startup_failed", ts=2), row("tick_crash", ts=3),
+           row("loop_target_stop", ts=4), row("launch", number=7, stage="implement", ts=5))
+    for target in ([], ["pr:44"], ["#56"]):
+        result = run_events(consumer, "--json", *target)
+        assert result.returncode == 0
+        health = json.loads(result.stderr)
+        assert health["incomplete_logs"] == sorted([stalls.name, launches.name, other.name])
+        assert health["status"] == "degraded" and not health["history_complete"]
+        batch = list(map(json.loads, result.stdout.splitlines()))
+        assert [e["event"] for e in batch] == [
+            "startup_failure", "crash", "stopped", *([] if target else ["launch"]),
+        ]
+        assert all(e["number"] is None if e["entity"] == "pipeline" else e["number"] > 0
+                   for e in batch)
+
+
 def test_events_follow_continues_after_malformed_terminal_records(consumer):
     repo, env = consumer
     append(repo, "tick-001.jsonl", row("launch", stage="review", number=27))
@@ -783,17 +817,29 @@ def test_json_health_covers_non_events_and_filtered_records(consumer):
 def test_both_readers_report_ambiguous_and_invalid_internal_records(consumer, reader):
     repo, _ = consumer
     first = append(repo, "tick-001.jsonl", row("tick_crash", ts=100))
+    append(repo, "tick-002.jsonl", row("tick_complete", ts=101, details={
+        "tick_state": {"status": "FAILED"}, "reconcile_ok": False, "total_entries": 0,
+    }))
     damaged = [
         '{"tick_state":{"status":"FAILED","status":"ok"}}',
         '{"tick_state":{},"tick_state":{"status":"ok"}}',
         '{"tick_state":{"status":"ok"},"total_entries":NaN}',
         '{"tick_state":{"status":"ok"},"unused":[{"value":-Infinity}]}',
         '{"tick_state":{"status":"ok"},"unused":1e400}',
+        '{"tick_state":{"status":"ok"},"total_entries":[]}',
+        '{"tick_state":{"status":"ok"},"total_entries":true}',
+        '{"tick_state":{"status":"ok"},"total_entries":1,"launched":1,"skipped":1}',
+        '{"tick_state":{"status":"ok"},"reconcile_ok":[]}',
+        '{"tick_state":{"status":"ok"},"reconcile_ok":false}',
+        '{"tick_state":{"status":"ok"},"reconcile_ok":1}',
+        '{"tick_state":{"status":"ok"},"launched":-1}',
+        '{"tick_state":{"status":"ok","queue":false}}',
+        '{"tick_state":{"status":"ok"},"cadence":{"stop":"false"}}',
         '[]',
     ]
     names = []
     for i, details in enumerate(damaged):
-        name = f"tick-bad-{i}.jsonl"
+        name = f"tick-bad-{i:02d}.jsonl"
         names.append(name)
         first.with_name(name).write_text(
             '{"action":"tick_complete","ts":110,"details":' + details + '}\n'
@@ -883,19 +929,102 @@ def test_dangling_log_directory_is_unreadable_in_both_readers(consumer):
     assert scope["coverage"]["retained_logs"] is None
 
 
-def test_empty_and_disappearing_logs_do_not_certify_a_complete_window(consumer):
+def test_empty_and_disappearing_logs_do_not_certify_a_complete_window(consumer, monkeypatch, capsys):
     repo, _ = consumer
     first = append(repo, "tick-001.jsonl", row("tick_complete", ts=5))
     empty = append(repo, "tick-002.jsonl")
-    vanished = first.with_name("tick-003.jsonl")
-    vanished.symlink_to("missing-during-open")
-    result = run_events(consumer, "--json")
-    health = json.loads(result.stderr)
-    assert result.returncode == 0 and result.stdout == ""
+    vanished = append(repo, "tick-003.jsonl", row("launch", number=27))
+    original = Path.open
+
+    def prune(path, *args, **kwargs):
+        if path == vanished:
+            path.unlink()
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", prune)
+    monkeypatch.setattr(sys, "argv", ["events", "--repo", "example/consumer",
+                                      "--log-dir", str(first.parent), "--json"])
+    assert events.main() == 0
+    output = capsys.readouterr()
+    assert output.out == ""
+    health = json.loads(output.err)
     assert health["status"] == "degraded" and not health["history_complete"]
     assert health["oldest_retained_at"] == 5
     assert health["incomplete_logs"] == [vanished.name]
     assert health["pending_logs"] == [empty.name]
+
+
+@pytest.mark.parametrize("milestones", [False, True])
+def test_json_follow_keeps_positions_while_a_log_link_is_dangling(
+    consumer, monkeypatch, capsys, milestones,
+):
+    repo, _ = consumer
+    log = append(repo, "tick-a.jsonl", row("launch", number=27))
+    backing = append(repo, "backing", row("loop_target_stop", ts=2) if milestones
+                     else row("launch", number=28, ts=2))
+    moved = backing.with_name("moved")
+    cursor = None
+
+    def replace_log():
+        link = backing.with_name("link")
+        link.symlink_to(backing.name)
+        link.replace(log)
+
+    def restore():
+        if milestones:
+            assert cursor.read_bytes() == saved
+        moved.rename(backing)
+        append(repo, backing.name, row("launch", number=29, ts=3))
+
+    if milestones:
+        replace_log()
+        cursor = Path(mark(consumer))
+        saved = cursor.read_bytes()
+        backing.rename(moved)
+        steps = [restore]
+    else:
+        steps = [replace_log, lambda: backing.rename(moved), restore]
+
+    batch, polls = follow_polls(log, steps, cursor, monkeypatch, capsys)
+    failed, recovered = polls[-2:]
+    assert failed["read_failure"] == {"source_log": log.name, "error": "FileNotFoundError"}
+    assert failed["last_successful_poll_at"] == (None if milestones else polls[-3]["observed_at"])
+    assert recovered["read_failure"] is None
+    assert [event["number"] for event in batch] == ([29] if milestones else [27, 28, 29])
+
+
+@pytest.mark.parametrize("milestones,replace_earlier", [(False, False), (True, False), (True, True)])
+def test_follow_keeps_renamed_predecessor_when_rotation_races_open(
+    consumer, monkeypatch, capsys, milestones, replace_earlier,
+):
+    repo, _ = consumer
+    log = append(repo, "tick-a.jsonl", row("loop_target_stop") if milestones
+                 else row("launch", number=27))
+    # Replacing an already visited file keeps the directory listing identical.
+    destination = append(repo, "tick-0.jsonl") if replace_earlier else log.with_name("tick-c.jsonl")
+    cursor = Path(mark(consumer)) if milestones else None
+    replacement = append(repo, "replacement", row("launch", number=29, ts=3))
+    original = Path.open
+
+    def rotate_before_open(path, *args, **kwargs):
+        if path == log and replacement.exists():
+            log.replace(destination)
+            replacement.replace(log)
+        return original(path, *args, **kwargs)
+
+    def arm_rotation():
+        monkeypatch.setattr(Path, "open", rotate_before_open)
+
+    if milestones:
+        arm_rotation()  # The saved stop must stay consumed through the first scan.
+        steps = [lambda: append(repo, log.name, row("loop_only_stop", ts=4))]
+    else:
+        # Deliver generation one before its rename. Resetting it to zero replays 28.
+        second = append(repo, "second", row("launch", number=28, ts=2))
+        steps = [lambda: second.replace(log), arm_rotation, lambda: None]
+    batch, _ = follow_polls(log, steps, cursor, monkeypatch, capsys)
+    assert [event["ts"] for event in batch] == ([3, 4] if milestones else [1, 2, 3])
+    assert [event["number"] for event in batch] == ([29, None] if milestones else [27, 28, 29])
 
 
 def test_events_reports_unreadable_log_instead_of_empty_success(consumer):
@@ -948,7 +1077,7 @@ def test_json_follow_emits_idle_health_and_recovers_without_replaying(consumer):
 def test_failed_poll_between_replacement_and_rename_preserves_generation(consumer, already_delivered):
     repo, _ = consumer
     a = append(repo, "tick-a.jsonl", row("launch", stage="review", number=27, ts=1))
-    reader = EventReader(a.parent, "example/consumer")
+    reader = events.EventReader(a.parent, "example/consumer")
     delivered = reader.poll()
     second = row("launch", stage="review", number=28, ts=2)
     if already_delivered:
@@ -972,7 +1101,7 @@ def test_failed_poll_between_replacement_and_rename_preserves_generation(consume
 def test_repeated_failed_polls_keep_only_the_last_successful_window(consumer, tmp_path):
     repo, _ = consumer
     path = append(repo, "tick-a.jsonl", row("launch", number=27))
-    reader = EventReader(path.parent, "example/consumer")
+    reader = events.EventReader(path.parent, "example/consumer")
     reader.poll()
     saved = tmp_path / "position"
     reader.save(saved)
@@ -1122,6 +1251,27 @@ def test_events_follow_rotation_with_new_file_keeps_old_cursor(consumer):
 
 
 # --- Helpers ---
+
+
+def follow_polls(log, steps, cursor, monkeypatch, capsys):
+    """Drive the JSON command with deterministic mutations between real scans."""
+    actions = iter(steps)
+
+    def next_poll(_):
+        step = next(actions, None)
+        if step is None:
+            raise KeyboardInterrupt
+        step()
+
+    args = ["events", "--repo", "example/consumer", "--log-dir", str(log.parent),
+            "--json", "--follow"]
+    if cursor:
+        args.extend(["--milestones", "--cursor", str(cursor)])
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(events.time, "sleep", next_poll)
+    assert events.main() == 0
+    output = capsys.readouterr()
+    return list(map(json.loads, output.out.splitlines())), list(map(json.loads, output.err.splitlines()))
 
 
 def row(action, *, stage="", number=None, ts=1, engine="", dispatch_id="d1", details=None):

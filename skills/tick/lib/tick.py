@@ -76,7 +76,7 @@ import pipeline
 import process_control
 import reviewer_observability
 from pipeline import resolve_target
-from status_evidence import entry_present
+from status_evidence import decode_artifact, entry_present, observe_envelope
 
 # --- Repo anchoring (must precede the constants that derive from it) ---
 
@@ -3720,7 +3720,12 @@ def _classify_marker(
         if info is not None and stat.S_ISREG(info.st_mode):
             try:
                 with open(completion_path, encoding="utf-8") as fh:
-                    envelope = json.load(fh)
+                    if health is None:
+                        envelope = json.load(fh)
+                    else:
+                        envelope, damaged = observe_envelope(fh.read())
+                        if damaged:
+                            health["completion"] = "malformed"
                 envelope_valid = pipeline.validate_envelope(
                     envelope=envelope,
                     dispatch_id=dispatch_id,
@@ -14186,9 +14191,8 @@ def classify_loop_process(wt_root: str | None = None) -> dict[str, object]:
         pass
     try:
         with open(path, encoding="utf-8") as handle:
-            record = json.load(handle)
-        # Version 1 permits extension fields. Reject non-JSON values there
-        # before embedding the record in either read-only response.
+            record = decode_artifact(handle.read())
+        # Extension fields must also be serializable in the response.
         json.dumps(record, allow_nan=False)
     except FileNotFoundError:
         result["record_present"] = entry_present(path)
@@ -14598,7 +14602,7 @@ def _dispatch_marker_reads(root: str, *, metadata: bool = False) -> Iterator[_Ma
                         mtime = os.fstat(fh.fileno()).st_mtime
                     except OSError:
                         pass  # Still try to read the marker itself.
-                marker = json.load(fh)
+                marker = decode_artifact(fh.read()) if metadata else json.load(fh)
         except (FileNotFoundError, NotADirectoryError):
             if metadata and entry_present(path) is not False:
                 yield _MarkerRead(wt_dir, None, "unreadable", mtime)
@@ -15073,7 +15077,12 @@ def _valid_snapshot_marker(name: str, marker: dict[str, Any]) -> bool:
         return False  # Unhashable JSON fields or unrepresentable numbers.
     prefix = "issue" if marker["stage"] == "implement" else "pr"
     return (name == f"{prefix}-{marker['pr_number']}"
-            and all(marker.get(key, 0) <= 2**31 - 1 for key in ("pid", "pgid")))
+            and all(marker.get(key, 0) <= 2**31 - 1 for key in ("pid", "pgid"))
+            # Bound the inputs before adding grace. Two parseable integers
+            # can otherwise produce a threshold too large to encode as JSON.
+            and all(marker.get(key, 0) <= 2**63 - 1 for key in (
+                "stall_seconds", "stall_startup_grace_seconds",
+            )))
 
 
 def _engine_snapshot_row(read: _MarkerRead, now: float) -> dict[str, Any]:
@@ -15242,12 +15251,10 @@ def _marker_seconds_to_deadline(marker: Mapping[str, object]) -> float | None:
 def _current_tick_log() -> "TickLog | None":
     """Return a handle on the newest tick log, without competing with a tick.
 
-    Watcher-thread entries append to the newest existing log rather than
-    opening one. During a tick that is the log the tick owns; between ticks the
-    entry follows the prior tick's ``tick_complete``. A fresh file would sort
-    newest and become what ``_log_tick_summary`` aggregates via ``tail()`` if a
-    tick were in-flight. A log is only created when none exists yet, which is
-    the window before the loop's first tick.
+    Watcher entries follow the newest existing log, even if a concurrent
+    pre-lock failure opened it. Between ticks a watcher entry can follow
+    ``tick_complete``. Each tick still aggregates its own file via ``tail()``.
+    The watcher creates a log only when none exists yet.
 
     Returns:
         The tick log to append to, or ``None`` when the log directory is

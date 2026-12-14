@@ -53,6 +53,11 @@ contributes no row. Unreadable or malformed markers keep their name, any
 observed modification time and a `?` label. Their classification and clocks
 are null. An empty array alone cannot establish absence.
 
+The JSON reader rejects a marker with duplicate keys or non-finite numbers
+before probing its PID. Each recorded stall limit must fit a signed 64-bit
+integer so the reader can safely encode the threshold after adding startup
+grace. A damaged row does not prevent observation of other engines.
+
 | Row field | Meaning |
 |---|---|
 | `name`, `stage`, `engine` | Directory name, stage (`implement`, `review` or `fix`) and engine name. |
@@ -75,10 +80,13 @@ a zero-byte file. Only the shared classifier decides what that means.
 Keep an observed classifier result for diagnosis when a nested read fails.
 A failed heartbeat read makes the progress clock unavailable. A failed envelope
 or result read leaves completion uncertain even when harvest's fallback returned
-`live` or `stale`. Some envelope errors, such as invalid UTF-8 or excessive
-nesting, stop harvest before classification. In that case `classification` is
-null and `completion` is `malformed`. Independent identity, result and progress
-observations remain available. These failures suppress the display verdict.
+`live` or `stale`. The reader checks the same envelope contents separately
+for duplicate keys and non-finite numbers. Either makes `completion`
+`malformed`, even when the ordinary harvest parser returns a value that
+classifies as `complete`. If decoding stops harvest before classification
+(for example, invalid UTF-8 or a decoder recursion error), `classification`
+is null and `completion` is `malformed`. Independent identity, result and
+progress observations remain available. These failures suppress the display verdict.
 A failed marker time alone leaves independent observations usable. An unbound
 marker can supply progress but cannot authorize harvest.
 
@@ -133,6 +141,13 @@ count. The [shared record checks](EVENTS.md#reader-health-version-1) also apply
 to internal actions. Valid neighboring observations survive a bad read or
 line. Valid fields of a damaged summary can remain visible, but that summary
 cannot establish a successful recovery.
+
+Both readers validate the recorded tick state, cadence and action counts
+when present. Counts must be nonnegative integers. The sum of the five
+action counts cannot exceed `total_entries`, which also includes other
+actions. If recorded, `reconcile_ok` must be boolean. A failed reconciliation
+ends the tick before dispatch, so `false` conflicts with `ok` or `PARTIAL`.
+Older records can omit these fields.
 
 `coverage` includes `retained_logs` (file count, null on enumeration failure),
 `oldest_retained_at` and `newest_retained_at` across readable records.

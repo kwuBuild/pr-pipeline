@@ -266,7 +266,8 @@ def test_snapshot_exposes_failed_artifact_reads_without_changing_harvest(
         assert row["classification"] == "complete"
 
 
-def test_missing_optional_artifacts_are_distinct_from_corrupt_envelope(tmp_path, marker, monkeypatch):
+@pytest.mark.parametrize("payload", [b"{", b"[" * 100_000], ids=["syntax", "deep"])
+def test_missing_optional_artifacts_are_distinct_from_corrupt_envelope(tmp_path, marker, monkeypatch, payload):
     worktree = tmp_path / "pr-7"
     worktree.mkdir()
     (worktree / "dispatch.json").write_text(json.dumps(marker))
@@ -278,14 +279,17 @@ def test_missing_optional_artifacts_are_distinct_from_corrupt_envelope(tmp_path,
         "marker": "ok", "marker_mtime": "ok", "heartbeat": "absent",
         "result": "absent", "completion": "absent",
     }
-    (worktree / "completion.json").write_bytes(b"{")
+    (worktree / "completion.json").write_bytes(payload)
     snapshot = tick.engine_progress_snapshot(str(tmp_path))
     assert snapshot["source_health"]["status"] == "degraded"
     row, = snapshot["engines"]
     assert row["source_health"]["completion"] == "malformed"
-    assert row["classification"] == tick._classify_marker(
-        str(worktree), marker, result_file="review.json",
-    )[0]
+    try:
+        expected = tick._classify_marker(str(worktree), marker, result_file="review.json")[0]
+    except RecursionError:
+        assert payload != b"{"  # Only deep input can exhaust the decoder stack.
+        expected = None
+    assert row["classification"] == expected
     assert row["label"] == "?"
 
 
@@ -306,18 +310,106 @@ def test_marker_time_belongs_to_the_record_read_during_atomic_replacement(tmp_pa
     os.utime(path, (1234, 1234))
     replacement = worktree / "replacement"
     replacement.write_text(json.dumps(dict(marker, dispatch_id="next")))
-    original = json.load
+    original = json.loads
 
-    def read_then_replace(handle):
-        parsed = original(handle)
-        if handle.name == str(path):
+    def read_then_replace(raw, **kwargs):
+        parsed = original(raw, **kwargs)
+        if parsed == marker:
             replacement.replace(path)
         return parsed
 
-    monkeypatch.setattr(json, "load", read_then_replace)
+    monkeypatch.setattr(json, "loads", read_then_replace)
     monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
     row, = tick.engine_progress_snapshot(str(tmp_path))["engines"]
+    assert not replacement.exists()
     assert (row["dispatch_id"], row["marker_mtime"]) == ("review-7", 1234)
+
+
+@pytest.mark.parametrize("conflict", ['"pid":998', '"start_time":NaN'])
+def test_ambiguous_marker_cannot_supply_identity_or_silence(tmp_path, marker, monkeypatch, conflict):
+    path = tmp_path / "pr-7"
+    path.mkdir()
+    (path / "dispatch.json").write_text("{" + conflict + "," + json.dumps(marker)[1:])
+    probe = mock.Mock(return_value=1000)
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", probe)
+    monkeypatch.setattr(tick.time, "time", lambda: 1300)
+    snapshot = tick.engine_progress_snapshot(str(tmp_path))
+    row, = snapshot["engines"]
+    assert snapshot["source_health"]["status"] == "degraded"
+    assert row["source_health"]["marker"] == "malformed" and row["label"] == "?"
+    assert row["marker_mtime"] is not None and row["name"] == "pr-7"
+    assert row["pid"] is row["identity"] is row["classification"] is row["progress_at"] is None
+    probe.assert_not_called()
+    # The advisory text path still uses the ordinary dispatch marker reader.
+    assert tick.engine_progress_report(str(tmp_path)) == [("pr-7", "STALLED-5m")]
+
+
+@pytest.mark.parametrize("key", ["stall_seconds", "stall_startup_grace_seconds"])
+def test_extreme_threshold_cannot_prevent_other_engine_observations(
+    tmp_path, marker, monkeypatch, capsys, key,
+):
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
+    for n in (7, 8):
+        path = tmp_path / f"pr-{n}"
+        path.mkdir()
+        record = dict(marker, pr_number=n)
+        if n == 7:
+            # Each operand parses, but adding them can exceed the interpreter's
+            # digit limit when the snapshot serializes the startup threshold.
+            record[key] = 10 ** min(sys.get_int_max_str_digits() or 4300, 4300) - 1
+        (path / "dispatch.json").write_text(json.dumps(record))
+    assert tick._cmd_engine_progress(["--wt-root", str(tmp_path), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    bad, good = result["engines"]
+    assert result["source_health"]["status"] == "degraded"
+    assert bad["source_health"]["marker"] == "malformed"
+    assert bad["effective_threshold_seconds"] is None and bad["label"] == "?"
+    assert good["effective_threshold_seconds"] == 180
+
+
+@pytest.mark.parametrize("conflict", ['"exit_status":1', '"dispatch_id":"other"', '"start_time":1e400'])
+def test_ambiguous_envelope_exposes_damage_alongside_harvest_verdict(
+    tmp_path, marker, monkeypatch, conflict,
+):
+    path = tmp_path / "pr-7"
+    path.mkdir()
+    write_capture_envelope(path, marker)
+    (path / "dispatch.json").write_text(json.dumps(marker))
+    (path / "review.json").touch()
+    envelope = path / "completion.json"
+    envelope.write_text("{" + conflict + "," + envelope.read_text()[1:])
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
+    harvest = tick._classify_marker(str(path), marker, result_file="review.json")
+    snapshot = tick.engine_progress_snapshot(str(tmp_path))
+    row, = snapshot["engines"]
+    assert (row["classification"], row["identity"]) == harvest[:2] == ("complete", "matched")
+    assert row["source_health"]["result"] == "ok"
+    assert row["source_health"]["completion"] == "malformed" and row["label"] == "?"
+    assert snapshot["source_health"]["status"] == "degraded"
+
+
+def test_extra_json_checks_cannot_cancel_a_harvest_decision(tmp_path, marker, monkeypatch):
+    path = tmp_path / "pr-7"
+    path.mkdir()
+    write_capture_envelope(path, marker)
+    (path / "dispatch.json").write_text(json.dumps(marker))
+    (path / "review.json").touch()
+    payload = (path / "completion.json").read_text()
+    original = json.loads
+
+    def decode(raw, **kwargs):
+        # On Python 3.11 a decoder hook can exhaust the stack before the
+        # ordinary decoder. Only the latter determines whether harvest decides.
+        if raw == payload and kwargs.get("object_pairs_hook"):
+            raise RecursionError
+        return original(raw, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
+    harvest = tick._classify_marker(str(path), marker, result_file="review.json")
+    row, = tick.engine_progress_snapshot(str(tmp_path))["engines"]
+    assert row["classification"] == harvest[0] == "complete"
+    assert row["source_health"]["completion"] == "malformed" and row["label"] == "?"
 
 
 def test_duplicate_json_option_does_not_become_the_worktree_path(capsys):
@@ -327,8 +419,8 @@ def test_duplicate_json_option_does_not_become_the_worktree_path(capsys):
 
 @pytest.mark.parametrize("payload,error", [
     (b"\xff", UnicodeDecodeError),
-    (b"[" * 100_000, RecursionError),
-], ids=["invalid-utf8", "too-deep"])
+    (b'{"nested": []}', RecursionError),
+], ids=["invalid-utf8", "decoder-recursion"])
 def test_unparseable_envelope_does_not_relax_harvest_or_stop_observation(
     tmp_path, marker, monkeypatch, payload, error,
 ):
@@ -339,6 +431,17 @@ def test_unparseable_envelope_does_not_relax_harvest_or_stop_observation(
     (path / "dispatch.json").write_text(json.dumps(marker))
     (path / "completion.json").write_bytes(payload)
     (path / "review.json").touch()
+    if error is RecursionError:
+        # A deeply nested, unfinished array raises JSONDecodeError on some
+        # interpreters. Exercise the fatal decoder exception independently.
+        original = json.loads
+
+        def decode(raw, **kwargs):
+            if raw == payload.decode():
+                raise RecursionError
+            return original(raw, **kwargs)
+
+        monkeypatch.setattr(json, "loads", decode)
     with pytest.raises(error):
         tick._classify_marker(str(path), marker, result_file="review.json")
     result = tick.engine_progress_snapshot(str(tmp_path))
@@ -363,6 +466,23 @@ def test_unbound_marker_keeps_progress_without_granting_harvest_authority(tmp_pa
     assert (row["stage"], row["pid"], row["identity"]) == ("review", 123, "matched")
     assert row["classification"] == "live" and row["progress_at"] == 1000
     assert row["source_health"]["completion"] == "not_checked"
+
+
+@pytest.mark.parametrize("conflict", ['"pid":998', '"extension":{"n":0,"n":1}', '"extension":1e400'])
+def test_malformed_loop_identity_is_never_probed(tmp_path, monkeypatch, conflict):
+    state = tmp_path / ".tick-state"
+    state.mkdir()
+    record = {"schema_version": 1, "invocation_id": "abc", "pid": 123, "recorded_at": 2,
+              "process_start_time": 1, "host": tick.platform.node(), "scope": {"mode": "full", "targets": []}}
+    (state / "loop.json").write_text("{" + conflict + "," + json.dumps(record)[1:])
+    probe = mock.Mock(return_value="R")
+    monkeypatch.setattr(tick.process_control, "get_process_state", probe)
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1)
+    loop = tick.engine_progress_snapshot(str(tmp_path))["loop_process"]
+    assert loop["record_present"] is True and loop["record"] is None
+    assert (loop["state"], loop["reason"]) == ("unavailable", "record_malformed")
+    assert loop["source_health"] == {"record": "malformed", "process": "not_checked"}
+    probe.assert_not_called()
 
 
 @pytest.mark.parametrize("corrupt", ["[" * 2000, None], ids=["deep", "non-finite"])
