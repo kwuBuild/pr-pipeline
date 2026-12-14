@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import sys
 
+if __name__ == "__main__" and sys.argv[1:2] == ["dispatch-scope"]:
+    sys.dont_write_bytecode = True
+
 # Must precede `import tomllib` below, which is where a too-old interpreter
 # actually breaks. `ModuleNotFoundError: tomllib` reads as a broken install and
 # sends an operator to reinstall, but the cause is almost always PATH
@@ -5015,17 +5018,27 @@ def valid_marker(
     Returns:
         ``True`` only if ``obj`` is a structurally valid, identity-matched marker.
     """
+    return (isinstance(obj, dict) and "dispatch_id" in obj
+            and valid_marker_observation(obj, expected_pr=expected_pr, expected_stage=expected_stage))
+
+
+def valid_marker_observation(
+    obj: object, *, expected_pr: int | None = None, expected_stage: str | None = None,
+) -> bool:
+    """Validate observable fields even without a dispatch binding.
+
+    Only ``valid_marker`` grants custody. Its required dispatch ID is also
+    validated here whenever present, including on older marker observations.
+    """
     if not isinstance(obj, dict):
         return False
-    # Reject unknown keys, then require the full provenance set: a marker carrying a
-    # field this pipeline never writes, or missing one it always writes, is not trusted.
     if not set(obj.keys()) <= _ALLOWED_MARKER_KEYS:
         return False
-    if not _REQUIRED_MARKER_FIELDS.issubset(obj.keys()):
+    if not (_REQUIRED_MARKER_FIELDS - {"dispatch_id"}).issubset(obj):
         return False
 
     dispatch_id = obj.get("dispatch_id")
-    if not isinstance(dispatch_id, str) or not dispatch_id:
+    if "dispatch_id" in obj and (not isinstance(dispatch_id, str) or not dispatch_id):
         return False
 
     stage = obj.get("stage")
@@ -6123,76 +6136,112 @@ _SCOPE_ACTIONS = frozenset({
 # so a tick that fails before resolving its scope still names what it was
 # asked to do. A resolved record later in the same log supersedes it.
 _SCOPE_REQUEST_ACTION = "tick_scope_requested"
+_TICK_OBSERVATIONS = _SCOPE_ACTIONS | {_SCOPE_REQUEST_ACTION, "startup_context", "tick_complete"}
 _LOOP_STOP_ACTIONS = frozenset({
     "loop_only_stop", "loop_target_stop", "loop_quiescent_stop",
 })
 
 
-def _scope_tokens(value: object) -> str | None:
-    """Join logged scope tokens, or ``None`` when the record is malformed."""
+def _scope_tokens(value: object) -> list[str] | None:
     if not isinstance(value, list) or not value or not all(
         isinstance(token, str) and token for token in value
     ):
         return None
-    return ",".join(value)
+    return value
+
+
+class _Scope(TypedDict):
+    mode: str | None
+    targets: list[str] | None
+    items: list[str] | None
+    resolution: str
+
+
+def _scope_fields(entry: dict[str, object]) -> _Scope:
+    """Keep requested tokens separate from the expansion that dispatch recorded."""
+    action = entry.get("action")
+    details = entry.get("details")
+    details = details if isinstance(details, dict) else {}
+    requested = action == _SCOPE_REQUEST_ACTION
+    mode = details.get("mode") if requested else (
+        "target" if action == "target_scope_resolved" else "only"
+    )
+    if mode == "full":
+        return _Scope(mode="full", targets=[], items=None, resolution="resolved")
+    if mode == "only":
+        targets = _scope_tokens(details.get("only"))
+    elif mode == "target":
+        # The banner historically accepts any string in a resolved record.
+        # JSON validates the actual token syntax before exporting it.
+        target = details.get("target")
+        targets = [target] if isinstance(target, str) and (target or not requested) else None
+    else:
+        return _Scope(mode=None, targets=None, items=None, resolution="malformed")
+    resolution = "requested" if requested else "resolved"
+    if action == "only_scope_unreadable":
+        resolution = "unreadable"
+    items = _scope_tokens(details.get("scope")) if resolution == "resolved" else None
+    if targets is None or (resolution == "resolved" and items is None):
+        resolution = "malformed"
+    return _Scope(mode=mode, targets=targets, items=items, resolution=resolution)
+
+
+def _select_scope(entries: list[dict[str, object]]) -> _Scope | None:
+    # Resolution supersedes the request. Only an explicit request proves full queue.
+    for actions in (_SCOPE_ACTIONS, {_SCOPE_REQUEST_ACTION}):
+        for entry in reversed(entries):
+            if entry.get("action") in actions:
+                return _scope_fields(entry)
+    return None
 
 
 def _describe_scope(entries: list[dict[str, object]]) -> str:
-    """Describe the dispatch scope one tick log records."""
-    scope = next(
-        (entry for entry in reversed(entries) if entry.get("action") in _SCOPE_ACTIONS),
-        None,
-    )
+    scope = _select_scope(entries)
     if scope is None:
-        return _describe_requested_scope(entries)
-    details = scope.get("details")
-    details = details if isinstance(details, dict) else {}
-    action = scope.get("action")
-    if action == "target_scope_resolved":
-        target = details.get("target")
-        items = _scope_tokens(details.get("scope"))
-        if not isinstance(target, str) or items is None:
-            return "positional target (scope record malformed)"
-        return f"target {target} (scope {items})"
-    listed = _scope_tokens(details.get("only"))
-    if listed is None:
-        return "--only (scope record malformed)"
-    if action == "only_scope_unreadable":
-        return f"--only {listed} (scope UNREADABLE at last tick; no engine started)"
-    items = _scope_tokens(details.get("scope"))
-    if items is None:
-        return f"--only {listed} (scope record malformed)"
-    return f"--only {listed} (dispatch scope {items})"
-
-
-def _describe_requested_scope(entries: list[dict[str, object]]) -> str:
-    """Describe a tick that logged no resolved scope record.
-
-    Only an explicit request names the full queue. A list or target request
-    without a resolved record means the tick stopped (or has not yet reached
-    the point) before resolving its scope, so no engine started from it. A
-    log with no request at all does not prove any scope.
-    """
-    request = next(
-        (entry for entry in reversed(entries)
-         if entry.get("action") == _SCOPE_REQUEST_ACTION),
-        None,
-    )
-    if request is None:
         return "scope unknown (no scope record)"
-    details = request.get("details")
-    details = details if isinstance(details, dict) else {}
-    mode = details.get("mode")
-    unresolved = "(requested; scope not resolved; no engine started)"
+    mode, resolution = scope["mode"], scope["resolution"]
     if mode == "full":
         return "full queue"
-    if mode == "target" and isinstance(details.get("target"), str) and details["target"]:
-        return f"target {details['target']} {unresolved}"
-    if mode == "only":
-        listed = _scope_tokens(details.get("only"))
-        if listed is not None:
-            return f"--only {listed} {unresolved}"
-    return "scope record malformed"
+    targets = ",".join(scope["targets"] or [])
+    if resolution == "malformed":
+        if not any(entry.get("action") in _SCOPE_ACTIONS for entry in entries):
+            return "scope record malformed"
+        prefix = "positional target" if mode == "target" else "--only"
+        if mode == "only" and targets:
+            prefix += f" {targets}"
+        return f"{prefix} (scope record malformed)"
+    prefix = f"target {targets}" if mode == "target" else f"--only {targets}"
+    if resolution == "requested":
+        return f"{prefix} (requested; scope not resolved; no engine started)"
+    if resolution == "unreadable":
+        return f"{prefix} (scope UNREADABLE at last tick; no engine started)"
+    items = ",".join(scope["items"] or [])
+    label = "scope" if mode == "target" else "dispatch scope"
+    return f"{prefix} ({label} {items})"
+
+
+def _scope_timing(
+    now: float, started: float | None, summary: dict[str, object] | None,
+    stop: dict[str, object] | None,
+) -> tuple[str, float | None]:
+    """Classify scheduling evidence for both the banner and the JSON snapshot."""
+    if stop is not None:
+        return "ended", None
+    if summary is None:
+        recent = started is not None and now - started <= SCOPE_TICK_IN_PROGRESS_SECONDS
+        return ("active" if recent else "STALE"), None
+    details = summary.get("details")
+    cadence = details.get("cadence") if isinstance(details, dict) else None
+    ts = summary.get("ts")
+    if not isinstance(cadence, dict) or not isinstance(ts, (int, float)):
+        return "STALE", None
+    interval = cadence.get("next_wake_seconds")
+    if not isinstance(interval, int):
+        return "STALE", None
+    if cadence.get("stop") is True:
+        return "ended", None
+    due = float(ts) + interval
+    return ("active" if now <= due + SCOPE_EVIDENCE_GRACE_SECONDS else "STALE"), due
 
 
 def _clock(ts: float) -> str:
@@ -6270,24 +6319,18 @@ def dispatch_scope_report(log_dir: str, *, now: float) -> str:
             float(e["ts"]) for e in entries
             if isinstance(e.get("ts"), (int, float)) and not isinstance(e.get("ts"), bool)
         ]
+        started = min(timestamps) if timestamps else 0.0
+        state, due = _scope_timing(now, started, summary, stop)
         if summary is None:
-            started = min(timestamps) if timestamps else 0.0
-            if now - started <= SCOPE_TICK_IN_PROGRESS_SECONDS:
+            if state == "active":
                 return f"{scope} · log evidence active: tick in progress since {_clock(started)}"
             return f"{scope} · log evidence STALE: tick started {_clock(started)} never completed"
-        details = summary.get("details")
-        cadence = details.get("cadence") if isinstance(details, dict) else None
-        ts = summary.get("ts")
-        if (
-            not isinstance(cadence, dict)
-            or not isinstance(ts, (int, float))
-            or not isinstance(cadence.get("next_wake_seconds"), int)
-        ):
+        if state == "ended":
+            return f"{scope} · log evidence ended: {summary['details']['cadence'].get('reason')}"
+        if due is None:
             return f"{scope} · log evidence STALE: last tick reported no cadence"
-        if cadence.get("stop") is True:
-            return f"{scope} · log evidence ended: {cadence.get('reason')}"
-        due = float(ts) + cadence["next_wake_seconds"]
-        if now <= due + SCOPE_EVIDENCE_GRACE_SECONDS:
+        ts = summary["ts"]
+        if state == "active":
             return (
                 f"{scope} · log evidence active: last tick {_clock(ts)}, "
                 f"next due by {_clock(due)}"
@@ -6299,8 +6342,183 @@ def dispatch_scope_report(log_dir: str, *, now: float) -> str:
     return "no tick evidence"
 
 
+_ACTION_COUNTS = ("launched", "harvested", "skipped", "escalated", "reverted")
+
+
+def _summary_fields(summary: dict[str, object]) -> tuple[dict[str, dict[str, object]], bool]:
+    """Null absent or invalid fields individually. Only invalid data degrades a read."""
+    malformed = False
+
+    def project(source: object, rules: dict[str, Callable[[object], bool]]) -> dict[str, object]:
+        nonlocal malformed
+        if not isinstance(source, dict):
+            malformed = True
+            source = {}
+        result = {}
+        for key, valid in rules.items():
+            value = source.get(key)
+            if key in source and not valid(value):
+                value, malformed = None, True
+            result[key] = value
+        return result
+
+    def count(value: object) -> bool:
+        return type(value) is int and 0 <= value <= 2**63 - 1
+
+    def occupancy(value: object) -> bool:
+        return value == "unknown" or (isinstance(value, str) and value.isascii() and value.isdecimal())
+
+    def flag(value: object) -> bool:
+        return value in ("true", "false", "unknown")
+
+    details = summary.get("details", {})
+    if not isinstance(details, dict):
+        details, malformed = {}, True
+    fields = {
+        "tick_state": project(details.get("tick_state", {}), {
+            "status": lambda v: v in ("ok", "FAILED", "PARTIAL"),
+            "in_flight": occupancy, "queue": flag, "quiescent": flag, "held": occupancy,
+        }),
+        "cadence": project(details.get("cadence", {}), {
+            "next_wake_seconds": count, "stop": lambda v: type(v) is bool,
+            "reason": lambda v: isinstance(v, str),
+        }),
+        "action_counts": project(details, {key: count for key in _ACTION_COUNTS}),
+    }
+    return fields, malformed
+
+
+class _LogHealth(TypedDict):
+    status: str
+    error: str | None
+    unreadable_logs: dict[str, str]
+    malformed_records: dict[str, int]
+    pending_logs: list[str]
+
+
+def _snapshot_records(path: Path, health: _LogHealth) -> Iterable[dict[str, object]]:
+    """A newline commits one record. A bad line must not hide its neighbors."""
+    malformed = health["malformed_records"]
+    try:
+        with path.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    health["pending_logs"].append(path.name)
+                    break
+                try:
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict):
+                        raise ValueError
+                    ts, action = entry.get("ts"), entry.get("action")
+                    if (type(ts) not in (int, float) or not 0 <= ts <= 253402300799
+                            or not isinstance(action, str) or not action):
+                        raise ValueError
+                except (ValueError, RecursionError, OverflowError):
+                    malformed[path.name] = malformed.get(path.name, 0) + 1
+                    continue
+                yield entry
+            if stream.tell() == 0:
+                # TickLog.open creates the file before its first append.
+                health["pending_logs"].append(path.name)
+    except OSError as exc:
+        health["unreadable_logs"][path.name] = type(exc).__name__
+
+
+def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
+    """Keep current scheduling, latest outcome and latest success independent."""
+    health = _LogHealth(status="ok", error=None, unreadable_logs={},
+                        malformed_records={}, pending_logs=[])
+    try:
+        names = sorted(name for name in os.listdir(log_dir)
+                       if name.startswith("tick-") and name.endswith(".jsonl"))
+    except FileNotFoundError:
+        names, health["status"] = [], "absent"
+    except OSError as exc:
+        names = []
+        health.update(status="unreadable", error=type(exc).__name__)
+
+    oldest = newest = None
+    complete = bool(names)
+    source = completion_source = success_source = None
+    started = completed = last_completed = success = first_evidence = None
+    scope = summary = loop_stop = None
+    latest, _ = _summary_fields({})
+    # File order is tick order, including same-second starts. Keep only the
+    # current observations, never entire log files or unprojected payloads.
+    for name in names:
+        for entry in _snapshot_records(Path(log_dir) / name, health):
+            ts = cast(float, entry["ts"])
+            oldest = ts if oldest is None else min(oldest, ts)
+            newest = ts if newest is None else max(newest, ts)
+            action = entry["action"]
+            malformed = not isinstance(entry.get("details", {}), dict)
+            if action in _LOOP_STOP_ACTIONS:
+                reason = entry.get("reason")
+                if reason is not None and not isinstance(reason, str):
+                    reason, malformed = None, True
+                loop_stop = {"source_log": name, "at": ts, "reason": reason}
+            elif action in _TICK_OBSERVATIONS:
+                # A lock refusal or a stop notice cannot displace the last tick.
+                if source != name or action == "startup_context":
+                    source, scope, started, completed, summary = name, None, None, None, None
+                    first_evidence = ts
+                loop_stop = None
+                if action == "startup_context":
+                    # First record from _run_single_tick_locked. None of the
+                    # writer's environment fields belong in the snapshot.
+                    started = ts
+                elif action == "tick_complete":
+                    completed = last_completed = ts
+                    completion_source = name
+                    latest, malformed = _summary_fields(entry)
+                    summary = {"ts": ts, "details": latest}
+                    status = latest["tick_state"]["status"]
+                    if status == "ok":
+                        success, success_source = ts, name
+                    elif status is None:
+                        complete = False
+                else:
+                    if action == _SCOPE_REQUEST_ACTION and started is None:
+                        started = ts
+                    scope = _scope_fields(entry)
+                    for field in ("items", "targets"):
+                        if any(not re.fullmatch(r"(?:#|pr:)[1-9][0-9]*", token)
+                               for token in scope[field] or []):
+                            scope[field] = None
+                            scope["resolution"] = "malformed"
+                    malformed = scope["resolution"] == "malformed"
+            if malformed:
+                counts = health["malformed_records"]
+                counts[name] = counts.get(name, 0) + 1
+
+    if health["unreadable_logs"] or health["malformed_records"]:
+        health["status"] = "degraded"
+    elif health["pending_logs"]:
+        health["status"] = "pending"
+    elif oldest is None and health["status"] == "ok":
+        health["status"] = "empty"
+    # A resolved scope alone can date an unfinished tick for the banner,
+    # but only startup or its request supplies a start timestamp.
+    state, due = _scope_timing(now, first_evidence, summary, loop_stop) if source else (None, None)
+    return {
+        "schema_version": 1, "observed_at": now, "source_health": health,
+        "scope": scope, "source_log": source, "evidence_state": state,
+        "tick_started_at": started, "tick_completed_at": completed, "next_wake_at": due,
+        "loop_stop": loop_stop,
+        "last_completed_tick_at": last_completed, "completion_source_log": completion_source,
+        **latest,
+        "last_successful_tick_completion_at": success, "success_source_log": success_source,
+        "coverage": {"retained_logs": len(names) if health["status"] != "unreadable" else None,
+                     "oldest_retained_at": oldest, "newest_retained_at": newest,
+                     "complete": complete and health["status"] == "ok"},
+    }
+
+
 def _cmd_dispatch_scope(args: argparse.Namespace) -> int:
-    print(dispatch_scope_report(args.log_dir, now=time.time()))
+    if args.json:
+        print(json.dumps(dispatch_scope_snapshot(args.log_dir, now=time.time()), allow_nan=False))
+    else:
+        print(dispatch_scope_report(args.log_dir, now=time.time()))
     return 0
 
 
@@ -6580,6 +6798,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Print the newest tick's dispatch scope and evidence state",
     )
     p_scope.add_argument("--log-dir", required=True, help="Directory for tick logs")
+    p_scope.add_argument("--json", action="store_true", help="Emit the versioned tick snapshot")
     p_scope.set_defaults(func=_cmd_dispatch_scope)
 
     args = parser.parse_args(argv)

@@ -116,8 +116,13 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
     entity = "issue" if stage == "implement" else "pr" if item else "pipeline"
     if kind in {"startup_failure", "crash", "stopped"}:
         entity, item = "pipeline", None
-    if kind == "attention" and details.get("entity") in {"pr", "issue"} and item is not None:
-        entity = details["entity"]
+    if kind == "attention":
+        # A missing or null optional identity uses the stage as before.
+        recorded = details.get("entity")
+        if isinstance(recorded, (list, dict)):
+            raise ValueError("malformed attention identity")
+        if recorded in ("pr", "issue") and item is not None:
+            entity = recorded
     if kind == "terminal":
         terminal_entity = details.get("entity")
         if not isinstance(terminal_entity, str) or terminal_entity not in {"pr", "issue"} or item is None:
@@ -219,6 +224,8 @@ class Cursor:
     modified: tuple[int, int] | None = None
     digest: Any = field(default_factory=hashlib.sha256)
     events: list[dict[str, Any]] = field(default_factory=list)
+    oldest_at: int | float | None = None
+    incomplete: bool = False
     # From a milestone cursor: records before ``delivered`` were already
     # reported, except those at the ``undelivered`` offsets.
     delivered: int = 0
@@ -234,13 +241,57 @@ class EventReader:
         self.files: dict[Path, Cursor] = {}
         self.consumed: set[str] = set()
         self.warnings: set[str] = set()
+        self.notices: list[str] | None = None
+        self.absent = False
+        self.reading_log: str | None = None
+        self.vanished: list[str] = []
+        self.last_successful_poll_at: float | None = None
         # Positions restored from a milestone cursor, until their file is read.
         self.restored: dict[tuple[int, int], Cursor] = {}
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:
-            print(f"events: {text}", file=sys.stderr, flush=True)
+            if self.notices is None:
+                print(f"events: {text}", file=sys.stderr, flush=True)
+            else:
+                self.notices.append(text)
             self.warnings.add(text)
+
+    def report_health(self, error: OSError | None = None) -> None:
+        """Keep JSON stdout exclusively for version 1 domain events."""
+        now = time.time()
+        failure = None
+        if error is None:
+            self.last_successful_poll_at = now
+        else:
+            failure = {"source_log": self.reading_log, "error": type(error.__cause__ or error).__name__}
+            self.warn("history unavailable: cannot read retained tick logs")
+        pending = sorted(p.name for p, c in self.files.items() if not c.offset or c.partial or c.dropping)
+        incomplete = sorted(self.vanished + [
+            p.name for p, c in self.files.items() if c.incomplete or c.generation
+        ])
+        oldest = min((c.oldest_at for c in self.files.values() if c.oldest_at is not None),
+                     default=None)
+        if failure:
+            # No consistent retained window for this poll. Keep cursors for retry.
+            status, oldest, pending, incomplete = "unreadable", None, [], []
+        elif incomplete:
+            status = "degraded"
+        elif pending:
+            status = "pending"
+        elif oldest is None:
+            status = "absent" if self.absent else "empty"
+        else:
+            status = "ok"
+        print(json.dumps({
+            "schema_version": 1, "record_type": "reader_health", "repo": self.repo,
+            "status": status, "observed_at": now,
+            "last_successful_poll_at": self.last_successful_poll_at,
+            "history_complete": status == "ok", "oldest_retained_at": oldest,
+            "incomplete_logs": incomplete, "pending_logs": pending,
+            "read_failure": failure, "notices": self.notices,
+        }, allow_nan=False), file=sys.stderr, flush=True)
+        self.notices = []
 
     def read(self, path: Path, known: dict[tuple[int, int], Cursor]) -> None:
         try:
@@ -286,6 +337,7 @@ class EventReader:
                     if not line:
                         break
                     if len(line) > MAX_LINE_BYTES:
+                        cursor.incomplete = True
                         self.warn(f"oversized record skipped in {path.name}")
                         cursor.dropping = not line.endswith(b"\n")
                         cursor.offset = stream.tell()
@@ -303,15 +355,22 @@ class EventReader:
                     cursor.digest.update(line)
                     event_id = f"{stat.st_dev}:{stat.st_ino}:{cursor.generation}:{offset}"
                     try:
-                        event = normalize(json.loads(line), event_id, self.repo)
+                        entry = json.loads(line)
+                        event = normalize(entry, event_id, self.repo)
                     except (ValueError, UnicodeError, RecursionError, OverflowError):
+                        cursor.incomplete = True
                         self.warn(f"malformed record skipped in {path.name}; history is incomplete")
                         continue
+                    # Include internal records and records outside the target filter.
+                    if cursor.oldest_at is None or entry["ts"] < cursor.oldest_at:
+                        cursor.oldest_at = entry["ts"]
                     if event is not None:
                         if offset < cursor.delivered and offset not in cursor.undelivered:
                             self.consumed.add(event_id)
                         cursor.events.append(event)
         except FileNotFoundError:
+            self.files.pop(path, None)
+            self.vanished.append(path.name)
             return  # A concurrent tick pruned this file.
         except OSError as exc:
             raise OSError(f"cannot read {path.name}: {exc.strerror}") from exc
@@ -339,10 +398,14 @@ class EventReader:
         return Cursor(saved.identity, saved.generation + 1)
 
     def poll(self) -> list[dict[str, Any]]:
+        self.reading_log = None
+        self.vanished.clear()
+        self.absent = False
         try:
             paths = sorted(p for p in self.log_dir.iterdir() if p.name.startswith("tick-") and p.suffix == ".jsonl")
         except FileNotFoundError:
             paths = []
+            self.absent = True
         if not paths:
             self.warn("no retained tick logs found; history is unavailable")
         # Keep the old inode map for the whole scan: a new file can reuse the
@@ -351,7 +414,9 @@ class EventReader:
         for file_identity, cursor in self.restored.items():
             known.setdefault(file_identity, cursor)
         for path in paths:
+            self.reading_log = path.name
             self.read(path, known)
+        self.reading_log = None
         # A restored position whose file is gone has nothing left to read.
         self.restored.clear()
         self.files = {path: cursor for path, cursor in self.files.items() if path in paths}
@@ -537,10 +602,26 @@ def main() -> int:
         except ValueError as exc:
             print(f"events: {exc}", file=sys.stderr)
             return 2
-    print(HISTORY_NOTICE, file=sys.stderr, flush=True)
+    if args.json:
+        reader.notices = [HISTORY_NOTICE]
+    else:
+        print(HISTORY_NOTICE, file=sys.stderr, flush=True)
     try:
         while True:
-            batch = reader.poll()
+            try:
+                batch = reader.poll()
+            except OSError as exc:
+                if not args.json:
+                    raise
+                reader.report_health(exc)
+                if not args.follow:
+                    return 1
+                time.sleep(POLL_SECONDS)
+                continue
+            if args.json:
+                if not args.follow and any(c.partial or c.dropping for c in reader.files.values()):
+                    reader.warn("partial final record omitted; use --follow to wait for completion")
+                reader.report_health()
             for index, event in enumerate(batch):
                 if args.milestones and event["event"] not in MILESTONES:
                     continue
@@ -555,7 +636,7 @@ def main() -> int:
                 # milestones on re-arm rather than losing them.
                 reader.save(args.cursor)
             if not args.follow:
-                if any(cursor.partial or cursor.dropping for cursor in reader.files.values()):
+                if not args.json and any(cursor.partial or cursor.dropping for cursor in reader.files.values()):
                     print("events: partial final record omitted; use --follow to wait for completion", file=sys.stderr)
                 return 0
             time.sleep(POLL_SECONDS)

@@ -228,6 +228,10 @@ Debugging notes:
     --wt-root .claude/worktrees
   ```
 
+  Add `--json` to inspect each marker's classification, clock and read
+  failures. Use the [snapshot instructions](../status/SNAPSHOT.md#run) to
+  resolve the main checkout's marker root from a linked worktree.
+
   Run it through `tick.sh`, not a bare `python3`: tick.py needs 3.11+ for
   `tomllib` and the ambient `python3` may be older (macOS ships 3.9), which
   fails the call and renders `?` on every row. `tick.sh` and the dashboard share

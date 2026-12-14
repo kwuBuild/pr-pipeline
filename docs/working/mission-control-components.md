@@ -8,7 +8,7 @@ The data gaps in section 6 map to these issues:
 
 | Gap | Issue |
 |---|---|
-| 1 (no machine-readable status) and 8 (tick summary is internal) | #116 |
+| 1 and 8 ([status snapshots](../../skills/status/SNAPSHOT.md) and [event reader health](../../skills/status/EVENTS.md#reader-health-version-1)) | #116 |
 | 2 (reviewer heartbeat), shipped | #115 (closed by #132) |
 | 5 (loop process observation), shipped | #117 (#131) |
 | 6 (round count) and 14 (finding counts), shipped | #118 (#133) |
@@ -18,9 +18,10 @@ The data gaps in section 6 map to these issues:
 The other gaps have no issue. Gaps 3, 4, 9 and 11 are by design: the heartbeat
 stores only an mtime, no engine narrative is kept, history is bounded, and engines
 on other machines are not visible. Gaps 10 and 12 are read from GitHub by the
-monitor itself. #116 and the corrected design are prerequisites for #120.
-#115, #117, #118 and #123 have shipped. A consumer still treats their fields
-as optional observations: a marker written before #115 can lack `stall_seconds` (the shared helper then applies the shipped default thresholds),
+monitor itself. #120 will consume the version 1 interfaces from #116.
+A consumer treats fields from earlier writers as optional observations.
+A marker written before #115 can lack `stall_seconds` (the shared helper
+then applies the shipped default thresholds),
 and an older retained event can lack the #118 counts. Other signal issues remain
 unavailable until implemented. #123 has shipped; its export describes a standalone
 invocation and does not prove an existing loop's applied settings.
@@ -48,9 +49,10 @@ This document does not describe colors, fonts, or materials.
 Current runtime facts were checked against commit `2e4587e`. The engine routes
 and provider cooldowns were checked again against `7ee7649`, after #129 added
 optional Codex implementation and fixing. #115, #117,
-#118 and #123 are shipped; interfaces assigned to #116 and #119 are still
-proposed capabilities, not claims that those features ship today. The shipped
-contracts are the loop record and classifier
+#118 and #123 have shipped. #116 defines the [dashboard snapshots](../../skills/status/SNAPSHOT.md)
+and [reader health](../../skills/status/EVENTS.md#reader-health-version-1).
+The event additions assigned to #119 remain proposals. Related contracts
+include the loop record and classifier
 ([loop process evidence](../../skills/status/LOOP-STATUS.md)), the review
 `rounds`, `max_iterations` and `finding_counts` fields
 ([event feed](../../skills/status/EVENTS.md#events-and-confirmation)), the
@@ -74,7 +76,7 @@ reviewer heartbeat and the 3600-second review deadline
 | Workflow custody | Who may move labels and advance the stage. A hold moves it to the human. |
 | Process custody | Who owns the running process and its deadline. It never leaves the tick. |
 | Tick evidence | What retained logs say about ticks. Process identity is a separate observation from the #117 classifier. |
-| Event feed | `pr-pipeline events --json`, schema version 1 (`skills/status/EVENTS.md`). |
+| Event feed | `pr-pipeline events --json` emits [version 1 events](../../skills/status/EVENTS.md#json-lines-version-1) on stdout and [version 1 reader health](../../skills/status/EVENTS.md#reader-health-version-1) on stderr. |
 
 The complete label vocabulary is the 11 `LABEL_*` constants in
 `skills/tick/lib/pipeline.py` (`pipeline.WORKFLOW_LABELS`): `ai:available`,
@@ -135,10 +137,10 @@ responses, so the Alarm strip and the Your turn list stay separate regions.
 - The server runs from the target repository, in the same trust domain that
   launched the engines (sandbox off). Otherwise `kill -0` reads every live
   engine as dead (`skills/status/SKILL.md`, "Run").
-- One shared collector polls local snapshots through #116 every 5 s and
-  reads cooldown/counter observations with explicit source health. Run one
-  `events --json --follow` child and consume its structured health separately
-  from task history. Poll GitHub every 60 s or slower with rate-limit backoff.
+- One shared collector polls the [local snapshots](../../skills/status/SNAPSHOT.md#run)
+  every 5 s and reads cooldown and counter observations with explicit source
+  health. Run one `events --json --follow` child. Drain domain events on stdout
+  and `reader_health` records on stderr concurrently. Poll GitHub every 60 s or slower with rate-limit backoff.
 - Bound one-shot commands, event-reader shutdown and restart backoff. An idle
   follower is not a failure. A failed GitHub request must not block local reads.
   Suppress identical replay, merge documented launch enrichment, and preserve
@@ -161,7 +163,7 @@ already runs.
 | S2 | Task token | Which item is this? | GitHub REST item `number` and `pull_request` key; marker directory prefix `issue-` or `pr-` | issue; PR; issue with PR; malformed (`?`, marker `pr_number` unreadable) | Activate opens Task detail; secondary link opens GitHub in a new tab | 1 | Accessible name "Issue 439: <title>" or "Pull request 468: <title>". A map token shows no title, to keep stations compact. Every list, alarm and detail heading shows the title (GitHub REST `title`) beside the ID. Use the directory prefix, not marker `pr_number`: `status.sh` prints implementer issue numbers as `PR#`. |
 | S3 | Time-ago label | How long ago did this happen? | Event `ts`; heartbeat mtime; marker `start_time` (epoch, set at spawn); server read time | under 1 min; minutes; hours; days; unknown (no timestamp); clock skew (future time, show absolute) | Focus or hover shows absolute local time | 1 | Use `<time datetime>`. Update text at most every 30 s. Never announce updates. |
 | S4 | Deadline meter | How long until the tick treats this engine as hung? | Marker `deadline` (epoch) and `start_time`. Defaults: implement, fix and review 3600 s (`*_timeout_seconds`) | within deadline; under 20 % left; overdue (shared classification `hung`); lease (`state: launching`, no PID); no marker (hidden) | None | 1 | Text such as "18 min left of 60". Meter has `role="meter"` and `aria-valuetext`. |
-| S5 | Activity bar | Has the engine produced output recently? | #116 heartbeat-backed `progress_at`, sampled every 5 s and held in memory only. All three stages. A marker without `stall_seconds` uses the shipped default thresholds. | output seen in interval; no output in interval; no data (before server start or sample gap); not applicable (shared progress source `none`: no heartbeat and no usable `start_time`); unreadable | None | 1 | Text equivalent such as "Output in 9 of the last 15 min; last 2 min ago". "No data" must differ from "no output". Binary per interval only; no counts exist (GAP 3). |
+| S5 | Activity bar | Has the engine produced output recently? | Engine snapshot `progress_at` when `progress_source` is `heartbeat`, sampled every 5 s and held in memory only. All three stages. A marker without `stall_seconds` uses the shipped default thresholds. | output seen in interval; no output in interval; no data (before server start or sample gap); not applicable (shared progress source `none`: no heartbeat and no usable `start_time`); unreadable | None | 1 | Text equivalent such as "Output in 9 of the last 15 min; last 2 min ago". "No data" must differ from "no output". Binary per interval only; no counts exist (GAP 3). |
 | S6 | Stage station | How many tasks are at this stage? | Label counts from the GitHub read, mapped by section 4.2 | empty; has tasks; has an alarm task (alarm border; every alarm token, including Attention, uses the alarm marker); crowded (more tasks than the token preview shows: "+N more"); selected; unavailable (GitHub read failed) | Activate, or activate "+N more", to open the Task list for this station. The token preview follows the design document ("Crowded stations"). | 1 | A button with a full name such as "Queued: 7 tasks, 2 shown" or "Reviewing: 2 tasks, 1 alarm". The selected station has `aria-pressed="true"`. |
 | S7 | Label chip | Which exact label does GitHub show? | GitHub `labels[].name` starting with `ai:`; vocabulary from `labels.py vocabulary` | known workflow label; hold label; unknown `ai:` label; vocabulary unavailable | None | 1 | The visible text is the exact label name. |
 | S8 | Engine badge | Which engine and model run this stage? | Marker `engine` (`claude`, `claude-ds`, `codex`) and `stage`; `launch` event `details.model` and `details.effort` | known; model unknown (`null`); no engine | None | 1 | Text only, for example "codex reviewer, gpt-5.5". |
@@ -173,11 +175,11 @@ already runs.
 | ID | Name | Question it answers | Data source | States | Interactions | Phase | Accessibility |
 |---|---|---|---|---|---|---|---|
 | C1 | Header and scope bar | Which repository and which machine am I looking at? | `skills/tick/resolve-target.sh` (the same resolver as `status.sh`); host name; S9 per source | normal; target resolution failed (resolver exits 2: whole-page error that names the cause); Python 3.11+ unavailable (warning: progress, tick logs, and vocabulary unavailable) | None | 1 | The page heading contains the repository. Permanent text: "Engines shown: this machine only". |
-| C2 | Tick outcome and loop evidence | Did the last tick succeed, and what scheduling/process evidence exists? | #116 `dispatch-scope --json`: source health, scope and expansion, distinct tick timestamps, completed `tick_state`, `last_successful_tick_completion_at` with retained-evidence coverage, cadence and separate action counts; current GitHub items for waiting-work counts; #117 shared process classifier (`loop-status`); failure/stop events | see section 4.1 | Expand shows scope, source times and recorded action counts. `escalated` and `reverted` count decisions, not confirmed remote changes. | 1 | Announce outcome and activity changes separately in a polite live region. |
+| C2 | Tick outcome and loop evidence | Did the last tick succeed, and what scheduling/process evidence exists? | [`pipeline.py dispatch-scope --log-dir PATH --json`](../../skills/status/SNAPSHOT.md#dispatch-scope-and-tick-evidence) supplies scope, `evidence_state`, timestamps, `tick_state`, `last_successful_tick_completion_at`, `coverage`, `cadence`, `action_counts` and source health. Use current GitHub items for waiting-work counts, `loop_process` for local identity and events for failures and stops. | see section 4.1 | Expand shows scope, source times and recorded action counts. `escalated` and `reverted` count decisions, not confirmed remote changes. | 1 | Announce outcome and activity changes separately in a polite live region. |
 | C3 | Alarm strip | Is anything stuck or broken? | The alarm rules in section 4.6 | hidden (no alarm and every source current; the strip never shows "No alarms" text); "Cannot check: <source> unavailable"; list of alarms | Each alarm names its task ID and title, and opens its Task detail or Source health. The strip lists every alarm; it is never truncated. | 1 | `role="alert"` only for a newly added alarm. The heading carries the count. |
 | C4 | Your turn list | What needs me? | Every item whose section 4.2 class is your turn, including unsupported, conflicting and parked items, grouped by stage; escalation reason from `terminal` event `details.reason` (can be `null`) | empty ("Nothing waiting for you", only when GitHub is current); unavailable; grouped list | Each item shows its ID and title. Open Task detail; open on GitHub. | 1 | Group headings name each reason in text. Ready-for-you and needs-decision are separate groups. |
 | C5 | Summary counters | How much is in each bucket? | Counts from C3, C4, C6, and the issues at Queued (section 4.2, row 14) | number; unknown ("—" with the word "unknown"); stale | Activate moves focus to the section | 1 | Never show 0 for an unknown count. Accessible name such as "Alarms: unknown, GitHub unavailable". |
-| C6 | Running here | What is running on this machine, and is it producing output? | The #116 JSON from `tick.py engine-progress --wt-root .claude/worktrees`: per marker, `engine`, `stage`, `pid`, `dispatch_id`, `marker_mtime`, `start_time`, `deadline`, `stall_seconds`, the shared classification, the identity result, and the progress source and age; plus source health. Never `kill -0` or result-file size. | see section 4.3; empty ("No engines on this machine"; the text must not say "nothing is running" because other machines are invisible) | Each row shows the task ID and title. Open Task detail; copy the worktree path (to read `stderr.log`) | 1 | A table with row headers. The progress state is text. |
+| C6 | Running here | What is running on this machine, and is it producing output? | [`tick.py engine-progress --wt-root PATH --json`](../../skills/status/SNAPSHOT.md#engine-progress) supplies `engines`, including per-marker classification, identity, progress, effective threshold and nested read health. Resolve PATH from the Git common directory. | see section 4.3; empty ("No engines on this machine"; the text must not say "nothing is running" because other machines are invisible) | Each row shows the task ID and title. Open Task detail; copy the worktree path (to read `stderr.log`) | 1 | A table with row headers. The progress state is text. |
 | C7 | Pipeline map | Where is all the work? | Stage counts by section 4.2 | per S6; shows the review and fix loop (`ai:changes-requested` → `ai:fixing` → `ai:revised` → `ai:reviewing`) and four ends (Ready for you, Needs decision, Round limit, Blocked; planning Phase 0 removes Blocked) | A station opens its Task list below the map. Stations keep a fixed size, so the map and its arrows never move when a count changes. | 1 | The map is a list in DOM order. Loop arrows have a text description. |
 | C8 | Task list | Where is each task, and what happened last? | Open GitHub items with an `ai:` label, with their `title`; issue-to-PR grouping from `pr_handoff` events (`issue_number`, `pr_number`) or the PR's `closingIssuesReferences` (GitHub GraphQL read); for each issue at `ai:available`, its open closing PRs from the issue's `closedByPullRequestsReferences`, which also returns unlabeled PRs and PRs from other repositories, and who added its `ai:available` label (the issue's `LABELED_EVENT` timeline items); newest event per task from `events --json` | normal; empty (no labeled open items); filtered empty; unavailable; stale | Default sort by S1 class: alarm, your turn, warning, unknown or stale, normal, waiting; within one class, by number. This order is not a queue position. Filter by station; a station's token preview uses the same order. Select opens Task detail. | 1 | Keyboard list or grid. The selected row has `aria-selected`. |
 | C9 | Task row | One task at a glance | S2 with the item title, S1 (stage and condition), S8, S3 (last output), S4, and the newest event `message` (display text only; never parsed) | union of sections 4.2 to 4.4 | Select; open on GitHub | 1 | The row reads as one sentence to a screen reader. |
@@ -185,9 +187,9 @@ already runs.
 | C10a | Task timeline | What happened, in order? | `events --json '#N'` and `events --json pr:M`. Kinds: `launch`, `result`, `pr_handoff`, `review_handoff`, `revision_handoff`, `retry`, `cooldown`, `stalled`, `terminal`, `attention`; after #119, `requeued` and `held_result_published` | normal; partial ("History starts at <oldest retained tick>; other machines' events are not included"); none | Expand an entry to show its structured `details` | 1 | Ordered list. Each entry has a time and a text. |
 | C11 | Unattributed in-flight items | Is any work at an in-flight label with no engine on this machine? | GitHub items at `ai:implementing`, `ai:reviewing`, or `ai:fixing` with no matching local marker directory | none; list; unavailable | Show the custody runbook text (tick README, "Markerless in-flight items"); open on GitHub | 1 | Text says "may be another machine, a manual pickup, or a dead engine". Never use the words "stuck" or "dead". |
 | C12 | Parked items | Does any item carry only unknown `ai:` labels? | GitHub labels compared with `labels.py vocabulary` (the `PARKED ITEMS` rule in `status.sh`), plus the three planning labels, which are never unknown | none; list; vocabulary unavailable (raw labels still shown) | Open on GitHub | 1 | Text says that no dispatch query selects these items. |
-| C13 | Event feed | What just happened? | `~/.claude/pr-pipeline/bin/pr-pipeline events --json --follow` (version 1 objects; new lines normally visible within about 10 s) | streaming; replaying history (each reader start replays retained history); reader failed (exit 1: history unavailable; exit 2: bad arguments or target; exit 3: no supported Python); empty | Filter by task; pause auto-scroll; activate an entry to open its task | 1 | `role="log"`, polite, batched. A "pause updates" control. |
+| C13 | Event feed | What just happened? | `~/.claude/pr-pipeline/bin/pr-pipeline events --json --follow` (version 1 objects; new lines normally visible within about 10 s) | streaming; replaying history (each reader start replays retained history); retrying a failed poll (`read_failure`), reader exited (1 for unavailable history on a one-shot read, 2 for bad arguments or target, 3 for no supported Python); empty | Filter by task; pause auto-scroll; activate an entry to open its task | 1 | `role="log"`, polite, batched. A "pause updates" control. |
 | C14 | Cooldown banner | Which provider cooldown was recorded? | `.claude/worktrees/.engine-cooldowns/<domain>.json` (`domain`, `until`, `reason`); one domain for each write route (`claude`, `claude-ds`, `codex`), shared by implementer and fixer dispatch on that route; `retry` and `cooldown` events (`domain`, `failure_class`, `cooldown_until`) | hidden; recorded cooldown until a time; unreadable (warning) | None | 1 | Name the provider, record time and absolute end time. This does not establish that any particular queued item is blocked. |
-| C15 | Source health | Can I trust what I see? | Per-source result of the last read: GitHub, marker scan, `engine-progress`, `dispatch-scope`, events reader, vocabulary, Python resolver; oldest retained tick log time | ok; degraded; failed | Expand shows the error class | 1 | Text per source. |
+| C15 | Source health | Can I trust what I see? | GitHub, vocabulary and Python resolver results, both snapshots’ `source_health`, and [reader health](../../skills/status/EVENTS.md#reader-health-version-1) including `last_successful_poll_at`, `history_complete`, `oldest_retained_at` and `read_failure` | ok; degraded; failed | Expand shows the error class | 1 | Text per source. |
 
 ### 3c. Withdrawn: action components
 
@@ -204,8 +206,8 @@ UI evaluates each rule list top to bottom; the first match wins.
 
 ### 4.1 Tick outcome, scheduling evidence and loop process
 
-These are separate facts. Read them from the #116 JSON and source health;
-never parse display text or internal tick logs. The current GitHub snapshot
+Read the [tick snapshot](../../skills/status/SNAPSHOT.md#dispatch-scope-and-tick-evidence) and its source health.
+Keep the current schedule separate from the latest completed outcome. The current GitHub snapshot
 supplies waiting-work counts. The #117 classifier
 ([loop process evidence](../../skills/status/LOOP-STATUS.md)) supplies a separate process observation.
 
@@ -220,7 +222,7 @@ supplies waiting-work counts. The #117 classifier
 | 5 | Tick outcome unknown | No completed status, or an unrecognized/missing status | unknown |
 
 A failed tick's own `tick_complete` does not clear its fault. A startup/crash
-fault resolves only when #116 reports `last_successful_tick_completion_at`
+fault resolves only when the tick snapshot reports `last_successful_tick_completion_at`
 later than that fault. A null timestamp does not prove that no success occurred.
 If retained-evidence coverage or source health cannot establish recovery, show
 "Earlier fault recovery unknown" beside the newest completed outcome; do not
@@ -268,16 +270,16 @@ stays `active` until that wake plus a 120 s grace; a start-only record stays
 `active` for 1800 s. The delay is therefore the advertised interval plus the
 grace, or up to 1800 s for an unfinished tick, not one cadence interval. The tick evidence cannot name the
 invocation that wrote it, so row 3 never claims that the stale evidence belongs
-to the recorded loop. Recording the newest tick's PID in #116 could remove that
-delay; it is a possible later refinement, not part of this contract. If #117
-changes the lifecycle, for example by cleaning up on SIGHUP, review row 3 again.
+to the recorded loop. A future tick record could include the writer's PID
+to reduce this delay. If the lifecycle changes, for example by cleaning up on
+SIGHUP, review row 3 again.
 
 #### Process observation
 
 Show the classifier's `running`, `not_running`, `unknown` or `unavailable`
-result beside tick evidence. Read it from `tick.py loop-status`, or from
-`classify_loop_process`, and use `reason` and `source_health` as evidence
-quality; the table in [LOOP-STATUS.md](../../skills/status/LOOP-STATUS.md#shared-read-only-classifier)
+result beside tick evidence. Use the engine snapshot's `loop_process`,
+which calls the same `classify_loop_process` as `tick.py loop-status`.
+Inspect its `reason`, `record_present` and `source_health`. The table in [LOOP-STATUS.md](../../skills/status/LOOP-STATUS.md#shared-read-only-classifier)
 owns the states. Do not restate it here.
 
 - `not_running` with `record_present: true` covers `process_dead`,
@@ -363,7 +365,7 @@ a labeled item. Holds retain their higher priority.
 
 ### 4.3 Engine condition (this machine only)
 
-Source: the #116 JSON from `tick.py engine-progress`: the shared harvest
+Use the [engine snapshot](../../skills/status/SNAPSHOT.md#engine-progress) for the shared harvest
 classification (`complete`, `failed`, `live`, `stale`, `hung`, `launching`), the
 identity result (`matched`, `mismatched`, `unknown`, `dead`), the progress source
 (`heartbeat`, `start_time`, `none`) and its age, and source health. This is the
@@ -371,13 +373,12 @@ same classification that harvest and the stall watcher use. The UI never
 computes a stall, a liveness result or a completion itself. It never infers them
 from marker fields, `kill -0` or result-file size: a non-empty result file does
 not prove reviewer completion, a wrapperless result also needs process death,
-and a failed PID probe does not prove that the process group is dead. Until #116
-lands, these rows cannot be shown faithfully.
+and a failed PID probe does not prove that the process group is dead.
 
 | Order | Shown as | Rule | Class |
 |---|---|---|---|
 | 1 | Engine evidence unavailable | Source health reports an unreadable/malformed marker or a failed read of heartbeat metadata, completion envelope, result metadata or another required observation | alarm; name the failed source and do not present affected fields as observed facts |
-| 2 | Launching | Classification `launching` (a pre-spawn lease, no `pid`) | normal; alarm if #116 reports a tick completion newer than observed `marker_mtime` and classification is still `launching`; unknown if either observation is unavailable |
+| 2 | Launching | Classification `launching` (a pre-spawn lease, no `pid`) | normal; alarm if `last_completed_tick_at` is newer than observed `marker_mtime` and classification is still `launching`; unknown if either observation is unavailable |
 | 3 | Overdue | Classification `hung` | alarm: "The next tick attempts termination if identity is proven; current labels and custody determine subsequent workflow changes" |
 | 4 | Completed result awaiting reconciliation | Classification `complete` | normal while fresh tick evidence is active and its known outcome is not failed/partial; otherwise alarm. A hold prevents stage advancement; the tick publishes the held outcome before releasing custody. |
 | 5 | Engine failed, awaiting reconciliation | Classification `failed` | waiting; alarm when fresh active tick evidence is absent or the last outcome is failed/partial |
@@ -445,8 +446,8 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 5. The normal (healthy-looking) indicator never appears for: Unknown, Progress
    unknown, No engine on this machine, Running with no progress signal, or any
    item whose data is stale.
-6. Event-reader health and event-ID replay behavior follow #116 and #120.
-   No new domain event is not evidence that polling failed.
+6. Use [reader health](../../skills/status/EVENTS.md#reader-health-version-1) to check idle polling.
+   Apply #120's replay rules only to stdout events.
 7. Event history is bounded. Tick logs keep 50 existing ticks plus the newest
    one (`tick_log_open(keep=50)`). At the shipped 270 s cadence that is about
    3.8 hours. The timeline says where retained history starts.
@@ -463,14 +464,14 @@ links each item to GitHub.
 
 | # | Gap | Consequence for the UI | Smallest change that closes it |
 |---|---|---|---|
-| 1 | No complete machine-readable status snapshot | Text cannot preserve classification, evidence provenance and nested read failures for dashboards. | #116 exports shared classifications, identity, marker mtime, progress and complete source health. Required before #120. |
+| 1 | [Engine snapshot](../../skills/status/SNAPSHOT.md#engine-progress) and [reader health](../../skills/status/EVENTS.md#reader-health-version-1) available (#116) | Display labels alone omit read failures and evidence provenance. | Use the version 1 interfaces for #120. |
 | 2 | Shipped (#115): the reviewer writes a heartbeat and records `stall_seconds`. A marker written before the upgrade has neither. | Reviewer rows show output age and stall like the other stages. An older marker is judged with the default thresholds from the heartbeat or dispatch clock (4.3 rows 8 to 10). | None. |
 | 3 | The heartbeat is an mtime only. No output rate or history exists. | Per-minute output counts are impossible. The activity bar is binary and starts when the server starts. | None recommended. Use S5 as specified, or cut it. |
 | 4 | No live engine narrative ("what is it doing"). | "Latest update" is the newest event plus output age, not engine text. | None in scope. Keeping model output conflicts with the sanitization rules. |
 | 5 | Shipped (#117): `tick.py loop-status` classifies the recorded loop process. One-shot ticks also record cadence, so tick evidence alone still cannot establish a running loop. | Use the classifier with tick evidence (4.1). A missing or foreign-host record is not proof that no loop exists. | None. No stop command; loop stopping is deferred. Contract: [LOOP-STATUS.md](../../skills/status/LOOP-STATUS.md). |
 | 6 | Shipped (#118): `review_handoff` carries `rounds`, `max_iterations` and `finding_counts`, and `terminal` for `ai:max-iterations` carries `rounds` and `max_iterations`. Older retained events lack them. | "Round N of M" comes from the newest such event. A missing field is unknown, not zero. | None. Fields: [EVENTS.md](../../skills/status/EVENTS.md#events-and-confirmation). |
 | 7 | Confirmed requeue and held-result publication are absent from the feed | Recovery can be missing from history and attention can remain open. | #119 projects `revert_confirmed` as `requeued` and confirmed `held_result_published`, with attention recovery. Retention observations and raw decisions stay diagnostic-only. |
-| 8 | Tick summaries are internal records | A consumer cannot rely on raw summary format or equate cadence with success. | #116 exports completed status, distinct tick times, cadence and separate recorded action counts. No new tick event is required. |
+| 8 | [Tick snapshot](../../skills/status/SNAPSHOT.md#dispatch-scope-and-tick-evidence) available (#116) | Cadence and completion are separate observations. | Read the version 1 projection. Raw summaries remain internal. |
 | 9 | History is bounded and local: 50 retained tick logs plus the newest, this machine only. | Timelines are incomplete for older tasks and for other machines' work. | None required. Show the bound. (Issue #69 tracks harvest-evidence archive retention, which is a separate store.) |
 | 10 | Issue-to-PR linkage is in retained `pr_handoff` events only. | Older tasks need a GitHub read to group issue and PR. | None in the tick. The server reads `closingIssuesReferences` (read-only GraphQL). |
 | 11 | Other machines' engines are invisible. | An in-flight label with no local marker shows "custody unknown". | None in scope. This is the documented design. |

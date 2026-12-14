@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
-import queue
-import threading
 import os
+import queue
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -55,6 +57,47 @@ def test_events_launcher_reads_consumer_logs_without_mutations_or_external_calls
     assert events[0]["details"]["model"] == "sonnet"
     assert "retained" in result.stderr.lower()
     assert snapshot(repo) == before
+    assert not Path(env["EVENT_TEST_CALLS"]).exists()
+
+
+def test_snapshot_commands_and_event_observation_cannot_lock_or_write(consumer, tmp_path):
+    repo, env = consumer
+    install = tmp_path / "separate install"
+    shutil.copytree(ROOT / "skills", install / "skills",
+                    ignore=shutil.ignore_patterns("__pycache__", "test*.py"))
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.update(PR_PIPELINE_HOME=str(install), PYTHONPATH=str(tmp_path))
+    # Audit transient attempts too, even if a reader catches the error or
+    # immediately removes a file. Exercise the real scripts without -B.
+    (tmp_path / "sitecustomize.py").write_text('''import os, sys
+def audit(event, args):
+    if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+        os._exit(91)
+    if event in {"os.mkdir", "os.remove", "os.rename", "os.rmdir", "fcntl.flock", "fcntl.lockf"}:
+        os._exit(92)
+sys.addaudithook(audit)
+''')
+    append(repo, "tick-001.jsonl", row("tick_complete", ts=10))
+    root = repo / ".claude/worktrees"
+    (root / ".tick.lock").touch()
+    (root / "issue-7").mkdir()
+    (root / "issue-7/dispatch.json").write_text("{")
+    tick_dir = install / "skills/tick"
+    launcher = ["bash", str(tick_dir / "pr-pipeline.sh")]
+    before = snapshot(repo), snapshot(install)
+    with (root / ".tick.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for command in (
+            [*launcher, "tick", "engine-progress", "--json", "--wt-root", ".claude/worktrees"],
+            [sys.executable, str(tick_dir / "lib/pipeline.py"), "dispatch-scope",
+             "--json", "--log-dir", ".claude/worktrees/.tick-log"],
+            [*launcher, "events", "--json"],
+        ):
+            result = subprocess.run(command, cwd=repo, env=env, text=True, capture_output=True, timeout=15)
+            assert result.returncode == 0, (command, result.stderr)
+            output = result.stderr if "events" in command else result.stdout
+            assert json.loads(output)["schema_version"] == 1
+    assert (snapshot(repo), snapshot(install)) == before
     assert not Path(env["EVENT_TEST_CALLS"]).exists()
 
 
@@ -700,6 +743,82 @@ def test_events_reports_missing_history_without_creating_directories(consumer):
     assert result.stdout == ""
     assert "no retained tick logs" in result.stderr.lower()
     assert not (repo / ".claude").exists()
+    health = json.loads(result.stderr)
+    assert health["schema_version"] == 1 and health["record_type"] == "reader_health"
+    assert "event" not in health and "id" not in health
+    assert health["status"] == "absent" and not health["history_complete"]
+    assert health["oldest_retained_at"] is health["read_failure"] is None
+    assert health["last_successful_poll_at"] == health["observed_at"] > 0
+
+
+def test_json_health_covers_non_events_and_filtered_records(consumer):
+    repo, _ = consumer
+    path = append(repo, "tick-001.jsonl", row("tick_scope_requested", ts=11),
+                  row("launch", number=27, stage="implement", ts=14))
+    result = run_events(consumer, "--json", "pr:7")
+    assert result.returncode == 0 and result.stdout == ""
+    health = json.loads(result.stderr)
+    assert health["status"] == "ok" and health["history_complete"]
+    assert health["repo"] == "example/consumer" and health["oldest_retained_at"] == 11
+    assert health["read_failure"] is None
+    with path.open("ab") as stream:
+        stream.write(b'bad record\n{"ts":')
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["event"] == "launch"
+    health = json.loads(result.stderr)
+    assert health["status"] == "degraded" and not health["history_complete"]
+    assert health["incomplete_logs"] == health["pending_logs"] == [path.name]
+    assert health["oldest_retained_at"] == 11
+    assert "bad record" not in result.stderr
+
+
+def test_optional_attention_entity_keeps_legacy_stage_fallback(consumer):
+    repo, _ = consumer
+    append(repo, "tick-001.jsonl",
+           row("kill_failed", number=27, stage="review", details={"entity": None}))
+    text = run_events(consumer)
+    assert "pr #27 needs attention: engine termination failed" in text.stdout
+    event = json.loads(run_events(consumer, "--json").stdout)
+    assert (event["event"], event["entity"]) == ("attention", "pr")
+
+
+def test_event_health_survives_unhashable_attention_identity(consumer):
+    repo, _ = consumer
+    path = append(repo, "tick-001.jsonl",
+                  row("kill_failed", number=27, stage="review", details={"entity": []}),
+                  row("launch", number=27, stage="review", ts=9))
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["event"] == "launch"
+    assert json.loads(result.stderr)["incomplete_logs"] == [path.name]
+
+
+def test_event_health_marks_failed_directory_enumeration(consumer):
+    repo, _ = consumer
+    root = repo / ".claude/worktrees"
+    root.mkdir(parents=True)
+    (root / ".tick-log").touch()
+    result = run_events(consumer, "--json")
+    assert result.returncode == 1 and result.stdout == ""
+    assert json.loads(result.stderr)["read_failure"] == {
+        "source_log": None, "error": "NotADirectoryError",
+    }
+
+
+def test_empty_and_disappearing_logs_do_not_certify_a_complete_window(consumer):
+    repo, _ = consumer
+    first = append(repo, "tick-001.jsonl", row("tick_complete", ts=5))
+    empty = append(repo, "tick-002.jsonl")
+    vanished = first.with_name("tick-003.jsonl")
+    vanished.symlink_to("missing-during-open")
+    result = run_events(consumer, "--json")
+    health = json.loads(result.stderr)
+    assert result.returncode == 0 and result.stdout == ""
+    assert health["status"] == "degraded" and not health["history_complete"]
+    assert health["oldest_retained_at"] == 5
+    assert health["incomplete_logs"] == [vanished.name]
+    assert health["pending_logs"] == [empty.name]
 
 
 def test_events_reports_unreadable_log_instead_of_empty_success(consumer):
@@ -709,6 +828,43 @@ def test_events_reports_unreadable_log_instead_of_empty_success(consumer):
     result = run_events(consumer, "--json")
     assert result.returncode == 1
     assert "unavailable" in result.stderr
+    health = json.loads(result.stderr)
+    assert health["status"] == "unreadable" and not health["history_complete"]
+    assert health["last_successful_poll_at"] is None
+    assert health["read_failure"] == {"source_log": path.name, "error": "IsADirectoryError"}
+    text = run_events(consumer)
+    assert text.returncode == 1 and "events: history unavailable:" in text.stderr
+    assert "reader_health" not in text.stderr
+
+
+def test_json_follow_emits_idle_health_and_recovers_without_replaying(consumer):
+    repo, _ = consumer
+    path = append(repo, "tick-001.jsonl", row("tick_complete", ts=20))
+    health = queue.Queue()
+    with following(consumer, health=health) as events:
+        first = json.loads(health.get(timeout=10))
+        idle = json.loads(health.get(timeout=10))
+        assert first["status"] == idle["status"] == "ok"
+        assert first["last_successful_poll_at"] < idle["last_successful_poll_at"]
+        assert events.empty()
+
+        broken = path.with_name("tick-002.jsonl")
+        broken.mkdir()
+        append(repo, path.name, row("launch", stage="review", number=17, ts=21))
+        failed = json.loads(health.get(timeout=10))
+        assert failed["status"] == "unreadable"
+        assert failed["read_failure"]["source_log"] == broken.name
+        assert failed["last_successful_poll_at"] == idle["last_successful_poll_at"]
+        assert failed["oldest_retained_at"] is None
+        assert events.empty()
+        broken.rmdir()
+        recovered = json.loads(health.get(timeout=10))
+        assert recovered["status"] == "ok" and recovered["read_failure"] is None
+        assert recovered["last_successful_poll_at"] > failed["observed_at"]
+        assert recovered["oldest_retained_at"] == 20
+        assert json.loads(events.get(timeout=10))["number"] == 17
+        assert json.loads(health.get(timeout=10))["status"] == "ok"
+        assert events.empty()
 
 
 def test_events_skips_oversized_and_unsafe_records_without_leaking_payloads(consumer):
@@ -868,23 +1024,27 @@ def run_events(consumer, *args):
 
 
 @contextlib.contextmanager
-def following(consumer, *args):
+def following(consumer, *args, health=None):
     repo, env = consumer
     proc = subprocess.Popen(["bash", str(LAUNCHER), "events", "--follow", "--json", *args],
                             cwd=repo, env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE)
     lines = queue.Queue()
-    def collect():
-        for line in proc.stdout:
-            lines.put(line)
-    worker = threading.Thread(target=collect, daemon=True)
-    worker.start()
+    def collect(stream, output):
+        for line in stream:
+            if output is not None:
+                output.put(line)
+    workers = [threading.Thread(target=collect, args=pair, daemon=True)
+               for pair in ((proc.stdout, lines), (proc.stderr, health))]
+    for worker in workers:
+        worker.start()
     try:
         yield lines
     finally:
         proc.terminate()
         proc.wait(timeout=10)
-        worker.join(timeout=2)
+        for worker in workers:
+            worker.join(timeout=2)
         proc.stdout.close()
         proc.stderr.close()
 
