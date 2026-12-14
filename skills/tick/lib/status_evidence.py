@@ -130,6 +130,11 @@ def summary_fields(summary: dict[str, object]) -> tuple[dict[str, dict[str, obje
     # An explicit unknown takes precedence even when the other input is busy.
     state = fields["tick_state"]
     in_flight, queue, quiescent = state["in_flight"], state["queue"], state["quiescent"]
+    # compute_next_wake retries unknown inputs before checking terminal
+    # targets. Unknown quiescence proves at least one input was unknown
+    # even if an older summary omitted that input.
+    if fields["cadence"]["stop"] is True and "unknown" in (in_flight, queue, quiescent):
+        malformed = True
     if quiescent is not None:
         if "unknown" in (in_flight, queue):
             malformed |= quiescent != "unknown"

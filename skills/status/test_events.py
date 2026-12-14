@@ -890,27 +890,25 @@ def test_both_readers_report_ambiguous_and_invalid_internal_records(consumer, re
 def test_both_readers_check_quiescence_before_crediting_recovery(
     consumer, in_flight, queued, quiescent, valid,
 ):
-    repo, _ = consumer
     state = {"status": "ok", "in_flight": in_flight, "queue": queued, "quiescent": quiescent}
-    first = append(repo, "tick-a.jsonl", row("tick_crash", ts=100))
-    append(repo, "tick-b.jsonl", row("tick_complete", ts=130, details={
-        "tick_state": {key: value for key, value in state.items() if value is not None},
-    }))
-    append(repo, "tick-c.jsonl", row("tick_complete", ts=140,
-           details={"tick_state": {"status": "PARTIAL"}}))
+    recorded = {key: value for key, value in state.items() if value is not None}
+    assert_summary_recovery(consumer, {"tick_state": recorded}, valid)
 
-    result = run_events(consumer, "--json")
-    assert result.returncode == 0 and json.loads(result.stdout)["event"] == "crash"
-    health = json.loads(result.stderr)
-    scope = json.loads(subprocess.check_output([
-        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
-        "--log-dir", str(first.parent), "--json",
-    ], cwd=repo))
-    assert scope["tick_state"]["status"] == "PARTIAL"
-    assert scope["last_completed_tick_at"] == 140
-    assert scope["last_successful_tick_completion_at"] == (130 if valid else None)
-    assert scope["coverage"]["complete"] is health["history_complete"] is valid
-    assert scope["source_health"]["status"] == health["status"] == ("ok" if valid else "degraded")
+
+@pytest.mark.parametrize("state,cadence,valid", [
+    ({"in_flight": "unknown", "queue": "false", "quiescent": "unknown"}, {"stop": True}, False),
+    ({"in_flight": "1", "queue": "unknown"}, {"stop": True}, False),
+    ({"quiescent": "unknown"}, {"stop": True}, False),
+    ({"in_flight": "unknown"}, {"stop": False, "next_wake_seconds": 270}, True),
+    ({"queue": "unknown"}, {}, True),
+    ({}, {"stop": True}, True),
+    # A terminal target can stop with unrelated engines in flight.
+    ({"in_flight": "1", "queue": "false", "quiescent": "false"},
+     {"stop": True, "next_wake_seconds": 0, "reason": "pr:7 terminal → stop"}, True),
+])
+def test_both_readers_check_stop_before_crediting_recovery(consumer, state, cadence, valid):
+    details = {"tick_state": {"status": "ok", **state}, "cadence": cadence}
+    assert_summary_recovery(consumer, details, valid)
 
 
 def test_invalid_optional_observations_keep_events_with_incomplete_health(consumer):
@@ -1323,6 +1321,27 @@ def row(action, *, stage="", number=None, ts=1, engine="", dispatch_id="d1", det
     return {"ts": ts, "pr": number, "phase": "dispatch", "stage": stage,
             "action": action, "reason": "", "engine": engine,
             "dispatch_id": dispatch_id, "details": details or {}}
+
+
+def assert_summary_recovery(consumer, details, valid):
+    repo, _ = consumer
+    first = append(repo, "tick-a.jsonl", row("tick_crash", ts=100))
+    append(repo, "tick-b.jsonl", row("tick_complete", ts=130, details=details))
+    append(repo, "tick-c.jsonl", row("tick_complete", ts=140,
+           details={"tick_state": {"status": "PARTIAL"}}))
+
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0 and json.loads(result.stdout)["event"] == "crash"
+    health = json.loads(result.stderr)
+    scope = json.loads(subprocess.check_output([
+        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
+        "--log-dir", str(first.parent), "--json",
+    ], cwd=repo))
+    assert scope["tick_state"]["status"] == "PARTIAL"
+    assert scope["last_completed_tick_at"] == 140
+    assert scope["last_successful_tick_completion_at"] == (130 if valid else None)
+    assert scope["coverage"]["complete"] is health["history_complete"] is valid
+    assert scope["source_health"]["status"] == health["status"] == ("ok" if valid else "degraded")
 
 
 def append(repo, name, *entries):

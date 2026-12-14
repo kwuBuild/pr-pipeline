@@ -154,7 +154,14 @@ is explicitly `"unknown"`, the result must be `"unknown"`. With both inputs
 known, only zero `in_flight` and `queue="false"` give `"true"`. An omitted
 input leaves the result open unless the other input rules it out. For
 example, a positive count rules out `"true"` even if the queue is missing.
-The snapshot keeps the recorded values and flags a contradiction as malformed.
+
+The controller retries when either input is unknown, even for a terminal
+target. A recorded `stop=true` therefore conflicts with `"unknown"` in
+`in_flight`, `queue` or `quiescent`. Unknown quiescence means at least one
+input was unknown. Omission alone does not imply this. A terminal target
+can stop with a known positive count of unrelated engines. Both readers
+flag contradictions as malformed. The snapshot retains the recorded values
+for diagnosis, but the summary cannot establish recovery.
 
 `coverage` includes `retained_logs` (file count, null on enumeration failure),
 `oldest_retained_at` and `newest_retained_at` across readable records.
