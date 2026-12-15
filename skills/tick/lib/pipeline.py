@@ -151,7 +151,7 @@ WORKFLOW_LABELS = frozenset(
 # The hold is not automation's to move: convergence refuses every target while
 # it is present, including an escalation to LABEL_NEEDS_HUMAN itself.
 #
-# Phase 0 of the planning design (docs/working/planning-and-dependency-design.md
+# Phase 0 of the planning design (docs/designs/2026/11/planning-and-dependencies.md
 # §4) removed the second hold label. It is now an unknown label: an item that
 # carries only that label is parked, and beside a workflow label it holds nothing.
 HOLD_LABELS = frozenset({LABEL_NEEDS_HUMAN})
@@ -1787,7 +1787,7 @@ def classify_dispatch(
 def atomic_write(path: str, data: str) -> None:
     """Write ``data`` to ``path`` atomically via temp-file-then-rename.
 
-    Marker files (``dispatch.json``, ``iter.txt``) are written this way so a tick
+    Dispatch markers (``dispatch.json``) are written this way so a tick
     that fires while a marker is mid-write always reads a complete object — under
     the tight adaptive cadence the writer and a reader can overlap. The temp file
     is created in the destination directory so the final ``os.replace`` is a

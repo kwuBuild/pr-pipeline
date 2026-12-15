@@ -1,0 +1,733 @@
+# Control plane
+
+The controller decides when work can start, which results it can publish
+and when it must stop. Start with the [architecture overview](overview.md)
+for the normal path. For specific decisions, see [cadence](#loop-and-cadence),
+[stage transitions](#state-machine), [publication](#publication-ordering),
+[round accounting](#iteration-counter) and [custody](#why-custody-is-not-inferred-and-not-yet-proven).
+
+## Two-phase tick model
+
+1. **Harvest.** Read [worker evidence](data-flow.md#file-based-handoff),
+   reconcile outstanding dispatches and publish validated results. A
+   transition here can make a PR eligible for the next stage in this cycle.
+2. **Dispatch.** If the admission checks pass, read eligible work from
+   GitHub and apply the local concurrency limit. The controller records
+   a lease before it [launches a worker](engine-execution.md), records the
+   process identity and updates the workflow label.
+
+Workers run independently. The controller can collect their results in a
+later cycle. The [worked example](overview.md#end-to-end-example) follows
+two issues through both phases.
+
+## Loop and cadence
+
+Each tick computes its next wake from the state it observes. The native
+`--loop` waits inside the controller process. The optional harness `/loop`
+uses `ScheduleWakeup` between invocations. The default cadence uses two
+bands to avoid the 300-second prompt-cache boundary.
+
+| State at end of tick | Next wake |
+|---|---|
+| Target scopes terminal or closed | stop immediately; [target completion rules](../../skills/tick/README.md#target-completion-and-cadence) |
+| ≥1 engine in-flight (live dispatch, no result) | `min(nearest actionable deadline, 270s)` — cache-warm |
+| No engine in-flight, actionable queue non-empty | ~270s |
+| At `max_in_flight` with work in-flight | ~270s (harvest to free a slot) |
+| Quiescent: no supervisable engines or actionable work | ~1800s heartbeat |
+| Full queue quiescent for N consecutive heartbeats | stop + notify developer |
+
+The values above are the shipped defaults. Operators tune them per repository
+(`loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`,
+`loop_quiescent_stop_after`); the resolver refuses a configured wake of exactly
+300s, so the bands keep their purpose. See the
+[tick README](../../skills/tick/README.md#deadlines-stall-limits-routing-and-cadence).
+
+In in-process `--loop` mode these intervals are an upper bound rather than a
+fixed schedule. Because every tick re-reads full state, an early wake cannot
+change what a tick concludes — only when it runs — so the loop waits on a wake
+channel that an advisory watcher can signal on engine-completion evidence, an
+operator/external `wake-request` file, or a detected engine stall — a `live`
+worker whose progress heartbeat has not advanced past its threshold.
+The watcher holds no custody and fails open to the timer.
+The tick retains its engine child handles and polls them without blocking before
+completion scans. This reaps exited children during the idle wait; zombie PIDs
+therefore cannot suppress the completion nudge. The
+[completion-wake contract](../../skills/tick/README.md#edge-triggered-wake-up-in---loop-mode)
+defines the reaping boundary and the unchanged harvest checks.
+
+The first two are nudges and nothing more, so they exist only in `--loop`,
+where there is a sleep to shorten. The stall source also *reports* to the
+operator, so it is not scoped that way: every tick runs the same scan before
+HARVEST, which is what makes the signal exist in the one-shot mode the skill
+prescribes. The two callers share on-disk episode memory, serialized by its own
+lock, so normal polls do not repeat one stall episode. A report attempt is
+checkpointed before the scan advances; an exit before that post-report write
+commits retries the attempt on the next scan instead of silently losing a real
+stall. The macOS notification remains best effort. Process completion remains
+group-aware: wrapper PID death
+alone cannot nudge or release custody while a child in the recorded process
+group is alive. If that group outlives its deadline after wrapper identity is
+lost, the item escalates to a human while the marker and scratch retain custody
+and continues to occupy a concurrency slot until group death can be proved. Such
+a marker occupies a slot but no longer paces cadence: both cadence surfaces read
+one actionable-deadline scan that counts only `live`/`launching` markers under
+the same identity proof harvest and admission use. The same exclusion covers an
+identity-matched `hung` engine whose termination failed: retrying `EPERM` or an
+already-delivered `SIGKILL` at 1s cannot accelerate death, and the wake watcher
+nudges within 5s once both PID and group are gone. A fixed past deadline therefore
+cannot pin the loop to the overdue floor. A
+nudge observes a 10s floor unless the already-scheduled cadence deadline
+arrives first, so the cadence decision remains an upper bound. After the
+invocation's first tick, only ticks that followed a full-interval wait count
+toward the quiescent stop; nudges do not advance the streak. That gate applies
+to the persisted streak shared by native and one-shot ticks within each
+requested scope. The streak counts qualifying observations, not elapsed time.
+Native mode consumes the tick's emitted cadence decision without a second
+observation or stop counter.
+Targeted runs stop from target completion; quiet heartbeats alone never mark an
+unfinished target as done. See the [counter and completion rules](../../skills/tick/README.md#target-completion-and-cadence).
+An `--only` list stops on the first quiet tick where every listed item is
+settled (terminal, held, closed, or handed off to its closing PR); otherwise it
+uses its own quiet streak. A quiet observation requires that no listed item is
+dispatchable and that this machine owns no engine, so a list loop never exits
+while it owes a harvest. See the [dispatch list rules](../../skills/tick/README.md#dispatch-list---only).
+The harness `/loop` + `ScheduleWakeup` path has no in-process sleep to interrupt
+and stays purely timer-paced.
+
+Concurrency is bounded by the operator's `max_in_flight` cap (shipped default
+3, set per target in the operator config): the dispatch phase never
+launches beyond it, and the cadence tightens to ~270s while saturated so slots
+free promptly. The full queue reaches quiescence when no supervisable engines
+or actionable work remain. It then heartbeats slowly and stops at the configured
+quiet threshold. Targeted runs use the target completion rule instead. An
+`--only` list bounds new launches only; HARVEST, stale reconciliation, and
+occupancy stay global so unlisted engines still free their slots.
+
+Admission counts **local dispatch markers only** — those classified `live`,
+`launching`, or `hung`, or whose process group is still alive — keyed by
+`(kind, number, stage label)`. An authoritative `ai:` in-flight label is shared
+workflow state, not a pipeline lease: `ai:implementing` is also the documented
+manual pickup label, so counting it let stale hand-set labels starve dispatch
+permanently. The cap bounds the engines *this* machine launched
+and can still see; a corrupt or unreadable marker still aborts dispatch for the
+tick. Kind and stage are load-bearing: issue `#42` and PR `#42` are different
+processes, as are accidentally overlapping review and fix dispatches for one PR.
+
+The cost of dropping the union is the cross-machine sum: another host's engine
+no longer consumes this host's budget. Per-item exclusion is unaffected, because
+the label was never an acquisition lock — see the lease → launch → relabel step
+under [reviewer dispatch](data-flow.md#reviewer-dispatch-marker-lifecycle).
+
+Loop supervision is intentionally narrower than admission. An occupied item
+carrying the `ai:needs-human-decision` hold still consumes its admission
+slot, but is excluded from cadence when — and only when — the pipeline has no
+pending action on it. That question is answered by *liveness*, not by the
+classify state: while the recorded process or its group is alive, the pipeline
+still owes the item a harvest, an archive, or a kill, and it is the only party
+that can perform any of them. `_pipeline_actionable` carries that bound in one
+predicate — alive, and for a `hung` marker only when identity proved `matched` —
+and every held shape outside it is discounted, so an unactionable shape added
+later needs no new rule. The ones that exist today: an overdue engine whose
+identity cannot be proven is alive but unactionable, because the
+escalate-and-leave contract forbids signalling a PID that may have been reused;
+a pre-spawn lease is never alive and never becomes so, since it records no PID
+and `classify_dispatch` pins it at `launching` without consulting the deadline,
+so counting it would keep the loop awake permanently; and a markerless hold has
+no process to reach at all.
+
+Published, not harvested: the hold forbids advancing the stage, so a result that
+finishes under one cannot advance workflow. After process-group death, the tick
+prepares evidence, publishes the validated engine outcome, releases only its
+in-flight label, and finalizes the archive. `held_result_published` distinguishes
+that sequence from an empty-scratch reclaim; a failed post retains all source
+custody and logs `held_result_comment_failed` for retry.
+The tick resolves holds with one label read per occupied identity, so open and
+terminal items share one contract without a `--state all` scan. The cost tracks
+occupancy, and occupancy is this machine's dispatch markers alone: manual
+`ai:implementing` pickups and the markerless labels reconciliation
+deliberately leaves in place hold no slot and are never read here, so the bound is the live marker set
+that admission already gates at `max_in_flight`. No local *custody* receipt is
+written. The completed-result publication
+uses a short-lived comment receipt for replay suppression, but ownership remains
+the remote hold plus the source marker until release succeeds. A failed hold read
+cannot prove quiescence and keeps the loop warm.
+
+The hold suspends automation custody; it does not transfer the pipeline's own
+bookkeeping to the human. When the recorded process group is proven dead, the
+tick releases both the scratch and its in-flight label — the label is an
+automation receipt, and retaining it past proven death would strand the item at
+a pipeline label no tick clears. It would cost no spend cap: destroying
+the marker is what returns the slot. The release is ordered before the
+archive so a failed remote mutation leaves the marker behind to re-prove death.
+The hold label itself is never a target of any mutation.
+
+The interval between ticks affects how quickly the controller observes a
+result. An early wake can reduce this delay without changing any decision.
+
+## State machine
+
+GitHub labels are the source of truth for *pipeline stage* and workflow custody.
+Local dispatch markers and result files are evidence used to reconcile a paid
+process; they never override a human hold. Controller-owned publication receipts
+and terminal intents under the worktree root support replay of already-decided
+side effects, but they do not authorize engine custody. A lost or recreated item
+worktree therefore cannot forge either a stage transition or a human handoff.
+
+The [workflow guidelines](../guides/pr-guidelines.md#workflow-labels) define
+the label vocabulary. Setup provisions it for the target. The transient
+labels distinguish a queued request from a worker already in flight.
+
+**Issue states (implementation stage):**
+
+| Label | Meaning | Tick action |
+|---|---|---|
+| `ai:available` | Issue ready for implementation | Dispatch implementer |
+| `ai:implementing` | Implementer dispatched | Wait for result |
+
+**PR states (review/fix loop):**
+
+| Label | Meaning | Tick action |
+|---|---|---|
+| `ai:implemented` | PR raised, awaiting review | Dispatch reviewer |
+| `ai:reviewing` | Reviewer dispatched | Wait for result |
+| `ai:changes-requested` | Review found blockers | Dispatch fixer |
+| `ai:fixing` | Fixer dispatched | Wait for result |
+| `ai:revised` | Fixes pushed, awaiting re-review | Dispatch reviewer |
+| `ai:ready-for-human` | Passed AI review | Skip (developer reviews) |
+
+**Escalation states:**
+
+| Label | Meaning |
+|---|---|
+| `ai:needs-human-decision` | Human hold or a decision beyond the agent’s authority |
+| `ai:max-iterations` | Review/fix cycles exceeded threshold (default 5) |
+
+## Transitions
+
+```
+issue:ai:available
+    ──[tick dispatches implementer]──▶ issue:ai:implementing
+    ──[harvest: IMPLEMENTATION_COMPLETE]──▶ creates PR with ai:implemented
+
+pr:ai:implemented
+    ──[tick dispatches reviewer]──▶ pr:ai:reviewing
+
+pr:ai:reviewing
+    ──[harvest: NO_BLOCKERS]──▶ pr:ai:ready-for-human
+    ──[harvest: BLOCKERS_FOUND]──▶ pr:ai:changes-requested
+    ──[protocol 2 human decision, invalid or oversized report]──▶ pr:ai:needs-human-decision   (archive + explanation; no completed review round)
+    ──[harvest: base or head drifted]──▶ pr:ai:implemented|ai:revised   (discard + re-dispatch)
+    ──[dead reviewer + dispatch-bound failure envelope]──▶ pr:ai:needs-human-decision   (archive + terminal route; no redispatch)
+    ──[dead PID, no result]──▶ pr:ai:implemented|ai:revised   (revert to pre_label + re-dispatch)
+    ──[ai:reviewing with missing/corrupt marker]──▶ pr:ai:reviewing   (retained; no proof of custody)
+
+pr:ai:changes-requested
+    ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: latest operator review, or a newer approved comment/submitted review)
+
+pr:ai:needs-human-decision   (no other ai: label except ai:changes-requested, no local marker)
+    ──[unused approved input newer than the last pipeline action, below round cap]──▶ pr:ai:changes-requested   (resume)
+
+pr:ai:fixing
+    ──[harvest: FIXES_PUSHED, head advanced]──▶ pr:ai:revised
+    ──[harvest: FIXES_PUSHED, head unchanged]──▶ pr:ai:needs-human-decision  (contradictory claim)
+    ──[harvest: NO_CHANGES, all findings reasoned, head unchanged]──▶ pr:ai:revised
+    ──[harvest: NEEDS_HUMAN]──▶ pr:ai:needs-human-decision
+    ──[dead PID, no result]──▶ pr:ai:changes-requested   (revert + re-dispatch)
+
+pr:ai:revised
+    ──[tick dispatches reviewer]──▶ pr:ai:reviewing (loops back)
+```
+
+Harvest is **label-driven**, reconciling each PR from both its label and its
+marker rather than iterating worktree markers alone. The in-flight labels
+(`ai:reviewing`, `ai:fixing`) are deliberately *not* in the dispatch queue's
+pickup set, so a process that dies after the label flips would otherwise strand
+the PR there permanently; the stale-dispatch recovery below reverts each
+in-flight label to its pre-dispatch label so the dispatch phase re-queues it on
+the next tick. Because the marker is disposable and the label authoritative,
+harvest reconciles every PR in `{labelled ai:reviewing} ∪ {worktree with a
+dispatch marker}` and folds the current label into a single tested decision
+(`reconcile_dispatch`):
+
+- An `ai:reviewing` PR whose marker is missing or corrupt is invisible to a
+  marker-only sweep and is never re-selected by dispatch. It is **not** escalated
+  on that basis: markers are machine-local, so a missing one is equally
+  consistent with another machine's live dispatch and with a human's manual
+  pickup, and escalating on it mass-relabelled healthy work. Reconciliation
+  leaves every markerless item alone; the `pr-pipeline:status` dashboard lists
+  every open PR and issue by `ai:` label, so a genuinely stranded item is
+  visible there for the operator to clear by hand. See
+  [Why custody is not inferred, and not yet proven](#why-custody-is-not-inferred-and-not-yet-proven).
+- A completed result is harvested whenever the PR is still in pipeline custody —
+  `ai:reviewing`, **or** the recorded pre-dispatch label if the post-dispatch
+  label edit failed. Without this, a result-gated dedup would let dispatch launch
+  a *second* reviewer over the finished result. If a partial GitHub transition
+  leaves multiple `ai:` labels, reconciliation derives custody from the marker's
+  in-flight/pre-label pair rather than GitHub's label ordering — for all three
+  stages (implement, review, fix), since every stage's harvest converges labels
+  the same way. Harvest converges in one `gh edit` mutation (add the target,
+  remove every other pipeline label) and verifies the exact remote set before
+  deleting scratch; a failed mutation, a verified mismatch, or an unreadable
+  confirmation read (logged unverified) all retain the marker for an idempotent
+  retry — only a verified read can rule out a hold added concurrently with the
+  mutation, and a transition that actually landed completes its bookkeeping
+  through the already-converged early return on the next tick. The human hold,
+  `ai:needs-human-decision`, outranks the marker: the pipeline only pairs it
+  with an in-flight label when its own harvest target is that label, so seeing
+  it next to pipeline custody means the hold is *treated as human-set*. It cannot be proven human-set: a dispatched implementer
+  or fixer runs under the operator's full environment and shares the tick's
+  GitHub token, so an engine-set label is indistinguishable from a human's down
+  to the timeline actor. The engine prompts and `docs/guides/pr-guidelines.md`
+  ("Pipeline label authority") close the engine-set route by contract; the
+  runtime rule stays **fail closed toward the human**, because a human racing to
+  stop a bad run must win. Convergence toward any automation target therefore
+  refuses to remove the hold, and a completed marker under a hold is *published,
+  not harvested*: after process-group death the tick prepares evidence,
+  publishes the validated engine outcome, releases only its in-flight label,
+  and finalizes the archive — the exact hold is never mutated. Reconciliation
+  does not converge a held item onto `ai:needs-human-decision`: the hold is
+  already the human's own writing, and
+  converging it would replace that writing with the pipeline's terminal label —
+  the authority behavior that was removed. A live or hung engine with dual
+  labels keeps custody of its scratch: live defers escalation until the engine
+  exits and hung routes to the identity-verified kill path, so evidence is
+  archived rather than deleted under a running process. Dispatch applies the
+  same rule at pickup: a candidate carrying a hold label next to its
+  pre-dispatch label is skipped (never launched), so a hold stops spend before
+  it starts, not just at harvest. The pickup queries are label *filters*, not
+  eligibility proofs, so before anything mutates — scratch, setup, or a paid
+  launch — dispatch point-reads the candidate's complete label set and judges
+  it with one pure predicate, `pipeline.resolve_pickup_eligibility`: no hold,
+  no in-flight label, and **exactly one pickup label counted across every
+  stage** for that entity, which must be the calling stage's. Counting within
+  one stage is not enough: a PR at `ai:implemented` + `ai:changes-requested`
+  shows review exactly one of its labels and fix exactly one of its own, so
+  both would claim it. An in-flight label is a claim by *some* machine whose
+  marker lives on that machine's disk, so a missing local marker cannot
+  disprove it; since markerless in-flight items are no longer converged, a
+  partial transition (in-flight label added, pickup label not yet removed)
+  persists for the life of that engine and keeps matching the pickup query.
+  Identities already in the tick's authoritative in-flight set are rejected
+  before the read as a cheaper first layer — one list is shared by all three
+  dispatchers and appended to on every launch, so it also carries what *this*
+  tick already dispatched at an earlier stage — but the point-read is the one
+  that holds when GitHub's search index lags the label write. Both cadence
+  probes call the same predicate with no stage ("can *any* stage take this?"),
+  so a queue of held, in-flight, or ambiguously labelled items reads as
+  quiescent instead of keeping the loop awake over items dispatch will
+  never take. The implementer's PR-creation success path
+  converges its issue to no pipeline label through the same helper, so a
+  partially applied dispatch transition (`ai:implementing` + `ai:available`)
+  cannot leave the issue re-dispatchable after its PR exists. Any other sole label means the item has left pipeline custody — a human took over: the
+  scratch is cleaned up and the label is never clobbered (a hung process is
+  still killed so it cannot pin the cadence). Correspondingly, the dispatch
+  dedup blocks on **any** existing marker, not only a result-less one, so
+  HARVEST is the sole owner of a marker's lifecycle.
+
+## Publication ordering
+
+Every terminal label transition that *reports an engine
+result, or fires before one was launched* publishes its explanation before the
+label moves — with two documented exceptions and the open gaps in the
+[publication coverage map](../../skills/tick/README.md#escalation-publication-coverage) —
+and the post gates the transition: a failed post leaves the label untouched, so
+the next tick retries both. What it retains differs by path: the harvest-side
+transitions keep their marker and scratch, the ambiguous-marker path keeps the
+scratch it could not prove safe to clear, and the setup-failure path removes it —
+no engine ran, and a retained lease would be reconciled to the terminal label
+before the retry could run. Posting after the relabel would leave a window where
+the item shows a new — possibly terminal — label with no stated reason, which is
+the audit gap the comment exists to close. This holds for the reviewer verdict
+comment, for implementer result escalations, for both terminal fixer outcomes
+(`recheck` → `ai:revised`, `escalate` →
+`ai:needs-human-decision`), for the transient path's exhaustion escalation, for a
+hold found beside a completed result — whose gated mutation is the release of the
+pipeline's own in-flight label rather than a move to a terminal one — and for
+every pre-launch dispatch escalation. A transient `retry` that reverts to the
+pre-dispatch label posts nothing — no outcome has been decided yet.
+
+The scope is load-bearing, not hedging. `ai:needs-human-decision` is still
+reachable from transitions the gate does not cover. The publication coverage
+map distinguishes implemented gates from unresolved publication gaps, including
+invalid legacy reviewer verdicts. Protocol 2 reviewer escalations publish through
+the terminal-intent/receipt path. A readable engine result alone does not prove that
+its transition publishes an explanation.
+
+The gate holds wherever a failed post can be *bounded*. Transient exhaustion is
+the case that makes this explicit: a failed post there discards the prepared
+archive and burns a durable attempt, so repeated failure terminates at the
+attempt cap instead of retrying the post forever behind a pinned admission slot.
+
+The held completion is bounded by the hold instead of by a counter. It burns no
+attempt, so a post that never lands keeps its retained marker — and therefore
+its admission slot — indefinitely, with the in-flight label alongside it costing
+nothing. That is sound only because the item is already awaiting a human
+by construction — the hold is the reason the result is not being harvested — so
+the operator resolving it is the release, and the next tick harvests the
+completion through the ordinary path. The alternative, releasing custody on a
+failed post, is precisely the silent archival this gate was added to end.
+
+The pre-launch dispatch escalations are bounded against the same durable counter,
+and they show why gating alone is not enough. Nothing is spent when one fires —
+no engine, no admission slot, no marker — so a failed post costs only a held
+label and the item waits at its ordinary pickup label. That is precisely the
+hazard: an unpostable comment would leave a broken item looking like available
+work on every future tick, forever. Burning an attempt per failed post makes the
+loop terminate, at which point the label lands unexplained under the same
+exemption the attempt cap takes. The counter is the dispatching *stage*'s, not
+the entity's, so it is the file that stage's harvest cap reads.
+
+What the landed escalation then retires depends on whether it kept the marker.
+The counter is per item, not per purpose, so on the ambiguous-marker path — which
+leaves the marker on disk by definition — a mid-retry harvest may be counting
+into the same file, and clearing would reset its budget and delay its own
+cap-based cleanup of the scratch just retained. That path therefore leaves both
+the counter and the harvest's receipt alone, and only the setup-failure path,
+which retains nothing, clears.
+
+**Two documented exceptions**, both where nothing is left to bound the retry:
+
+- The **attempt cap** exists because this item's remote writes keep failing, so
+  gating its terminal label on one more of them would pin the admission slot
+  forever — the outcome the cap was built to prevent.
+- The transient path's **attempt-counter write failure** escalates precisely
+  because the retry budget could not be persisted; a gated transition would have
+  no counter to terminate it.
+
+Both posts are therefore best-effort: the label lands either way and a failure is
+logged as `escalation_comment_failed`.
+
+**Silent escalations, stated by complement.** The publishing surface is small and
+closed. Exactly two functions in `tick.py` run `gh <entity> comment`:
+
+- `_harvest_one_reviewer` posts the reviewer's verdict directly and gates the
+  relabel on it. This one carries no receipt, unlike every other post: if the
+  post lands and the relabel then fails, the harvest retains the scratch and the
+  next tick reposts the same verdict. The cost is a duplicate comment rather than
+  a wrong label, which is why it has not been receipted — but it is the one
+  publishing path where at-least-once is unbounded rather than bounded to one
+  extra.
+- `_post_harvest_comment` posts everything else, under one of four receipted
+  kinds: `fix-comment` (implementer `escalate`, fixer `recheck` and `escalate`),
+  `cap-escalation` (the attempt cap), `transient-escalation` (exhaustion and the
+  counter-write failure), and `dispatch-escalation` (every pre-launch dispatch
+  escalation).
+
+**Every other terminal transition publishes nothing.**
+
+That is the durable form of the rule. The silent set was enumerated three times
+and undercounted three times — first totalled as four transitions, then as six,
+then hand-named as four — because it is large, spread across reconcile, harvest,
+and dispatch, and was maintained by hand in three documents at once. Bounding the
+publishing side instead is checkable against the source in one pass, so the
+complement cannot drift: a new silent path leaves the statement true, and a new
+publishing site fails `test_tick_publishes_from_only_two_places`.
+
+The escalating side is pinned the other way round, by census:
+`test_every_needs_human_transition_is_a_recorded_decision` enumerates every
+function that can relabel to `ai:needs-human-decision` and how many such sites it
+owns. A new route to the hold label fails until someone records whether it
+explains itself, which is the question the previously-silent paths were never
+asked.
+
+That census fails *closed*, and has to. Recognising only
+`pipeline.LABEL_NEEDS_HUMAN` would have missed both reconcile escalations —
+`_reconcile_one` passes the bare string, `_execute_reconcile_actions` a variable
+proven equal by an enclosing guard — which is precisely the shape a new silent
+path gets written in, since those two are the examples anyone would copy. So a
+site passing a *computed* label counts even when it usually resolves to a normal
+transition. A false positive costs one recorded line; a false negative is the
+accumulating silence the census exists to stop.
+
+Only the *target* label position is read, though, or the classifier would fold
+in `from_label` and count every ordinary in-flight relabel. The entries divide
+accordingly: sites that provably name the hold label, and sites that pass a
+computed one and are counted because the walk cannot rule it out. The second
+group includes transitions that are the *opposite* of an escalation —
+`_publish_marker_or_revert` reverts to the pre-dispatch label after a confirmed
+engine death — so a count there is not evidence of a new silent path.
+
+It also pins the shape of the dispatch phase, where every pre-launch escalation
+is funnelled through the two publishing helpers. The one provable site left in
+each `_dispatch_one_*` is the post-launch guard, so a *second* provable site
+there means a new silent pre-launch path.
+
+**On the third named silent path.** Three silent escalations were originally
+named: the dispatch-setup failure, the ambiguous marker, and the stale in-flight
+label (`stale_label_escalated`). The first two are closed above. The third no
+longer exists to close — `_reconcile_stale_in_flight_labels` now retains every
+stale ref and never relabel, because a missing local marker is the steady-state
+reading of another machine's live dispatch and cannot prove custody either way.
+Its closure condition is therefore met by the two surviving paths plus the
+four pre-launch escalations the census found while closing them.
+
+The [silent-transition inventory](../../skills/tick/README.md#silent-transitions)
+owns the remaining runtime paths, their evidence locations, and follow-up
+ownership. Their recovery requirements differ: a completed engine can publish
+its retained outcome, while a possibly live engine still requires custody
+checks before cleanup. A missing or invalid result also needs a controller-owned
+failure explanation. These gaps cannot all use the implementer result renderer.
+
+## Publication durability
+
+Replay safety is receipt-based, not comment-derived:
+nothing counts fixer comments, so a `gh` read to detect a prior post would only
+add a failure mode that stalls the harvest. Receipts live under `WT_ROOT`
+alongside `.iter` and `.harvest-evidence`, never inside the item's scratch — a
+fixer scratch is a checked-out worktree of the PR branch, so a tracked file at
+the receipt path would forge the "comment landed" proof and let the label move
+with nothing published. A receipt is keyed to the run's `dispatch_id` **and** to
+the decision it published (target label plus rendered body), because the harvest
+point-reads a fresh head and recomputes its decision on every retry: a
+dispatch-only key would let a first attempt's escalation comment suppress the
+repost while a later attempt lands `ai:revised` under it. The guarantee is
+at-least-once — a crash between a landed post and the receipt write costs one
+duplicate — because failing a landed post would be worse.
+
+The pre-launch `dispatch-escalation` receipt is the one exception to the
+`dispatch_id` half, and it inverts the argument above. It has no dispatch to key
+to — it fires before a marker exists, or over one whose identity is what could
+not be read — and a per-run id would be actively wrong, because every tick
+re-attempts the *same* failed setup and would repost under a fresh id. It uses a
+constant instead, leaving the decision key to carry the whole contract: the same
+failure suppressed, a different one published. That makes it the only kind a
+later dispatch cannot fail to match, so unlike the others it must be retired
+explicitly rather than aged out by a changing id.
+
+Every terminal transition — the attempt cap, transient exhaustion, or a
+result-driven stage escalation — records its intent under `WT_ROOT` before any
+remote mutation. Its comment states that `ai:needs-human-decision` supersedes
+whatever the run itself concluded, so if the relabel or the final archive move
+fails the decision has to outlive the tick: the next tick resumes that
+transition instead of re-entering ordinary harvest logic, which would otherwise
+republish the completed outcome as a held completion under the pipeline's own
+terminal label. "Before any remote mutation" includes the stage comment, not
+just the relabel: the fixer's run comment names the terminal label, so
+publishing it ahead of the record would leave a live explanation with no
+recovery owner. The intent is dispatch-bound and typed (`cap`,
+`transient_exhausted`, `escalate`), and is retired only after the final archive
+move lands — not when the relabel does.
+
+The reviewer's own escalation records one even though it publishes nothing.
+`decide_review_harvest` escalates an unvalidatable verdict, and a
+changes-requested verdict carrying no blocking finding, with `post_comment`
+false — so the comment history that makes the reviewer's other outcomes
+idempotent is empty here, and there is nothing for a retry to recognise. Its
+target is also a hold, so a converge that lands without its scratch cleanup
+following it leaves a completed marker sitting under a hold *the pipeline
+applied itself*. Ordinary harvest would then route that marker through the
+held-completion publication, whose text says a workflow hold was observed while
+the engine was running — false on both halves. Silence is why this transition
+needs the record, not a reason it can go without one.
+
+The record is controller state that drives a remote mutation, so it is read
+back through a closed, kind-specific validator rather than field by field: one
+snapshot, every field required and bounded to its own set (a second read of the
+same path can disagree with the first, and a defaulted field would execute a
+transition nobody decided). Anything the validator rejects — unreadable,
+malformed, an unknown kind, a persisted label outside the terminal set — retains
+custody for operator inspection instead of falling back to a default path, and
+an intent is retired only against a *provable* mismatch: a marker whose dispatch
+id cannot be read never retires one.
+
+The relabel is re-attempted only from a state that proves it never ran. The
+cheap proof is the phase the intent records once the relabel lands; without one
+the live label set decides. Still carrying the stage's in-flight label means
+convergence never happened, so it runs. Sitting exactly at the decided target
+means it already did. Anything else — a third label, no label — belongs to a
+later actor, and the resume finishes local custody without touching the labels;
+converging there would strip a human's transition and re-apply a superseded
+terminal decision. An unreadable label state proves neither and holds
+everything.
+
+One source state proves the relabel never ran *and* that it never can: the
+in-flight label still present beside a workflow hold. Convergence refuses a hold
+by design, so re-attempting it every tick would leave the in-flight label on the
+item until the operator lifts the hold — stranding it at a label no tick clears
+, though the destroyed marker means it consumes no slot, with no
+engine behind it, which is the leak the release exists to prevent. The
+transition instead makes the one mutation the hold permits: it releases the
+pipeline's own in-flight label and finishes local custody, leaving the exact
+hold untouched. This is the same custody rule the held-completion path applies,
+reached from the other direction — there the hold is found beside a completed
+result, here beside a transition already decided and published. The release is a
+gate like any other remote mutation: a failed one retains the marker, the
+attempts, the in-flight label, and the intent for the next tick. It carries the
+same post-release hold read as the two cleanup releases, so a hold lifted
+between the confirmed removal and the archive move puts the in-flight label
+back rather than stranding the item with no workflow label — and the restored
+label is what lets the following tick read the transition as pending and
+converge it as originally decided. The published
+comment still names the terminal label the transition decided while the item
+carries the operator's hold; both are holds, so the explanation stays true to
+what the item now is, and the alternative — a silently pinned slot — was the
+worse trade.
+
+The intent write is a required gate — a transition whose decision cannot be
+durably recorded is not started at all, because one that starts without a record
+and then fails its archive move leaves the next tick with nothing to resume.
+
+## Iteration counter
+
+The controller limits paid rounds with `max_iterations` (default 5).
+`pipeline.count_review_rounds` deduplicates trusted review tokens and
+distinct approved input sources. It also accounts for legacy markers and
+controller reservations. Two approved comments with identical text can
+represent different sources. A publication retry for the same source
+counts once. See the [input and replay rules](../../skills/tick/README.md#comment-trust-and-incomplete-history).
+
+Review harvest applies the cap when choosing the next stage. Before a
+fixer starts, `tick._fix_within_budget` also checks prior rounds on direct
+dispatch and hold release. A reservation for the current unpublished input
+can be retried under the attempt limit. A published source stays counted.
+The [local iteration cache](data-flow.md#file-based-handoff) cannot authorize
+another round.
+
+A replayed review cannot consume another round. If a fixer
+claimed `FIXES_PUSHED` without actually advancing the head, the next review
+round would carry an identity identical to the last one — the idempotency token
+suppresses its comment, the count freezes below the threshold, and the
+review/fix loop would spend forever without reaching `ai:max-iterations`. The
+fixer harvest therefore verifies the claim before relabeling: it point-reads
+the PR's live head and compares it against the marker's dispatch-pinned
+`head_sha`. A fast-forward push always advances the head and force-push is not
+permitted, so `FIXES_PUSHED` with an unchanged head is contradictory output and
+escalates to `ai:needs-human-decision` (evidence archived); a failed or
+malformed point-read retains the marker for the next tick. Markers without a
+pinned head (pre-upgrade) skip the check — no contradiction can be proven
+without dispatch-time provenance.
+
+New fixer dispatches use versioned complete revision reports. Dispatch pins the
+qualified finding set and original review digest; harvest checks exact coverage,
+head/dispatch binding, verification status and the dedicated outcome. It publishes
+a complete report or preserves source and takes a human hold. The report protocol,
+size policy, archive ownership and legacy compatibility have one authoritative
+contract in [Complete fixer reports](../../skills/tick/README.md#complete-fixer-reports).
+
+A no-change outcome requires all expected findings to have evidence-backed
+no-change dispositions and the pinned head to remain unchanged. The controller
+publishes a stable dispatch-derived `pr-pipeline:no-change` token before
+relabeling to `ai:revised`. Every new fixer comment also carries the original
+review fingerprint in `pr-pipeline:fix-review`. This is a request for independent
+review, never approval or a machine judgment that the reasoning is correct.
+
+Reviewer dispatch reads the latest published recheck summary on revised PRs,
+resolves the originating review by that fingerprint from the same comment
+snapshot, and puts both complete bodies in the prompt as context for independent
+evaluation. The reviewer explicitly checks every original finding, including
+those omitted by the fixer, against the current code. For new reports and legacy no-change rounds,
+a missing fingerprint or a deleted/edited original retains the PR for retry
+without launching or relabelling; it never substitutes a newer review.
+Operators must restore the exact original comment or requeue a fresh review
+at `ai:implemented`. Legacy fixer markers without this fingerprint cannot
+complete the no-change path; pushed-fix behavior remains compatible.
+The fingerprint binds content, not comment authorship (tracked separately).
+Reviewer dispatch pins the summary's no-change token as `fix_round` in the
+dispatch marker. The wrapper preserves
+that field. Review identity includes this pinned token alongside the existing
+base/head identity: a new no-change fixer run earns a new review comment even
+when the SHAs are unchanged. A replay of the same result, including duplicate
+fixer-comment publication after receipt loss, retains the same token. Repeated
+rejected no-change cycles therefore terminate at `ai:max-iterations` without charging a retried harvest
+twice. Existing markers without `fix_round` retain their previous identity.
+
+## Why custody is not inferred, and not yet proven
+
+**Decision (2026-08-02): reconciliation never acts on a
+markerless in-flight item, and the pipeline does not attempt to prove custody
+at all. Revisit only when a genuine orphan is observed.**
+
+The original rule inferred custody from the *absence* of a machine-local
+dispatch marker: an item at an in-flight label with no marker was declared
+stranded and escalated to `ai:needs-human-decision`. That inference is invalid
+on this control plane. Markers live on local disk, so no tick can ever see
+another machine's, and `CLAUDE.md` instructs contributors to move an issue to
+`ai:implementing` by hand before writing code. "No marker" is therefore the
+steady-state reading of healthy work, not evidence of an orphan.
+
+It fired accordingly. On 2026-08-01 it escalated two issues that were both
+being implemented normally — one of them opened its PR two minutes later. Across the
+entire tick log to that date the path had recovered **zero** genuine orphans
+and produced **two** false positives. Every `escalate` and `cleanup` event
+actually recorded was semantic — an engine emitting `NEEDS_HUMAN_DECISION`, or
+dying on an expired credential — not a custody event.
+
+The cost is not the two relabels. Every custody escalation in the tick routes to
+`ai:needs-human-decision` — `ai:max-iterations` signals exhaustion of the
+shared round budget — so that one label carries the whole stop channel; a
+signal that fires on healthy work stops being believed, and then it cannot stop
+anything.
+
+**Why the fix is a no-op rather than a better proof.** A GitHub-side dispatch
+receipt was designed and built once: dispatch posts a
+comment carrying the dispatch id, stage, host, and deadline, and reconciliation
+binds it to the in-flight label applied within the next 120 seconds. It was cut
+before merge. An ordinary issue comment is not an authenticated custody record
+— any actor can write the marker, comment bodies are editable so `created_at`
+does not prove when the payload appeared, and timestamp proximity across two
+independently-consistent endpoints is not a safe mutation precondition. That
+design replaces "no proof of custody" with "forgeable proof of custody" and
+rebuilds the destructive path on top of it. Making it sound needs a distinct
+signed writer (a dedicated GitHub App), a strict receipt schema, an immutable
+event identity, and a label epoch — real work, justified by no observed
+failure.
+
+**The open-closing-PR exception went with it.** The stale-label sweep used to
+keep one mutating branch: a markerless `ai:implementing` issue had its label
+removed once `gh search prs --state open "Closes #N"` returned a hit. That is
+the same invalid inference in a thinner disguise. The search is full-text, so it
+matches drafts, PRs under active revision, and PRs that merely quote the string
+— none of which mean implementation stopped. And the branch removed a label
+without adding one, leaving the issue with no pipeline label at all, in breach
+of the one-pipeline-label-per-item rule the rest of the control plane depends
+on. The sweep now has no mutating branch; its only GitHub call is a point-read
+used to log an accurate retention.
+
+**What is given up.** An engine that dies without writing a result leaves its
+item at an in-flight label indefinitely. Nothing reaps it automatically. It is
+visible in `pr-pipeline:status` (in-flight label, no live engine) and the
+operator clears it with one `gh issue edit`. At the observed rate of zero, that
+is the cheaper side of the trade.
+
+**Reopen the question when** a genuine orphan appears in the tick log — an item
+whose dispatch this pipeline made, whose engine is provably gone, and which no
+one noticed on the dashboard. Three of those in a month is a real signal, and
+by then the log says what the receipt would actually have to prove. Until then,
+the correct posture is: act only on proof you hold, and surface the rest.
+
+Note that a *valid* marker is proof, and is still acted on. A `launching` lease
+seen at reconcile (the spawn crashed between starting the engine and publishing
+its PID) escalates to `ai:needs-human-decision`, because a paid engine may be
+alive and unkillable — money burning is a genuine call for the operator, not
+lost bookkeeping.
+
+## Risks and mitigations
+
+**Unusable output.** The controller applies the [stage-specific failure
+rules](data-flow.md#sentinel-tokens). A missing reviewer report needs
+completion evidence before the controller can classify the failure.
+
+**Runaway review/fix loops:** Reviewer and fixer disagree endlessly.
+Mitigation: iteration cap (default 5). At threshold, label transitions to
+`ai:max-iterations` and the developer intervenes.
+
+**Stale, failed and hung dispatches.** The controller checks the marker,
+process identity and completion evidence. An expired deadline alone cannot
+prove that a process group is dead. Follow the [dispatch marker lifecycle](data-flow.md#reviewer-dispatch-marker-lifecycle)
+for bounded retry, escalation and cleanup.
+
+**Context window in tick session:** in `/loop` (dynamic self-paced) mode the
+ticks run in **one continuing context window**, not a fresh one per tick — the
+harness summarizes the conversation as it grows rather than resetting it. So
+context accumulates across ticks, and processing 5+ PRs per tick could bloat it.
+Mitigation: the tick reads only small structured files (dispatch markers, label
+JSON from `gh`), never full diffs or engine output — full output stays on disk
+and is referenced by path. If per-tick isolation ever becomes necessary, the
+alternative is to run each tick as a separate `claude -p` invocation (fresh
+window every tick) instead of `/loop`, at the cost of re-establishing context
+each time; the small-reads discipline makes that unnecessary for now.
+
+**Implementer produces bad code:** Inevitable for complex issues. Mitigation:
+the review stage catches it; the fix stage addresses it; `max_iterations`
+caps spend; `ai:needs-human-decision` is the escape hatch. Start with
+well-scoped issues.

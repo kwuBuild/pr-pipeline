@@ -36,7 +36,8 @@ Use the [documentation index](docs/index.md) to find the owner of a topic.
 Update current references and guides when behavior changes. Change a design
 only when intent changes. Track delivery in GitHub issues. Group designs,
 decisions and research by year and month. Use topic names for files and keep
-exact dates inside the documents. Follow legacy pointers before editing.
+exact dates inside the documents. Keep the [overview](docs/architecture/overview.md) short
+and link to each detailed contract.
 
 ## Read for the task
 
@@ -48,7 +49,9 @@ contract into adjacent owners when needed; a wording fix needs no runtime tour.
 | Run the pipeline | [Tick operator SOP](skills/tick/SKILL.md) |
 | Operator commands, configuration, observability | [Tick README](skills/tick/README.md) |
 | Diagnose a failed run or recovery | [Tick diagnostics](skills/tick/DEBUG.md) |
-| Change dispatch, harvest, custody, or cadence | Relevant sections of [internals](docs/reference/pr-pipeline-internals.md) and [architecture rationale](docs/architecture/overview.md) |
+| Change dispatch, harvest, custody, or cadence | [Control plane](docs/architecture/control-plane.md) and [internals](docs/reference/pr-pipeline-internals.md) |
+| Change evidence or recovery | [Data flow](docs/architecture/data-flow.md) |
+| Change launch, permissions or trust | [Engine execution](docs/architecture/engine-execution.md) and [security](docs/architecture/security.md) |
 | Plugin distribution or migration work | Matching section of [distribution design](docs/designs/2026/09/plugin-distribution.md); verify status against live code/issues |
 | Cut a release or bump the plugin version | [Release process](docs/guides/release-process.md) |
 | Dispatch, harvest, launch or GitHub mutation review | [Control-plane review](skills/automation-control-plane-review/SKILL.md) |

@@ -29,7 +29,7 @@ owns every policy decision; no target repository gets a vote.
 ## 2. Configuration ownership
 
 The operator owns configuration outside the plugin install.
-The [architecture ownership decision](../../../architecture/overview.md#configuration-ownership)
+The [architecture ownership decision](../../../architecture/security.md#configuration-ownership)
 is the canonical rationale; the [runtime resolver contract](../../../reference/pr-pipeline-internals.md#7-operator-configuration-resolution)
 records its implementation.
 

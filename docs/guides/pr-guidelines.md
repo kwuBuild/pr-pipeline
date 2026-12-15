@@ -381,7 +381,7 @@ An issue being actively implemented MUST carry `ai:implementing`. The label tran
 
 ### Pipeline automation states (pr-pipeline:tick)
 
-The `pr-pipeline:tick` skill (`docs/architecture/overview.md`) introduces
+The `pr-pipeline:tick` skill ([state machine](../architecture/control-plane.md#state-machine)) introduces
 four labels the human workflow does not need. They mark "an engine is dispatched"
 (transient work the human convention treats as happening *between* labels) and two
 escalation terminals with no human-workflow equivalent. A human reviewing manually
@@ -423,10 +423,9 @@ anything; the runbook is in the `pr-pipeline:tick` skill README under
 "Markerless in-flight items". Stranding is still cheaper than the alternative,
 which relabelled healthy work and burned down the
 credibility of `ai:needs-human-decision` — the label every custody escalation in
-the tick routes to, `ai:max-iterations` being reachable only from the reviewer's
-iteration cap below. See
-`docs/architecture/overview.md` → "Why custody is not inferred, and
-not yet proven".
+the tick routes to. The separate `ai:max-iterations` label signals the
+[round cap](../architecture/control-plane.md#iteration-counter). See
+[why custody is not inferred](../architecture/control-plane.md#why-custody-is-not-inferred-and-not-yet-proven).
 
 Automation transitions (driven by the tick, not by a human):
 

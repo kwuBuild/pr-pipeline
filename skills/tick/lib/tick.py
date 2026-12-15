@@ -8031,7 +8031,7 @@ def _harvest_one_implementer(
 
     Reads ``result.json`` from the issue's worktree, calls
     ``pipeline.harvest_implementation``, and executes the prescribed side effects:
-    ``create_pr`` → ``gh pr create`` + relabel + worktree rename;
+    ``create_pr`` → create or resume the PR, relabel and clean up issue scratch;
     ``escalate`` → publish the reason and relabel to ``ai:needs-human-decision``.
 
     On any ``gh`` failure, the marker and scratch survive for the next tick.
@@ -9522,8 +9522,8 @@ def _harvest_one_fixer(
         else:
             if attempts is not None and not archive_dir:
                 attempts.clear(n)
-            # Bump iteration cache (advisory accelerator — comment history
-            # remains the authority for the round cap).
+            # The iteration cache is advisory. Round accounting also
+            # considers approved input reservations.
             iter_dir = os.path.join(wt_root, ".iter")
             iter_file = os.path.join(iter_dir, f"pr-{n}")
             try:
@@ -10407,9 +10407,7 @@ def dispatch_reviewers(
     if target is not None and target[0] != "pr":
         return
 
-    # Verify the pinned Codex version before launching any reviewer.
-    # An unpinned binary could produce unvalidated reviews — fail the
-    # entire reviewer phase rather than launch with unknown code.
+    # Skip this reviewer phase if Codex fails the minimum version check.
     try:
         verify_codex_bin()
     except RuntimeError:
