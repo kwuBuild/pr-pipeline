@@ -322,7 +322,7 @@ def inject_github_faults(env):
         fault = s.get("fault")
         if fault == "body": s["body"] = "Later human report."
         if fault == "head": s["head"] = "b" * 40
-        if fault == "hold": s["pr_labels"] = ["ai:blocked"]
+        if fault == "hold": s["pr_labels"] = ["ai:needs-human-decision"]
         if fault == "labels": s["pr_labels"] = ["ai:reviewing"]
         if fault == "read":
             print("{}"); raise SystemExit

@@ -306,8 +306,8 @@ def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(loop_rep
         engine_pid = marker["pid"]
         terminal_number = 8 if target == "pr:8" else 9
         targets = {
-            "pr:8": scope_item(8, "ai:blocked"),
-            "pr:9": scope_item(9, "ai:blocked"),
+            "pr:8": scope_item(8, "ai:parked"),
+            "pr:9": scope_item(9, "ai:parked"),
             "issue:8": {**scope_item(8), "closedByPullRequestsReferences": [{
                 "number": 9, "id": "PR_9", "url": "https://github.com/example/loop/pull/9",
                 "repository": {"name": "loop", "owner": {"login": "example"}},
@@ -367,8 +367,8 @@ def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(loop_rep
 def test_real_alternating_target_ticks_and_queue_keep_separate_streaks(loop_repo):
     repo, env = loop_repo
     env["LOOP_TEST_STAGE"] = "fix"
-    (repo / "label").write_text("ai:blocked")
-    (repo / "target-items.json").write_text(json.dumps({"pr:8": scope_item(8, "ai:blocked")}))
+    (repo / "label").write_text("ai:parked")
+    (repo / "target-items.json").write_text(json.dumps({"pr:8": scope_item(8, "ai:parked")}))
     script = str(Path(__file__).parents[1] / "tick.sh")
     # A pre-upgrade count has no attributable scope and must not be reused.
     legacy = repo / ".claude/worktrees/.tick-state/quiescent-counter.txt"
@@ -397,7 +397,7 @@ def test_terminal_tick_uses_its_reported_decision_when_later_reads_fail(loop_rep
     repo, env = loop_repo
     env["LOOP_TEST_STAGE"] = "fix"
     env["LOOP_TEST_FAIL_AFTER_OBSERVATION"] = "1"
-    (repo / "label").write_text("ai:blocked")
+    (repo / "label").write_text("ai:parked")
     (repo / "target-items.json").write_text(json.dumps({
         "pr:8": scope_item(8, "ai:ready-for-human"),
     }))
@@ -417,7 +417,7 @@ def test_issue_tick_does_not_finish_when_selected_closing_pr_is_abandoned(loop_r
     repo, env = loop_repo
     env["LOOP_TEST_STAGE"] = "fix"
     env["LOOP_TEST_ABANDON_CLOSING_PR"] = "1"
-    (repo / "label").write_text("ai:blocked")
+    (repo / "label").write_text("ai:parked")
     (repo / "target-items.json").write_text(json.dumps({
         "issue:8": {**scope_item(8), "closedByPullRequestsReferences": [{
             "number": 9, "id": "PR_9", "url": "https://github.com/example/loop/pull/9",
@@ -438,7 +438,7 @@ def test_issue_tick_does_not_finish_when_selected_closing_pr_is_abandoned(loop_r
 def test_real_queue_loop_consumes_the_reported_stop_from_a_retained_streak(loop_repo):
     repo, env = loop_repo
     env["LOOP_TEST_STAGE"] = "fix"
-    (repo / "label").write_text("ai:blocked")
+    (repo / "label").write_text("ai:parked")
     counter = repo / ".claude/worktrees/.tick-state/quiescent-counters/queue.txt"
     counter.parent.mkdir(parents=True)
     counter.write_text("2")

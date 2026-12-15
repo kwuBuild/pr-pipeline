@@ -226,7 +226,7 @@ def test_codex_interruption_retains_live_custody_and_archives_after_death(loop_r
         assert (worktree / "heartbeat").exists()  # Heartbeats use mtime, not content.
         assert (worktree / "result.json").read_bytes() == b""
         # A human hold cannot release an active process or permit a second launch.
-        label.write_text("ai:blocked")
+        label.write_text("ai:needs-human-decision")
         held = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=40)
         assert held.returncode == 0, held.stderr
         assert marker_path.is_file()
@@ -234,7 +234,7 @@ def test_codex_interruption_retains_live_custody_and_archives_after_death(loop_r
         time.sleep(0.2)
         recovered = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=40)
         assert recovered.returncode == 0, recovered.stderr
-        assert label.read_text() == "ai:blocked"
+        assert label.read_text() == "ai:needs-human-decision"
         assert not marker_path.exists()
         assert list((root / ".claude/worktrees/.harvest-evidence").glob(f"{kind}-7-*/dispatch.json"))
         calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]

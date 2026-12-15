@@ -2258,7 +2258,7 @@ def test_has_actionable_queue_ignores_human_held_items() -> None:
     import tick  # type: ignore[import-untyped]
 
     held_issue = [{"author": {"login": TRUSTED_AUTHOR}, "labels": [
-        {"name": "ai:available"}, {"name": "ai:blocked"},
+        {"name": "ai:available"}, {"name": "ai:needs-human-decision"},
     ]}]
     held_pr = [{"labels": [
         {"name": "ai:changes-requested"}, {"name": "ai:needs-human-decision"},
@@ -2343,7 +2343,7 @@ def test_has_actionable_queue_sees_hold_free_item_past_held_one() -> None:
     import tick  # type: ignore[import-untyped]
 
     issues = [
-        {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}, {"name": "ai:blocked"}]},
+        {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}, {"name": "ai:needs-human-decision"}]},
         {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}]},
     ]
 
@@ -2357,7 +2357,7 @@ def test_has_actionable_queue_stays_warm_when_held_page_may_truncate() -> None:
     import tick  # type: ignore[import-untyped]
 
     full_held_page = [
-        {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}, {"name": "ai:blocked"}]}
+        {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}, {"name": "ai:needs-human-decision"}]}
         for _ in range(tick._ACTIONABLE_QUEUE_SCAN_LIMIT)
     ]
 
@@ -4142,8 +4142,8 @@ def test_read_authoritative_in_flight_labels_empty_when_nothing_in_flight() -> N
     assert refs == []
 
 
-def test_read_authoritative_human_holds_covers_issues_prs_and_both_labels() -> None:
-    """Both hold labels are durable custody for issues and PRs of any state.
+def test_read_authoritative_human_holds_covers_issues_and_prs() -> None:
+    """The hold label is durable custody for issues and PRs of any state.
 
     ``gh view`` resolves an item whatever its state, so a closed or merged
     item under a hold reads the same as an open one — and the read is bounded
@@ -4158,7 +4158,7 @@ def test_read_authoritative_human_holds_covers_issues_prs_and_both_labels() -> N
     }
     payloads = {
         "1": {"labels": [
-            {"name": "ai:implementing"}, {"name": "ai:blocked"},
+            {"name": "ai:implementing"}, {"name": "ai:needs-human-decision"},
         ]},
         "2": {"labels": [
             {"name": "ai:reviewing"}, {"name": "ai:needs-human-decision"},
@@ -4171,7 +4171,7 @@ def test_read_authoritative_human_holds_covers_issues_prs_and_both_labels() -> N
         holds = read_authoritative_human_holds(occupied)
 
     assert holds == {
-        ("issue", 1): frozenset({"ai:blocked"}),
+        ("issue", 1): frozenset({"ai:needs-human-decision"}),
         ("pr", 2): frozenset({"ai:needs-human-decision"}),
     }
     # Exactly one bounded read per occupied item, never a repo-wide scan.
@@ -4180,6 +4180,18 @@ def test_read_authoritative_human_holds_covers_issues_prs_and_both_labels() -> N
         ("pr", "view", "2", "--json", "labels"),
         ("pr", "view", "3", "--json", "labels"),
     ]
+
+
+def test_read_authoritative_human_holds_ignores_the_removed_blocked_label() -> None:
+    """``ai:blocked`` is an unknown label now, so it holds no occupied engine."""
+    from tick import read_authoritative_human_holds  # type: ignore[import-untyped]
+
+    payload = {"labels": [{"name": "ai:fixing"}, {"name": "ai:blocked"}]}
+
+    with mock.patch("tick.gh_json", return_value=payload):
+        holds = read_authoritative_human_holds({("pr", 7, "ai:fixing")})
+
+    assert holds == {}
 
 
 def test_hold_over_a_live_engine_still_keeps_the_loop_supervising() -> None:
@@ -4246,7 +4258,7 @@ def test_hold_over_a_killable_hung_engine_keeps_the_loop_supervising() -> None:
     import tick  # type: ignore[import-untyped]
 
     marker = [("pr", 42, "ai:reviewing", "hung", "matched", True)]
-    held = {("pr", 42): frozenset({"ai:blocked"})}
+    held = {("pr", 42): frozenset({"ai:needs-human-decision"})}
 
     with mock.patch("tick.read_authoritative_in_flight_labels", return_value=[]):
         with mock.patch(
@@ -5866,7 +5878,7 @@ def test_reconcile_engine_is_non_destructive_against_an_empty_marker_root(
 )
 @pytest.mark.parametrize(
     "second_label",
-    ["ai:revised", "ai:blocked", "ai:needs-human-decision"],
+    ["ai:revised", "ai:parked", "ai:needs-human-decision"],
 )
 def test_markerless_dual_labels_are_not_escalated(
     tmp_path: Path, stage: str, in_flight_label: str, pre_label: str,
@@ -6834,11 +6846,11 @@ def test_reconcile_one_dual_label_human_hold_wins_over_completed_marker(
     assert gh_calls == []
 
 
-def test_reconcile_one_dual_label_blocked_hold_wins_over_completed_marker(
+def test_reconcile_one_harvests_a_completed_result_beside_the_removed_blocked_label(
     tmp_path: Path,
 ) -> None:
-    """ai:blocked next to the in-flight label is a human hold too — the tick
-    never produces it, so reconcile escalates instead of harvesting over it."""
+    """``ai:blocked`` next to the in-flight label is an unknown label now, not
+    a hold: reconcile hands the completed result to harvest."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
     from tick import _reconcile_one  # type: ignore[import-untyped]
 
@@ -6858,11 +6870,6 @@ def test_reconcile_one_dual_label_blocked_hold_wins_over_completed_marker(
         "pgid": 99999,
     }))
     dual = {"labels": [{"name": "ai:implementing"}, {"name": "ai:blocked"}]}
-    label_reads = [
-        dual,
-        dual,
-        {"labels": [{"name": "ai:needs-human-decision"}]},
-    ]
     gh_calls: list[tuple[str, ...]] = []
 
     def record_gh(*args: str, **_kwargs: object) -> str:
@@ -6870,7 +6877,7 @@ def test_reconcile_one_dual_label_blocked_hold_wins_over_completed_marker(
         return ""
 
     with mock.patch("tick.gh_text", return_value="OPEN"):
-        with mock.patch("tick.gh_json", side_effect=label_reads):
+        with mock.patch("tick.gh_json", return_value=dual):
             with mock.patch("tick.gh", side_effect=record_gh):
                 with mock.patch(
                     "tick._classify_marker",
@@ -6880,8 +6887,9 @@ def test_reconcile_one_dual_label_blocked_hold_wins_over_completed_marker(
                         42, str(wt_dir), config, tick_log=None,
                     )
 
-    assert decision["action"] == "cleanup"
-    assert decision["release_label"] == "ai:implementing"
+    assert decision["action"] == "harvest"
+    assert "hold_label" not in decision
+    assert gh_calls == []
 
 
 @pytest.mark.parametrize(
@@ -6908,7 +6916,7 @@ def test_reconcile_one_dual_label_blocked_hold_wins_over_completed_marker(
     ],
 )
 @pytest.mark.parametrize(
-    "hold_label", ["ai:needs-human-decision", "ai:blocked"],
+    "hold_label", ["ai:needs-human-decision"],
 )
 def test_reconcile_one_completed_hold_carries_the_stage_outcome(
     tmp_path: Path,
@@ -7054,7 +7062,7 @@ def test_held_result_outcome_maps_non_utf8_payload_to_unrecognized(
 
 
 @pytest.mark.parametrize(
-    "hold_label", ["ai:needs-human-decision", "ai:blocked"],
+    "hold_label", ["ai:needs-human-decision"],
 )
 def test_hung_engine_with_proven_identity_is_killed_under_a_hold(
     tmp_path: Path,
@@ -7291,7 +7299,7 @@ def test_launching_lease_under_a_hold_releases_a_surviving_in_flight_label(
 ) -> None:
     """A human hold placed while the lease still carries our own label.
 
-    Distinct from the escalation case: here ``ai:blocked`` arrives from the
+    Distinct from the escalation case: here the hold arrives from the
     operator before any reconcile ran, so the pipeline's own in-flight label is
     still on the item and every authoritative read counts it against
     ``max_in_flight``. Reclaiming the scratch without retracting that receipt
@@ -7315,7 +7323,7 @@ def test_launching_lease_under_a_hold_releases_a_surviving_in_flight_label(
         "dispatch_id": "implement-42", "state": "launching",
     }))
     held = {"labels": [
-        {"name": "ai:implementing"}, {"name": "ai:blocked"},
+        {"name": "ai:implementing"}, {"name": "ai:needs-human-decision"},
     ]}
 
     with mock.patch("tick.gh_text", return_value="OPEN"):
@@ -7357,9 +7365,9 @@ def test_launching_lease_under_a_hold_reclaims_scratch_through_the_executor(
         "dispatch_id": "implement-42", "state": "launching",
     }))
     dual = {"labels": [
-        {"name": "ai:implementing"}, {"name": "ai:blocked"},
+        {"name": "ai:implementing"}, {"name": "ai:needs-human-decision"},
     ]}
-    hold_only = {"labels": [{"name": "ai:blocked"}]}
+    hold_only = {"labels": [{"name": "ai:needs-human-decision"}]}
     gh_calls: list[tuple[str, ...]] = []
 
     def record_gh(*args: str, **_kwargs: object) -> str:
@@ -7380,7 +7388,7 @@ def test_launching_lease_under_a_hold_reclaims_scratch_through_the_executor(
     assert gh_calls == [
         ("issue", "edit", "42", "--remove-label", "ai:implementing"),
     ]
-    assert all("ai:blocked" not in call for call in gh_calls)
+    assert all("ai:needs-human-decision" not in call for call in gh_calls)
     assert not (wt_dir / "dispatch.json").exists()
 
 
@@ -7396,7 +7404,7 @@ def test_launching_lease_under_a_hold_reclaims_scratch_through_the_executor(
     ],
 )
 @pytest.mark.parametrize(
-    "hold_label", ["ai:needs-human-decision", "ai:blocked"],
+    "hold_label", ["ai:needs-human-decision"],
 )
 def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     tmp_path: Path,
@@ -7416,8 +7424,8 @@ def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     max_in_flight slot with no process and no marker behind it. Releasing it
     is not a custody mutation: the human hold is untouched.
 
-    Parametrised across all three engine types and both hold labels — the
-    slot leak is symmetric, so the release has to be too.
+    Parametrised across all three engine types — the slot leak is
+    symmetric, so the release has to be too.
     """
     from pipeline import StageConfig  # type: ignore[attr-defined]
     from tick import (  # type: ignore[import-untyped]
@@ -7833,7 +7841,7 @@ def test_held_result_is_not_published_when_its_evidence_cannot_be_prepared(
     hold it — the same misdirection the log ordering already refuses.
     """
     from pipeline import (  # type: ignore[attr-defined]
-        LABEL_BLOCKED,
+        LABEL_NEEDS_HUMAN,
         SENTINEL_FIXES_PUSHED,
         StageConfig,
     )
@@ -7856,13 +7864,13 @@ def test_held_result_is_not_published_when_its_evidence_cannot_be_prepared(
         "action": "cleanup", "label": "", "kill": False,
         "identity": "dead", "pr_number": 42, "release_label": "ai:fixing",
         "held_result_outcome": SENTINEL_FIXES_PUSHED,
-        "hold_label": LABEL_BLOCKED,
+        "hold_label": LABEL_NEEDS_HUMAN,
     }
     attempts = mock.Mock()
 
     with mock.patch(
         "tick.gh_json",
-        return_value={"labels": [{"name": LABEL_BLOCKED}]},
+        return_value={"labels": [{"name": LABEL_NEEDS_HUMAN}]},
     ):
         with mock.patch("tick._archive_harvest_evidence", return_value=""):
             with mock.patch("tick._post_harvest_comment") as post:
@@ -8414,7 +8422,7 @@ def test_held_result_refusal_leaves_a_later_workflow_label_alone(
 
 
 @pytest.mark.parametrize(
-    "hold_label", ["ai:needs-human-decision", "ai:blocked"],
+    "hold_label", ["ai:needs-human-decision"],
 )
 def test_reconcile_one_live_dual_label_with_hold_leaves_custody(
     tmp_path: Path,
@@ -8770,7 +8778,7 @@ def test_execute_reconcile_actions_kill_escalate_respects_concurrent_hold() -> N
         "kill": True, "identity": "matched", "pr_number": 42,
     }]
     label_reads = [
-        {"labels": [{"name": "ai:fixing"}, {"name": "ai:blocked"}]},
+        {"labels": [{"name": "ai:fixing"}, {"name": "ai:needs-human-decision"}]},
     ]
     gh_calls: list[tuple[str, ...]] = []
 
@@ -8848,33 +8856,12 @@ def test_converge_pipeline_labels_exact_human_hold_is_not_claimed() -> None:
     notify.assert_not_called()
 
 
-def test_converge_pipeline_labels_refuses_to_remove_blocked_hold() -> None:
-    """A human-set ai:blocked blocks convergence toward any automation target."""
+def test_converge_pipeline_labels_escalation_refuses_a_hold_beside_in_flight() -> None:
+    """Even an escalation to the hold label itself may not rewrite a label set
+    that carries the human hold beside the pipeline's in-flight label."""
     from tick import _converge_pipeline_labels  # type: ignore[import-untyped]
 
-    labels = {
-        "labels": [
-            {"name": "ai:implementing"},
-            {"name": "ai:blocked"},
-        ],
-    }
-
-    with mock.patch("tick.gh_json", return_value=labels):
-        with mock.patch("tick.gh") as gh_mock:
-            converged = _converge_pipeline_labels(
-                "issue", 42, "ai:available",
-                tick_log=None, phase="harvest", stage="implement",
-            )
-
-    assert converged is False
-    gh_mock.assert_not_called()
-
-
-def test_converge_pipeline_labels_escalation_preserves_blocked_hold() -> None:
-    """Even escalation cannot replace a label expressing human custody."""
-    from tick import _converge_pipeline_labels  # type: ignore[import-untyped]
-
-    labels = {"labels": [{"name": "ai:fixing"}, {"name": "ai:blocked"}]}
+    labels = {"labels": [{"name": "ai:fixing"}, {"name": "ai:needs-human-decision"}]}
 
     with mock.patch("tick.gh_json", return_value=labels):
         with mock.patch("tick.gh") as gh_mock:
@@ -15476,7 +15463,7 @@ def test_terminal_resume_without_a_phase_never_converges_over_a_human_transition
     ], "the refusal is operator-visible"
 
 
-@pytest.mark.parametrize("hold_label", ["ai:blocked", "ai:needs-human-decision"])
+@pytest.mark.parametrize("hold_label", ["ai:needs-human-decision"])
 def test_terminal_resume_under_a_hold_releases_instead_of_pinning_the_slot(
     tmp_path: Path, hold_label: str,
 ) -> None:
@@ -15490,10 +15477,9 @@ def test_terminal_resume_under_a_hold_releases_instead_of_pinning_the_slot(
     release it. The hold owns the label, so the pipeline drops only its own
     in-flight receipt and finishes local custody.
 
-    Parametrised across both holds: ``ai:needs-human-decision`` happens to be
-    the transition's own target, so the release lands the item exactly where
-    the transition wanted it; ``ai:blocked`` is a hold the transition may not
-    replace. Neither may be mutated.
+    ``ai:needs-human-decision`` happens to be the transition's own target, so
+    the release lands the item exactly where the transition wanted it. The
+    hold itself is never mutated.
     """
     from pipeline import (  # type: ignore[attr-defined]
         LABEL_NEEDS_HUMAN,
@@ -15597,7 +15583,6 @@ def test_every_terminal_kind_releases_its_in_flight_label_under_a_hold(
     parametrisation exists to close.
     """
     from pipeline import (  # type: ignore[attr-defined]
-        LABEL_BLOCKED,
         LABEL_NEEDS_HUMAN,
         StageConfig,
     )
@@ -15640,13 +15625,13 @@ def test_every_terminal_kind_releases_its_in_flight_label_under_a_hold(
     )
     bodies: list[str] = []
     gh_mock, calls, state = label_state_gh_mock(
-        [LABEL_BLOCKED, in_flight_label], bodies, entity=entity,
+        [LABEL_NEEDS_HUMAN, in_flight_label], bodies, entity=entity,
     )
     with mock.patch("tick.gh", side_effect=gh_mock):
         with mock.patch("tick._finalize_terminal_archive", return_value=True):
             _reconcile_one(7, str(wt_dir), config, tick_log, attempts=attempts)
 
-    assert state == [LABEL_BLOCKED], (
+    assert state == [LABEL_NEEDS_HUMAN], (
         f"{kind} must release its in-flight label rather than pin the slot"
     )
     assert [call for call in calls if call[:2] == (entity, "edit")] == [
@@ -15668,7 +15653,6 @@ def test_held_release_survives_a_failed_archive_move_without_repeating(
     removal or a second comment.
     """
     from pipeline import (  # type: ignore[attr-defined]
-        LABEL_BLOCKED,
         LABEL_NEEDS_HUMAN,
         MAX_DISPATCH_ATTEMPTS,
         StageConfig,
@@ -15709,7 +15693,7 @@ def test_held_release_survives_a_failed_archive_move_without_repeating(
     )
     bodies: list[str] = []
     gh_mock, calls, state = label_state_gh_mock(
-        [LABEL_BLOCKED, "ai:reviewing"], bodies,
+        [LABEL_NEEDS_HUMAN, "ai:reviewing"], bodies,
     )
 
     # Tick 1: the release lands, the archive move fails.
@@ -15717,7 +15701,7 @@ def test_held_release_survives_a_failed_archive_move_without_repeating(
         with mock.patch("tick._finalize_terminal_archive", return_value=False):
             _reconcile_one(7, str(wt_dir), config, tick_log, attempts=attempts)
 
-    assert state == [LABEL_BLOCKED], "the release landed"
+    assert state == [LABEL_NEEDS_HUMAN], "the release landed"
     assert intent_path.is_file(), "the intent outlives the failed archive move"
 
     # Tick 2: the same transition finishes from a label set that no longer
@@ -15730,7 +15714,7 @@ def test_held_release_survives_a_failed_archive_move_without_repeating(
 
     assert finalize.call_count == 1
     assert not intent_path.exists(), "the retry retires the intent"
-    assert state == [LABEL_BLOCKED], "the hold is still the item's only label"
+    assert state == [LABEL_NEEDS_HUMAN], "the hold is still the item's only label"
     assert [call for call in calls if call[:2] == ("pr", "edit")] == [
         ("pr", "edit", "7", "--remove-label", "ai:reviewing"),
     ], "the retry re-attempts no mutation at all"
@@ -15752,7 +15736,6 @@ def test_held_terminal_release_is_restored_when_the_hold_departs_after_it_lands(
     lets the next tick converge properly now that the hold is gone.
     """
     from pipeline import (  # type: ignore[attr-defined]
-        LABEL_BLOCKED,
         LABEL_NEEDS_HUMAN,
         MAX_DISPATCH_ATTEMPTS,
         StageConfig,
@@ -15793,7 +15776,7 @@ def test_held_terminal_release_is_restored_when_the_hold_departs_after_it_lands(
     )
     bodies: list[str] = []
     gh_mock, calls, state = label_state_gh_mock(
-        [LABEL_BLOCKED, "ai:reviewing"], bodies,
+        [LABEL_NEEDS_HUMAN, "ai:reviewing"], bodies,
     )
     views = 0
 
@@ -15809,7 +15792,7 @@ def test_held_terminal_release_is_restored_when_the_hold_departs_after_it_lands(
             # the hold immediately after that confirmation returns, so the
             # release itself sees nothing wrong and returns success.
             if views == 3:
-                state.remove(LABEL_BLOCKED)
+                state.remove(LABEL_NEEDS_HUMAN)
         return result
 
     with mock.patch("tick.gh", side_effect=hold_departs_after_the_release_confirms):
@@ -15936,7 +15919,6 @@ def test_held_terminal_resume_retains_custody_when_its_release_fails(
     held makes the mutation best-effort.
     """
     from pipeline import (  # type: ignore[attr-defined]
-        LABEL_BLOCKED,
         LABEL_NEEDS_HUMAN,
         MAX_DISPATCH_ATTEMPTS,
         StageConfig,
@@ -15996,7 +15978,7 @@ def test_held_terminal_resume_retains_custody_when_its_release_fails(
     # Tick 1: the release is attempted and the edit fails, so the item noops
     # with every source of custody retained.
     gh_mock, calls, state = label_state_gh_mock(
-        [LABEL_BLOCKED, "ai:reviewing"], bodies,
+        [LABEL_NEEDS_HUMAN, "ai:reviewing"], bodies,
     )
 
     def failing_release(*args: str, **kwargs: object) -> object:
@@ -16012,7 +15994,7 @@ def test_held_terminal_resume_retains_custody_when_its_release_fails(
             )
 
     assert decision["action"] == "noop"
-    assert state == [LABEL_BLOCKED, "ai:reviewing"], "nothing moved remotely"
+    assert state == [LABEL_NEEDS_HUMAN, "ai:reviewing"], "nothing moved remotely"
     assert intent_path.is_file(), "the intent stays pending after a failed release"
     assert attempts.read(7) == MAX_DISPATCH_ATTEMPTS, "attempts stay retained"
     assert (wt_dir / "dispatch.json").is_file(), "the marker outlives the failure"
@@ -16029,7 +16011,7 @@ def test_held_terminal_resume_retains_custody_when_its_release_fails(
             )
 
     assert decision2["action"] == "noop"
-    assert state == [LABEL_BLOCKED], "only the pipeline's own label is released"
+    assert state == [LABEL_NEEDS_HUMAN], "only the pipeline's own label is released"
     finalize2.assert_called_once()
     assert not intent_path.exists(), "the resumed transition retires its intent"
     assert attempts.read(7) == 0
@@ -18051,7 +18033,7 @@ def test_harvest_republishes_a_body_revision_the_previous_tick_already_applied(
 @pytest.mark.parametrize(("scenario", "kwargs"), [
     (
         "a human adds an emergency hold",
-        {"mutation_labels": ("ai:fixing", "ai:blocked")},
+        {"mutation_labels": ("ai:fixing", "ai:needs-human-decision")},
     ),
     (
         "a human rewrites the body",
@@ -21053,7 +21035,7 @@ def test_compute_post_dispatch_state_reports_held_per_slot_not_per_item() -> Non
         ("pr", 42, "ai:reviewing", "hung", "unknown", True),
         ("pr", 42, "ai:fixing", "hung", "unknown", True),
     ]
-    holds = {("pr", 42): frozenset({"ai:blocked"})}
+    holds = {("pr", 42): frozenset({"ai:needs-human-decision"})}
     with mock.patch("tick._scan_marker_identities", return_value=markers):
         with mock.patch(
             "tick.read_authoritative_human_holds", return_value=holds,
@@ -21065,8 +21047,8 @@ def test_compute_post_dispatch_state_reports_held_per_slot_not_per_item() -> Non
 
     assert in_flight == 0
     assert held_items == (
-        "pr #42 ai:fixing (ai:blocked)",
-        "pr #42 ai:reviewing (ai:blocked)",
+        "pr #42 ai:fixing (ai:needs-human-decision)",
+        "pr #42 ai:reviewing (ai:needs-human-decision)",
     )
 
 
@@ -21237,7 +21219,7 @@ def test_compute_post_dispatch_state_held_only_queue_not_actionable() -> None:
     from tick import _compute_post_dispatch_state  # type: ignore[import-untyped]
 
     held_page = [{"author": {"login": TRUSTED_AUTHOR}, "labels": [
-        {"name": "ai:available"}, {"name": "ai:blocked"},
+        {"name": "ai:available"}, {"name": "ai:needs-human-decision"},
     ]}]
 
     def gh_json_side_effect(*args: str, **_kwargs: object) -> object:
@@ -22096,7 +22078,7 @@ def test_terminal_hold_release_readback_failure_retains_marker(
         "pgid": 99999,
     }))
     dual = {"labels": [
-        {"name": "ai:reviewing"}, {"name": "ai:blocked"},
+        {"name": "ai:reviewing"}, {"name": "ai:needs-human-decision"},
     ]}
     label_reads = iter([
         dual,

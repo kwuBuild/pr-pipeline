@@ -88,9 +88,10 @@ inside it.
   gets its reason. Your team can follow along without access to your terminal,
   and months later, anyone can see why the code looks the way it does.
 - **Step in at any time.**
-  - *Hold:* add `ai:blocked`. A running agent finishes and its result is
-    posted as a comment, but the item does not move until you remove the
-    label.
+  - *Hold:* add `ai:needs-human-decision`. A running agent finishes and its
+    result is posted as a comment, but the item does not move until you remove
+    the label. On a pull request, a newer comment from you or an approved
+    reviewer also releases the hold and sends the fixer to act on it.
   - *Take over:* label the issue `ai:implementing` yourself. The pipeline has
     no record of starting it, so it leaves it alone.
   - *Redirect:* the pipeline's fixer answers Codex's review, not yours. Leave
@@ -283,13 +284,12 @@ change the pipeline from GitHub itself. The issue carries the first two
 labels. When the pull request opens, the issue loses its label and the pull
 request carries the rest.
 
-Three labels stop automation and wait for you:
+Two labels stop automation and wait for you:
 
 | Label | Meaning |
 |---|---|
-| `ai:needs-human-decision` | An agent or the pipeline found a scope or design question, or a conflict over who owns the item, that it must not decide alone. An agent that ran past its deadline or kept failing also lands here. To resume a pull request, comment on it as an approved reviewer: the next tick returns it to `ai:changes-requested` and the fixer acts on your comment. |
+| `ai:needs-human-decision` | An agent or the pipeline found a scope or design question, or a conflict over who owns the item, that it must not decide alone. An agent that ran past its deadline or kept failing also lands here. To resume a pull request, comment on it as an approved reviewer: the next tick returns it to `ai:changes-requested` and the fixer acts on your comment. You can also add this label yourself to hold any issue or pull request. |
 | `ai:max-iterations` | The pull request reached the configured round limit (five by default) without approval. See the [round budget](skills/tick/README.md#comment-trust-and-incomplete-history), which also counts approved-input fixes and local reservations. |
-| `ai:blocked` | You set this to hold an item for a dependency or a decision. |
 
 ### Each run harvests, then dispatches
 
@@ -330,7 +330,8 @@ recovery; the [diagnostics guide](skills/tick/DEBUG.md) explains how.
   review from your login or `approved_reviewers`. Approved input can carry one
   leading review marker; other control markers and unapproved authors cannot
   direct fixes. See [comment trust](skills/tick/README.md#comment-trust-and-incomplete-history).
-  `ai:blocked` always holds.
+  A newer approved input also releases an `ai:needs-human-decision` hold on a
+  pull request.
 - **Review cycles have a limit.** The pipeline stops a pull request at
   `ai:max-iterations` instead of letting the review and fix cycle continue. A
   fix that starts from a distinct approved input counts as a review round.

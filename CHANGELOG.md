@@ -21,7 +21,34 @@ Before 1.0.0, a minor version can contain breaking changes.
 - The shipped `review_timeout_seconds` increases from 1200 to 3600 seconds.
   Explicit operator deadlines remain unchanged.
 
+### Removed
+
+- The `ai:blocked` label is no longer part of the pipeline.
+  `ai:needs-human-decision` is the only hold: add it to stop work on an issue
+  or pull request. `ai:blocked` is now an unknown label. It holds nothing.
+  Setup does not create it, and startup does not require it. An item that
+  carries only `ai:blocked` is parked: no dispatch query selects it, and
+  `status.sh` lists it under parked items. An `--only` list no longer counts
+  it as settled. Beside a pickup label, `ai:blocked` does not stop dispatch.
+
 ### Migration
+
+- Remove `ai:blocked` from each repository before you start the upgraded loop
+  (planning design §4). Do the steps in this order:
+  1. List the open issues and pull requests that carry `ai:blocked`, for
+     example with `gh issue list --label ai:blocked --state open` and
+     `gh pr list --label ai:blocked --state open`. Do this first: after the
+     upgrade, `ai:blocked` holds nothing. To release an item, remove
+     `ai:blocked`. To keep it held, add `ai:needs-human-decision`, then remove
+     `ai:blocked` in a second command. If this stops halfway, the item keeps a
+     hold, or it has none and the next tick can start one engine run on it. A
+     held pull request with a newer operator or approved-reviewer input
+     resumes: `tick` reads the input as the answer and starts a fixer.
+  2. Stop the loop.
+  3. Upgrade the plugin.
+  4. Delete the label: `gh label delete ai:blocked`. Do this only after step 1,
+     because the deletion removes the label from every item at once.
+  5. Start the loop.
 
 - Startup now requires `engine_stall_seconds` to be less than each of
   `implementer_timeout_seconds`, `fixer_timeout_seconds`, and

@@ -364,7 +364,7 @@ print(json.dumps({"type": "result", "is_error": False,
             expected_result = (wt / "result.json").read_text()
             assert (published_path / "result.json").read_text() == expected_result
             if failure == "hold":
-                data["labels"].append("ai:blocked")
+                data["labels"].append("ai:needs-human-decision")
                 state.write_text(json.dumps(data))
             # Keep the label write failing. A late hold must also retain the
             # published evidence when releasing the in-flight label fails.
@@ -373,7 +373,7 @@ print(json.dumps({"type": "result", "is_error": False,
             assert data["comments"] == [body]
             expected_labels = ["ai:implementing"]
             if failure == "hold":
-                expected_labels.append("ai:blocked")
+                expected_labels.append("ai:needs-human-decision")
             assert data["labels"] == expected_labels
             assert (wt / "dispatch.json").exists()
             assert (wt / "result.json").read_text() == expected_result
@@ -399,7 +399,7 @@ print(json.dumps({"type": "result", "is_error": False,
     assert str(archives[0]) in body
     assert (archives[0] / "result.json").exists()
     assert (archives[0] / "scratch" / "engine-argv.json").exists()
-    assert data["labels"] == (["ai:blocked"] if failure == "hold" else ["ai:needs-human-decision"])
+    assert data["labels"] == ["ai:needs-human-decision"]
     assert not wt.exists()
     run_tick(root, env)
     assert json.loads(state.read_text())["comments"] == [body]
@@ -471,7 +471,7 @@ print(json.dumps({"type": "result", "is_error": False,
         assert data["comments"] == [body]
         assert data["labels"] == ["ai:implementing"]
         if recovery == "cap_hold":
-            data["labels"].append("ai:blocked")
+            data["labels"].append("ai:needs-human-decision")
             state.write_text(json.dumps(data))
         run_tick(root, env)
         assert_pending_evidence()
@@ -494,7 +494,7 @@ print(json.dumps({"type": "result", "is_error": False,
         assert "supersedes" in data["comments"][1]
     else:
         assert data["comments"] == [body]
-    assert data["labels"] == (["ai:blocked"] if recovery == "cap_hold" else ["ai:needs-human-decision"])
+    assert data["labels"] == ["ai:needs-human-decision"]
     assert (published / "result.json").read_text() == expected_result
     assert (published / "scratch" / "result.json").read_text() == expected_result
     assert list(published.parent.iterdir()) == [published]

@@ -640,11 +640,14 @@ def test_full_queue_ignores_settled_and_keeps_the_quiet_streak() -> None:
 
 @pytest.mark.parametrize(("labels", "settled"), [
     ({"issue:5": [], "pr:9": ["ai:ready-for-human"], "pr:7": ["ai:max-iterations"]}, True),
-    ({"issue:5": ["ai:blocked"], "pr:9": ["ai:needs-human-decision", "ai:fixing"],
+    ({"issue:5": ["ai:needs-human-decision"], "pr:9": ["ai:needs-human-decision", "ai:fixing"],
       "pr:7": ["CLOSED"]}, True),
     ({"issue:5": [], "pr:9": ["ai:reviewing"], "pr:7": ["ai:ready-for-human"]}, False),
     ({"issue:5": [], "pr:9": ["ai:ready-for-human"], "pr:7": []}, False),
-    ({"issue:5": ["ai:blocked", "ai:implementing"], "pr:9": ["ai:ready-for-human"],
+    ({"issue:5": ["ai:max-iterations", "ai:implementing"], "pr:9": ["ai:ready-for-human"],
+      "pr:7": ["ai:ready-for-human"]}, False),
+    # The removed hold is an unknown label: a parked item does not settle a list.
+    ({"issue:5": ["ai:blocked"], "pr:9": ["ai:ready-for-human"],
       "pr:7": ["ai:ready-for-human"]}, False),
     ({"issue:5": [], "pr:9": ["CLOSED"], "pr:7": ["ai:ready-for-human"]}, False),
 ])

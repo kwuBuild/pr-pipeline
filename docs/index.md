@@ -35,11 +35,11 @@ for delivery status.
 
 - [Plugin distribution](designs/2026/09/plugin-distribution.md) defines trust boundaries and independence criteria.
 - [Planning and dependencies](designs/2026/11/planning-and-dependencies.md) proposes how Goals, blockers and operator approval interact.
-- [Interactive planning decision](decisions/2026/12/06-interactive-planning.md) explains why the operator controls starts.
+- [Interactive planning decision](decisions/2026/12/interactive-planning.md) explains why the operator controls starts.
 - [Mission Control](designs/2026/11/mission-control/design.md) describes the monitor and Goals views.
   Its [component inventory](designs/2026/11/mission-control/components.md) defines data sources and display rules.
 
 ## Read trial records
 
-- [22 November 2026 · Codex write stages](research/2026/11/22-codex-write-stage-validation.md) records one host's implementation and repair trial.
-- [29 November 2026 · Manual planning](research/2026/11/29-planning-trial.md) records the original Goal groupings and a December follow-up.
+- [22 November 2026 · Codex write stages](research/2026/11/codex-write-stage-validation.md) records one host's implementation and repair trial.
+- [29 November 2026 · Manual planning](research/2026/11/planning-trial.md) records the original Goal groupings and a December follow-up.

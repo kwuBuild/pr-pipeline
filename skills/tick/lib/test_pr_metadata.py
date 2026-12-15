@@ -322,7 +322,7 @@ def test_metadata_notice_guard_preserves_newer_state(tmp_path, monkeypatch, drif
     elif drift == "head":
         live["headRefOid"] = "b" * 40
     else:
-        live["labels"] = [{"name": "ai:blocked"}]
+        live["labels"] = [{"name": "ai:needs-human-decision"}]
     writes = []
     monkeypatch.setattr(tick, "gh_json", lambda *args: live)
     monkeypatch.setattr(tick, "gh", lambda *args: writes.append(args))

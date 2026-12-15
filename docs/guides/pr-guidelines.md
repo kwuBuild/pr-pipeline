@@ -185,9 +185,9 @@ PR states:
 - `ai:ready-for-human` — passed AI review; ready for owner merge
 
 Escalation and hold states:
-- `ai:needs-human-decision` — scope/design decision beyond agent remit
+- `ai:needs-human-decision` — scope/design decision beyond agent remit; also
+  the only hold, which a human adds to stop work on an item
 - `ai:max-iterations` — review/fix cycles exceeded threshold
-- `ai:blocked` — human-set: waiting on a dependency or decision
 
 Required transitions:
 - **Before starting work:** Run `gh issue list --label "ai:available"` to see open tasks.
@@ -317,7 +317,7 @@ tick, so an agent working somewhere else cannot see them and should treat any
 item it did not queue itself as potentially owned.
 
 **A human may stop a dispatched run at any time.** Adding
-`ai:needs-human-decision` or `ai:blocked` to an item that is currently under
+`ai:needs-human-decision` to an item that is currently under
 pipeline custody is the emergency stop, and the tick honours it deliberately:
 dispatch skips a held candidate before it spends anything, and reconcile lets the
 hold outrank even a *completed* engine result — the hold wins, the completion is
@@ -368,7 +368,7 @@ An issue being actively implemented MUST carry `ai:implementing`. The label tran
 |---|---|---|
 | `ai:available` | Ready for implementation | Agent picks it up |
 | `ai:implementing` | Agent working on it | PR opens → label removed; the PR's label carries the stage |
-| `ai:blocked` | Waiting on dependency / decision | Owner unblocks |
+| `ai:needs-human-decision` | Waiting on an owner decision, or held by a human | Owner decides or releases the hold |
 
 ### PR states (review pipeline)
 
@@ -466,11 +466,11 @@ Check the result with `gh pr view <number> --json labels` or
   If the issue has no `ai:` label, add `ai:available` first to make it visible
   to discovery, then immediately transition to `ai:implementing` — this preserves
   the audit trail so the label history shows the issue was never unlabeled.
-  If the issue is already `ai:blocked`, unblock it first
-  (the label transition signals that the block is resolved).
-- **If blocked before a PR exists:** Add `ai:blocked`, remove the current issue label, and comment with what is waiting:
+  If the issue is held at `ai:needs-human-decision`, pick it up only after
+  the owner releases the hold.
+- **If blocked before a PR exists:** Add `ai:needs-human-decision`, remove the current issue label, and comment with what is waiting:
   ```bash
-  gh issue edit <number> --add-label ai:blocked --remove-label ai:available --remove-label ai:implementing
+  gh issue edit <number> --add-label ai:needs-human-decision --remove-label ai:available --remove-label ai:implementing
   gh issue comment <number> --body "<what is blocked and what would unblock it>"
   ```
 - **When raising the PR:** Push the branch, create a PR that references the issue (`Closes #N`), then add `ai:implemented` to the PR and remove `ai:implementing` from the issue. This keeps exactly one pipeline label on the work. The issue then has no `ai:` label, so no dispatch query selects it again. Its open closing PR carries the task's stage until the merge closes the issue; see [target completion](../../skills/tick/README.md#target-completion-and-cadence). Removing the label frees no concurrency budget, because the pipeline's spend cap counts the dispatch markers on the machine running the tick, never labels:

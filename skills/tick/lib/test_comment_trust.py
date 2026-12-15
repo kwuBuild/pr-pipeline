@@ -639,8 +639,8 @@ def test_cli_unreadable_resume_evidence_keeps_the_hold(comment_cli, failure):
 
 
 @pytest.mark.parametrize("labels,history", [
-    (["ai:needs-human-decision", "ai:blocked"], [("alice", "continue")]),
-    (["ai:blocked"], [("alice", "continue")]),
+    (["ai:needs-human-decision", "ai:parked"], [("alice", "continue")]),
+    (["ai:parked"], [("alice", "continue")]),
     (["ai:needs-human-decision"], [("alice", "continue"), ("operator", pipeline.ESCALATION_MARKER)]),
     (["ai:needs-human-decision"], [("outsider", "continue")]),
 ])

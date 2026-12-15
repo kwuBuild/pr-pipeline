@@ -34,8 +34,9 @@ For interactive work:
 
 Use the [documentation index](docs/index.md) to find the owner of a topic.
 Update current references and guides when behavior changes. Change a design
-only when intent changes. Track delivery in GitHub issues. Follow the pointers
-in legacy paths to the canonical files before editing.
+only when intent changes. Track delivery in GitHub issues. Group designs,
+decisions and research by year and month. Use topic names for files and keep
+exact dates inside the documents. Follow legacy pointers before editing.
 
 ## Read for the task
 

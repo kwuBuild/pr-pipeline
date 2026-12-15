@@ -314,7 +314,7 @@ the terminal label remains authoritative and scratch is retained for recovery.
 
 ## Held engines
 
-GitHub's `ai:needs-human-decision` and `ai:blocked` labels are the durable record
+GitHub's `ai:needs-human-decision` label is the durable record
 that a dispatch is awaiting a human decision. There is no local receipt: on every
 cadence observation the tick re-reads the labels of each occupied identity with a
 bounded `gh <kind> view --json labels`, which resolves open, closed, and merged
@@ -622,7 +622,7 @@ Use these tick-log entries to find which branch a PR took:
 | `fixer_input` | The fixer selected an input; admission and launch can still fail. `details.kind` is `review` or `approved`, and `details.author` names the comment author. | None. |
 | `escalate`, reason `no trusted pipeline review comment or approved reviewer comment found — nothing to fix` | No operator review exists, and no approved comment is newer than the last pipeline comment. | Post a PR conversation comment or submit a change-request/comment review from the operator login or `approved_reviewers`. Only one leading review marker is allowed; inline-only threads do not start fixes. |
 | `resume` | A newer approved comment moved the PR from `ai:needs-human-decision` to `ai:changes-requested`. | None; the fixer runs when admission allows. |
-| `hold_retained` | The held PR kept its hold: `ai:blocked` or another workflow label, a local `dispatch.json`, unreadable labels, a failed relabel, an unreadable `.receipts/pr-<N>-approved-inputs.json`, a newest approved input that already started a fix, or the configured round cap (`ai:max-iterations`). | Remove the named label or resolve the marker; for an already-used comment, post a new comment. A failed read retries next tick. |
+| `hold_retained` | The held PR kept its hold: another `ai:` label (known or unknown) other than `ai:changes-requested`, a local `dispatch.json`, unreadable labels, a failed relabel, an unreadable `.receipts/pr-<N>-approved-inputs.json`, a newest approved input that already started a fix, or the configured round cap (`ai:max-iterations`). | Remove the named label or resolve the marker; for an already-used comment, post a new comment. A failed read retries next tick. |
 | `comment_history_refused` | History was incomplete, changed between reads, or an approved comment had unknown edit provenance. | Retry; no label changed and no engine started. |
 
 An unreadable approved-input receipt also emits `hold_retained` at `stage: review`

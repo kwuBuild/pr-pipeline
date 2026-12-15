@@ -200,7 +200,7 @@ the label was never an acquisition lock — see the lease → launch → relabel
 under "File-based handoff".
 
 Loop supervision is intentionally narrower than admission. An occupied item
-carrying `ai:needs-human-decision` or `ai:blocked` still consumes its admission
+carrying the `ai:needs-human-decision` hold still consumes its admission
 slot, but is excluded from cadence when — and only when — the pipeline has no
 pending action on it. That question is answered by *liveness*, not by the
 classify state: while the recorded process or its group is alive, the pipeline
@@ -319,7 +319,7 @@ pr:ai:reviewing
 pr:ai:changes-requested
     ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: latest operator review, or a newer approved comment/submitted review)
 
-pr:ai:needs-human-decision   (no ai:blocked or other workflow label, no local marker)
+pr:ai:needs-human-decision   (no other ai: label except ai:changes-requested, no local marker)
     ──[unused approved input newer than the last pipeline action, below round cap]──▶ pr:ai:changes-requested   (resume)
 
 pr:ai:fixing
@@ -366,11 +366,10 @@ dispatch marker}` and folds the current label into a single tested decision
   confirmation read (logged unverified) all retain the marker for an idempotent
   retry — only a verified read can rule out a hold added concurrently with the
   mutation, and a transition that actually landed completes its bookkeeping
-  through the already-converged early return on the next tick. Human holds (`ai:needs-human-decision`, `ai:blocked`)
-  outrank the marker: the pipeline never produces `ai:blocked` and only pairs
-  `ai:needs-human-decision` with an in-flight label when its own harvest target
-  is that label, so seeing either next to pipeline custody means the hold is
-  *treated as human-set*. It cannot be proven human-set: a dispatched implementer
+  through the already-converged early return on the next tick. The human hold,
+  `ai:needs-human-decision`, outranks the marker: the pipeline only pairs it
+  with an in-flight label when its own harvest target is that label, so seeing
+  it next to pipeline custody means the hold is *treated as human-set*. It cannot be proven human-set: a dispatched implementer
   or fixer runs under the operator's full environment and shares the tick's
   GitHub token, so an engine-set label is indistinguishable from a human's down
   to the timeline actor. The engine prompts and `docs/guides/pr-guidelines.md`
@@ -381,8 +380,8 @@ dispatch marker}` and folds the current label into a single tested decision
   not harvested*: after process-group death the tick prepares evidence,
   publishes the validated engine outcome, releases only its in-flight label,
   and finalizes the archive — the exact hold is never mutated. Reconciliation
-  does not converge a held item onto `ai:needs-human-decision` (or fold
-  `ai:blocked` into it): the hold is already the human's own writing, and
+  does not converge a held item onto `ai:needs-human-decision`: the hold is
+  already the human's own writing, and
   converging it would replace that writing with the pipeline's terminal label —
   the authority behavior that was removed. A live or hung engine with dual
   labels keeps custody of its scratch: live defers escalation until the engine

@@ -185,7 +185,7 @@ The stations sit on a grid of five columns and two rows:
 | Row | Column 1 | Column 2 | Column 3 | Column 4 | Column 5 |
 |---|---|---|---|---|---|
 | 1 | Queued | Implementing | Awaiting review | Reviewing | Ready for you |
-| 2 | Needs decision | Blocked | Fixing | Waiting for fixer | Round limit |
+| 2 | Needs decision | (empty) | Fixing | Waiting for fixer | Round limit |
 
 The map draws these transitions as arrows:
 
@@ -198,10 +198,10 @@ The map draws these transitions as arrows:
 7. Fixing to Awaiting review, when the fix is pushed and the PR is labeled
    `ai:revised`.
 
-The map does not draw an arrow into Needs decision, Blocked or Round limit:
+The map does not draw an arrow into Needs decision or Round limit:
 
-- A human hold can apply at any stage, so the two hold stations sit apart with
-  the label "Human holds · can apply at any stage".
+- A human hold can apply at any stage, so the hold station sits apart with the
+  label "Human hold · can apply at any stage".
 - More than one path sets the round limit, so its station carries the caption
   "No further automatic fix round" instead of an arrow. Section 4.2 owns when
   the label is set.
