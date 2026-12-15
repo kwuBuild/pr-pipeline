@@ -632,6 +632,8 @@ engine = os.environ.get("LOOP_TEST_ENGINE", "claude")
 with (root / "calls.jsonl").open("a") as log:
     log.write(json.dumps([engine, *sys.argv[1:]]) + "\\n")
 (root / "engine-route.json").write_text(json.dumps({
+    "terminal_routes": sorted({"ORCA_PANE_KEY", "CMUX_SURFACE_ID"}.intersection(os.environ)),
+    "background_writer": os.getenv("PR_PIPELINE_BACKGROUND_WRITER"),
     "argv": sys.argv[1:], "effort": os.environ.get("CLAUDE_CODE_EFFORT_LEVEL"), "cwd": os.getcwd(),
 }))
 (root / "engine-started").touch()

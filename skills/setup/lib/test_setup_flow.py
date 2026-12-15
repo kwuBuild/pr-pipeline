@@ -71,8 +71,11 @@ def doubles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
 @pytest.mark.parametrize("stage", ["implement", "fix"])
 @pytest.mark.parametrize("denied", [False, True])
 def test_codex_probe_exercises_verification_commit_and_push(tmp_path, monkeypatch, stage, denied):
+    monkeypatch.setenv("TMUX_PANE", "%42")
     binary = tmp_path / "codex"
-    binary.write_text(f"#!{sys.executable}\n" + '''import json, subprocess, sys
+    binary.write_text(f"#!{sys.executable}\n" + '''import json, os, subprocess, sys
+assert "TMUX_PANE" not in os.environ
+assert os.environ["PR_PIPELINE_BACKGROUND_WRITER"] == "1"
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.171.0")
     raise SystemExit(0)

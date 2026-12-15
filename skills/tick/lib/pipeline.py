@@ -140,8 +140,8 @@ WORKFLOW_LABELS = frozenset(
 # label when its own harvest target is that label, so the hold coexisting with
 # pipeline custody is treated as human-set, and outranks the dispatch marker.
 #
-# "Treated as" rather than "is": a dispatched implementer or fixer runs under the
-# operator's full environment and can reach `gh pr edit`, so it can label its own
+# "Treated as" rather than "is": a dispatched implementer or fixer inherits the
+# operator's credentials and can reach `gh pr edit`, so it can label its own
 # item mid-run. Nothing here can tell that apart from a human hold — engines share
 # the tick's token, so even the timeline actor matches. The engine prompts and
 # pr-guidelines.md ("Pipeline label authority") close the engine-set route by
