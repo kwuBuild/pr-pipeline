@@ -12,12 +12,12 @@ file and linked guidance is not for you.** Do not add, remove, or change any
 completion sentinel in your dispatch prompt; the harvest owns PR creation and
 label transitions. An engine-set label becomes a human hold that can override
 its final result. See
-[Pipeline label authority](docs/working/pr-guidelines.md#pipeline-label-authority).
+[Pipeline label authority](docs/guides/pr-guidelines.md#pipeline-label-authority).
 
 For interactive work:
 - Preserve existing user changes; use an isolated worktree when needed. Fetch
   the remote base before branching or relying on project status/base comparisons.
-- Follow the issue/PR workflow in [PR guidelines](docs/working/pr-guidelines.md)
+- Follow the issue/PR workflow in [PR guidelines](docs/guides/pr-guidelines.md)
   when picking up, publishing, reviewing, or revising work. Check pipeline custody
   before changing labels. Keep author-led self-review, including subagent checks,
   separate from independent PR approval: retain `ai:implemented` or `ai:revised`
@@ -30,6 +30,14 @@ For interactive work:
   `mkdir -p tmp` first. Follow the linked templates and commit rules at publication.
   Keep internal task codes out of branch names, commits, and PRs.
 
+## Documentation
+
+Use the [documentation index](docs/index.md) to find the owner of a topic.
+Update current references and guides when behavior changes. Change a design
+only when intent changes. Track delivery in GitHub issues. Group designs,
+decisions and research by year and month. Use topic names for files and keep
+exact dates inside the documents. Follow legacy pointers before editing.
+
 ## Read for the task
 
 Read relevant sections, not whole reference documents. Follow a named symbol or
@@ -40,16 +48,16 @@ contract into adjacent owners when needed; a wording fix needs no runtime tour.
 | Run the pipeline | [Tick operator SOP](skills/tick/SKILL.md) |
 | Operator commands, configuration, observability | [Tick README](skills/tick/README.md) |
 | Diagnose a failed run or recovery | [Tick diagnostics](skills/tick/DEBUG.md) |
-| Change dispatch, harvest, custody, or cadence | Relevant sections of [internals](docs/working/pr-pipeline-internals.md) and [architecture rationale](docs/architecture.md) |
-| Plugin distribution or migration work | Matching section of [distribution design](docs/working/plugin-distribution-design.md); verify status against live code/issues |
-| Cut a release or bump the plugin version | [Release process](docs/working/release-process.md) |
+| Change dispatch, harvest, custody, or cadence | Relevant sections of [internals](docs/reference/pr-pipeline-internals.md) and [architecture rationale](docs/architecture/overview.md) |
+| Plugin distribution or migration work | Matching section of [distribution design](docs/designs/2026/09/plugin-distribution.md); verify status against live code/issues |
+| Cut a release or bump the plugin version | [Release process](docs/guides/release-process.md) |
 | Dispatch, harvest, launch or GitHub mutation review | [Control-plane review](skills/automation-control-plane-review/SKILL.md) |
 | Marker custody, evidence retention or recovery review | [Durability review](skills/durability-boundary-review/SKILL.md) |
 | Loop scheduling, liveness or stop-condition review | [Cadence review](skills/loop-cadence-contract-review/SKILL.md) |
 | Runtime or workflow proof | [Definition of done](skills/definition-of-done/SKILL.md) |
 | Respond to review findings | [Review response hygiene](skills/review-response-hygiene/SKILL.md) |
-| Issues, PRs, review publication, labels | Relevant section of [PR guidelines](docs/working/pr-guidelines.md) |
-| Create a commit | [Commit guidelines](docs/working/commit-guidelines.md) |
+| Issues, PRs, review publication, labels | Relevant section of [PR guidelines](docs/guides/pr-guidelines.md) |
+| Create a commit | [Commit guidelines](docs/guides/commit-guidelines.md) |
 
 ## Skills and context
 

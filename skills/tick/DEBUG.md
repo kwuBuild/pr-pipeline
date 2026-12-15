@@ -787,7 +787,7 @@ invalid or oversized output from a valid `needs_human_decision` report.
 render, including oversized content. Do not truncate the source to force
 publication. A failed archive, post, or relabel retains the marker and source
 for retry. A missing or mismatched completion version is not accepted as legacy
-completion. See the [report contract](../../docs/working/reviewer-report-contract.md)
+completion. See the [report contract](../../docs/reference/reviewer-report-contract.md)
 for recovery ownership and compatibility.
 
 ## Codex write-stage failures

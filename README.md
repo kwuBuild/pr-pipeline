@@ -380,12 +380,15 @@ use: `definition-of-done`, `review-response-hygiene`,
 
 ## Documentation
 
+Use the [Documentation index](docs/index.md) to find current contracts,
+contributor guides, designs and trial records.
+
 | Read this | For |
 |---|---|
 | [Operator guide](skills/tick/README.md) | Commands, configuration, engine options, and observability |
 | [Diagnostics](skills/tick/DEBUG.md) | Failed runs, recovery, and invariants |
-| [Architecture](docs/architecture.md) | Why the control plane has its current design |
-| [Internals](docs/working/pr-pipeline-internals.md) | Code map for dispatch, harvest, and custody |
+| [Architecture](docs/architecture/overview.md) | Why the control plane has its current design |
+| [Internals](docs/reference/pr-pipeline-internals.md) | Code map for dispatch, harvest, and custody |
 | [Changelog](CHANGELOG.md) | Changes in each release and upgrade steps |
 
 ## Project status
@@ -397,8 +400,8 @@ that an upgrade needs.
 ## Contributing
 
 Read [AGENTS.md](AGENTS.md) first. It links the
-[PR guidelines](docs/working/pr-guidelines.md),
-[commit guidelines](docs/working/commit-guidelines.md), and test commands. Run
+[PR guidelines](docs/guides/pr-guidelines.md),
+[commit guidelines](docs/guides/commit-guidelines.md), and test commands. Run
 the tests with a Python 3.11 or later interpreter:
 
 ```bash

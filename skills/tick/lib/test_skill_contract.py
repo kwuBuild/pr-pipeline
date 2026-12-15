@@ -61,8 +61,8 @@ DONE_WHY = (
     / "why.md"
 )
 POLICY_CONFIG = Path(__file__).parent.parent / "config.toml"
-GUIDELINES = REPO_ROOT / "docs/working/pr-guidelines.md"
-INTERNALS = REPO_ROOT / "docs/working/pr-pipeline-internals.md"
+GUIDELINES = REPO_ROOT / "docs/guides/pr-guidelines.md"
+INTERNALS = REPO_ROOT / "docs/reference/pr-pipeline-internals.md"
 
 # --- Plugin packaging ---
 
@@ -383,7 +383,7 @@ def test_no_operator_surface_runs_the_pipeline_through_uv() -> None:
     # command, and the launcher scripts are read as documentation of themselves.
     surfaces = (
         *_INSTALL_PORTABLE_DOCS,
-        REPO_ROOT / "docs/architecture.md",
+        REPO_ROOT / "docs/architecture/overview.md",
         TICK_SH,
         RESOLVE_SH,
     )
@@ -1767,7 +1767,7 @@ def test_root_agent_docs_route_only_to_documents_that_exist(agent_doc: str) -> N
 
 
 @pytest.mark.parametrize(
-    "workflow_doc", ["CLAUDE.md", "AGENTS.md", "docs/working/pr-guidelines.md"]
+    "workflow_doc", ["CLAUDE.md", "AGENTS.md", "docs/guides/pr-guidelines.md"]
 )
 def test_workflow_docs_use_the_label_vocabulary_the_tick_implements(
     workflow_doc: str,

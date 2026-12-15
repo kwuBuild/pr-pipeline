@@ -177,7 +177,7 @@ gh pr view 100 --json author,headRepository,isCrossRepository \
 # relabel work it cannot prove it owns — but the dashboard reads only this
 # machine's markers, so an absent engine row is not custody proof for an operator
 # either. Recovery needs out-of-band confirmation. See
-# docs/architecture.md -> "Why custody is not inferred, and not yet proven".
+# docs/architecture/overview.md -> "Why custody is not inferred, and not yet proven".
 "$PY" "$PIPELINE" reconcile-dispatch \
   --dispatch dispatch.json --pr 100 [--stage review] --current-label ai:reviewing \
   --classify-state complete|live|stale|hung|launching \

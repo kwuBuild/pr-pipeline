@@ -113,7 +113,7 @@ Check these invariants explicitly:
      that specific action. For example, a valid `launching` marker on an item
      still in custody can justify escalation if a paid engine may still be
      running. See
-     [Why custody is not inferred, and not yet proven](../../docs/architecture.md#why-custody-is-not-inferred-and-not-yet-proven).
+     [Why custody is not inferred, and not yet proven](../../docs/architecture/overview.md#why-custody-is-not-inferred-and-not-yet-proven).
 
 ## Required Probe Matrix
 

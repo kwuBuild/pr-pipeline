@@ -3,7 +3,7 @@
 This file records each pr-pipeline release. The version in
 `.claude-plugin/plugin.json` is the release key: installed users receive a
 change only when that version changes. The
-[release process](docs/working/release-process.md) explains how to cut a
+[release process](docs/guides/release-process.md) explains how to cut a
 release.
 
 Each entry lists the changes users notice and any step that users must do
