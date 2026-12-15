@@ -12,8 +12,27 @@ Before 1.0.0, a minor version can contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- The label vocabulary includes three planning labels: `ai:goal`,
+  `ai:proposed`, and `ai:planned`. Setup provisions them. The status
+  dashboard lists items that carry one under **PLANNING ITEMS**, not as parked
+  items. The tick never adds a planning label. A planning label is not a hold:
+  when the tick harvests work that it already holds, its label convergence
+  removes a planning label as it removes any other `ai:` label except the
+  stage's target.
+
 ### Changed
 
+- The tick never picks up an issue or a pull request that carries a planning
+  label, whatever other labels it carries. An approval that stops halfway,
+  with `ai:planned` and `ai:available` on one issue, no longer starts an
+  implementer.
+- The tick no longer picks up an item with a stage label that its type cannot
+  carry: an issue with `ai:available` and a pull request label such as
+  `ai:ready-for-human`, or a pull request with `ai:available`. Earlier releases
+  dispatched both. Dispatch and the loop's cadence apply the same rule, so such
+  an item also does not keep the loop awake.
 - Reviewers now publish the same advisory output-recency heartbeat as
   implementers and fixers. Status and stall notifications use the resolved
   stall threshold and startup grace. Heartbeat write failures do not change
@@ -31,6 +50,46 @@ Before 1.0.0, a minor version can contain breaking changes.
   `review_timeout_seconds = 1200` is incompatible. Raise the configured review
   deadline or lower the stall threshold (which must remain greater than 600).
   Startup does not change either explicit value or disable reviewer stalls.
+- After the upgrade and before you start the loop, provision the labels again
+  on each target repository. Run
+  `~/.claude/pr-pipeline/bin/pr-pipeline labels provision` from the target
+  checkout, or run `/pr-pipeline:setup` for it. Each tick checks the
+  vocabulary at startup. While `ai:goal`, `ai:proposed`, or `ai:planned` is
+  missing, every tick exits 3 with `startup_labels_invalid` and names the
+  missing labels. Provisioning creates only the missing labels and keeps
+  existing ones unchanged.
+- Before you repair any label or run the tick again, in one-shot or loop
+  mode, find the planning-label items that an earlier release dispatched. A
+  planning label does not hold such an item: its next harvest sets the next
+  label and removes the planning label, and the tick can dispatch the next
+  engine in the same tick. The labels do not show which items these are, because dispatch
+  writes the dispatch marker before it changes the label. So an item under
+  pipeline custody can still carry its pickup label, such as `ai:available` or
+  `ai:changes-requested`. For each item under **PLANNING ITEMS**, whatever its
+  other labels are, look for `.claude/worktrees/issue-<N>/dispatch.json` or
+  `.claude/worktrees/pr-<N>/dispatch.json` on each machine and checkout that
+  runs the tick for the repository.
+  - If a marker exists and the operator did not mean that work to run, add
+    `ai:needs-human-decision` and change no other label on the item. The hold
+    stops the workflow: the tick does not advance the stage or remove the
+    planning label. It does not stop an engine that is already running. That
+    engine continues until it exits or until the tick stops it at its
+    dispatch deadline, and a push that it makes before then stays.
+  - If an item has an in-flight label (`ai:implementing`, `ai:reviewing`, or
+    `ai:fixing`) and no machine has its marker, confirm with the person who
+    picked it up by hand. The tick leaves a markerless in-flight item alone.
+
+  The
+  [PR guidelines](docs/working/pr-guidelines.md#check-custody-before-a-planning-label-repair)
+  give the full check.
+- An issue that carries a planning label and `ai:available` is no longer
+  dispatched. The status dashboard's **PLANNING ITEMS** section shows each such
+  item with all of its labels. After the check above, repair each one that no
+  machine holds under a marker, by its planning label, as the
+  [PR guidelines](docs/working/pr-guidelines.md#which-label-wins) describe. On
+  a Goal, keep `ai:goal` and remove `ai:available`. Remove `ai:planned` only to
+  start an approved issue, and decide on a draft's approval before you remove
+  `ai:proposed`.
 
 ## [0.3.0] - 2026-11-15
 

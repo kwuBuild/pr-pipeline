@@ -82,16 +82,16 @@ reviewer heartbeat and the 3600-second review deadline
 | Tick evidence | What retained logs say about ticks. Process identity is a separate observation from the #117 classifier. |
 | Event feed | `pr-pipeline events --json` emits [version 1 events](../../skills/status/EVENTS.md#json-lines-version-1) on stdout and [version 1 reader health](../../skills/status/EVENTS.md#reader-health-version-1) on stderr. |
 
-The complete label vocabulary is the 11 `LABEL_*` constants in
+The complete label vocabulary is the `LABEL_*` constants in
 `skills/tick/lib/pipeline.py` (`pipeline.WORKFLOW_LABELS`): `ai:available`,
 `ai:implementing`, `ai:implemented`, `ai:revised`, `ai:reviewing`, `ai:fixing`,
 `ai:changes-requested`, `ai:ready-for-human`, `ai:max-iterations`,
-`ai:needs-human-decision`, `ai:blocked`. `labels.py vocabulary` prints this set
-as JSON. Planning Phase 1 adds the planning labels `ai:goal`, `ai:proposed` and
-`ai:planned` to the vocabulary
-([planning design §5.7](planning-and-dependency-design.md#57-phase-1-changes-and-verification)). Until then,
-the monitor matches them by name. They are not stage labels, so they never
-count toward section 4.2, row 5, or toward Parked items (C12).
+`ai:needs-human-decision`, `ai:blocked`, and the planning labels `ai:goal`,
+`ai:proposed` and `ai:planned` (`pipeline.PLANNING_LABELS`,
+[planning design §5.7](planning-and-dependency-design.md#57-phase-1-changes-and-verification)).
+`labels.py vocabulary` prints this set as JSON, and `labels.py planning` prints
+the planning labels. They are not stage labels, so they never count toward
+section 4.2, row 5, or toward Parked items (C12).
 
 ## 1. User questions, in priority order
 

@@ -28,6 +28,10 @@
 #                        and minutes left before the hung-deadline.
 #   PIPELINE STATE     — every open PR/issue carrying an ai: pipeline label,
 #                        grouped by label so the queue is visible at a glance.
+#                        Planning labels have their own section below; without
+#                        Python they stay here as raw rows.
+#   PLANNING ITEMS     — items with ai:goal, ai:proposed, or ai:planned, with
+#                        all their ai: labels. The tick never dispatches these.
 #   PARKED ITEMS       — items with unknown ai: labels and no known workflow
 #                        label; no dispatch query selects these items.
 
@@ -180,6 +184,30 @@ if ! ITEMS=$(gh api --hostname github.com \
   echo "WARN: GitHub pipeline state unavailable; could not read all open items." >&2
 fi
 
+# Planning labels come from the installed vocabulary, like the parked check
+# below. Classify before the label rows: the rows leave the planning labels to
+# their own section only when that section can show them. Otherwise
+# PLANNING_LABELS stays empty and the raw rows keep every ai: label.
+PLANNING_LABELS=""
+PLANNING_ROWS=""
+PLANNING_ERROR="Python planning-label read failed"
+if [[ -n "$ITEMS" && -n "$PY" ]] \
+   && PLANNING_LABELS=$("$PY" "$TICK_LIB/labels.py" planning 2>/dev/null \
+     | jq -ce 'if type == "array" and all(.[]; type == "string") then .
+               else error("invalid planning labels") end' 2>/dev/null); then
+  if ! PLANNING_ROWS=$(printf '%s' "$ITEMS" | jq -r --argjson planning "$PLANNING_LABELS" '
+      .[] | [.labels[].name | select(startswith("ai:"))] as $ai
+      | select(any($ai[]; . as $name | any($planning[]; . == $name)))
+      | "\(if has("pull_request") then "PR" else "issue" end)\t#\(.number)\t\($ai | sort | join(", "))\t\(.title[0:60])"
+    '); then
+    PLANNING_LABELS=""
+    PLANNING_ROWS=""
+    PLANNING_ERROR="planning classification failed"
+  fi
+else
+  PLANNING_LABELS=""
+fi
+
 for kind in PRs issues; do
   echo
   echo "PIPELINE STATE (open $kind by ai: label)"
@@ -189,18 +217,34 @@ for kind in PRs issues; do
   fi
   # Retain every ai: label, including markerless in-flight states and unknown
   # labels, even when Python is unavailable for the classification below.
+  # Planning labels leave these rows only when PLANNING ITEMS lists them.
   # The variable is `ai_label` because `label` is a jq keyword, and jq 1.6
   # rejects the whole program when a keyword names a variable.
   printf '%s' "$ITEMS" \
-    | jq -r --arg kind "$kind" '
+    | jq -r --arg kind "$kind" --argjson planning "${PLANNING_LABELS:-[]}" '
         .[] | select(has("pull_request") == ($kind == "PRs"))
         | . as $item
         | (.labels[].name | select(startswith("ai:"))) as $ai_label
+        | select(any($planning[]; . == $ai_label) | not)
         | "\($ai_label)\t#\($item.number)\t\($item.title[0:60])"
       ' \
     | sort \
     | awk -F'\t' '{ printf "  %-22s %-6s %s\n", $1, $2, $3 }'
 done
+
+echo
+PLANNING_NAMES=$(printf '%s' "${PLANNING_LABELS:-[]}" | jq -r 'join(", ")' 2>/dev/null)
+echo "PLANNING ITEMS (${PLANNING_NAMES:-planning labels} — tick never dispatches these)"
+if [[ -z "$ITEMS" ]]; then
+  echo "  (unavailable — GitHub read failed)"
+elif [[ -z "$PLANNING_LABELS" ]]; then
+  echo "  (unavailable — $PLANNING_ERROR; raw labels shown above)"
+elif [[ -n "$PLANNING_ROWS" ]]; then
+  printf '%s\n' "$PLANNING_ROWS" \
+    | awk -F'\t' '{ printf "  %-5s %-6s %-28s %s\n", $1, $2, $3, $4 }'
+else
+  echo "  (none)"
+fi
 
 echo
 echo "PARKED ITEMS (unknown ai: labels only — no dispatch query selects these)"

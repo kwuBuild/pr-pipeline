@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+import pipeline
 import pytest
 
 from test_review_reports import wait_for_engine_result
@@ -39,7 +40,9 @@ if "fetch" in args:
     raise SystemExit(0)  # offline origin/main is already seeded
 os.execv({real_git!r}, [{real_git!r}, *args])
 ''')
-    write_peer(bin_dir / "gh", '''
+    # The label read returns the installed vocabulary, so startup verification
+    # passes for every label that pipeline.py defines.
+    write_peer(bin_dir / "gh", f"VOCABULARY = {sorted(pipeline.WORKFLOW_LABELS)!r}\n" + '''
 import json, os, pathlib, sys
 args = sys.argv[1:]
 path = pathlib.Path(os.environ["OFFLINE_GITHUB"])
@@ -102,7 +105,7 @@ elif args[:2] == ["pr", "edit"]:
     path.write_text(json.dumps(s))
     payload = {}
 elif args[0] == "api" and "/labels?" in args[1]:
-    payload = [[{"name": "ai:" + name} for name in ("available", "blocked", "changes-requested", "fixing", "implemented", "implementing", "max-iterations", "needs-human-decision", "ready-for-human", "reviewing", "revised")]]
+    payload = [[{"name": name} for name in VOCABULARY]]
 elif args[:2] == ["api", "user"]:
     payload = {"login": "operator"}
 else:

@@ -486,6 +486,64 @@ def test_status_identifies_parked_issues_and_prs_across_all_pages(tmp_path):
     assert "state=open" in calls[0]
 
 
+def test_status_shows_planning_items_in_their_own_group(tmp_path):
+    """Planning labels are vocabulary: listed as planning, never as parked.
+
+    An interrupted approval (``ai:planned`` + ``ai:available``) keeps its
+    pickup label row in the pipeline state, and its planning row shows both
+    labels, so the operator sees the conflict.
+    """
+    repo = install_status_script(tmp_path)
+    pages = [
+        [status_item(i, "unlabelled", []) for i in range(1, 101)],
+        [status_item(201, "approved", ["ai:planned"]),
+         status_item(202, "draft", ["ai:proposed", "backlog"]),
+         status_item(203, "goal", ["ai:goal"]),
+         status_item(204, "half approved", ["ai:planned", "ai:available"]),
+         status_item(205, "planning PR", ["ai:revised", "ai:planned"], pr=True),
+         status_item(206, "queued", ["ai:available"]),
+         status_item(207, "parked", ["ai:parked"])],
+    ]
+
+    result = run_status(repo, pages=pages)
+
+    assert result.returncode == 0, result.stderr
+    planning = section(result.stdout, "PLANNING ITEMS", "PARKED ITEMS")
+    assert re.search(r"issue\s+#201\s+ai:planned\s+approved", planning), planning
+    assert re.search(r"issue\s+#202\s+ai:proposed\s+draft", planning), planning
+    assert re.search(r"issue\s+#203\s+ai:goal\s+goal", planning), planning
+    assert re.search(r"issue\s+#204\s+ai:available, ai:planned\s", planning), planning
+    assert re.search(r"PR\s+#205\s+ai:planned, ai:revised\s", planning), planning
+    assert "#206" not in planning and "#207" not in planning
+    assert "never dispatches" in planning
+    parked = section(result.stdout, "PARKED ITEMS", "LAST TICK")
+    assert re.search(r"issue\s+#207\s+ai:parked", parked), parked
+    assert not re.search(r"#20[1-6]\b", parked), parked
+    state = section(result.stdout, "PIPELINE STATE (open PRs", "PLANNING ITEMS")
+    assert re.search(r"ai:available\s+#204", state), state
+    assert re.search(r"ai:available\s+#206", state), state
+    assert re.search(r"ai:revised\s+#205", state), state
+    assert not re.search(r"ai:(goal|proposed|planned)\s", state), state
+
+
+def test_status_keeps_planning_labels_in_raw_rows_when_python_is_unavailable(tmp_path):
+    """Without the vocabulary the planning labels stay visible as raw rows."""
+    repo = install_status_script(tmp_path)
+    resolver = repo / ".claude/skills/tick/resolve-python.sh"
+    resolver.write_text(
+        "pr_pipeline_resolve_python() { return 1; }\n"
+        "pr_pipeline_python_requirement_error() { echo 'Python unavailable' >&2; }\n"
+    )
+
+    result = run_status(repo, pages=[[status_item(201, "approved", ["ai:planned"])]])
+
+    state = section(result.stdout, "PIPELINE STATE (open PRs", "PLANNING ITEMS")
+    assert re.search(r"ai:planned\s+#201", state), state
+    planning = section(result.stdout, "PLANNING ITEMS", "PARKED ITEMS")
+    assert "unavailable" in planning and "Python" in planning
+    assert "(none)" not in planning
+
+
 @pytest.mark.parametrize("failure", ["api", "malformed"])
 def test_status_reports_unavailable_items_instead_of_false_empty(tmp_path, failure):
     repo = install_status_script(tmp_path)
@@ -846,6 +904,12 @@ def run_status(
         capture_output=True,
         text=True,
     )
+
+
+def section(stdout: str, start: str, end: str) -> str:
+    """Return the dashboard text from the ``start`` heading to the ``end`` one."""
+    assert start in stdout, stdout
+    return stdout.split(start, 1)[1].split(end, 1)[0]
 
 
 def status_item(number, title, labels, *, pr=False):

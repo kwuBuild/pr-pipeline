@@ -83,16 +83,22 @@ does not enforce `[scan] repos` because it reads no TOML; the tick enforces that
 operator scope before doing any work.
 
 The GitHub sections read every page of open issues and PRs, grouped by label.
+**PLANNING ITEMS** lists each item that carries a planning label (`ai:goal`,
+`ai:proposed`, or `ai:planned`) with all of its `ai:` labels, and the label
+rows above it omit the planning labels. The tick never dispatches these items,
+so an item that also carries a pickup label, such as an approval that stopped
+halfway, shows that conflict here.
 **PARKED ITEMS** separately lists items with one or more unknown `ai:` labels
 and no known workflow label. No dispatch query selects these items; deciding
 whether to change their labels belongs to the repository owner. Items also
 carrying a known label stay in the ordinary label sections.
 
 The known vocabulary comes from the installed `pipeline.py` constants through
-`labels.py vocabulary`. When Python cannot load it, raw label rows remain
-visible and parked-item classification says unavailable. A failed GitHub read
-also says unavailable, rather than reporting an empty pipeline. The dashboard
-never provisions, renames, or deletes labels.
+`labels.py vocabulary`, and the planning labels through `labels.py planning`.
+When Python cannot load them, raw label rows remain visible, including the
+planning labels, and the planning and parked classifications say unavailable.
+A failed GitHub read also says unavailable, rather than reporting an empty
+pipeline. The dashboard never provisions, renames, or deletes labels.
 
 ## Local event feed
 

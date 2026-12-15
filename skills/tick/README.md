@@ -129,6 +129,21 @@ failure. Unknown labels do not block a tick. The status dashboard's **PARKED
 ITEMS** section keeps items with only unknown `ai:` labels visible across all
 pages of open issues and PRs.
 
+The vocabulary includes three planning labels: `ai:goal`, `ai:proposed`, and
+`ai:planned`. The operator sets them upstream of `ai:available`; the tick
+never adds one. A planning label is not a hold: when the tick harvests work
+that it already holds under a dispatch marker, its label convergence still
+removes every `ai:` label except the stage's target, a planning label
+included. Only a hold label stops that convergence. The shared pickup rule,
+`pipeline.resolve_pickup_eligibility`, never picks up an issue or a PR that
+carries a planning label, whatever other labels it carries. It also refuses an
+item with a stage label that its type cannot carry: a PR stage label on an
+issue, or `ai:available` on a PR. Dispatch logs each refusal as a `skip` with
+its reason and `blocking_labels`, and every cadence probe applies the same rule.
+The status dashboard lists these items under **PLANNING ITEMS**, not as parked.
+The rules and the issue lifecycle are in the
+[PR guidelines](../../docs/working/pr-guidelines.md#planning-labels).
+
 ```bash
 # 1. One-time: verify the Codex binary and schema (required before first reviewer dispatch)
 ~/.claude/pr-pipeline/bin/pr-pipeline preflight
@@ -546,9 +561,10 @@ The existing human-hold priority applies: `ai:needs-human-decision` is terminal
 even beside another workflow label, including a live engine's label. The reason
 names all observed labels, and stopping does not release the marker.
 
-Non-dispatchable does not mean finished. A target with `ai:blocked`, no `ai:`
-label and no closing PR, or conflicting workflow labels reports `not terminal`
-and continues polling. Quiet heartbeats do not stop an unfinished target.
+Non-dispatchable does not mean finished. A target with `ai:blocked`, a planning
+label, no `ai:` label and no closing PR, or conflicting workflow labels reports
+`not terminal` and continues polling. Quiet heartbeats do not stop an
+unfinished target.
 Unreadable scope, item, or control-plane state stays on the short poll and
 cannot prove completion. No target check bypasses startup or reconciliation
 failures.
@@ -616,8 +632,9 @@ Normal flow of one tick with a list:
    between joins the scope.
 
 `--only` does not bypass trust, eligibility, reconciliation, or admission
-gates. A listed issue by another author, a held item, or an item at an
-in-flight label is skipped exactly as in a full-queue tick.
+gates. A listed issue by another author, a held item, an item at an
+in-flight label, or an item with a planning label or a stage label that its
+type cannot carry is skipped exactly as in a full-queue tick.
 
 Input rules. Tokens are `#N` (issue) or `pr:N` (PR) with a positive number,
 separated by commas; spaces around tokens are ignored. A duplicate keeps its

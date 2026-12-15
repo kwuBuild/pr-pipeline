@@ -1,5 +1,8 @@
 """Offline process proof of ``--only`` through the real ``tick.sh`` CLI.
 
+The same harness also proves the shared pickup rule's planning precedence in
+each run mode: the full queue, ``--only``, and a positional target.
+
 Only GitHub, fetch, engine, and notification executables are local shims; the
 tick, its git worktrees, markers, admission cap, and harvest are production
 code. Run from the pipeline checkout::
@@ -316,6 +319,63 @@ def test_listed_prs_beyond_the_queue_page_reach_review_and_fix_gates(only_repo):
                 and int(call[3]) >= 1000], "an unlisted PR must receive no read"
     assert not [call for call in tick_calls if call[2:3] in (["edit"], ["comment"])]
     assert items(repo) == state
+
+
+def test_full_queue_tick_never_launches_a_planning_or_wrong_type_item(only_repo):
+    """An interrupted approval or a stray label never starts an engine.
+
+    ``ai:planned`` beside ``ai:available`` is an approval that stopped halfway;
+    the other two items carry a stage label that their type cannot carry or a
+    planning label on a PR. The tick launches only the plain control issue and
+    writes no label on any refused item.
+    """
+    repo, env = only_repo
+    refused = {
+        "issue:5": ["ai:planned", "ai:available"],
+        "issue:6": ["ai:available", "ai:ready-for-human"],
+        "pr:7": ["ai:revised", "ai:planned"],
+        "pr:9": ["ai:revised", "ai:available"],
+    }
+    write_items(repo, {**refused, "issue:8": ["ai:available"]})
+
+    result = run_tick(repo, env)
+
+    assert result.returncode == 0, result.stderr
+    assert not (repo / "unexpected").exists(), (repo / "unexpected").read_text()
+    state = items(repo)
+    assert {key: state[key] for key in refused} == refused
+    assert state["issue:8"] == ["ai:implementing"]
+    markers = sorted(path.parent.name for path in
+                     (repo / ".claude/worktrees").glob("*/dispatch.json"))
+    assert markers == ["issue-8"]
+    edits = [call for call in calls(repo) if call[2:3] in (["edit"], ["comment"])]
+    assert [call[1:4] for call in edits] == [["issue", "edit", "8"]]
+    skips = {(entry["stage"], entry["pr"]): entry for entry in log_entries(repo)
+             if entry["phase"] == "dispatch" and entry["action"] == "skip"}
+    assert "planning label" in skips[("implement", 5)]["reason"]
+    assert skips[("implement", 5)]["details"]["blocking_labels"] == ["ai:planned"]
+    assert "cannot carry" in skips[("implement", 6)]["reason"]
+    assert "planning label" in skips[("review", 7)]["reason"]
+    assert "cannot carry" in skips[("review", 9)]["reason"]
+
+
+@pytest.mark.parametrize("argv", [("--only", "#5"), ("#5",)])
+def test_scoped_tick_never_launches_an_interrupted_approval(only_repo, argv):
+    """``--only`` and a positional target apply the same pickup rule."""
+    repo, env = only_repo
+    state = {"issue:5": ["ai:planned", "ai:available"]}
+    write_items(repo, state)
+
+    result = run_tick(repo, env, *argv)
+
+    assert result.returncode == 0, result.stderr
+    assert not (repo / "unexpected").exists(), (repo / "unexpected").read_text()
+    assert items(repo) == state
+    assert not list((repo / ".claude/worktrees").glob("*/dispatch.json"))
+    assert not [call for call in calls(repo) if call[2:3] in (["edit"], ["comment"])]
+    assert any(entry["action"] == "skip" and entry["pr"] == 5
+               and "planning label" in entry["reason"]
+               for entry in log_entries(repo))
 
 
 def test_startup_failure_banner_names_the_requested_list(only_repo):

@@ -131,6 +131,12 @@ LABEL_CHANGES_REQUESTED = "ai:changes-requested"
 LABEL_MAX_ITERATIONS = "ai:max-iterations"
 LABEL_NEEDS_HUMAN = "ai:needs-human-decision"  # escalation terminal
 LABEL_BLOCKED = "ai:blocked"  # human-set: waiting on a dependency or decision
+# Planning labels (planning design §2.1). The operator, or an agent in the
+# operator's session, sets them upstream of ai:available. They are not stage
+# labels: the tick never sets them, and never picks up an item that carries one.
+LABEL_GOAL = "ai:goal"  # a Goal issue: a container that is never implemented
+LABEL_PROPOSED = "ai:proposed"  # a draft that the operator has not checked
+LABEL_PLANNED = "ai:planned"  # approved by the operator, but not started
 
 # Provisioning, startup verification, and status share this complete vocabulary.
 WORKFLOW_LABELS = frozenset(
@@ -155,6 +161,12 @@ WORKFLOW_LABELS = frozenset(
 # hold can never be swapped for the other. LABEL_NEEDS_HUMAN remains the label
 # the operator sees named first when both are present.
 HOLD_LABELS = frozenset({LABEL_NEEDS_HUMAN, LABEL_BLOCKED})
+
+# Planning labels belong on issues, upstream of ai:available. The shared pickup
+# rule refuses any item that carries one, issue or PR, whatever other labels it
+# carries: an approval that stops halfway (add ai:available, then remove
+# ai:planned) must leave an extra label that never starts work.
+PLANNING_LABELS = frozenset({LABEL_GOAL, LABEL_PROPOSED, LABEL_PLANNED})
 
 # The in-flight label each pipeline stage claims its item with. Sole source of
 # truth for the stage/label pairing; IN_FLIGHT_LABELS below is derived from it so
@@ -205,6 +217,25 @@ ENTITY_PICKUP_LABELS: dict[str, frozenset[str]] = {
         if STAGE_ENTITIES[stage] == entity
     )
     for entity in sorted(set(STAGE_ENTITIES.values()))
+}
+
+# Stage labels: every workflow label that is neither a hold nor a planning label.
+STAGE_LABELS = WORKFLOW_LABELS - HOLD_LABELS - PLANNING_LABELS
+
+# The stage labels each item type can carry. An issue carries only its own
+# stages' pickup and in-flight labels; every other stage label, including the
+# reviewer's terminals ai:ready-for-human and ai:max-iterations, is a PR label.
+# The pickup rule refuses an item that carries a stage label of the other type:
+# the tick never produces that state, so it cannot prove the item is free.
+_ISSUE_STAGE_LABELS = frozenset(
+    label
+    for stage, entity in STAGE_ENTITIES.items()
+    if entity == "issue"
+    for label in (*STAGE_PICKUP_LABELS[stage], STAGE_IN_FLIGHT_LABELS[stage])
+)
+ENTITY_STAGE_LABELS: dict[str, frozenset[str]] = {
+    "issue": _ISSUE_STAGE_LABELS,
+    "pr": STAGE_LABELS - _ISSUE_STAGE_LABELS,
 }
 
 # Shipped defaults for the operator-tunable values. A tick reads the operator's
@@ -695,6 +726,22 @@ def resolve_pickup_eligibility(
     an item cadence counts as work but dispatch permanently refuses holds the
     loop short of its quiescent stop forever, polling work no tick can take.
 
+    The rules apply in the precedence order of the planning design (§2.1). The
+    first rule that matches names the ``reason`` and the ``blocking`` labels:
+
+    1. A hold label wins over every other label.
+    2. An in-flight label means that an engine holds the item.
+    3. A planning label (``ai:goal``, ``ai:proposed``, ``ai:planned``) is
+       never picked up, on an issue or a PR. Nor is an item that carries a
+       stage label that its type cannot carry: a PR stage label on an issue,
+       or ``ai:available`` on a PR.
+    4. Exactly one pickup label for the entity makes the item a candidate.
+
+    Labels outside the vocabulary are ignored (rule 5). Two checks that the
+    design also lists belong to callers, because each needs a GitHub read: a
+    Goal without ``ai:goal`` (D6), and who added the pickup label (D18,
+    :func:`resolve_pickup_label_actor`).
+
     Pickup labels are counted across every stage for the entity, not within the
     calling stage. A PR at ``ai:implemented`` + ``ai:changes-requested`` shows
     exactly one review label and exactly one fix label, so a per-stage count
@@ -716,6 +763,14 @@ def resolve_pickup_eligibility(
     """
     label_set = set(labels)
 
+    holds = HOLD_LABELS & label_set
+    if holds:
+        return PickupEligibility(
+            label="",
+            reason="human hold label present",
+            blocking=tuple(sorted(holds)),
+        )
+
     in_flight = IN_FLIGHT_LABELS & label_set
     if in_flight:
         return PickupEligibility(
@@ -724,12 +779,20 @@ def resolve_pickup_eligibility(
             blocking=tuple(sorted(in_flight)),
         )
 
-    holds = HOLD_LABELS & label_set
-    if holds:
+    planning = PLANNING_LABELS & label_set
+    if planning:
         return PickupEligibility(
             label="",
-            reason="human hold label present",
-            blocking=tuple(sorted(holds)),
+            reason="planning label present; tick never picks up a planning item",
+            blocking=tuple(sorted(planning)),
+        )
+
+    wrong_type = (STAGE_LABELS - ENTITY_STAGE_LABELS.get(entity, frozenset())) & label_set
+    if wrong_type:
+        return PickupEligibility(
+            label="",
+            reason=f"stage label that a {entity} cannot carry",
+            blocking=tuple(sorted(wrong_type)),
         )
 
     pickup = ENTITY_PICKUP_LABELS.get(entity, frozenset()) & label_set
@@ -748,6 +811,166 @@ def resolve_pickup_eligibility(
             blocking=(resolved,),
         )
     return PickupEligibility(label=resolved, reason="", blocking=())
+
+
+# GitHub shows a deleted account's events as this placeholder user.
+_DELETED_ACCOUNT_LOGIN = "ghost"
+
+# A GraphQL type name (GraphQL spec, "Names"). A timeline node is skipped as
+# "not an add" only when its __typename is such a name; anything else cannot
+# prove which event the node records.
+_GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+
+# The one createdAt form that the D18 policy reads (see _parse_event_time).
+_EVENT_TIME = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,6}))?(Z|([+-])([0-9]{2}):([0-9]{2}))"
+)
+
+
+@dataclass(frozen=True)
+class PickupLabelActor:
+    """Whether the operator's login added an item's current pickup label (D18).
+
+    Attributes:
+        allowed: ``True`` only when the newest event that added the label was
+            made by the operator's login.
+        reason: Empty when ``allowed``; otherwise why the label is not proven.
+        actor: The login on the deciding event, or ``""`` when no event or no
+            actor login was found. A refusal log names this actor.
+    """
+
+    allowed: bool
+    reason: str
+    actor: str
+
+
+def resolve_pickup_label_actor(
+    events: object,
+    *,
+    label: str,
+    operator_login: str,
+) -> PickupLabelActor:
+    """Decide whether the operator's login added the current pickup label.
+
+    The one label-actor policy (planning design D18) that issue dispatch and
+    PR admission share. Anyone with triage access, and any bot with a write
+    token, can add a label, so a pickup label starts work only when the
+    operator's login added it. The tick writes its own labels under that same
+    login, so its stage changes pass. The function is pure: the caller reads
+    the item's label events and passes them in.
+
+    The newest event that added ``label`` decides. "Newest" uses each event's
+    ``createdAt`` time. Two events at the same time keep their order in the
+    list, and the later one wins, as in GitHub's timeline, which lists the
+    oldest event first. Removals and events for other labels do not count.
+
+    Every case except the operator's own event refuses: another login, a bot,
+    a deleted account, an actor that is not a user account, a missing actor, a
+    missing event, and a list or event that cannot be read. A list that cannot
+    be read refuses as a whole, because an unreadable node can be a newer add
+    by someone else. A node is unreadable when it is not an object, when its
+    ``__typename`` is missing or is not a GraphQL type name, or, for a
+    ``LabeledEvent``, when its label name is missing or empty or its
+    ``createdAt`` is not GitHub's exact timestamp form. That form is
+    ``YYYY-MM-DDTHH:MM:SS``, up to six fraction digits, and ``Z`` or a valid
+    ``±HH:MM`` offset (see ``_parse_event_time``). Any other form can be read
+    as the wrong instant, so it refuses instead.
+
+    Args:
+        events: The item's label events: a list of GraphQL ``timelineItems``
+            nodes, each with ``__typename``, ``createdAt``,
+            ``actor { __typename login }``, and ``label { name }``. A node
+            whose ``__typename`` names another event type, such as
+            ``UnlabeledEvent``, is skipped.
+        label: The pickup label that the item carries now.
+        operator_login: The operator login that the issue-author gate uses.
+            Logins compare exactly, as in that gate.
+
+    Returns:
+        A :class:`PickupLabelActor`.
+    """
+    def refuse(reason: str, actor: str = "") -> PickupLabelActor:
+        return PickupLabelActor(allowed=False, reason=reason, actor=actor)
+
+    if not operator_login:
+        return refuse("operator login unknown; cannot prove who added the label")
+    if not isinstance(events, list):
+        return refuse("label events unreadable")
+
+    newest: dict | None = None
+    newest_at: datetime.datetime | None = None
+    for event in events:
+        if not isinstance(event, dict):
+            return refuse("malformed label event")
+        kind = event.get("__typename")
+        if not isinstance(kind, str) or not _GRAPHQL_NAME.fullmatch(kind):
+            return refuse("malformed label event: no readable event type")
+        if kind != "LabeledEvent":
+            continue
+        event_label = event.get("label")
+        name = event_label.get("name") if isinstance(event_label, dict) else None
+        created_at = _parse_event_time(event.get("createdAt"))
+        if not isinstance(name, str) or not name or created_at is None:
+            return refuse("malformed label event")
+        if name != label:
+            continue
+        if newest_at is None or created_at >= newest_at:
+            newest, newest_at = event, created_at
+
+    if newest is None:
+        return refuse(f"no label event added {label}")
+
+    actor = newest.get("actor")
+    login = actor.get("login") if isinstance(actor, dict) else None
+    if not isinstance(login, str) or not login:
+        return refuse(f"missing actor on the event that added {label}")
+    kind = actor.get("__typename")
+    if kind == "Bot" or login.endswith("[bot]"):
+        return refuse(f"{label} was added by a bot", login)
+    if login == _DELETED_ACCOUNT_LOGIN:
+        return refuse(f"{label} was added by a deleted account", login)
+    if kind != "User":
+        return refuse(f"{label} was added by an actor that is not a user account", login)
+    if login != operator_login:
+        return refuse(f"{label} was added by another login", login)
+    return PickupLabelActor(allowed=True, reason="", actor=login)
+
+
+def _parse_event_time(value: object) -> datetime.datetime | None:
+    """Parse a label event's ``createdAt`` exactly, or return ``None``.
+
+    The supported form is the RFC 3339 date-time that GitHub sends:
+    ``YYYY-MM-DDTHH:MM:SS``, then an optional ``.`` with one to six digits,
+    then ``Z`` or a ``+HH:MM`` or ``-HH:MM`` offset. Digits are ASCII. An offset
+    hour is at most 23 and an offset minute at most 59. Every other form
+    returns ``None``, so the caller refuses: ``datetime.fromisoformat`` accepts
+    other ISO 8601 forms and normalizes an invalid offset such as ``+00:99``
+    into a different instant, and more than six fraction digits do not fit a
+    ``datetime`` without truncation, which can turn a newer event into a tie.
+    The date and time fields are range-checked by ``datetime`` itself.
+    """
+    if not isinstance(value, str):
+        return None
+    match = _EVENT_TIME.fullmatch(value)
+    if match is None:
+        return None
+    (year, month, day, hour, minute, second, fraction,
+     zone, sign, offset_hour, offset_minute) = match.groups()
+    if zone == "Z":
+        tz = datetime.timezone.utc
+    else:
+        if int(offset_hour) > 23 or int(offset_minute) > 59:
+            return None
+        offset = datetime.timedelta(hours=int(offset_hour), minutes=int(offset_minute))
+        tz = datetime.timezone(-offset if sign == "-" else offset)
+    try:
+        return datetime.datetime(
+            int(year), int(month), int(day), int(hour), int(minute), int(second),
+            int((fraction or "").ljust(6, "0")), tzinfo=tz,
+        )
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)

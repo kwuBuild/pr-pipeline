@@ -1,6 +1,10 @@
 # Planning and Dependency Design
 
-**Status: proposal.** Nothing here is shipped. For current runtime behavior, see
+**Status: proposal, partly shipped.** Phase 1 has started: the three planning
+labels are in the vocabulary, and the shared pickup rule applies §2.1
+precedence rules 1 to 5 (#154). The pure label-actor policy (D18) exists, but
+no caller reads label events yet. The rest of this document is not shipped.
+For current runtime behavior, see
 [architecture](../architecture.md), [internals](pr-pipeline-internals.md), and the
 [tick README](../../skills/tick/README.md).
 
@@ -453,7 +457,8 @@ Dispatch keeps today's order and today's `max_in_flight` cap. It does not read
 - a Goal, and an issue that carries a planning label (§2.1, rule 3);
 - an item with a stage label that its type cannot carry (§2.1, rule 3), for
   example an issue with `ai:available` and `ai:ready-for-human`, or a PR with
-  `ai:revised` and `ai:available`. Today's shared pickup rule admits both;
+  `ai:revised` and `ai:available`. The shared pickup rule admitted both
+  before #154, which added this exclusion;
 - an item whose pickup label someone other than the operator added (D18,
   below);
 - an issue that an open PR already closes (§2.4, issue row 8);
@@ -716,9 +721,11 @@ this design, at `ai:proposed`. Under this revision, `backlog` and the
 
 **How the current `tick` treats the trial**
 
-- `ai:planned`, `ai:proposed`, and `ai:goal` are unknown `ai:` labels. No
-  dispatch query selects an item that carries only unknown `ai:` labels, so
-  these issues stay parked.
+- Before #154, `ai:planned`, `ai:proposed`, and `ai:goal` were unknown `ai:`
+  labels. No dispatch query selects an item that carries only unknown `ai:`
+  labels, so these issues stayed parked. From #154 on, they are vocabulary
+  labels: the shared pickup rule refuses an item that carries one, and status
+  lists it under **PLANNING ITEMS**.
 - `tick` dispatches only `ai:available` issues.
 - `tick` ignores `backlog`, the `priority:*` labels, sub-issues, and `blockedBy`
   links, and it closes no Goal.

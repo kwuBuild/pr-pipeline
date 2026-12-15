@@ -2397,6 +2397,58 @@ def test_target_has_actionable_queue_sees_eligible_open_target() -> None:
         assert tick._target_has_actionable_queue(("pr", 578)) is True
 
 
+@pytest.mark.parametrize(
+    ("entity", "stage", "labels", "pickup"),
+    [
+        # Positive controls: the same harness admits a plain pickup label.
+        ("issue", "implement", ["ai:available"], "ai:available"),
+        ("pr", "review", ["ai:revised"], "ai:revised"),
+        # Planning design §5.7: none of these is picked up.
+        ("issue", "implement", ["ai:available", "ai:proposed"], None),
+        ("issue", "implement", ["ai:available", "ai:planned"], None),
+        ("issue", "implement", ["ai:available", "ai:goal"], None),
+        ("pr", "review", ["ai:revised", "ai:planned"], None),
+        ("issue", "implement", ["ai:available", "ai:ready-for-human"], None),
+        ("pr", "review", ["ai:revised", "ai:available"], None),
+    ],
+)
+def test_cadence_and_dispatch_agree_on_planning_precedence(
+    entity: str, stage: str, labels: list[str], pickup: str | None,
+) -> None:
+    """Dispatch and every cadence probe give one answer for each label set.
+
+    An item that cadence counts as work but dispatch refuses holds the loop
+    short of its quiescent stop forever. Each probe reads the same item: the
+    dispatch gate's point-read, the full-queue page, a positional target, and
+    an ``--only`` list.
+    """
+    import tick  # type: ignore[import-untyped]
+
+    item = {
+        "number": 41, "state": "OPEN", "author": {"login": TRUSTED_AUTHOR},
+        "labels": [{"name": name} for name in labels],
+    }
+
+    def fake_gh_json(*args: str) -> object:
+        if "closedByPullRequestsReferences" in args:
+            return {"closedByPullRequestsReferences": []}
+        return item
+
+    with mock.patch("tick.gh_text", return_value="\n".join(labels)):
+        dispatch = tick._resolve_dispatchable_pickup_label(
+            entity, 41, stage=stage, authoritative_in_flight=[], tick_log=None,
+        )
+    with mock.patch("tick.gh_json", side_effect=fake_gh_json):
+        target = tick._target_actionable_state((entity, 41))
+        only = tick._observe_only_state(
+            tick.OnlyScope(listed=((entity, 41),), items=((entity, 41),)),
+        ).actionable
+    queue = tick._any_dispatchable_item([item], entity)
+
+    assert dispatch == pickup
+    assert (queue, target, only) == (pickup is not None,) * 3
+
+
 def test_target_has_actionable_queue_skips_human_held_target() -> None:
     """A human hold on the target is a stop for dispatch, so also for cadence."""
     import tick  # type: ignore[import-untyped]
