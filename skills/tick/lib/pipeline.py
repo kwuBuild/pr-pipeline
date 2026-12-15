@@ -817,6 +817,12 @@ _DELETED_ACCOUNT_LOGIN = "ghost"
 # prove which event the node records.
 _GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 
+# The one createdAt form that the D18 policy reads (see _parse_event_time).
+_EVENT_TIME = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,6}))?(Z|([+-])([0-9]{2}):([0-9]{2}))"
+)
+
 
 @dataclass(frozen=True)
 class PickupLabelActor:
@@ -862,7 +868,10 @@ def resolve_pickup_label_actor(
     by someone else. A node is unreadable when it is not an object, when its
     ``__typename`` is missing or is not a GraphQL type name, or, for a
     ``LabeledEvent``, when its label name is missing or empty or its
-    ``createdAt`` is not a timestamp with a zone.
+    ``createdAt`` is not GitHub's exact timestamp form. That form is
+    ``YYYY-MM-DDTHH:MM:SS``, up to six fraction digits, and ``Z`` or a valid
+    ``±HH:MM`` offset (see ``_parse_event_time``). Any other form can be read
+    as the wrong instant, so it refuses instead.
 
     Args:
         events: The item's label events: a list of GraphQL ``timelineItems``
@@ -925,14 +934,39 @@ def resolve_pickup_label_actor(
 
 
 def _parse_event_time(value: object) -> datetime.datetime | None:
-    """Parse a GitHub ISO 8601 timestamp; return ``None`` unless it has a zone."""
+    """Parse a label event's ``createdAt`` exactly, or return ``None``.
+
+    The supported form is the RFC 3339 date-time that GitHub sends:
+    ``YYYY-MM-DDTHH:MM:SS``, then an optional ``.`` with one to six digits,
+    then ``Z`` or a ``+HH:MM`` or ``-HH:MM`` offset. Digits are ASCII. An offset
+    hour is at most 23 and an offset minute at most 59. Every other form
+    returns ``None``, so the caller refuses: ``datetime.fromisoformat`` accepts
+    other ISO 8601 forms and normalizes an invalid offset such as ``+00:99``
+    into a different instant, and more than six fraction digits do not fit a
+    ``datetime`` without truncation, which can turn a newer event into a tie.
+    The date and time fields are range-checked by ``datetime`` itself.
+    """
     if not isinstance(value, str):
         return None
+    match = _EVENT_TIME.fullmatch(value)
+    if match is None:
+        return None
+    (year, month, day, hour, minute, second, fraction,
+     zone, sign, offset_hour, offset_minute) = match.groups()
+    if zone == "Z":
+        tz = datetime.timezone.utc
+    else:
+        if int(offset_hour) > 23 or int(offset_minute) > 59:
+            return None
+        offset = datetime.timedelta(hours=int(offset_hour), minutes=int(offset_minute))
+        tz = datetime.timezone(-offset if sign == "-" else offset)
     try:
-        parsed = datetime.datetime.fromisoformat(value)
+        return datetime.datetime(
+            int(year), int(month), int(day), int(hour), int(minute), int(second),
+            int((fraction or "").ljust(6, "0")), tzinfo=tz,
+        )
     except ValueError:
         return None
-    return parsed if parsed.tzinfo is not None else None
 
 
 @dataclass(frozen=True)

@@ -395,8 +395,11 @@ removed at the next stage change. For example, a transient engine failure
 returns such an issue to `ai:available` without `ai:planned`, so the issue is a
 dispatch candidate again after the cooldown. To stop work on an item under
 pipeline custody, add `ai:needs-human-decision`, as for any emergency stop.
-The **Removed by** column below names who removes a label by decision. This
-harvest convergence is the one exception to it.
+An item's labels do not show whether `tick` holds it, so check its dispatch
+markers first, as
+[Check custody before a planning-label repair](#check-custody-before-a-planning-label-repair)
+describes. The **Removed by** column below names who removes a label by
+decision. This harvest convergence is the one exception to it.
 
 | Label | Meaning | Added by | Removed by |
 |---|---|---|---|
@@ -406,6 +409,54 @@ harvest convergence is the one exception to it.
 
 The `ai:` prefix is reserved for the pipeline. Every other label, such as
 `backlog` or `priority:*`, belongs to the user, and `tick` ignores it.
+
+#### Check custody before a planning-label repair
+
+A dispatch marker, not a label, shows that `tick` holds an item. Dispatch
+writes the marker before it changes the label, so an item under pipeline
+custody can still carry its pickup label, such as `ai:available` or
+`ai:changes-requested`. A relabel that stops halfway leaves the item in that
+state. When `tick` harvests that work, it sets the item's next label and
+removes the planning label, and it can dispatch the next engine for the item
+in the same tick. An in-flight label without a marker, on the other hand, can
+be valid manual custody (see
+[Manual pickup is valid custody](#manual-pickup-is-valid-custody)).
+
+So do this check before you change a label on an item that carries a planning
+label. After an upgrade to the first release with planning labels, do it before
+you run `tick` again, in one-shot or loop mode, because an earlier release
+dispatched planning-label items.
+
+1. List the open issues and PRs that carry a planning label. The status
+   dashboard's **PLANNING ITEMS** section shows each one with all of its `ai:`
+   labels.
+2. On each machine and checkout that runs `tick` for the repository, look for
+   each item's marker: `.claude/worktrees/issue-<N>/dispatch.json` for an issue,
+   or `.claude/worktrees/pr-<N>/dispatch.json` for a PR. Check every item from
+   step 1, whatever its other labels are, not only an item with an in-flight
+   label. `pr-pipeline:status` on that machine lists one row for each of its
+   markers under **IN-FLIGHT ENGINES**, also for an engine that has exited.
+3. For an item with a marker, `tick` holds the work. If the operator meant that
+   work to run, leave the item alone. If not, add `ai:needs-human-decision`,
+   and change no other label on the item.
+4. For an item with an in-flight label (`ai:implementing`, `ai:reviewing`, or
+   `ai:fixing`) and no marker on any machine, confirm with the person who
+   picked it up by hand. `tick` never acts on a markerless in-flight item, so
+   its labels stay until that person or the operator changes them. The tick
+   README's runbook for markerless in-flight items gives the steps.
+5. Repair only an item that has no marker and no in-flight label. For an issue
+   that also carries `ai:available`, use the repair table under
+   [Which label wins](#which-label-wins).
+
+The hold in step 3 stops the workflow. Dispatch skips the item, and harvest
+does not advance its stage or remove its planning label. When the engine has
+exited, `tick` posts a completed result on the item instead of harvesting it,
+removes only its own in-flight label if the item has one, and leaves the hold
+for the operator. The hold does not stop an engine that is already running.
+The engine continues until it exits, or until `tick` stops it at its dispatch
+deadline, and anything that it does before then, such as a push to the PR
+branch, stays. The "Held engines" and "Two custody tracks" sections of the
+tick README explain this split.
 
 #### Which label wins
 
@@ -433,9 +484,12 @@ One `gh issue edit` with both `--add-label` and `--remove-label` sends both
 changes at the same time, so it does not keep this order.
 
 To repair an issue that carries `ai:available` and a planning label, the
-operator first decides what the issue is. The repair depends on the planning
-label, and a planning label is removed only to record that decision. Never
-remove `ai:goal` to start work.
+operator first checks that no machine holds the issue under a dispatch marker
+([Check custody before a planning-label repair](#check-custody-before-a-planning-label-repair)).
+An issue with a marker gets a hold, not a repair. The operator then decides
+what the issue is. The repair depends on the planning label, and a planning
+label is removed only to record that decision. Never remove `ai:goal` to start
+work.
 
 | Planning label | Operator's decision | Repair |
 |---|---|---|

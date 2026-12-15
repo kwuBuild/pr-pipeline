@@ -5721,32 +5721,35 @@ def test_label_actor_refuses_an_unreadable_event_list(events: object) -> None:
          "__typename": 7},
         {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
          "__typename": "Labeled Event"},
-        labeled_event("someone-else", "", "2026-12-06T11:00:00Z"),
+        {**labeled_event("someone-else", "ai:available", "2026-12-06T09:00:00Z"),
+         "label": {"name": ""}},
         {**labeled_event("someone-else", "ai:available", "2026-12-06T11:00:00Z"),
          "label": {"name": ""}},
     ],
     ids=[
         "empty-node", "typename-missing", "typename-null", "typename-empty",
         "typename-not-a-string", "typename-not-a-graphql-name",
-        "label-name-empty", "label-name-empty-on-newer-add",
+        "label-name-empty-on-older-add", "label-name-empty-on-newer-add",
     ],
 )
 @pytest.mark.parametrize(
     "label", sorted(set().union(*pipeline.ENTITY_PICKUP_LABELS.values())),
 )
-def test_label_actor_refuses_an_unidentifiable_node_beside_an_older_operator_add(
+def test_label_actor_refuses_an_unidentifiable_node_beside_a_valid_operator_add(
     unreadable: dict, label: str,
 ) -> None:
-    """A node that cannot be identified refuses, even beside a valid older add.
+    """A node that cannot be identified refuses, whatever its time.
 
-    Only a node whose ``__typename`` names another event type is positively
-    not an add. A node without a readable type or label name can be a newer
-    add by someone else, so the operator's older add stays unproven.
+    The operator's add is at 10:00. Only a node whose ``__typename`` names
+    another event type is positively not an add. A node without a readable
+    type or label name can be an add by someone else that the operator's add
+    does not outrank, so that add stays unproven. The empty label name is
+    tested on an add older (09:00) and newer (11:00) than the operator's add.
     """
-    older = labeled_event(OPERATOR, label, "2026-12-06T10:00:00Z")
+    mine = labeled_event(OPERATOR, label, "2026-12-06T10:00:00Z")
     node = json.loads(json.dumps(unreadable).replace("ai:available", label))
 
-    for events in ([older, node], [node, older]):
+    for events in ([mine, node], [node, mine]):
         verdict = pipeline.resolve_pickup_label_actor(
             events, label=label, operator_login=OPERATOR,
         )
@@ -5773,6 +5776,130 @@ def test_label_actor_skips_nodes_that_name_another_event_type() -> None:
     )
 
     assert verdict == pipeline.PickupLabelActor(allowed=True, reason="", actor=OPERATOR)
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        # Invalid offsets. datetime.fromisoformat rejects +24:00, but it reads
+        # each of the others as an instant before the operator's 10:00 add.
+        "2026-12-06T11:00:00+00:99",
+        "2026-12-06T11:00:00+01:60",
+        "2026-12-06T11:00:00+24:00",
+        "2026-12-06T10:30:00+0100",
+        "2026-12-06T10:30:00+01:00:30",
+        "2026-12-06T10:30:00+01:00.5",
+        # Other ISO 8601 forms that GitHub does not send.
+        "2026-12-06 09:30:00Z",
+        "2026-12-06t09:30:00Z",
+        "2026-12-06T09:30:00z",
+        "20261206T093000Z",
+        "2026-W49-7T09:30:00Z",
+        "2026-12-06T09:30Z",
+        "2026-12-06T09Z",
+        "2026-12-06T09:30:00,5Z",
+        "2026-12-06T09:30:00.Z",
+        "2026-12-06T09:30:00.1234567Z",
+        "2026-12-06T24:00:00Z",
+        "2026-12-06T09:30:60Z",
+        "2026-12-06T09:30:00Z\n",
+        "２０２６-12-06T09:30:00Z",
+    ],
+    ids=[
+        "offset-minute-99", "offset-minute-60", "offset-hour-24",
+        "offset-without-colon", "offset-with-seconds", "offset-with-fraction",
+        "space-separator", "lowercase-t", "lowercase-z", "basic-format",
+        "week-date", "no-seconds", "hour-only", "comma-fraction",
+        "empty-fraction", "seven-fraction-digits", "hour-24", "second-60",
+        "trailing-newline", "fullwidth-digits",
+    ],
+)
+def test_label_actor_refuses_an_unsupported_timestamp_beside_a_valid_operator_add(
+    created_at: str,
+) -> None:
+    """An add whose time is not GitHub's exact form refuses the decision.
+
+    The supported form is ``YYYY-MM-DDTHH:MM:SS``, then up to six fraction
+    digits, then ``Z`` or a ``+HH:MM``/``-HH:MM`` offset with an hour up to
+    23 and a minute up to 59. A lenient ISO 8601 parser reads ``+00:99`` as
+    ``+01:39``, so an add by someone else at 11:00 would sort at 09:21 and the
+    operator's 10:00 add would decide. Any other form can be read wrongly in
+    the same way, so the operator's add stays unproven.
+    """
+    mine = labeled_event(OPERATOR, "ai:available", "2026-12-06T10:00:00Z")
+    other = labeled_event("someone-else", "ai:available", created_at)
+
+    for events in ([mine, other], [other, mine]):
+        verdict = pipeline.resolve_pickup_label_actor(
+            events, label="ai:available", operator_login=OPERATOR,
+        )
+
+        assert verdict.allowed is False
+        assert "malformed" in verdict.reason
+
+
+@pytest.mark.parametrize(
+    ("mine_at", "other_at"),
+    [
+        ("2026-12-06T10:00:00.123456Z", "2026-12-06T10:00:00.1234569Z"),
+        ("2026-12-06T10:00:00.1234561Z", "2026-12-06T10:00:00.1234569Z"),
+    ],
+    ids=["valid-operator-add", "both-below-a-microsecond"],
+)
+def test_label_actor_refuses_precision_finer_than_a_microsecond(
+    mine_at: str, other_at: str,
+) -> None:
+    """A time that a microsecond clock cannot hold refuses the decision.
+
+    Someone else's add at ``.1234569`` is newer than the operator's add. A
+    parser that truncates it to ``.123456`` makes the two adds tie, and then
+    the list order, not the time, decides.
+    """
+    mine = labeled_event(OPERATOR, "ai:available", mine_at)
+    other = labeled_event("someone-else", "ai:available", other_at)
+
+    for events in ([mine, other], [other, mine]):
+        verdict = pipeline.resolve_pickup_label_actor(
+            events, label="ai:available", operator_login=OPERATOR,
+        )
+
+        assert verdict.allowed is False
+        assert "malformed" in verdict.reason
+
+
+@pytest.mark.parametrize(
+    ("other_at", "allowed"),
+    [
+        ("2026-12-06T10:30:00+01:00", True),
+        ("2026-12-06T05:30:00-05:00", False),
+        ("2026-12-06T09:59:59.999999Z", True),
+        ("2026-12-06T10:00:00.000001Z", False),
+        ("2026-12-06T10:00:00.5Z", False),
+    ],
+    ids=[
+        "older-with-plus-offset", "newer-with-minus-offset",
+        "older-by-a-microsecond", "newer-by-a-microsecond", "newer-by-half-a-second",
+    ],
+)
+def test_label_actor_orders_supported_timestamps_by_instant(
+    other_at: str, allowed: bool,
+) -> None:
+    """Supported times compare as instants, in either list order.
+
+    This is the control for the two refusals above. The operator's add is at
+    10:00Z. ``10:30+01:00`` is 09:30Z, so it is older; ``05:30-05:00`` is
+    10:30Z, so it is newer. A microsecond decides the order.
+    """
+    mine = labeled_event(OPERATOR, "ai:available", "2026-12-06T10:00:00Z")
+    other = labeled_event("someone-else", "ai:available", other_at)
+
+    for events in ([mine, other], [other, mine]):
+        verdict = pipeline.resolve_pickup_label_actor(
+            events, label="ai:available", operator_login=OPERATOR,
+        )
+
+        assert verdict.allowed is allowed
+        assert verdict.actor == (OPERATOR if allowed else "someone-else")
 
 
 def test_label_actor_refuses_without_an_operator_login() -> None:

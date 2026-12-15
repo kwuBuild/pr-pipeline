@@ -981,10 +981,16 @@ a deleted user, an actor that is not a user, a missing actor, a missing event,
 and an unreadable list or event each refuse. The policy skips a node only when
 its `__typename` is a GraphQL type name other than `LabeledEvent`. A node with
 a missing or malformed `__typename`, and a `LabeledEvent` with an empty label
-name or a timestamp without a zone, refuse the whole decision, because such a
-node can be a newer add by someone else. The verdict carries the actor for
-the refusal log. No caller reads label events yet: #155 applies the policy to
-issue dispatch and #179 to PR admission.
+name or an unsupported `createdAt`, refuse the whole decision, because such a
+node can be a newer add by someone else. `pipeline._parse_event_time` accepts
+only GitHub's form: `YYYY-MM-DDTHH:MM:SS`, up to six fraction digits, and `Z`
+or a `+HH:MM` or `-HH:MM` offset with an hour up to 23 and a minute up to 59.
+It does not use `datetime.fromisoformat`, which accepts other ISO 8601 forms
+and reads `+00:99` as `+01:39`. Seven or more fraction digits refuse, because a
+`datetime` keeps only microseconds and truncation can make a newer add tie
+with an older one. Supported times compare as instants. The verdict carries
+the actor for the refusal log. No caller reads label events yet: #155 applies
+the policy to issue dispatch and #179 to PR admission.
 
 `status.sh` reads all open items from the paginated REST issues endpoint, which
 includes PRs, and uses `labels.py vocabulary` to obtain the installed known set.
