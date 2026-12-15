@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import sys
 
-# A config export must leave the install untouched too, including import caches.
+# Read-only commands must leave the install untouched, including import caches.
 _IS_CONFIG_COMMAND = __name__ == "__main__" and sys.argv[1:2] == ["config"]
-if _IS_CONFIG_COMMAND:
+_IS_OBSERVER = __name__ == "__main__" and sys.argv[1:2] in (["engine-progress"], ["loop-status"])
+if _IS_CONFIG_COMMAND or _IS_OBSERVER:
     sys.dont_write_bytecode = True
 
 # Must precede `import tomllib` below, which is where a too-old interpreter
@@ -52,6 +53,7 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -61,7 +63,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, TypedDict, cast
+from typing import Any, Literal, NamedTuple, TypedDict, cast, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import claude_stream_wrapper
@@ -74,6 +76,7 @@ import pipeline
 import process_control
 import reviewer_observability
 from pipeline import resolve_target
+from status_evidence import decode_artifact, entry_present, observe_envelope
 
 # --- Repo anchoring (must precede the constants that derive from it) ---
 
@@ -255,7 +258,7 @@ MIN_CODEX_VERSION = "codex-cli 0.142.5"
 # a config edit is adopted at the next successful startup, never mid-tick.
 # Imports and read-only CLI helpers do not require a configured Git remote.
 # The config command resolves once inside its sanitized error boundary instead.
-_IMPORT_CONFIG = None if _IS_CONFIG_COMMAND else pipeline.resolve_config()
+_IMPORT_CONFIG = None if _IS_CONFIG_COMMAND or _IS_OBSERVER else pipeline.resolve_config()
 # The shipped tuning, for direct callers of the tick body that pass no
 # validated configuration. A tick never runs on it: _run_single_tick_locked
 # always passes the configuration its startup gate validated.
@@ -3219,7 +3222,7 @@ class TickLog:
     """Per-tick audit trail logging.
 
     Wraps ``pipeline.open_tick_log`` / ``pipeline.append_tick_entry`` /
-    ``pipeline.read_latest_tick_log`` with a convenience interface. Logging
+    ``pipeline.read_tick_log`` with a convenience interface. Logging
     is non-fatal: a write failure must never abort a tick or leave a PR in
     an inconsistent state.
     """
@@ -3293,7 +3296,12 @@ class TickLog:
 
     def tail(self) -> list[dict[str, object]]:
         """Return parsed entries from this log file."""
-        return pipeline.tick_log_tail(log_dir=os.path.dirname(self.path))
+        # Another invocation can open a later log before it tries TickLock.
+        # Its actions must never contribute to this tick's summary.
+        try:
+            return pipeline.read_tick_log(self.path)
+        except FileNotFoundError:
+            return []  # The bound log was pruned.
 
     @staticmethod
     def tail_dir(log_dir: str) -> list[dict[str, object]]:
@@ -3481,12 +3489,26 @@ def _supervisable_occupancy(
 # --- can_dispatch_now (Step 7) ---
 
 
-def _nonempty_file(path: str) -> bool:
-    """Return whether ``path`` is an existing file with size > 0."""
+def _artifact_stat(
+    path: str, source: str, health: dict[str, str] | None,
+) -> os.stat_result | None:
+    """Keep absence distinct from a failed stat at the point of observation."""
     try:
-        return os.path.getsize(path) > 0
-    except OSError:
-        return False
+        info = os.stat(path)
+    except OSError as exc:
+        if health is not None:
+            missing = isinstance(exc, FileNotFoundError) and entry_present(path) is False
+            health[source] = "absent" if missing else "unreadable"
+        return None
+    if health is not None:
+        health[source] = "ok" if stat.S_ISREG(info.st_mode) else "malformed"
+    return info
+
+
+def _nonempty_file(path: str, health: dict[str, str] | None = None) -> bool:
+    """Use the same size observation for the result verdict and its health."""
+    info = _artifact_stat(path, "result", health)
+    return info is not None and info.st_size > 0
 
 
 def _engine_start_time(pid: int) -> float:
@@ -3615,12 +3637,27 @@ def _terminate_marker_engine(
 _WRAPPER_ENVELOPE_STAGES = frozenset({"review"})
 
 
+@overload
+def _classify_marker(
+    wt_dir: str, marker: dict[str, object], *, result_file: str | None = None,
+    health: None = None,
+) -> tuple[str, str, bool]: ...
+
+
+@overload
+def _classify_marker(
+    wt_dir: str, marker: dict[str, object], *, result_file: str | None = None,
+    health: dict[str, str],
+) -> tuple[str | None, str, bool]: ...
+
+
 def _classify_marker(
     wt_dir: str,
     marker: dict[str, object],
     *,
     result_file: str | None = None,
-) -> tuple[str, str, bool]:
+    health: dict[str, str] | None = None,
+) -> tuple[str | None, str, bool]:
     """Classify a dispatch marker's state from its liveness facts.
 
     Performs identity-verified liveness, envelope validation, deadline
@@ -3631,12 +3668,14 @@ def _classify_marker(
         wt_dir: Path to the worktree directory.
         marker: The parsed ``dispatch.json`` dict.
         result_file: Stage-specific result filename, or ``None`` to check
-            both ``review.json`` and ``result.json`` (for admission scanning).
+            the stage's completion evidence for admission scanning.
+        health: Optional snapshot sink for the actual reads behind the verdict.
 
     Returns:
         A tuple of ``(classify_state, identity, engine_alive_bool)`` where
         ``engine_alive_bool`` is true when the recorded PID or its process
-        group remains alive.
+        group remains alive. Only a snapshot can return a null state when
+        parsing would have stopped harvest before it reached a verdict.
     """
     pid = marker.get("pid")
     recorded_start = marker.get("start_time")
@@ -3673,50 +3712,76 @@ def _classify_marker(
     stage = marker.get("stage")
     envelope_valid = False
     failure_envelope_valid = False
+    classification_available = True
     completion_path = os.path.join(wt_dir, "completion.json")
     dispatch_id = marker.get("dispatch_id")
-    if (
-        stage in _WRAPPER_ENVELOPE_STAGES
-        and os.path.isfile(completion_path)
-        and isinstance(dispatch_id, str)
-    ):
-        try:
-            with open(completion_path) as fh:
-                envelope = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            envelope = None
-        envelope_valid = pipeline.validate_envelope(
-            envelope=envelope,
-            dispatch_id=dispatch_id,
-            report_protocol_version=marker.get("report_protocol_version"),
-        )
-        failure_envelope_valid = pipeline.validate_failure_envelope(
-            envelope,
-            expected_dispatch_id=dispatch_id,
-            report_protocol_version=marker.get("report_protocol_version"),
-        )
+    if stage in _WRAPPER_ENVELOPE_STAGES and isinstance(dispatch_id, str):
+        info = _artifact_stat(completion_path, "completion", health)
+        if info is not None and stat.S_ISREG(info.st_mode):
+            try:
+                with open(completion_path, encoding="utf-8") as fh:
+                    if health is None:
+                        envelope = json.load(fh)
+                    else:
+                        envelope, damaged = observe_envelope(fh.read())
+                        if damaged:
+                            health["completion"] = "malformed"
+                envelope_valid = pipeline.validate_envelope(
+                    envelope=envelope,
+                    dispatch_id=dispatch_id,
+                    report_protocol_version=marker.get("report_protocol_version"),
+                )
+                failure_envelope_valid = pipeline.validate_failure_envelope(
+                    envelope,
+                    expected_dispatch_id=dispatch_id,
+                    report_protocol_version=marker.get("report_protocol_version"),
+                )
+            except OSError:
+                if health is not None:
+                    health["completion"] = "unreadable"
+            except (ValueError, RecursionError, OverflowError) as exc:
+                # Only the observer can turn a previously fatal read into
+                # unavailable evidence. Preserve harvest's exception boundary.
+                if not isinstance(exc, json.JSONDecodeError):
+                    if health is None:
+                        raise
+                    classification_available = False
+                if health is not None:
+                    health["completion"] = "malformed"
+            else:
+                if health is not None and not (envelope_valid or failure_envelope_valid):
+                    health["completion"] = "malformed"
+    elif health is not None:
+        health["completion"] = "not_checked" if stage in _WRAPPER_ENVELOPE_STAGES else "not_applicable"
 
-    # Result file: use stage-specific name when given, else check both.
-    # Zero-byte files are treated as absent: with stdout-redirect result
-    # capture, result.json exists (empty) from the moment of spawn, and a
-    # crashed engine must classify stale (bounded revert), not complete.
-    if result_file is not None:
-        result_exists = _nonempty_file(os.path.join(wt_dir, result_file))
-    else:
-        result_exists = _nonempty_file(os.path.join(wt_dir, "review.json")) or \
-                        _nonempty_file(os.path.join(wt_dir, "result.json"))
+    # A zero-byte stdout redirect exists at spawn, but a versioned reviewer
+    # envelope proves capture even of an empty report.
+    review_path = os.path.join(wt_dir, "review.json")
+    write_path = os.path.join(wt_dir, "result.json")
+    write_result = None
+    if stage in ("implement", "fix"):
+        write_result = _nonempty_file(write_path, health)
     if envelope_valid and marker.get("report_protocol_version") == pipeline.review_reports.VERSION:
-        result_exists = os.path.isfile(os.path.join(wt_dir, "review.json"))
+        info = _artifact_stat(review_path, "result", health)
+        result_exists = info is not None and stat.S_ISREG(info.st_mode)
+    elif write_result is not None and result_file in (None, "result.json"):
+        result_exists = write_result
+    elif result_file is not None:
+        result_exists = _nonempty_file(os.path.join(wt_dir, result_file), health)
+    else:
+        result_exists = _nonempty_file(review_path) or _nonempty_file(write_path)
+
+    if not classification_available:
+        # The result stat and identity above are still useful on their own.
+        return None, identity, pid_alive
 
     # Implementers and fixers run wrapperless and therefore have no verified
     # process exit status. Proven process death plus a non-empty result is enough
     # to enter harvest, where the result contract is parsed and classified. Keep
     # this fact in memory: persisting a synthetic completion envelope would falsely
     # claim that a wrapper observed exit_status=0 and validated the result.
-    wrapperless_result_exists = _nonempty_file(os.path.join(wt_dir, "result.json"))
     wrapperless_result_complete = (
-        stage in ("implement", "fix")
-        and wrapperless_result_exists
+        write_result is True
         and not pid_alive
         and isinstance(dispatch_id, str)
         and bool(dispatch_id)
@@ -14126,11 +14191,16 @@ def classify_loop_process(wt_root: str | None = None) -> dict[str, object]:
         pass
     try:
         with open(path, encoding="utf-8") as handle:
-            record = json.load(handle)
+            record = decode_artifact(handle.read())
+        # Extension fields must also be serializable in the response.
+        json.dumps(record, allow_nan=False)
     except FileNotFoundError:
-        result["record_present"] = False
+        result["record_present"] = entry_present(path)
+        if result["record_present"] is not False:
+            result["reason"] = "record_unreadable"
+            health["record"] = "unreadable"
         return result
-    except (ValueError, UnicodeError):
+    except (ValueError, RecursionError):
         result.update(record_present=True, reason="record_malformed")
         health["record"] = "malformed"
         return result
@@ -14501,20 +14571,53 @@ def _iter_dispatch_markers(
     """
     root = WT_ROOT if wt_root is None else wt_root
     try:
-        names = os.listdir(root)
+        for read in _dispatch_marker_reads(root):
+            if read.marker is not None:
+                yield read.wt_dir, read.marker
     except OSError:
-        return
-    for name in names:
-        if not (name.startswith("pr-") or name.startswith("issue-")):
+        return  # Enumeration is best effort for the advisory watcher.
+
+
+class _MarkerRead(NamedTuple):
+    wt_dir: str
+    marker: dict[str, Any] | None
+    status: str
+    mtime: float | None = None
+
+
+def _dispatch_marker_reads(root: str, *, metadata: bool = False) -> Iterator[_MarkerRead]:
+    """Retain identifiable failures for snapshots. Let the caller own list errors."""
+    for name in os.listdir(root):
+        if not name.startswith(("pr-", "issue-")):
             continue
         wt_dir = os.path.join(root, name)
+        path = os.path.join(wt_dir, "dispatch.json")
+        mtime = None
         try:
-            with open(os.path.join(wt_dir, "dispatch.json")) as fh:
-                marker = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+            with open(path, encoding="utf-8") as fh:
+                if metadata:
+                    # A path stat can silently pair a lease with the replacement
+                    # marker's timestamp when dispatch publishes its PID.
+                    try:
+                        mtime = os.fstat(fh.fileno()).st_mtime
+                    except OSError:
+                        pass  # Still try to read the marker itself.
+                marker = decode_artifact(fh.read()) if metadata else json.load(fh)
+        except (FileNotFoundError, NotADirectoryError):
+            if metadata and entry_present(path) is not False:
+                yield _MarkerRead(wt_dir, None, "unreadable", mtime)
+            continue  # Idle worktree or an issue-N-attempts counter.
+        except OSError:
+            yield _MarkerRead(wt_dir, None, "unreadable", mtime)
             continue
+        except (ValueError, RecursionError) as exc:
+            if not metadata and not isinstance(exc, json.JSONDecodeError):
+                raise
+            marker = None
         if isinstance(marker, dict):
-            yield wt_dir, marker
+            yield _MarkerRead(wt_dir, marker, "ok", mtime)
+        else:
+            yield _MarkerRead(wt_dir, None, "malformed", mtime)
 
 
 def _engine_looks_finished(wt_dir: str, marker: dict[str, Any]) -> bool:
@@ -14772,6 +14875,8 @@ def _scan_stalled_engines() -> bool:
 def _engine_progress(
     wt_dir: str,
     marker: Mapping[str, object],
+    *,
+    health: dict[str, str] | None = None,
 ) -> _EngineProgress | None:
     """Return the newest progress evidence for one dispatched engine.
 
@@ -14781,6 +14886,7 @@ def _engine_progress(
     Args:
         wt_dir: The engine's worktree directory.
         marker: Parsed ``dispatch.json`` contents.
+        health: Optional observation of the heartbeat stat, including fallback errors.
 
     Returns:
         The progress timestamp, its source, and the silence threshold that
@@ -14795,12 +14901,9 @@ def _engine_progress(
     grace = _marker_seconds(
         marker, "stall_startup_grace_seconds", ENGINE_STALL_STARTUP_GRACE_SECONDS,
     )
-    try:
-        beat_at = os.path.getmtime(_heartbeat_path(wt_dir))
-    except OSError:
-        beat_at = None
-    if beat_at is not None:
-        return _EngineProgress(beat_at, "heartbeat", stall)
+    beat = _artifact_stat(_heartbeat_path(wt_dir), "heartbeat", health)
+    if beat is not None:
+        return _EngineProgress(beat.st_mtime, "heartbeat", stall)
     # No heartbeat yet: the engine may simply not have produced its first
     # output event, or the marker predates heartbeats entirely. Fall back to
     # the dispatch clock with a startup grace so neither reads as a stall.
@@ -14854,9 +14957,20 @@ def _stalled_engine_identity(
     """
     classify_state, identity, _alive = _classify_marker(
         wt_dir, marker,
-        result_file="review.json" if marker.get("stage") == "review" else "result.json",
+        result_file=_stage_result_file(str(marker.get("stage"))),
     )
     return identity if classify_state == "live" else None
+
+
+def _progress_label(
+    progress: _EngineProgress | None, now: float, is_live: Callable[[], bool],
+) -> str:
+    """Text checks liveness lazily. JSON already has the harvest verdict."""
+    if progress is None:
+        return "-"
+    age = now - progress.at
+    prefix = "STALLED" if age > progress.threshold and is_live() else "quiet"
+    return f"{prefix}-{int(age // 60)}m"
 
 
 def engine_progress_report(wt_root: str) -> list[tuple[str, str]]:
@@ -14884,18 +14998,10 @@ def engine_progress_report(wt_root: str) -> list[tuple[str, str]]:
     for wt_dir, marker in _iter_dispatch_markers(wt_root):
         name = os.path.basename(os.path.normpath(wt_dir))
         progress = _engine_progress(wt_dir, marker)
-        if progress is None:
-            rows.append((name, "-"))
-            continue
-        age = time.time() - progress.at
-        minutes = int(age // 60)
-        # Same ordering as the watcher: the cheap clock first, the `ps` probe
-        # only for a marker that already looks stalled.
-        stalled = (
-            age > progress.threshold
-            and _stalled_engine_identity(wt_dir, marker) is not None
+        label = _progress_label(
+            progress, time.time(), lambda: _stalled_engine_identity(wt_dir, marker) is not None,
         )
-        rows.append((name, f"STALLED-{minutes}m" if stalled else f"quiet-{minutes}m"))
+        rows.append((name, label))
     return sorted(rows)
 
 
@@ -14962,8 +15068,92 @@ def _cmd_config(argv: list[str]) -> int:
     return 0
 
 
+def _valid_snapshot_marker(name: str, marker: dict[str, Any]) -> bool:
+    """Do not probe PIDs from corrupt, out-of-range or misfiled records."""
+    try:
+        if not pipeline.valid_marker_observation(marker):
+            return False
+    except (TypeError, OverflowError, RecursionError):
+        return False  # Unhashable JSON fields or unrepresentable numbers.
+    prefix = "issue" if marker["stage"] == "implement" else "pr"
+    return (name == f"{prefix}-{marker['pr_number']}"
+            and all(marker.get(key, 0) <= 2**31 - 1 for key in ("pid", "pgid"))
+            # Bound the inputs before adding grace. Two parseable integers
+            # can otherwise produce a threshold too large to encode as JSON.
+            and all(marker.get(key, 0) <= 2**63 - 1 for key in (
+                "stall_seconds", "stall_startup_grace_seconds",
+            )))
+
+
+def _engine_snapshot_row(read: _MarkerRead, now: float) -> dict[str, Any]:
+    wt_dir, marker, status, mtime = read
+    name = os.path.basename(wt_dir)
+    if marker is not None and not _valid_snapshot_marker(name, marker):
+        marker, status = None, "malformed"
+    elif marker is not None and "dispatch_id" not in marker:
+        status = "unbound"
+    health = {"marker": status, "marker_mtime": "ok" if mtime is not None else "unreadable",
+              "heartbeat": "not_checked",
+              "completion": "not_checked", "result": "not_checked"}
+    state = identity = progress = None
+    if marker is not None:
+        state, identity, _ = _classify_marker(
+            wt_dir, marker, result_file=_stage_result_file(marker["stage"]), health=health,
+        )
+        progress = _engine_progress(wt_dir, marker, health=health)
+    clock_known = health["heartbeat"] in ("ok", "absent")
+    if not clock_known:
+        # Keep harvest's verdict but never export a failed stat as startup silence.
+        progress = None
+    verdict_known = state is not None and clock_known and status == "ok" and all(
+        health[key] not in ("unreadable", "malformed") for key in ("completion", "result")
+    )
+    # A heartbeat can advance during the process probe. Preserve both observed
+    # timestamps, but never report negative silence for progress during the scan.
+    age_at = max(now, progress.at) if progress else now
+    return {
+        "name": name, "observed_at": now, "source_health": health,
+        "marker_mtime": mtime,
+        **{key: marker.get(key) if marker else None for key in (
+            "stage", "engine", "pid", "dispatch_id", "start_time", "deadline",
+            "stall_seconds", "stall_startup_grace_seconds",
+        )},
+        "classification": state, "identity": identity,
+        "label": _progress_label(progress, age_at, lambda: state == "live") if verdict_known else "?",
+        "progress_source": progress.source if progress else ("none" if clock_known else None),
+        "progress_at": progress.at if progress else None,
+        "progress_age_seconds": age_at - progress.at if progress else None,
+        "effective_threshold_seconds": progress.threshold if progress else None,
+    }
+
+
+def engine_progress_snapshot(wt_root: str) -> dict[str, Any]:
+    """Observe local engines and the independent native loop record."""
+    now = time.time()
+    engines = []
+    health = {"status": "empty"}
+    try:
+        for read in _dispatch_marker_reads(wt_root, metadata=True):
+            row = _engine_snapshot_row(read, now)
+            engines.append(row)
+            if {"malformed", "unreadable", "unbound"}.intersection(row["source_health"].values()):
+                health["status"] = "degraded"
+            elif health["status"] == "empty":
+                health["status"] = "ok"
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and entry_present(wt_root) is False:
+            health["status"] = "absent"
+        else:
+            health.update(status="unreadable", error=type(exc).__name__)
+    return {
+        "schema_version": 1, "observed_at": now, "source_health": health,
+        "engines": sorted(engines, key=lambda row: row["name"]),
+        "loop_process": classify_loop_process(wt_root),
+    }
+
+
 def _cmd_engine_progress(argv: list[str]) -> int:
-    """Print one ``name<TAB>label`` line per dispatch marker.
+    """Print a versioned snapshot or one ``name<TAB>label`` line per marker.
 
     Args:
         argv: Arguments after the subcommand name; ``--wt-root PATH`` is
@@ -14973,11 +15163,18 @@ def _cmd_engine_progress(argv: list[str]) -> int:
     Returns:
         Process exit code: 0 on success, 2 when ``--wt-root`` is missing.
     """
-    if len(argv) != 2 or argv[0] != "--wt-root":
+    as_json = "--json" in argv
+    if as_json:
+        argv = argv.copy()
+        argv.remove("--json")
+    if len(argv) != 2 or argv[0] != "--wt-root" or "--json" in argv:
         print(
-            "usage: tick.py engine-progress --wt-root PATH", file=sys.stderr,
+            "usage: tick.py engine-progress --wt-root PATH [--json]", file=sys.stderr,
         )
         return 2
+    if as_json:
+        print(json.dumps(engine_progress_snapshot(argv[1]), allow_nan=False))
+        return 0
     for name, label in engine_progress_report(argv[1]):
         print(f"{name}\t{label}")
     return 0
@@ -15054,12 +15251,10 @@ def _marker_seconds_to_deadline(marker: Mapping[str, object]) -> float | None:
 def _current_tick_log() -> "TickLog | None":
     """Return a handle on the newest tick log, without competing with a tick.
 
-    Watcher-thread entries append to the newest existing log rather than
-    opening one. During a tick that is the log the tick owns; between ticks the
-    entry follows the prior tick's ``tick_complete``. A fresh file would sort
-    newest and become what ``_log_tick_summary`` aggregates via ``tail()`` if a
-    tick were in-flight. A log is only created when none exists yet, which is
-    the window before the loop's first tick.
+    Watcher entries follow the newest existing log, even if a concurrent
+    pre-lock failure opened it. Between ticks a watcher entry can follow
+    ``tick_complete``. Each tick still aggregates its own file via ``tail()``.
+    The watcher creates a log only when none exists yet.
 
     Returns:
         The tick log to append to, or ``None`` when the log directory is

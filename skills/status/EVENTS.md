@@ -6,6 +6,9 @@ formats those records without starting an engine or calling GitHub. A terminal
 reader consumes no model tokens. The launcher may run `claude plugin list` to
 find installed code; that local discovery does not invoke a model.
 
+Use the [version 1 snapshots](SNAPSHOT.md) for engine progress, loop
+identity, the newest tick outcome and evidence of recovery.
+
 ## Run
 
 Run the installed launcher from the target repository or a linked worktree.
@@ -26,7 +29,7 @@ If an older copied launcher rejects `events`, refresh it using the
 | `--follow` | Replay retained history, then inspect logs every second until interrupted. |
 | `--mark` | Record the current end of the retained logs in a new milestone cursor file in the system temporary directory, print the file's path, and exit `0`. It takes no other option. |
 | `--milestones --cursor PATH` | Emit only `launch`, `terminal`, `attention`, `stalled`, `stopped`, `startup_failure`, and `crash` events written after the cursor position, and save the advanced position after printing. The reader reads all retained logs from their start, so linkage, reviewer model records, escalation reasons, and attention episodes from records before the cursor still apply. A record that the filter did not select stays unreported in the cursor; issue linkage written later can still select it. With `--follow`, keep following; otherwise exit after the new records. Exit `0` after emitting a `stopped`, `startup_failure`, or `crash` event. A missing, malformed, or other-repository cursor exits `2`; there is no history-skipping fallback. A reader stopped between printing and saving prints those events again on its next run. The tick skill's [milestone watch](../tick/README.md#milestone-watch) uses it. Either option alone exits `2`. |
-| `--json` | Emit one version 1 JSON object per event. |
+| `--json` | Emit version 1 events on stdout and [reader health](#reader-health-version-1) on stderr. |
 
 Repository-wide startup failures, crashes, and loop stops remain visible under
 both filters. A filter never performs a remote lookup. Missing issue-to-PR
@@ -34,6 +37,8 @@ linkage can therefore omit PR history from an issue-filtered view.
 
 The reader resolves state through the target's Git common directory, like
 `status`. Installed code and consumer state can live in different directories.
+The launcher checks remote names and destinations in memory, including on
+Bash 3.2. Target resolution needs no temporary file.
 The reader takes no tick lock and writes no labels, markers, caches, or logs.
 Its only write is the milestone cursor file named by `--mark` or `--cursor`,
 outside the repository's pipeline state. It can run while a tick writes events. It does not change notifications,
@@ -68,13 +73,64 @@ scheduling, engine prompts, or spending limits.
    history may be incomplete.
 
 Incomplete final lines remain pending during follow mode. A one-shot read warns
-and omits them. Malformed or oversized records (over 1 MiB) are skipped with a
-warning. An unreadable log or directory exits 1 and reports history unavailable;
-it is not an empty successful result. Invalid arguments or target resolution
+and omits them. The reader warns and skips records it cannot decode or identify
+and records over 1 MiB. An unreadable log or directory reports history unavailable and exits 1
+except during JSON follow, which retries. Invalid arguments or target resolution
 exit 2; an unavailable supported Python interpreter exits 3. Ctrl-C exits
 normally. Diagnostics use stderr; JSON stdout contains only event objects.
-Terminal-label records require an entity of `issue` or `pr` and a positive item
-number. An invalid or missing identity follows the malformed-record warning path.
+Every item event requires a positive issue or PR number. Terminal-label
+records also require an explicit entity of `issue` or `pr`. The reader warns
+and skips unidentifiable records before it applies a target filter. For
+example, an unnumbered stall in the tick log makes history incomplete.
+It cannot appear as a repository-wide event under an unrelated target.
+
+## Reader health version 1
+
+With `--json`, drain stdout and stderr concurrently. Only stdout carries
+[domain events](#json-lines-version-1) with an `event` and an `id`. Once the
+reader starts polling, it writes one JSON line to stderr per poll, including
+idle polls and failures. Select `record_type == "reader_health"` and
+`schema_version == 1`. Never append these records to task history or use them
+for event deduplication. Launcher, argument and cursor errors can still produce
+text diagnostics. Check the exit status too.
+
+| Health field | Meaning |
+|---|---|
+| `repo`, `observed_at` | Resolved repository and poll observation time in Unix seconds. |
+| `last_successful_poll_at` | Last scan without a read error, including an idle scan or absent storage. Null until the first success. A failed scan preserves the prior value. |
+| `status` | `ok`, `absent` (no directory), `empty` (no retained logs), `pending` (waiting for an append), `degraded` (incomplete logs) or `unreadable` (poll failed). |
+| `history_complete` | True only for `ok`. Refers to the retained local window only. It cannot establish completeness across pruning, failed writes or hosts. |
+| `oldest_retained_at` | Earliest readable record time in Unix seconds, including internal records and records outside the filter. Null without usable evidence or on a failed poll. |
+| `incomplete_logs`, `pending_logs` | The first list names files that disappeared during the scan, changed generation or contained invalid records or observations. The second names empty files or files with an incomplete tail. The lists can overlap. |
+| `read_failure` | Null after a successful scan. Otherwise an object with `error` (exception class) and `source_log` (basename, null for directory enumeration). |
+| `notices` | Human-readable retention notice and new warnings. Use structured fields for decisions. |
+
+The event and scope readers check the common record fields before filtering
+actions. They skip duplicate JSON keys at any depth by rejecting the entire
+line. A missing timestamp or action, or a non-object `details` field, also
+invalidates the line. Non-finite numbers anywhere in the record degrade
+health. An invalid optional event observation can still yield a usable event
+with a null field. Missing or explicitly null optional observations in older
+events are expected.
+
+Both readers also check [completed summaries](SNAPSHOT.md#dispatch-scope-and-tick-evidence).
+Even though a summary produces no event, a damaged summary makes the
+retained history incomplete.
+
+A one-shot JSON read emits failure health before exit 1. With `--json --follow`
+the reader retries after one second. A failed scan leaves the previous successful
+window, file identities and delivery positions intact. It emits no partial batch
+and advances no milestone file. A successful retry clears `read_failure`.
+A consumer can detect an idle, working reader by its advancing poll timestamp.
+Text mode keeps the existing output and error exits for readable history.
+
+If a listed file disappears before the reader opens it, the reader checks
+the directory entry. Confirmed removal degrades that scan. A dangling link
+or a failed check makes the poll `unreadable`. Before discarding a previous
+or restored file identity, the reader checks the names and file identities
+again. If a rotation changed them, it rescans once using the original
+positions. Continued instability fails the poll. This prevents a renamed
+log from replaying a stop that a milestone watch already consumed.
 
 ## Events and confirmation
 

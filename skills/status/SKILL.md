@@ -13,7 +13,7 @@ so it is safe to run at any time, including in a `watch` pane while a tick or
 It reads only the state sources the pipeline externalizes:
 
 1. **GitHub labels** — the pipeline stage (queue / reviewing / fixing / done).
-2. **Worktree markers** (`.claude/worktrees/pr-*/dispatch.json`) — live engine state
+2. **Worktree markers** (`.claude/worktrees/{issue,pr}-*/dispatch.json`) — local engine state
    (PID liveness, deadline, whether a result file has landed) and the sibling
    `heartbeat` file — when the engine last produced output. Markers are
    machine-local: this is every engine *this* machine launched, and no engine any
@@ -28,9 +28,8 @@ It reads only the state sources the pipeline externalizes:
    with its expansion; a list or target that failed before resolving shows as
    requested but not resolved, and a log with no scope record shows
    `scope unknown`) and whether that evidence is `active`, `ended`, or
-   `STALE`. This is historical evidence; `STALE` means no tick ran after
-   the advertised next wake. See the `pr-pipeline:tick` README,
-   "DISPATCH SCOPE".
+   `STALE`. See the [scheduling rules](SNAPSHOT.md#dispatch-scope-and-tick-evidence).
+   A stale log cannot establish whether a loop process still runs.
 4. **Loop record** (`.claude/worktrees/.tick-state/loop.json`) — the native loop's
    local identity. **LOOP PROCESS** uses the shared read-only classifier to show
    `running`, `not_running`, `unknown`, or `unavailable`, with explicit record
@@ -111,18 +110,19 @@ one exception is the tick skill's
 `events --follow --milestones --cursor <path>`, so the session wakes only for
 a milestone. `--mark` writes that cursor file in the system temporary
 directory, outside pipeline state.
-Use `--json` for scripts and `'#N'` or `pr:N` to filter. The [event feed contract](EVENTS.md)
-owns the schema, retention limits, and follow behavior.
+Use `--json` for scripts and `'#N'` or `pr:N` to filter. Drain events on stdout
+and [polling health](EVENTS.md#reader-health-version-1) on stderr. For local
+engine progress, loop identity and tick outcomes, use the [JSON snapshots](SNAPSHOT.md).
 
 ## Progress column
 
-Implement/fix rows carry a progress column next to the result column:
+Implementation, fix and review rows share the progress column.
 
 | Value | Meaning |
 | --- | --- |
 | `quiet-Nm` | N minutes since the engine's last output. Before the first output event N counts from dispatch instead. Not by itself a health verdict: this is also what a stall *exclusion* renders (a reused PID, an already-overdue engine), so a long `quiet-Nm` means "no stall claim", not "working normally". |
 | `STALLED-Nm` | Live engine, no output for N minutes, past the stall threshold recorded in its marker at dispatch (the operator's `engine_stall_seconds`, 30 minutes shipped). |
-| `-` | No progress contract: the reviewer stage (its wrapper discards engine output), or a marker with no usable clock. |
+| `-` | Neither heartbeat nor start time supplies a usable clock. |
 | `?` | No verdict for this row. Either the report could not be produced at all (the `pr-pipeline:tick` lib is unreachable), or it was produced without a line for this marker — a marker created between the report call and the render, or one Python skipped as malformed while bash's own parse succeeded. Not a claim either way. |
 
 The verdict is not derived here. This script shells out to

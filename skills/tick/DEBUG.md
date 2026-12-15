@@ -67,9 +67,9 @@ that follows is the normal full HARVEST → DISPATCH re-read.
 
 Debugging notes:
 
-- `wake_watcher_failed` is appended to the newest tick log rather than opening
-  a competing log: during a tick that is the active log; between ticks the
-  entry follows the prior tick's `tick_complete`. A new log is created only
+- The watcher appends `wake_watcher_failed` to the newest tick log. This
+  can be a concurrent invocation's pre-lock failure log. Between ticks the
+  entry can follow the prior tick's `tick_complete`. A new log is created only
   when none exists yet (the thread-start-failure path before the first tick).
   It means the watcher is gone for the rest of that loop process. This is
   **not** an incident: the loop keeps running on its cadence schedule, only
@@ -227,6 +227,10 @@ Debugging notes:
   ~/.claude/pr-pipeline/bin/pr-pipeline tick engine-progress \
     --wt-root .claude/worktrees
   ```
+
+  Add `--json` to inspect each marker's classification, clock and read
+  failures. Use the [snapshot instructions](../status/SNAPSHOT.md#run) to
+  resolve the main checkout's marker root from a linked worktree.
 
   Run it through `tick.sh`, not a bare `python3`: tick.py needs 3.11+ for
   `tomllib` and the ambient `python3` may be older (macOS ships 3.9), which

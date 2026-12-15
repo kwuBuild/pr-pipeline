@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
-import queue
-import threading
 import os
+import queue
+import shutil
 import subprocess
 import sys
+import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
+
+import events
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "skills/tick/pr-pipeline.sh"
@@ -55,6 +60,49 @@ def test_events_launcher_reads_consumer_logs_without_mutations_or_external_calls
     assert events[0]["details"]["model"] == "sonnet"
     assert "retained" in result.stderr.lower()
     assert snapshot(repo) == before
+    assert not Path(env["EVENT_TEST_CALLS"]).exists()
+
+
+def test_snapshot_commands_and_event_observation_cannot_lock_or_write(consumer, tmp_path):
+    repo, env = consumer
+    install = tmp_path / "separate install"
+    shutil.copytree(ROOT / "skills", install / "skills",
+                    ignore=shutil.ignore_patterns("__pycache__", "test*.py"))
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.update(PR_PIPELINE_HOME=str(install), PYTHONPATH=str(tmp_path))
+    # Audit transient attempts too, even if a reader catches the error or
+    # immediately removes a file. Exercise the real scripts without -B.
+    (tmp_path / "sitecustomize.py").write_text('''import os, sys
+def audit(event, args):
+    if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+        os._exit(91)
+    if event in {"os.mkdir", "os.remove", "os.rename", "os.rmdir", "fcntl.flock", "fcntl.lockf"}:
+        os._exit(92)
+sys.addaudithook(audit)
+''')
+    append(repo, "tick-001.jsonl", row("tick_complete", ts=10))
+    root = repo / ".claude/worktrees"
+    (root / ".tick.lock").touch()
+    (root / "issue-7").mkdir()
+    (root / "issue-7/dispatch.json").write_text("{")
+    tick_dir = install / "skills/tick"
+    launcher = ["bash", str(tick_dir / "pr-pipeline.sh")]
+    before = snapshot(repo), snapshot(install)
+    with (root / ".tick.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for command in (
+            [*launcher, "tick", "engine-progress", "--json", "--wt-root", ".claude/worktrees"],
+            [sys.executable, str(tick_dir / "lib/pipeline.py"), "dispatch-scope",
+             "--json", "--log-dir", ".claude/worktrees/.tick-log"],
+            # Cover the shell before Python starts. Bash 3.2 writes even short
+            # here-strings to disk. A zero file size limit still permits pipes.
+            ["bash", "-c", 'ulimit -f 0 && exec "$@"', "observer", *launcher, "events", "--json"],
+        ):
+            result = subprocess.run(command, cwd=repo, env=env, text=True, capture_output=True, timeout=15)
+            assert result.returncode == 0, (command, result.stderr)
+            output = result.stderr if "events" in command else result.stdout
+            assert json.loads(output)["schema_version"] == 1
+    assert (snapshot(repo), snapshot(install)) == before
     assert not Path(env["EVENT_TEST_CALLS"]).exists()
 
 
@@ -141,6 +189,8 @@ def test_events_old_or_invalid_review_observations_remain_unknown(consumer, obse
         assert event["details"]["rounds"] is None
         assert event["details"]["max_iterations"] is None
     assert handoff["details"]["finding_counts"] is None
+    health = json.loads(result.stderr)
+    assert health["status"] == ("degraded" if observations.get("rounds") is not None else "ok")
 
 
 @pytest.mark.parametrize("deadline, expected", [(1200, 1200), (None, None), ("soon", None)])
@@ -601,6 +651,40 @@ def test_events_rejects_terminal_transition_without_item_identity(consumer):
     assert "malformed record skipped" in result.stderr
 
 
+def test_unnumbered_stalls_and_launches_never_become_pipeline_events(consumer, monkeypatch):
+    import tick
+
+    repo, _ = consumer
+    logs = repo / ".claude/worktrees/.tick-log"
+    monkeypatch.setattr(tick, "TICK_LOG_DIR", str(logs))
+    monkeypatch.setattr(tick, "_emit_operator_notification", lambda **kwargs: None)
+    for stage in ("implement", "review", "fix"):
+        tick._report_engine_stalled(marker={"stage": stage}, age=300,
+                                    source="start_time", identity="matched")
+    stalls, = logs.glob("tick-*.jsonl")
+    assert [json.loads(line)["pr"] for line in stalls.read_text().splitlines()] == [None] * 3
+    launches = append(repo, "tick-launches.jsonl",
+                      {"ts": 1, "stage": "implement", "action": "launch"},
+                      row("launch", stage="review"), row("launch", stage="fix"))
+    other = append(repo, "tick-other.jsonl", row("engine_result_summary", stage="fix"),
+                   row("cooldown_skip", stage="review"), row("transient_revert", stage="implement"),
+                   row("kill_failed", stage="review"))
+    append(repo, "tick-valid.jsonl", row("startup_failed", ts=2), row("tick_crash", ts=3),
+           row("loop_target_stop", ts=4), row("launch", number=7, stage="implement", ts=5))
+    for target in ([], ["pr:44"], ["#56"]):
+        result = run_events(consumer, "--json", *target)
+        assert result.returncode == 0
+        health = json.loads(result.stderr)
+        assert health["incomplete_logs"] == sorted([stalls.name, launches.name, other.name])
+        assert health["status"] == "degraded" and not health["history_complete"]
+        batch = list(map(json.loads, result.stdout.splitlines()))
+        assert [e["event"] for e in batch] == [
+            "startup_failure", "crash", "stopped", *([] if target else ["launch"]),
+        ]
+        assert all(e["number"] is None if e["entity"] == "pipeline" else e["number"] > 0
+                   for e in batch)
+
+
 def test_events_follow_continues_after_malformed_terminal_records(consumer):
     repo, env = consumer
     append(repo, "tick-001.jsonl", row("launch", stage="review", number=27))
@@ -700,6 +784,316 @@ def test_events_reports_missing_history_without_creating_directories(consumer):
     assert result.stdout == ""
     assert "no retained tick logs" in result.stderr.lower()
     assert not (repo / ".claude").exists()
+    health = json.loads(result.stderr)
+    assert health["schema_version"] == 1 and health["record_type"] == "reader_health"
+    assert "event" not in health and "id" not in health
+    assert health["status"] == "absent" and not health["history_complete"]
+    assert health["oldest_retained_at"] is health["read_failure"] is None
+    assert health["last_successful_poll_at"] == health["observed_at"] > 0
+
+
+def test_json_health_covers_non_events_and_filtered_records(consumer):
+    repo, _ = consumer
+    path = append(repo, "tick-001.jsonl", row("tick_scope_requested", ts=11),
+                  row("launch", number=27, stage="implement", ts=14))
+    result = run_events(consumer, "--json", "pr:7")
+    assert result.returncode == 0 and result.stdout == ""
+    health = json.loads(result.stderr)
+    assert health["status"] == "ok" and health["history_complete"]
+    assert health["repo"] == "example/consumer" and health["oldest_retained_at"] == 11
+    assert health["read_failure"] is None
+    with path.open("ab") as stream:
+        stream.write(b'bad record\n{"ts":')
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["event"] == "launch"
+    health = json.loads(result.stderr)
+    assert health["status"] == "degraded" and not health["history_complete"]
+    assert health["incomplete_logs"] == health["pending_logs"] == [path.name]
+    assert health["oldest_retained_at"] == 11
+    assert "bad record" not in result.stderr
+
+
+@pytest.mark.parametrize("reader", ["scope", "events"])
+def test_both_readers_report_ambiguous_and_invalid_internal_records(consumer, reader):
+    repo, _ = consumer
+    first = append(repo, "tick-001.jsonl", row("tick_crash", ts=100))
+    append(repo, "tick-002.jsonl", row("tick_complete", ts=101, details={
+        "tick_state": {"status": "FAILED"}, "reconcile_ok": False, "total_entries": 0,
+    }))
+    damaged = [
+        '{"tick_state":{"status":"FAILED","status":"ok"}}',
+        '{"tick_state":{},"tick_state":{"status":"ok"}}',
+        '{"tick_state":{"status":"ok"},"total_entries":NaN}',
+        '{"tick_state":{"status":"ok"},"unused":[{"value":-Infinity}]}',
+        '{"tick_state":{"status":"ok"},"unused":1e400}',
+        '{"tick_state":{"status":"ok"},"total_entries":[]}',
+        '{"tick_state":{"status":"ok"},"total_entries":true}',
+        '{"tick_state":{"status":"ok"},"total_entries":1,"launched":1,"skipped":1}',
+        '{"tick_state":{"status":"ok"},"reconcile_ok":[]}',
+        '{"tick_state":{"status":"ok"},"reconcile_ok":false}',
+        '{"tick_state":{"status":"ok"},"reconcile_ok":1}',
+        '{"tick_state":{"status":"ok"},"launched":-1}',
+        '{"tick_state":{"status":"ok","queue":false}}',
+        '{"tick_state":{"status":"ok"},"cadence":{"stop":"false"}}',
+        '[]',
+    ]
+    names = []
+    for i, details in enumerate(damaged):
+        name = f"tick-bad-{i:02d}.jsonl"
+        names.append(name)
+        first.with_name(name).write_text(
+            '{"action":"tick_complete","ts":110,"details":' + details + '}\n'
+        )
+    names.append("tick-bad-header.jsonl")
+    append(repo, names[-1], {"action": "tick_complete", "ts": 111, "reason": [],
+                             "details": {"tick_state": {"status": "ok"}}})
+    append(repo, "tick-last.jsonl",
+           row("target_scope_resolved", stage="all", ts=115,
+               details={"target": "pr:7", "scope": ["pr:7"]}),
+           row("tick_complete", ts=120, details={"tick_state": {"status": "PARTIAL"}}))
+    if reader == "events":
+        result = run_events(consumer, "--json")
+        assert result.returncode == 0 and json.loads(result.stdout)["event"] == "crash"
+        health = json.loads(result.stderr)
+        assert health["incomplete_logs"] == names
+        assert health["status"] == "degraded" and not health["history_complete"]
+        return
+    scope = json.loads(subprocess.check_output([
+        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
+        "--log-dir", str(first.parent), "--json",
+    ], cwd=repo))
+    assert scope["last_successful_tick_completion_at"] is scope["success_source_log"] is None
+    assert scope["source_health"]["malformed_records"] == dict.fromkeys(names, 1)
+    assert not scope["coverage"]["complete"]
+    assert scope["tick_state"]["status"] == "PARTIAL"
+
+
+@pytest.mark.parametrize("in_flight,queued,quiescent,valid", [
+    ("1", "true", "true", False),
+    ("1", "false", "unknown", False),
+    ("0", "true", "true", False),
+    ("0", "false", "false", False),
+    ("unknown", "true", "false", False),
+    ("0", "unknown", "true", False),
+    (None, "true", "true", False),
+    ("1", None, "true", False),
+    ("unknown", None, "false", False),
+    ("1", "true", "false", True),
+    ("0", "false", "true", True),
+    ("unknown", "true", "unknown", True),
+    ("1", "unknown", "unknown", True),
+    (None, "false", "true", True),
+    ("0", None, "unknown", True),
+    ("1", "true", None, True),
+    (None, None, None, True),
+])
+def test_both_readers_check_quiescence_before_crediting_recovery(
+    consumer, in_flight, queued, quiescent, valid,
+):
+    state = {"status": "ok", "in_flight": in_flight, "queue": queued, "quiescent": quiescent}
+    recorded = {key: value for key, value in state.items() if value is not None}
+    assert_summary_recovery(consumer, {"tick_state": recorded}, valid)
+
+
+@pytest.mark.parametrize("workers,queued", [(1, False), (0, True)])
+def test_both_readers_check_stop_against_controller_retry(consumer, workers, queued):
+    import pipeline
+
+    state = pipeline.derive_tick_state(
+        status="ok", in_flight_count=workers, has_actionable_queue=queued, held_count=0,
+    )
+    decision = pipeline.compute_next_wake(
+        in_flight_count=workers, has_actionable_queue=queued, is_quiescent=state.quiescent == "true",
+    )
+    assert not decision.stop and decision.next_wake_seconds > 0
+    details = {"tick_state": asdict(state), "cadence": asdict(decision)}
+    details["cadence"]["stop"] = True
+    assert_summary_recovery(consumer, details, False)
+
+
+@pytest.mark.parametrize("state,cadence,valid", [
+    ({"queue": "true"}, {"stop": True, "next_wake_seconds": 0}, False),
+    ({"queue": "true"}, {"stop": True}, False),
+    ({"in_flight": "0", "quiescent": "false"}, {"stop": True}, False),
+    ({"in_flight": "1"}, {"stop": True, "next_wake_seconds": 270}, False),
+    ({"quiescent": "false"}, {"stop": True, "next_wake_seconds": 270}, False),
+    ({"quiescent": "true"}, {"stop": True, "next_wake_seconds": 900}, True),
+    ({"in_flight": "1"}, {"stop": True}, True),
+    ({"quiescent": "false"}, {"stop": True, "next_wake_seconds": 0}, True),
+    ({"queue": "true"}, {"next_wake_seconds": 270}, True),
+    ({"in_flight": "unknown", "queue": "false", "quiescent": "unknown"}, {"stop": True}, False),
+    ({"in_flight": "1", "queue": "unknown"}, {"stop": True}, False),
+    ({"quiescent": "unknown"}, {"stop": True}, False),
+    ({"in_flight": "unknown"}, {"stop": False, "next_wake_seconds": 270}, True),
+    ({"queue": "unknown"}, {}, True),
+    ({}, {"stop": True}, True),
+    # A terminal target can stop with unrelated engines in flight.
+    ({"in_flight": "1", "queue": "false", "quiescent": "false"},
+     {"stop": True, "next_wake_seconds": 0, "reason": "pr:7 terminal → stop"}, True),
+])
+def test_both_readers_check_stop_before_crediting_recovery(consumer, state, cadence, valid):
+    details = {"tick_state": {"status": "ok", **state}, "cadence": cadence}
+    assert_summary_recovery(consumer, details, valid)
+
+
+def test_invalid_optional_observations_keep_events_with_incomplete_health(consumer):
+    repo, _ = consumer
+    append(repo, "tick-a.jsonl", row("engine_result_summary", stage="review", number=27,
+           details={"duration_ms": 42, "usage": {"reported_cost": {"unit": "USD", "amount": float("nan")}}}))
+    append(repo, "tick-b.jsonl", row("launch", stage="review", number=28,
+           details={"model": [], "effort": "high"}))
+    result = run_events(consumer, "--json")
+    summary, launch = map(json.loads, result.stdout.splitlines())
+    assert summary["details"]["reported_cost"] is None and summary["details"]["duration_ms"] == 42
+    assert launch["details"] == {"model": None, "effort": "high"}
+    assert json.loads(result.stderr)["incomplete_logs"] == ["tick-a.jsonl", "tick-b.jsonl"]
+
+
+def test_optional_attention_entity_keeps_legacy_stage_fallback(consumer):
+    repo, _ = consumer
+    append(repo, "tick-001.jsonl",
+           row("kill_failed", number=27, stage="review", details={"entity": None}))
+    text = run_events(consumer)
+    assert "pr #27 needs attention: engine termination failed" in text.stdout
+    event = json.loads(run_events(consumer, "--json").stdout)
+    assert (event["event"], event["entity"]) == ("attention", "pr")
+
+
+def test_event_health_survives_unhashable_attention_identity(consumer):
+    repo, _ = consumer
+    path = append(repo, "tick-001.jsonl",
+                  row("kill_failed", number=27, stage="review", details={"entity": []}),
+                  row("launch", number=27, stage="review", ts=9))
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["event"] == "launch"
+    assert json.loads(result.stderr)["incomplete_logs"] == [path.name]
+
+
+def test_event_health_marks_failed_directory_enumeration(consumer):
+    repo, _ = consumer
+    root = repo / ".claude/worktrees"
+    root.mkdir(parents=True)
+    (root / ".tick-log").touch()
+    result = run_events(consumer, "--json")
+    assert result.returncode == 1 and result.stdout == ""
+    assert json.loads(result.stderr)["read_failure"] == {
+        "source_log": None, "error": "NotADirectoryError",
+    }
+
+
+def test_dangling_log_directory_is_unreadable_in_both_readers(consumer):
+    repo, _ = consumer
+    logs = repo / ".claude/worktrees/.tick-log"
+    logs.parent.mkdir(parents=True)
+    logs.symlink_to("missing")
+    result = run_events(consumer, "--json")
+    scope = json.loads(subprocess.check_output([
+        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
+        "--log-dir", str(logs), "--json",
+    ], cwd=repo))
+    assert json.loads(result.stderr)["status"] == scope["source_health"]["status"] == "unreadable"
+    assert result.returncode == 1 and not result.stdout
+    assert scope["coverage"]["retained_logs"] is None
+
+
+def test_empty_and_disappearing_logs_do_not_certify_a_complete_window(consumer, monkeypatch, capsys):
+    repo, _ = consumer
+    first = append(repo, "tick-001.jsonl", row("tick_complete", ts=5))
+    empty = append(repo, "tick-002.jsonl")
+    vanished = append(repo, "tick-003.jsonl", row("launch", number=27))
+    original = Path.open
+
+    def prune(path, *args, **kwargs):
+        if path == vanished:
+            path.unlink()
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", prune)
+    monkeypatch.setattr(sys, "argv", ["events", "--repo", "example/consumer",
+                                      "--log-dir", str(first.parent), "--json"])
+    assert events.main() == 0
+    output = capsys.readouterr()
+    assert output.out == ""
+    health = json.loads(output.err)
+    assert health["status"] == "degraded" and not health["history_complete"]
+    assert health["oldest_retained_at"] == 5
+    assert health["incomplete_logs"] == [vanished.name]
+    assert health["pending_logs"] == [empty.name]
+
+
+@pytest.mark.parametrize("milestones", [False, True])
+def test_json_follow_keeps_positions_while_a_log_link_is_dangling(
+    consumer, monkeypatch, capsys, milestones,
+):
+    repo, _ = consumer
+    log = append(repo, "tick-a.jsonl", row("launch", number=27))
+    backing = append(repo, "backing", row("loop_target_stop", ts=2) if milestones
+                     else row("launch", number=28, ts=2))
+    moved = backing.with_name("moved")
+    cursor = None
+
+    def replace_log():
+        link = backing.with_name("link")
+        link.symlink_to(backing.name)
+        link.replace(log)
+
+    def restore():
+        if milestones:
+            assert cursor.read_bytes() == saved
+        moved.rename(backing)
+        append(repo, backing.name, row("launch", number=29, ts=3))
+
+    if milestones:
+        replace_log()
+        cursor = Path(mark(consumer))
+        saved = cursor.read_bytes()
+        backing.rename(moved)
+        steps = [restore]
+    else:
+        steps = [replace_log, lambda: backing.rename(moved), restore]
+
+    batch, polls = follow_polls(log, steps, cursor, monkeypatch, capsys)
+    failed, recovered = polls[-2:]
+    assert failed["read_failure"] == {"source_log": log.name, "error": "FileNotFoundError"}
+    assert failed["last_successful_poll_at"] == (None if milestones else polls[-3]["observed_at"])
+    assert recovered["read_failure"] is None
+    assert [event["number"] for event in batch] == ([29] if milestones else [27, 28, 29])
+
+
+@pytest.mark.parametrize("milestones,replace_earlier", [(False, False), (True, False), (True, True)])
+def test_follow_keeps_renamed_predecessor_when_rotation_races_open(
+    consumer, monkeypatch, capsys, milestones, replace_earlier,
+):
+    repo, _ = consumer
+    log = append(repo, "tick-a.jsonl", row("loop_target_stop") if milestones
+                 else row("launch", number=27))
+    # Replacing an already visited file keeps the directory listing identical.
+    destination = append(repo, "tick-0.jsonl") if replace_earlier else log.with_name("tick-c.jsonl")
+    cursor = Path(mark(consumer)) if milestones else None
+    replacement = append(repo, "replacement", row("launch", number=29, ts=3))
+    original = Path.open
+
+    def rotate_before_open(path, *args, **kwargs):
+        if path == log and replacement.exists():
+            log.replace(destination)
+            replacement.replace(log)
+        return original(path, *args, **kwargs)
+
+    def arm_rotation():
+        monkeypatch.setattr(Path, "open", rotate_before_open)
+
+    if milestones:
+        arm_rotation()  # The saved stop must stay consumed through the first scan.
+        steps = [lambda: append(repo, log.name, row("loop_only_stop", ts=4))]
+    else:
+        # Deliver generation one before its rename. Resetting it to zero replays 28.
+        second = append(repo, "second", row("launch", number=28, ts=2))
+        steps = [lambda: second.replace(log), arm_rotation, lambda: None]
+    batch, _ = follow_polls(log, steps, cursor, monkeypatch, capsys)
+    assert [event["ts"] for event in batch] == ([3, 4] if milestones else [1, 2, 3])
+    assert [event["number"] for event in batch] == ([29, None] if milestones else [27, 28, 29])
 
 
 def test_events_reports_unreadable_log_instead_of_empty_success(consumer):
@@ -709,6 +1103,93 @@ def test_events_reports_unreadable_log_instead_of_empty_success(consumer):
     result = run_events(consumer, "--json")
     assert result.returncode == 1
     assert "unavailable" in result.stderr
+    health = json.loads(result.stderr)
+    assert health["status"] == "unreadable" and not health["history_complete"]
+    assert health["last_successful_poll_at"] is None
+    assert health["read_failure"] == {"source_log": path.name, "error": "IsADirectoryError"}
+    text = run_events(consumer)
+    assert text.returncode == 1 and "events: history unavailable:" in text.stderr
+    assert "reader_health" not in text.stderr
+
+
+def test_json_follow_emits_idle_health_and_recovers_without_replaying(consumer):
+    repo, _ = consumer
+    path = append(repo, "tick-001.jsonl", row("tick_complete", ts=20))
+    health = queue.Queue()
+    with following(consumer, health=health) as events:
+        first = json.loads(health.get(timeout=10))
+        idle = json.loads(health.get(timeout=10))
+        assert first["status"] == idle["status"] == "ok"
+        assert first["last_successful_poll_at"] < idle["last_successful_poll_at"]
+        assert events.empty()
+
+        broken = path.with_name("tick-002.jsonl")
+        broken.mkdir()
+        append(repo, path.name, row("launch", stage="review", number=17, ts=21))
+        failed = json.loads(health.get(timeout=10))
+        assert failed["status"] == "unreadable"
+        assert failed["read_failure"]["source_log"] == broken.name
+        assert failed["last_successful_poll_at"] == idle["last_successful_poll_at"]
+        assert failed["oldest_retained_at"] is None
+        assert events.empty()
+        broken.rmdir()
+        recovered = json.loads(health.get(timeout=10))
+        assert recovered["status"] == "ok" and recovered["read_failure"] is None
+        assert recovered["last_successful_poll_at"] > failed["observed_at"]
+        assert recovered["oldest_retained_at"] == 20
+        assert json.loads(events.get(timeout=10))["number"] == 17
+        assert json.loads(health.get(timeout=10))["status"] == "ok"
+        assert events.empty()
+
+
+@pytest.mark.parametrize("already_delivered", [False, True], ids=["lost", "replayed"])
+def test_failed_poll_between_replacement_and_rename_preserves_generation(consumer, already_delivered):
+    repo, _ = consumer
+    a = append(repo, "tick-a.jsonl", row("launch", stage="review", number=27, ts=1))
+    reader = events.EventReader(a.parent, "example/consumer")
+    delivered = reader.poll()
+    second = row("launch", stage="review", number=28, ts=2)
+    if already_delivered:
+        append(repo, "replacement", second).replace(a)
+        delivered.extend(reader.poll())  # A generation above zero must survive the rename.
+    else:
+        a.write_text(json.dumps(second) + "\n")  # Same inode, new bytes at a consumed offset.
+    a.rename(a.with_name("tick-c.jsonl"))
+    append(repo, a.name, row("launch", stage="review", number=29, ts=3))
+    broken = a.with_name("tick-b.jsonl")
+    broken.mkdir()
+    with pytest.raises(OSError, match=broken.name):
+        reader.poll()
+    broken.rmdir()
+    delivered.extend(reader.poll())
+    assert [event["number"] for event in delivered] == [27, 28, 29]
+    assert len({event["id"] for event in delivered}) == 3
+    assert reader.poll() == []
+
+
+def test_repeated_failed_polls_keep_only_the_last_successful_window(consumer, tmp_path):
+    repo, _ = consumer
+    path = append(repo, "tick-a.jsonl", row("launch", number=27))
+    reader = events.EventReader(path.parent, "example/consumer")
+    reader.poll()
+    saved = tmp_path / "position"
+    reader.save(saved)
+    before = saved.read_bytes()
+    append(repo, path.name, row("launch", number=28))
+    broken = path.with_name("tick-z.jsonl")
+    broken.mkdir()
+    for n in range(5):
+        rotating = append(repo, f"tick-b{n}.jsonl", row("launch", number=n + 1))
+        with rotating.open("a") as stream:
+            stream.write("bad\n")
+        with pytest.raises(OSError):
+            reader.poll()
+        rotating.unlink()
+    reader.save(saved)
+    assert saved.read_bytes() == before
+    assert len(reader.warnings) == 1  # Do not retain warnings for pruned files either.
+    broken.rmdir()
+    assert [event["number"] for event in reader.poll()] == [28]
 
 
 def test_events_skips_oversized_and_unsafe_records_without_leaking_payloads(consumer):
@@ -841,10 +1322,52 @@ def test_events_follow_rotation_with_new_file_keeps_old_cursor(consumer):
 # --- Helpers ---
 
 
+def follow_polls(log, steps, cursor, monkeypatch, capsys):
+    """Drive the JSON command with deterministic mutations between real scans."""
+    actions = iter(steps)
+
+    def next_poll(_):
+        step = next(actions, None)
+        if step is None:
+            raise KeyboardInterrupt
+        step()
+
+    args = ["events", "--repo", "example/consumer", "--log-dir", str(log.parent),
+            "--json", "--follow"]
+    if cursor:
+        args.extend(["--milestones", "--cursor", str(cursor)])
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(events.time, "sleep", next_poll)
+    assert events.main() == 0
+    output = capsys.readouterr()
+    return list(map(json.loads, output.out.splitlines())), list(map(json.loads, output.err.splitlines()))
+
+
 def row(action, *, stage="", number=None, ts=1, engine="", dispatch_id="d1", details=None):
     return {"ts": ts, "pr": number, "phase": "dispatch", "stage": stage,
             "action": action, "reason": "", "engine": engine,
             "dispatch_id": dispatch_id, "details": details or {}}
+
+
+def assert_summary_recovery(consumer, details, valid):
+    repo, _ = consumer
+    first = append(repo, "tick-a.jsonl", row("tick_crash", ts=100))
+    append(repo, "tick-b.jsonl", row("tick_complete", ts=130, details=details))
+    append(repo, "tick-c.jsonl", row("tick_complete", ts=140,
+           details={"tick_state": {"status": "PARTIAL"}}))
+
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0 and json.loads(result.stdout)["event"] == "crash"
+    health = json.loads(result.stderr)
+    scope = json.loads(subprocess.check_output([
+        sys.executable, str(ROOT / "skills/tick/lib/pipeline.py"), "dispatch-scope",
+        "--log-dir", str(first.parent), "--json",
+    ], cwd=repo))
+    assert scope["tick_state"]["status"] == "PARTIAL"
+    assert scope["last_completed_tick_at"] == 140
+    assert scope["last_successful_tick_completion_at"] == (130 if valid else None)
+    assert scope["coverage"]["complete"] is health["history_complete"] is valid
+    assert scope["source_health"]["status"] == health["status"] == ("ok" if valid else "degraded")
 
 
 def append(repo, name, *entries):
@@ -868,23 +1391,27 @@ def run_events(consumer, *args):
 
 
 @contextlib.contextmanager
-def following(consumer, *args):
+def following(consumer, *args, health=None):
     repo, env = consumer
     proc = subprocess.Popen(["bash", str(LAUNCHER), "events", "--follow", "--json", *args],
                             cwd=repo, env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE)
     lines = queue.Queue()
-    def collect():
-        for line in proc.stdout:
-            lines.put(line)
-    worker = threading.Thread(target=collect, daemon=True)
-    worker.start()
+    def collect(stream, output):
+        for line in stream:
+            if output is not None:
+                output.put(line)
+    workers = [threading.Thread(target=collect, args=pair, daemon=True)
+               for pair in ((proc.stdout, lines), (proc.stderr, health))]
+    for worker in workers:
+        worker.start()
     try:
         yield lines
     finally:
         proc.terminate()
         proc.wait(timeout=10)
-        worker.join(timeout=2)
+        for worker in workers:
+            worker.join(timeout=2)
         proc.stdout.close()
         proc.stderr.close()
 

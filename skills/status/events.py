@@ -12,9 +12,14 @@ import re
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tick" / "lib"))
+from status_evidence import decode_tick_record, entry_present, summary_fields
 
 MAX_LINE_BYTES = 1024 * 1024
 POLL_SECONDS = 1
@@ -83,63 +88,80 @@ def timestamp(value: object) -> str:
     return dt.datetime.fromtimestamp(numeric, dt.timezone.utc).isoformat(timespec="seconds") if numeric is not None else "unknown"
 
 
-def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
-    """Project allowlisted observations; never interpret harvest intent as success."""
-    if not isinstance(entry, dict) or number(entry.get("ts")) is None:
-        raise ValueError("malformed event record")
-    action = entry.get("action")
-    if not isinstance(action, str):
-        raise ValueError("malformed event action")
+def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str, Any] | None, bool]:
+    """Project a decoded record and report invalid optional observations."""
+    action = entry["action"]
+    if action == "tick_complete":
+        _, malformed = summary_fields(entry)
+        return None, malformed
     kind = KINDS.get(action)
     if kind is None:
-        return None
+        return None, False
     details = entry.get("details", {})
-    if not isinstance(details, dict):
-        raise ValueError("malformed event details")
+    item = entry.get("pr")
+    stage = clean(entry.get("stage"))
+    if stage not in {"implement", "review", "fix", ""}:
+        raise ValueError("malformed stage")
+    # Only repository-wide events may reach every target. The common record
+    # decoder checks a supplied number, but item events also require one.
+    if kind in {"startup_failure", "crash", "stopped"}:
+        entity, item = "pipeline", None
+    elif item is None:
+        raise ValueError("missing item identity")
+    else:
+        entity = "issue" if stage == "implement" else "pr"
     # Convergence also serves nonterminal handoffs. Only terminal targets
     # enter the milestone feed, and an unreadable confirmation proves neither
     # that the label landed nor that the item kept its earlier label.
     if (action == "label_convergence_unverified"
             and clean(details.get("target_label")) not in TERMINAL_LABELS):
-        return None
-    item = identity(entry.get("pr"))
-    if entry.get("pr") is not None and item is None:
-        raise ValueError("malformed item identity")
-    stage = clean(entry.get("stage"))
-    if stage not in {"implement", "review", "fix", ""}:
-        raise ValueError("malformed stage")
+        return None, False
     confirmed_stage = {"pr_handoff": "implement", "review_handoff": "review", "revision_handoff": "fix"}.get(kind)
-    if confirmed_stage and (stage != confirmed_stage or item is None):
+    if confirmed_stage and stage != confirmed_stage:
         raise ValueError("malformed handoff identity")
     if kind in {"review_handoff", "revision_handoff", "terminal"} and not clean(details.get("label")):
         raise ValueError("malformed transition label")
-    entity = "issue" if stage == "implement" else "pr" if item else "pipeline"
-    if kind in {"startup_failure", "crash", "stopped"}:
-        entity, item = "pipeline", None
-    if kind == "attention" and details.get("entity") in {"pr", "issue"} and item is not None:
-        entity = details["entity"]
+    if kind == "attention":
+        # A missing or null optional identity uses the stage as before.
+        recorded = details.get("entity")
+        if isinstance(recorded, (list, dict)):
+            raise ValueError("malformed attention identity")
+        if recorded in ("pr", "issue"):
+            entity = recorded
     if kind == "terminal":
         terminal_entity = details.get("entity")
-        if not isinstance(terminal_entity, str) or terminal_entity not in {"pr", "issue"} or item is None:
+        if not isinstance(terminal_entity, str) or terminal_entity not in {"pr", "issue"}:
             raise ValueError("malformed terminal identity")
         entity = terminal_entity
     data: dict[str, Any] = {}
+    malformed = False
+
+    def optional_text(value: object) -> str | None:
+        nonlocal malformed
+        if value is not None and not isinstance(value, str):
+            malformed = True
+        return clean(value) or None
+
     actor = {"implement": "implementer", "review": "reviewer", "fix": "fixer"}.get(stage, "engine")
     if kind in {"launch", "_model"}:
-        data = {"model": clean(details.get("model")) or None, "effort": clean(details.get("effort")) or None}
+        data = {"model": optional_text(details.get("model")), "effort": optional_text(details.get("effort"))}
         message = f"{actor} launched" if kind == "launch" else "model resolved"
     elif kind == "result":
-        usage = details.get("usage") if isinstance(details.get("usage"), dict) else {}
+        usage = details.get("usage")
+        if not isinstance(usage, dict):
+            malformed = usage is not None
+            usage = {}
         cost = usage.get("reported_cost")
         reported_cost = None
         if isinstance(cost, dict) and cost.get("unit") == "USD" and number(cost.get("amount"), 1e12) is not None:
             reported_cost = {"amount": cost["amount"], "unit": "USD"}
         data = {"reported_cost": reported_cost, "duration_ms": number(details.get("duration_ms"), 2**63 - 1),
-                "usage_status": clean(usage.get("status")) or "unavailable",
-                "proposed_action": clean(details.get("harvest_action")) or None}
+                "usage_status": optional_text(usage.get("status")) or "unavailable",
+                "proposed_action": optional_text(details.get("harvest_action"))}
         for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
-            value = usage.get(key)
-            data[key] = value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+            data[key] = count(usage.get(key))
+            malformed |= usage.get(key) is not None and data[key] is None
+        malformed |= cost is not None and reported_cost is None
         message = f"{actor} result reported"
     elif kind == "pr_handoff":
         issue, pr = identity(details.get("issue_number")), identity(details.get("pr_number"))
@@ -149,8 +171,8 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
         verb = "opened" if data["created"] else "linked"
         message = f"PR #{pr} {verb}; implementation handoff confirmed"
     elif kind in {"review_handoff", "revision_handoff"}:
-        data = {"label": clean(details.get("label")), "outcome": clean(details.get("outcome")) or None,
-                "head_sha": clean(details.get("head_sha")) or None}
+        data = {"label": clean(details.get("label")), "outcome": optional_text(details.get("outcome")),
+                "head_sha": optional_text(details.get("head_sha"))}
         if kind == "review_handoff":
             data.update(rounds=count(details.get("rounds")),
                         max_iterations=count(details.get("max_iterations")))
@@ -164,8 +186,8 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
             )
         message = f"{'review' if kind == 'review_handoff' else 'revision'} handoff confirmed: {data['label']}"
     elif kind in {"retry", "cooldown"}:
-        data = {"domain": clean(details.get("domain")) or None,
-                "failure_class": clean(details.get("failure_class")) or None,
+        data = {"domain": optional_text(details.get("domain")),
+                "failure_class": optional_text(details.get("failure_class")),
                 "cooldown_until": number(details.get("cooldown_until"))}
         message = "retry queued" if kind == "retry" else "dispatch waiting on cooldown"
         if data["failure_class"]:
@@ -202,11 +224,18 @@ def normalize(entry: object, event_id: str, repo: str) -> dict[str, Any] | None:
         message = {"stopped": "loop stopped", "startup_failure": "startup failed", "crash": "tick crashed"}[kind]
         if data["reason"]:
             message += f": {data['reason']}"
-    return {"schema_version": 1, "id": event_id, "repo": repo, "ts": entry["ts"],
-            "event": kind, "entity": entity, "number": item, "stage": stage,
-            "engine": clean(entry.get("engine")) or None,
-            "dispatch_id": clean(entry.get("dispatch_id")) or None,
-            "details": data, "message": message}
+    # Missing or explicitly null observations are normal in older logs.
+    # A supplied value that failed projection still makes history incomplete.
+    malformed |= any(data[key] is None and details.get(key) is not None for key in (
+        "duration_ms", "rounds", "max_iterations", "finding_counts", "cooldown_until",
+        "progress_age_seconds", "seconds_to_deadline",
+    ) if key in data)
+    event = {"schema_version": 1, "id": event_id, "repo": repo, "ts": entry["ts"],
+             "event": kind, "entity": entity, "number": item, "stage": stage,
+             "engine": clean(entry.get("engine")) or None,
+             "dispatch_id": clean(entry.get("dispatch_id")) or None,
+             "details": data, "message": message}
+    return event, malformed
 
 
 @dataclass
@@ -219,6 +248,8 @@ class Cursor:
     modified: tuple[int, int] | None = None
     digest: Any = field(default_factory=hashlib.sha256)
     events: list[dict[str, Any]] = field(default_factory=list)
+    oldest_at: int | float | None = None
+    incomplete: bool = False
     # From a milestone cursor: records before ``delivered`` were already
     # reported, except those at the ``undelivered`` offsets.
     delivered: int = 0
@@ -233,25 +264,75 @@ class EventReader:
         self.log_dir, self.repo, self.target = log_dir, repo, target
         self.files: dict[Path, Cursor] = {}
         self.consumed: set[str] = set()
-        self.warnings: set[str] = set()
+        self.warnings: dict[str, str | None] = {}
+        self.notices: list[str] | None = None
+        self.absent = False
+        self.reading_log: str | None = None
+        self.vanished: list[str] = []
+        self.last_successful_poll_at: float | None = None
         # Positions restored from a milestone cursor, until their file is read.
         self.restored: dict[tuple[int, int], Cursor] = {}
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:
-            print(f"events: {text}", file=sys.stderr, flush=True)
-            self.warnings.add(text)
+            if self.notices is None:
+                print(f"events: {text}", file=sys.stderr, flush=True)
+            else:
+                self.notices.append(text)
+            self.warnings[text] = self.reading_log
 
-    def read(self, path: Path, known: dict[tuple[int, int], Cursor]) -> None:
+    def report_health(self, error: OSError | None = None) -> None:
+        """Keep JSON stdout exclusively for version 1 domain events."""
+        now = time.time()
+        failure = None
+        if error is None:
+            self.last_successful_poll_at = now
+        else:
+            failure = {"source_log": self.reading_log, "error": type(error.__cause__ or error).__name__}
+            self.warn("history unavailable: cannot read retained tick logs")
+        pending = sorted(p.name for p, c in self.files.items() if not c.offset or c.partial or c.dropping)
+        incomplete = sorted(self.vanished + [
+            p.name for p, c in self.files.items() if c.incomplete or c.generation
+        ])
+        oldest = min((c.oldest_at for c in self.files.values() if c.oldest_at is not None),
+                     default=None)
+        if failure:
+            # No consistent retained window for this poll. Keep cursors for retry.
+            status, oldest, pending, incomplete = "unreadable", None, [], []
+        elif incomplete:
+            status = "degraded"
+        elif pending:
+            status = "pending"
+        elif oldest is None:
+            status = "absent" if self.absent else "empty"
+        else:
+            status = "ok"
+        print(json.dumps({
+            "schema_version": 1, "record_type": "reader_health", "repo": self.repo,
+            "status": status, "observed_at": now,
+            "last_successful_poll_at": self.last_successful_poll_at,
+            "history_complete": status == "ok", "oldest_retained_at": oldest,
+            "incomplete_logs": incomplete, "pending_logs": pending,
+            "read_failure": failure, "notices": self.notices,
+        }, allow_nan=False), file=sys.stderr, flush=True)
+        self.notices = []
+
+    def read(self, path: Path, known: dict[tuple[int, int], Cursor],
+             delivered: set[str]) -> Cursor | None:
+        """Stage this file without advancing the last successful poll."""
         try:
-            # Open before stat: rotation between discovery and open is harmless.
-            with path.open("rb") as stream:
+            try:
+                opened = path.open("rb")
+            except FileNotFoundError:
+                if entry_present(path) is not False:
+                    raise  # An unresolved link or failed lookup cannot prove pruning.
+                self.vanished.append(path.name)
+                return None
+            with opened as stream:
                 stat = os.fstat(stream.fileno())
                 file_identity = (stat.st_dev, stat.st_ino)
-                cursor = self.files.get(path)
-                if cursor is None or cursor.identity != file_identity:
-                    # Renames retain the cursor and record IDs of the same inode.
-                    cursor = known.get(file_identity, cursor)
+                # Renames retain the cursor and record IDs of the same inode.
+                cursor = known.get(file_identity, self.files.get(path))
                 if cursor is not None and cursor.identity == file_identity and cursor.expected is not None:
                     cursor = self.resume(stream, path, cursor)
                 modified = (stat.st_mtime_ns, stat.st_ctime_ns)
@@ -275,8 +356,12 @@ class EventReader:
                     if cursor:
                         self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
                     cursor = Cursor(file_identity, generation)
-                self.files[path] = cursor
-                known[file_identity] = cursor
+                elif cursor.modified == modified and stat.st_size == cursor.offset:
+                    return cursor
+                else:
+                    # Only the list and hash mutate while scanning. The joins
+                    # that enrich events run after every file has succeeded.
+                    cursor = replace(cursor, digest=cursor.digest.copy(), events=cursor.events.copy())
                 cursor.modified = modified
                 stream.seek(cursor.offset)
                 cursor.partial = False
@@ -286,6 +371,7 @@ class EventReader:
                     if not line:
                         break
                     if len(line) > MAX_LINE_BYTES:
+                        cursor.incomplete = True
                         self.warn(f"oversized record skipped in {path.name}")
                         cursor.dropping = not line.endswith(b"\n")
                         cursor.offset = stream.tell()
@@ -303,16 +389,21 @@ class EventReader:
                     cursor.digest.update(line)
                     event_id = f"{stat.st_dev}:{stat.st_ino}:{cursor.generation}:{offset}"
                     try:
-                        event = normalize(json.loads(line), event_id, self.repo)
+                        entry, malformed = decode_tick_record(line)
+                        event, bad_fields = normalize(entry, event_id, self.repo)
                     except (ValueError, UnicodeError, RecursionError, OverflowError):
+                        cursor.incomplete = True
                         self.warn(f"malformed record skipped in {path.name}; history is incomplete")
                         continue
+                    cursor.incomplete |= malformed or bad_fields
+                    # Include internal records and records outside the target filter.
+                    if cursor.oldest_at is None or entry["ts"] < cursor.oldest_at:
+                        cursor.oldest_at = entry["ts"]
                     if event is not None:
                         if offset < cursor.delivered and offset not in cursor.undelivered:
-                            self.consumed.add(event_id)
+                            delivered.add(event_id)
                         cursor.events.append(event)
-        except FileNotFoundError:
-            return  # A concurrent tick pruned this file.
+                return cursor
         except OSError as exc:
             raise OSError(f"cannot read {path.name}: {exc.strerror}") from exc
 
@@ -338,23 +429,67 @@ class EventReader:
         self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
         return Cursor(saved.identity, saved.generation + 1)
 
-    def poll(self) -> list[dict[str, Any]]:
+    def _log_paths(self) -> list[Path]:
+        self.reading_log = None
+        self.absent = False
         try:
-            paths = sorted(p for p in self.log_dir.iterdir() if p.name.startswith("tick-") and p.suffix == ".jsonl")
+            return sorted(p for p in self.log_dir.iterdir()
+                          if p.name.startswith("tick-") and p.suffix == ".jsonl")
         except FileNotFoundError:
-            paths = []
+            if entry_present(self.log_dir) is not False:
+                raise
+            self.absent = True
+            return []
+
+    def _same_window(self, scanned: dict[Path, Cursor]) -> bool:
+        """Before retiring identities, check for a rename during discovery."""
+        if self._log_paths() != list(scanned):
+            return False
+        # A rename can also replace a name already visited in this scan.
+        for path, cursor in scanned.items():
+            self.reading_log = path.name
+            stat = path.stat()
+            if (stat.st_dev, stat.st_ino) != cursor.identity:
+                return False
+        self.reading_log = None
+        return True
+
+    def _scan(self, known: dict[tuple[int, int], Cursor]) -> tuple[dict[Path, Cursor], set[str]]:
+        self.vanished.clear()
+        paths = self._log_paths()
+        retained = {path.name for path in paths}
+        self.warnings = {text: name for text, name in self.warnings.items()
+                         if name is None or name in retained}
         if not paths:
             self.warn("no retained tick logs found; history is unavailable")
-        # Keep the old inode map for the whole scan: a new file can reuse the
-        # original pathname before the renamed old file is visited.
-        known = {cursor.identity: cursor for cursor in self.files.values()}
-        for file_identity, cursor in self.restored.items():
-            known.setdefault(file_identity, cursor)
+        scanned = {}
+        delivered: set[str] = set()
         for path in paths:
-            self.read(path, known)
+            self.reading_log = path.name
+            cursor = self.read(path, known, delivered)
+            if cursor is not None:
+                scanned[path] = known[cursor.identity] = cursor
+        self.reading_log = None
+        return scanned, delivered
+
+    def poll(self) -> list[dict[str, Any]]:
+        # Keep the old inode map until a scan can account for each identity.
+        # A replacement opened after enumeration may have moved its predecessor
+        # to a name we have not seen yet. Retry once before reporting churn.
+        previous = self.restored | {c.identity: c for c in self.files.values()}
+        for _ in range(2):
+            scanned, delivered = self._scan(previous.copy())
+            retiring = previous.keys() - {c.identity for c in scanned.values()}
+            if not retiring or self._same_window(scanned):
+                break
+        else:
+            raise BlockingIOError("retained tick logs changed during scan")
+        # An I/O failure above leaves the entire previous window available
+        # for retry, even when a replacement preceded its renamed predecessor.
+        self.files = scanned
+        self.consumed.update(delivered)
         # A restored position whose file is gone has nothing left to read.
         self.restored.clear()
-        self.files = {path: cursor for path, cursor in self.files.items() if path in paths}
         # Timestamps have second precision. Break ties by file and numeric
         # record position, never by the decimal offset embedded in an opaque ID.
         ordered = [(event["ts"], path.name, index, event)
@@ -537,10 +672,26 @@ def main() -> int:
         except ValueError as exc:
             print(f"events: {exc}", file=sys.stderr)
             return 2
-    print(HISTORY_NOTICE, file=sys.stderr, flush=True)
+    if args.json:
+        reader.notices = [HISTORY_NOTICE]
+    else:
+        print(HISTORY_NOTICE, file=sys.stderr, flush=True)
     try:
         while True:
-            batch = reader.poll()
+            try:
+                batch = reader.poll()
+            except OSError as exc:
+                if not args.json:
+                    raise
+                reader.report_health(exc)
+                if not args.follow:
+                    return 1
+                time.sleep(POLL_SECONDS)
+                continue
+            if args.json:
+                if not args.follow and any(c.partial or c.dropping for c in reader.files.values()):
+                    reader.warn("partial final record omitted; use --follow to wait for completion")
+                reader.report_health()
             for index, event in enumerate(batch):
                 if args.milestones and event["event"] not in MILESTONES:
                     continue
@@ -555,7 +706,7 @@ def main() -> int:
                 # milestones on re-arm rather than losing them.
                 reader.save(args.cursor)
             if not args.follow:
-                if any(cursor.partial or cursor.dropping for cursor in reader.files.values()):
+                if not args.json and any(cursor.partial or cursor.dropping for cursor in reader.files.values()):
                     print("events: partial final record omitted; use --follow to wait for completion", file=sys.stderr)
                 return 0
             time.sleep(POLL_SECONDS)
