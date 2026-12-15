@@ -129,18 +129,16 @@ LABEL_FIXING = "ai:fixing"  # in-flight: a fixer engine is dispatched
 LABEL_READY_FOR_HUMAN = "ai:ready-for-human"
 LABEL_CHANGES_REQUESTED = "ai:changes-requested"
 LABEL_MAX_ITERATIONS = "ai:max-iterations"
-LABEL_NEEDS_HUMAN = "ai:needs-human-decision"  # escalation terminal
-LABEL_BLOCKED = "ai:blocked"  # human-set: waiting on a dependency or decision
+LABEL_NEEDS_HUMAN = "ai:needs-human-decision"  # escalation terminal and the hold
 
 # Provisioning, startup verification, and status share this complete vocabulary.
 WORKFLOW_LABELS = frozenset(
     value for name, value in globals().copy().items() if name.startswith("LABEL_")
 )
 
-# Human holds. The tick never produces or targets ai:blocked, and it only pairs
-# ai:needs-human-decision with an in-flight label when its own harvest target is
-# that label — so either hold coexisting with pipeline custody is
-# treated as human-set, and outranks the dispatch marker.
+# The human hold. The tick only pairs ai:needs-human-decision with an in-flight
+# label when its own harvest target is that label, so the hold coexisting with
+# pipeline custody is treated as human-set, and outranks the dispatch marker.
 #
 # "Treated as" rather than "is": a dispatched implementer or fixer runs under the
 # operator's full environment and can reach `gh pr edit`, so it can label its own
@@ -150,11 +148,13 @@ WORKFLOW_LABELS = frozenset(
 # contract; the runtime rule stays fail closed toward the human, because a human
 # racing to stop a bad run must win.
 #
-# Neither hold is automation's to move: convergence refuses every target while
-# either is present, including an escalation to LABEL_NEEDS_HUMAN itself, so one
-# hold can never be swapped for the other. LABEL_NEEDS_HUMAN remains the label
-# the operator sees named first when both are present.
-HOLD_LABELS = frozenset({LABEL_NEEDS_HUMAN, LABEL_BLOCKED})
+# The hold is not automation's to move: convergence refuses every target while
+# it is present, including an escalation to LABEL_NEEDS_HUMAN itself.
+#
+# Phase 0 of the planning design (docs/working/planning-and-dependency-design.md
+# §4) removed the second hold label. It is now an unknown label: an item that
+# carries only that label is parked, and beside a workflow label it holds nothing.
+HOLD_LABELS = frozenset({LABEL_NEEDS_HUMAN})
 
 # The in-flight label each pipeline stage claims its item with. Sole source of
 # truth for the stage/label pairing; IN_FLIGHT_LABELS below is derived from it so

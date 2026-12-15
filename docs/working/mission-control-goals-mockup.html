@@ -226,7 +226,7 @@ const looseYou = () => loose().filter(x => YOU_ST.has(x.st));
 const onePR = is => { const seen = new Set(); return is.filter(i => !i.pr || (seen.has(i.pr) ? false : seen.add(i.pr))); };
 const verdict = t => badB(t).length ? 'unresolvable' : openB(t).length ? 'waiting' : 'ready';
 
-/* A PR's stage, as the Mission Control component contract (§4.2) defines it, without ai:blocked. */
+/* A PR's stage, as the Mission Control component contract (§4.2) defines it. */
 function prStage(L){
   const h = x => L.includes(x), ai = L.filter(l => l.startsWith('ai:'));
   if (h(HOLD)) return 'Needs decision';

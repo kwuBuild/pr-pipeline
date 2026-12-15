@@ -967,7 +967,7 @@ def test_operator_docs_preserve_the_human_emergency_hold_override() -> None:
     guidelines = GUIDELINES.read_text()
     for contract_text in [
         "A human may stop a dispatched run at any time",
-        "`ai:needs-human-decision` or `ai:blocked`",
+        "`ai:needs-human-decision` to an item that is currently under",
         "the hold wins",
     ]:
         assert contract_text in guidelines, (

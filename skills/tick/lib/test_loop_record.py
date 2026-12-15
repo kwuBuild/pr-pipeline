@@ -129,7 +129,7 @@ def test_classifier_has_no_lock_write_or_signal_delivery(record_path, record):
 @pytest.mark.parametrize('mode', [[], ['--loop']])
 def test_real_cli_record_lifecycle_and_lock_refusal(loop_repo, mode):
     repo, env = loop_repo
-    (repo / 'label').write_text('ai:blocked')
+    (repo / 'label').write_text('ai:parked')
     env['LOOP_TEST_STAGE'] = 'fix'
     path = repo / '.claude/worktrees/.tick-state/loop.json'
     stderr = repo / 'loop-record.stderr'
@@ -169,7 +169,7 @@ def test_real_cli_record_lifecycle_and_lock_refusal(loop_repo, mode):
 def test_real_sigkill_retains_dead_record_and_next_loop_replaces_it(loop_repo):
     repo, env = loop_repo
     env['LOOP_TEST_STAGE'] = 'fix'
-    (repo / 'label').write_text('ai:blocked')
+    (repo / 'label').write_text('ai:parked')
     path = repo / '.claude/worktrees/.tick-state/loop.json'
     script = Path(__file__).parents[1] / 'tick.sh'
     prior = None

@@ -468,7 +468,8 @@ def test_status_identifies_parked_issues_and_prs_across_all_pages(tmp_path):
         [status_item(101, "parked issue", ["bug", "ai:parked"]),
          status_item(102, "parked PR", ["ai:legacy", "ai:pause"], pr=True),
          status_item(103, "still queued", ["ai:available", "ai:legacy"]),
-         status_item(104, "known hold", ["ai:blocked"], pr=True)],
+         status_item(104, "known hold", ["ai:needs-human-decision"], pr=True),
+         status_item(105, "removed hold", ["ai:blocked"])],
     ]
 
     result = run_status(repo, pages=pages)
@@ -478,6 +479,7 @@ def test_status_identifies_parked_issues_and_prs_across_all_pages(tmp_path):
     parked = result.stdout.split("PARKED ITEMS", 1)[1].split("LAST TICK", 1)[0]
     assert re.search(r"issue\s+#101\s+ai:parked", parked), parked
     assert re.search(r"PR\s+#102\s+ai:legacy, ai:pause", parked), parked
+    assert re.search(r"issue\s+#105\s+ai:blocked", parked), parked
     assert "#103" not in parked and "#104" not in parked
     assert "no dispatch query selects" in parked
     calls = (repo.parent / "gh-calls").read_text().splitlines()

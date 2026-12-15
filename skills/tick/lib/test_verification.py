@@ -55,7 +55,7 @@ def implementer_handoff(tmp_path, monkeypatch):
                 elif fault["kind"] == "head":
                     state["headRefOid"] = "f" * 40
                 elif fault["kind"] == "hold":
-                    state["labels"] = [{"name": "ai:blocked"}]
+                    state["labels"] = [{"name": "ai:needs-human-decision"}]
                 elif fault["kind"] == "progressed":
                     state["labels"] = [{"name": "ai:changes-requested"}]
         return dict(state)
@@ -226,7 +226,7 @@ def test_warning_publication_failure_retains_custody(tmp_path, replacement, fail
         (wt / ".pr-body-revision.md").write_text(fixer_revision_file(REVISED_PR_BODY))
     failure_args = {
         "edit": {"edit_fails": True},
-        "hold": {"mutation_labels": ("ai:fixing", "ai:blocked")},
+        "hold": {"mutation_labels": ("ai:fixing", "ai:needs-human-decision")},
         "body": {"mutation_body": "Human edit"},
         "head": {"mutation_head": "f" * 40},
         "read": {"mutation_read_fails": True},
@@ -370,7 +370,7 @@ def test_no_change_completion_composes_with_empty_grant_waiver(empty, waiver):
 @pytest.mark.parametrize("existing_warning", [False, True])
 def test_existing_pr_hold_keeps_implementation_custody(implementer_handoff, existing_warning):
     root, wt, state, calls, fault = implementer_handoff
-    state["labels"] = [{"name": "ai:blocked"}]
+    state["labels"] = [{"name": "ai:needs-human-decision"}]
     if existing_warning:
         state["body"] = pipeline.with_verification_warning(state["body"], required=True)
     tick.harvest_implementers(wt_root=str(root))
