@@ -455,6 +455,9 @@ FIX_MARKER = "<!-- pr-pipeline:fix -->"
 # fixer's, and it must never be counted as a review round.
 ESCALATION_MARKER = "<!-- pr-pipeline:escalation -->"
 
+# An informational notice does not answer or consume a pending fixer input.
+ITERATION_LIMIT_MARKER = "<!-- pr-pipeline:iteration-limit -->"
+
 # Compatibility budget for already-running legacy fixer dispatches only.
 # New runs use fixer_reports.AUTHOR_ALLOWANCE and the shared rendered bound.
 FIX_SUMMARY_BUDGET = 3000
@@ -1472,7 +1475,8 @@ def fixer_input_comment(
       action already answered are not selected again.
 
     The newer kind wins: an approved comment after the last pipeline action
-    always follows the latest review. Only operator conversation comments
+    always follows the latest review. An iteration-limit notice leaves the
+    pending input in place. Only operator conversation comments
     supply controller metadata; approved inputs supply one finding, C1. An
     approved comment that somebody else edited is not fixer input.
 
@@ -1497,6 +1501,10 @@ def fixer_input_comment(
             continue
         if (carries_pipeline_marker(body) and login == trusted_author and not submitted
                 and not _approved_input_body(body)):
+            # A budget notice reports a refusal, not a response to the input.
+            # A failed label edit must be able to retry that same pending request.
+            if body.startswith((ITERATION_LIMIT_MARKER + "\n", ITERATION_LIMIT_MARKER + "\r\n")):
+                continue
             latest_approved = None
             if body == REVIEW_MARKER or body.startswith(
                 (REVIEW_MARKER + "\n", REVIEW_MARKER + "\r\n"),
@@ -4215,6 +4223,20 @@ def fixer_original_review(
                 and hashlib.sha256(body.encode()).hexdigest() == match[1]):
             return body
     return ""
+
+
+def render_iteration_limit_notice(*, stage: str, source: str, rounds: int, limit: int) -> str:
+    """Identify a budget decision independently of the review report and its size bound."""
+    fingerprint = hashlib.sha256(f"{stage}:{source}".encode()).hexdigest()
+    reason = ("The review requested changes." if stage == "review"
+              else "The review budget was already exhausted when the fixer was requested.")
+    return (
+        f"{ITERATION_LIMIT_MARKER}\n<!-- pr-pipeline:source {fingerprint} -->\n\n"
+        f"**Review limit reached ({rounds}/{limit})** · `ai:max-iterations`\n\n"
+        f"{reason} No further fixer will run automatically. "
+        "The count includes reviews and distinct approved requests to the fixer.\n\n"
+        "The PR owner can resolve the outstanding feedback manually or authorize another round."
+    )
 
 
 def render_cap_escalation_comment(
