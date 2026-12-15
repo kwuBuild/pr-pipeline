@@ -18,7 +18,7 @@ endpoints and `~/.codex` writes, so they stall silently after the label flip.
 Scope: the tick process and its children, not the entire session.
 
 The orchestrator is a single Python process (`lib/tick.py`); the skill's
-`SKILL.md` is a lean operator SOP. See `docs/architecture.md` for why the
+`SKILL.md` is a lean operator SOP. See `docs/architecture/overview.md` for why the
 control plane is shaped the way it is.
 
 **Installing.** The repository is its own plugin marketplace, so there is no
@@ -171,10 +171,10 @@ Three files, each with a clear job:
 
 Update each affected surface when its commands or stop conditions change;
 link to the detailed owner instead of copying its mechanics. The
-[internals reference](../../docs/working/pr-pipeline-internals.md) owns current
-runtime behavior, [architecture](../../docs/architecture.md) owns rationale, and
-the [distribution plan](../../docs/working/plugin-distribution-design.md) owns
-unfinished migration requirements.
+[internals reference](../../docs/reference/pr-pipeline-internals.md) owns current
+runtime behavior, [architecture](../../docs/architecture/overview.md) owns rationale, and
+the [distribution design](../../docs/designs/2026/09/plugin-distribution.md) owns
+the intended distribution model.
 
 ### Stage and engine state
 
@@ -192,7 +192,7 @@ Operator configuration lives in **`~/.claude/pr-pipeline/config.toml`** —
 and one-off runs).
 
 Keep operator values in this file, not in the packaged defaults or target repo.
-See [configuration ownership](../../docs/architecture.md#configuration-ownership)
+See [configuration ownership](../../docs/architecture/overview.md#configuration-ownership)
 for the upgrade and trust rationale.
 
 ```toml
@@ -232,7 +232,7 @@ arguments; without it only the bare command is permitted.
 
 Per-repository keys override `[defaults]`; lists replace wholesale, so
 `verify_tools = []` grants no verification commands. Explicit CLI overrides win.
-The [resolver contract](../../docs/working/pr-pipeline-internals.md#7-operator-configuration-resolution)
+The [resolver contract](../../docs/reference/pr-pipeline-internals.md#7-operator-configuration-resolution)
 owns the complete precedence and validation rules.
 
 ### Read-only configuration export
@@ -334,7 +334,7 @@ The same selected target drives controller and dashboard operations. An engine
 worktree whose effective fetch/push destination differs is refused before
 launch, leaving the item queued. A reviewer-harvest mismatch retains the marker
 and result: correct the Git configuration and retry. The
-[internals target-resolution contract](../../docs/working/pr-pipeline-internals.md#7-operator-configuration-resolution)
+[internals target-resolution contract](../../docs/reference/pr-pipeline-internals.md#7-operator-configuration-resolution)
 describes the shared resolver, explicit GitHub host, and worktree-context checks.
 Git configuration must remain stable while a dispatched engine is running.
 Supported URLs are GitHub.com HTTPS, SSH
@@ -732,7 +732,7 @@ group death. The overdue row above is therefore a narrow mid-scan race, not a
 steady-state retry contract.
 
 In `--loop` mode these intervals are an **upper bound**: a wake nudge can start
-the next tick sooner (see [Edge-triggered wake-up](#edge-triggered-wake-up-in-loop-mode)).
+the next tick sooner (see [Edge-triggered wake-up](#edge-triggered-wake-up-in---loop-mode)).
 The one-shot `tick-cadence:` line and the harness `/loop` prompt that consumes it
 are unchanged — that path has no external interrupt and stays purely timer-paced.
 The two paths share persisted quiescent streaks within each scope, so `--loop`
@@ -998,7 +998,7 @@ launch → relabel, so two ticks that both select an item before either relabel
 lands will both spawn a paid engine, and the loser terminates its own when its
 relabel fails. That bounded acquisition race is unchanged by this section — see
 the lease → launch → relabel step under "File-based handoff" in
-`docs/architecture.md` for why closing it needs
+`docs/architecture/overview.md` for why closing it needs
 compare-and-swap acquisition.
 
 What is deliberately given up here is the sum across machines: another host's
@@ -1165,7 +1165,7 @@ review's provenance survives a later config edit.
 ### Expressive reviewer reports
 
 New reviewer dispatches pin report protocol 2 through the wrapper and harvest.
-The [reviewer report contract](../../docs/working/reviewer-report-contract.md)
+The [reviewer report contract](../../docs/reference/reviewer-report-contract.md)
 owns report fields, examples, compatibility, size limits and finding identity.
 Full reports include reasoning, scope, detailed findings, verification, risks,
 and optional observations. A valid human-decision report needs no invented code
@@ -1317,7 +1317,7 @@ push, target-specific rules, or the complete controller lifecycle. Before
 adoption, run a disposable issue through implementation, repository checks,
 commit/push, controller PR creation, rejection, Codex fixing, and separate
 re-review. Record unavailable or denied steps rather than calling them passed.
-The [2026-11-22 validation record](../../docs/working/codex-write-stage-validation.md)
+The [2026-11-22 validation record](../../docs/research/2026/11/22-codex-write-stage-validation.md)
 captures the measured CLI, policy, pushed heads, and complete native trial.
 
 `native_skills.prepare_writer` links the installed skill directories under
@@ -2135,7 +2135,7 @@ Every other terminal transition publishes nothing.
 ### Silent transitions
 
 The following gaps remain owned by the tick maintainers as follow-on publication
-work under [distribution design section 15](../../docs/working/plugin-distribution-design.md#escalation-legibility-is-a-publication-requirement).
+work under [distribution design section 15](../../docs/designs/2026/09/plugin-distribution.md#escalation-legibility-is-a-publication-requirement).
 They require their own reasons and recovery contracts; the implementer result
 renderer does not cover them.
 
@@ -2736,7 +2736,7 @@ reconcile means the spawn crashed after starting the engine, and that escalates 
 `ai:needs-human-decision` because a paid engine may be alive and unkillable.
 
 The full rationale, the incident data, and the conditions for revisiting this are
-in `docs/architecture.md` → "Why custody is not inferred, and
+in `docs/architecture/overview.md` → "Why custody is not inferred, and
 not yet proven".
 
 ### Retained scratch and harvest evidence

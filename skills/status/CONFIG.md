@@ -10,7 +10,7 @@ matching `[repos."owner/name"]` table. The supported process environment also
 applies: `PR_PIPELINE_CONFIG` and `CLAUDE_CONFIG_DIR` select the operator file,
 `PIPELINE_TRUSTED_AUTHOR` overrides the operator login, and `PIPELINE_REPO`
 selects a matching local Git remote. Configuration location and precedence stay
-owned by the [resolver contract](../../docs/working/pr-pipeline-internals.md#7-operator-configuration-resolution).
+owned by the [resolver contract](../../docs/reference/pr-pipeline-internals.md#7-operator-configuration-resolution).
 The target repository cannot supply its own operator configuration file.
 
 Only `config --json` is accepted. Route override flags, `--loop`, item targets,
