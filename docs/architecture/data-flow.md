@@ -57,12 +57,9 @@ Each worktree contains pipeline state files:
 │                      #  fix_round (review only, after a no-change fixer),
 │                      #  review_sha256 (fix only: originating review fingerprint)}
 ├── completion.json    # Reviewer-only wrapper exit proof and HARVEST gate
-│                      # {dispatch_id, exit_status, wrapper_pid, start_time,
-│                      #  result_valid, error_class (required on failure only)}
-├── result.json        # Claude engines (implement/fix): JSON envelope
-│                      # written via --output-format json
-├── review.json        # Codex reviewer: typed verdict + findings, atomically placed
-│                      # by engine_wrapper.py after schema validation
+│                      # Protocol 2 records capture and validity separately
+├── result.json        # Implementer or fixer output from the writer adapter
+├── review.json        # Captured reviewer output, possibly invalid in protocol 2
 ├── review-observation.json
 │                      # bounded sanitized reviewer skill-file evidence
 ├── stderr.log         # Reviewer: bounded sanitized wrapper diagnostics only;
@@ -80,15 +77,10 @@ Marker and reviewer-completion files are written **temp-then-rename** so every r
 sees a complete object — under the tight adaptive cadence a tick can fire while a
 marker is mid-write.
 
-**Reviewer completion authority.** The Codex reviewer runs through
-`engine_wrapper.py`. HARVEST requires both a non-empty `review.json` and a valid,
-dispatch-bound `completion.json` proving successful exit and schema validation. A
-bare reviewer result is stale, never complete. Separately, the wrapper always
-publishes a strict dispatch-bound failure envelope when startup/spawn fails or the
-reviewer exits non-zero: it has `result_valid=False`, a non-empty `error_class`, and
-no authoritative review result. Once the recorded reviewer is proven dead, that
-envelope classifies as `failed` and terminally routes to human decision rather than
-spending another reviewer run.
+**Reviewer completion authority.** HARVEST checks the dispatch-bound
+`completion.json` from `engine_wrapper.py`. Follow
+[reviewer lifecycle steps 3–5](#reviewer-dispatch-marker-lifecycle) to
+distinguish a captured report, a failed process and a stale dispatch.
 
 **Failed reviewer evidence custody.** The terminal branch is archive before relabel:
 copy and validate the dispatch evidence first, then relabel `ai:reviewing` to
@@ -116,13 +108,15 @@ failure details remain in `completion.json`. This boundary does not apply to Cla
 stages: implementer/fixer engine stderr remains captured in their per-worktree
 `stderr.log`.
 
-**Wrapperless implementer/fixer completion authority.** Claude implementers and
-fixers write `result.json` directly and do not produce `completion.json`. Once the
+**Implementer and fixer completion.** The Claude stream adapter
+(`claude_stream_wrapper.py`) reads `--output-format stream-json` events.
+Codex writers use `codex_write_wrapper.py`. Both adapters produce
+`result.json`. Neither writes the reviewer’s `completion.json`. Once the
 recorded process is proven dead, a non-empty `result.json` is ready for harvest in
 memory. The tick does not persist a synthetic envelope or claim a verified zero exit
-status. A zero-byte result remains stale. Missing sentinels are then classified as a
-known transient quota/limit result or a genuine escalation; transient results share a
-provider-domain cooldown and consume at most `MAX_DISPATCH_ATTEMPTS`.
+status. A zero-byte result remains stale. Harvest checks the [stage outcome](#sentinel-tokens).
+Recognized transient quota or limit errors share a provider-domain cooldown
+and consume at most `MAX_DISPATCH_ATTEMPTS`.
 
 **Strict marker validation (fail closed).** Atomic rename prevents torn writes but does
 not prove a marker carries the fields recovery acts on. Before any liveness check, kill,
@@ -201,16 +195,21 @@ there.
    leader), then replaces the lease with a full ownership marker carrying
    `pid` + `start_time` (OS-reported) + `pgid` (= wrapper PID, since it is the group
    leader) + `dispatch_id` before spawning codex. The child inherits the process group.
-3. The wrapper validates exit status and the dispatch-pinned report protocol,
-   then atomically retains the original output. Protocol 2 captures invalid
-   reports too, so harvest can explain a protocol failure without repeating code
-   work. Legacy and nonzero-exit rejected bytes use `review-rejected.json`.
-4. The next tick validates dispatch identity and protocol binding in
-   `completion.json`. Legacy completion requires exit 0 and `result_valid=True`;
-   protocol 2 requires exit 0 and captured output, with validity recorded
-   separately. Harvest validates again, archives source/render/manifest, publishes
-   the report or escalation, and cleans up only after the required remote
-   transition. A bare result without a valid completion envelope is not harvested.
+3. The wrapper checks the exit status and the pinned report protocol. It
+   atomically moves the output file before writing `completion.json`. On exit
+   0, protocol 2 preserves even empty or malformed output in `review.json`.
+   An empty file sets `result_captured=true` and `result_valid=false`.
+   Rejected legacy output and output from a nonzero exit go to
+   `review-rejected.json`.
+4. The next tick checks the dispatch identity and protocol in `completion.json`.
+   Legacy completion requires exit 0 and a nonempty, valid report. Protocol 2
+   requires exit 0 and captured output. Harvest validates the captured bytes
+   again. If the report is invalid, harvest preserves the bytes, publishes the
+   reason and routes the PR to `ai:needs-human-decision` without counting a
+   round or retrying the review. A missing file differs from an empty file.
+   A bare result cannot establish completion. Harvest archives the source,
+   rendered report and manifest before publication and cleans up only after
+   the required remote transition.
 5. A dispatch-bound failure envelope (`exit_status != 0`, `result_valid=False`,
    non-empty `error_class`) plus a dead reviewer classifies as `failed`. HARVEST
    archives evidence, terminally relabels to `ai:needs-human-decision`, and finalizes
@@ -258,12 +257,14 @@ machine's dispatch markers. See
 
 ## Sentinel tokens
 
-These are the logical verdicts the harvest acts on. The implementer emits its
-token literally in `result.json` because its prompt instructs it to. A new fixer
-returns its outcome as the `outcome` field of a report pinned by
-`claude -p --json-schema`; harvest reads it from `structured_output` (see
-[Report transport](../../skills/tick/README.md#report-transport)). Legacy fixer
-dispatches emit the token literally. The reviewer is different: its verdict is
+The implementer emits a literal token in `result.json`. A versioned fixer
+report carries an `outcome` field. For Claude structured output, harvest reads
+the report from `structured_output`. For Codex, it parses the whole final
+message in `result` as JSON. The [report transport table](../../skills/tick/README.md#report-transport)
+defines how the dispatch marker selects the source. Legacy fixers without a
+report protocol emit literal tokens.
+
+The reviewer is different: its verdict is
 a **typed field in `review.json`**, pinned by `codex exec --output-schema` (see
 [reviewer execution](engine-execution.md#reviewer-codex)) — the harvest reads `verdict` directly, not a string in
 prose. The `ready_for_human`/`changes_requested` schema values map to the
@@ -275,18 +276,14 @@ compatibility, publication bounds, and stable finding handoff.
 | Verdict | Source | Meaning |
 |---|---|---|
 | `IMPLEMENTATION_COMPLETE` | Implementer (literal in `result.json`) | Code committed and pushed |
-| `NO_BLOCKERS_READY_FOR_HUMAN` | Reviewer (`review.json` verdict `ready_for_human`) | Clean review, no findings |
-| `BLOCKERS_FOUND` | Reviewer (`review.json` verdict `changes_requested`) | Review found issues |
-| `FIXES_PUSHED_RECHECK_NEEDED` | Fixer (report `outcome` in `structured_output`) | Revisions committed and pushed (claim — cross-checked against the live head at harvest) |
-| `NO_CHANGES_RECHECK_NEEDED` | Fixer (report `outcome` in `structured_output`) | Every finding explicitly needs no change, with a reason; unchanged pinned head required; re-review requested |
+| `NO_BLOCKERS_READY_FOR_HUMAN` | Reviewer (`review.json` verdict `ready_for_human`) | No blocker or major finding |
+| `BLOCKERS_FOUND` | Reviewer (`review.json` verdict `changes_requested`) | Review found a blocker or major issue |
+| `FIXES_PUSHED_RECHECK_NEEDED` | Fixer (report `outcome`) | Revisions committed and pushed (claim — cross-checked against the live head at harvest) |
+| `NO_CHANGES_RECHECK_NEEDED` | Fixer (report `outcome`) | Every finding explicitly needs no change, with a reason; unchanged pinned head required; re-review requested |
 | `NEEDS_HUMAN_DECISION` | Any | Scope/design question for the developer |
 
-When an available result has no valid outcome (no sentinel for a Claude engine;
-unparseable or schema-invalid reviewer output):
-- Review stage: route unusable output to `ai:needs-human-decision`; protocol 2
-  retains the original output and publishes the validation reason without a completed round
+If an available result has no valid outcome, harvest applies the stage rule.
+
+- Review stage: follow the [reviewer lifecycle](#reviewer-dispatch-marker-lifecycle)
 - Fix stage: treat as `NEEDS_HUMAN_DECISION` (ambiguous output escalates)
 - Implement stage: treat as `NEEDS_HUMAN_DECISION`
-
-Missing reviewer output follows the wrapper and completion recovery described
-above; it cannot be harvested as a captured report.

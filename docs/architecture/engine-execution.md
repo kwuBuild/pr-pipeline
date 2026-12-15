@@ -63,7 +63,7 @@ enforce):
 - `-o/--output-last-message <FILE>` — writes the final message to a file, so the
   verdict is captured cleanly without scraping interleaved logs. Dispatch does
   not pass this flag itself; `engine_wrapper.py` injects `-o <temp>` and
-  atomically publishes the validated result as `review.json`.
+  handles the file under the [reviewer lifecycle](data-flow.md#reviewer-dispatch-marker-lifecycle).
 - `-s read-only` — non-mutating sandbox, the same safety posture
   `codex review` defaulted to and the same mode the preflight probes.
 - `--ephemeral` — no session files persisted to disk.
@@ -123,40 +123,18 @@ automatically and doc pointers inside it are followed. The accepted trade:
 guaranteed context is `AGENTS.md` only; the hook checklist's obligations apply
 on runs where the reviewer chooses to read it.
 
-**Verdict schema.** `review-schema.json` defines the response shape the harvest
-depends on:
+**Verdict schema.** New reviewer dispatches pin protocol 2. The
+[shipped schema](../../skills/tick/review-schema.json) defines the output fields.
+The [reviewer report contract](../reference/reviewer-report-contract.md#report-content)
+defines which verdicts and findings can occur together.
 
-```json
-{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["verdict", "findings"],
-  "properties": {
-    "verdict": { "enum": ["ready_for_human", "changes_requested"] },
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["severity", "file", "summary"],
-        "properties": {
-          "severity": { "enum": ["blocker", "major", "minor"] },
-          "file": { "type": "string" },
-          "summary": { "type": "string" }
-        }
-      }
-    }
-  }
-}
-```
+A legacy report with only `verdict` and `findings` fails protocol 2. So does a
+`ready_for_human` verdict with a blocker or major finding. In both cases,
+harvest routes the PR to `ai:needs-human-decision` without counting a review
+round or dispatching a fixer. See the [state machine](control-plane.md#state-machine).
 
-The harvest reads `review.json.verdict` directly — no prose parsing, no exit-code
-guessing. `findings` is required, so output missing it never promotes a PR. Promotion
-is gated on the verdict **and** the findings, not the verdict string alone: a
-`ready_for_human` verdict that still carries a blocker/major finding contradicts the
-schema's own definition and is routed to `changes_requested` rather than shipped to a
-human as clean. The review comment posted to the PR is rendered from the same typed
-`findings` array and embeds the reviewed (diff base, base tip, head, base ref,
+For a valid report, the controller renders the review comment from the report
+and embeds the reviewed (diff base, base tip, head, base ref,
 optional no-change fixer token) identity as an idempotency key, so a tick that
 crashes between posting the comment
 and flipping the label can recognize the posted review on replay — while a re-dispatch that changes any
@@ -182,25 +160,16 @@ and [review policy](security.md#review-policy) for admission checks.
 
 ## Launch and completion ownership
 
-The dispatch flow runs
-the reviewer engine through `engine_wrapper.py`, which provides four guarantees:
-(1) ownership before spawn — the wrapper leads a dedicated process group
-(dispatch starts it with `start_new_session=True`; it calls `os.setpgrp` only
-when it does not already lead its group, because Linux rejects that call from a
-session leader), then writes its PID + `start_time` + PGID + `dispatch_id` to the
-marker before the engine starts, where `start_time` is the OS-reported process
-start time (same source the verifier reads) and PGID equals the wrapper's PID
-(group leader); (2) signal forwarding — a SIGTERM handler terminates the engine
-child before the wrapper exits; (3) atomic result placement — the engine writes to
-a temp file and the wrapper validates exit status + schema before atomically
-renaming it into the published path; (4) completion envelope — `completion.json`
-is a dispatch-id-bound proof of either confirmed success or strict wrapper failure.
-A success envelope records exit 0 and `result_valid=True`. A failure envelope records
-a non-zero exit, `result_valid=False`, and non-empty `error_class`; its exact
-`dispatch_id` must match the marker. HARVEST requires a valid success envelope for
-completion (`classify_dispatch(envelope_valid=True)`), while a valid failure envelope
-on a dead reviewer classifies as `failed`. A bare result file or malformed/unbound
-envelope is treated as stale, not complete or terminally failed.
+Dispatch starts `engine_wrapper.py` in a new session. The wrapper leads the
+process group and records its PID, OS start time, process group ID and
+`dispatch_id` before spawning Codex. It calls `os.setpgrp` only if it does
+not already lead the group. Its SIGTERM handler terminates the child before
+the wrapper exits.
+
+The wrapper records capture and validation separately in protocol 2.
+See [reviewer lifecycle steps 3–5](data-flow.md#reviewer-dispatch-marker-lifecycle)
+for atomic result placement, the `completion.json` checks and recovery.
+
 Liveness uses three-valued process identity verification (`verify-identity`
 returns `matched`/`mismatched`/`unknown`): `matched` proves the same process and is
 safe to signal; `mismatched` confirms PID reuse (never signal); `unknown` (OS start
@@ -291,7 +260,7 @@ Prompts are assembled by the tick from live data:
 
 The implementer prompt supplies an explicit completion sentinel. New fixer
 prompts supply a dedicated outcome field in the complete revision report,
-returned through `claude -p --json-schema` structured output.
+delivered through the [dispatch-selected report transport](../../skills/tick/README.md#report-transport).
 The reviewer supplies a typed verdict in `review.json`, pinned by
 `--output-schema` (see *Reviewer (Codex)*). Each stage's harvest validates its
 control field and the evidence required by that stage before publication.
