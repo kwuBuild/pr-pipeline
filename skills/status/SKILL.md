@@ -117,23 +117,40 @@ HANDED-OFF ISSUES (open issues with no ai: label → open closing PR and its lab
    for each issue.
 3. Only open closing PRs count. A candidate with no open closing PR is backlog
    and is not listed.
+4. Each open closing PR shows its `ai:` labels. When the open-item read listed
+   the PR, the labels come from that read, so the row agrees with the PR's row
+   in **PIPELINE STATE**. Otherwise, the dashboard reads the PR's labels by its
+   node ID, up to 100 PRs in one GraphQL request. This applies to a PR in
+   another repository, and to a PR that opened after the open-item read. When
+   every PR was in the open-item read, the dashboard makes no label request.
 
 Each row shows the issue number, each open closing PR, and the issue title. The
 PR text has one of these forms:
 
 | PR text | Meaning |
 | --- | --- |
-| `PR #N ai:<label>` | The PR's `ai:` label, from the same open-item read as **PIPELINE STATE**. |
-| `PR #N no ai: label` | The PR is open in this repository and has no `ai:` label. |
-| `PR #N ai: label not read` | The PR is not in the open-item read, for example because it opened after that read. |
-| `PR owner/repo#N (other repository)` | The PR is in another repository. The tick rejects an issue target that has such a PR. |
+| `PR #N ai:<label>` | The PR is in this repository and has this `ai:` label. |
+| `PR #N no ai: label` | The PR is in this repository and has no `ai:` label. |
+| `PR owner/repo#N ai:<label>` | The PR is in another repository and has this `ai:` label. The tick rejects an issue target that has such a PR. |
+| `PR owner/repo#N no ai: label` | The PR is in another repository and has no `ai:` label. |
 
 An issue with two or more open closing PRs reads `ambiguous:` and lists every
-open PR. The tick also refuses to scope such an issue target. When a linkage
-request fails, or a response is malformed, incomplete, or truncated, the whole
-section reads unavailable and stderr shows a warning. It never reads `(none)`
-in that case. The other sections still print. Like the rest of the dashboard,
-this section only reads GitHub: it changes no label and makes no other write.
+open PR. The tick also refuses to scope such an issue target.
+
+The section is complete or unavailable. It reads unavailable, and stderr shows
+a warning, in each of these cases:
+
+- A linkage or label request fails, or it cannot start.
+- A response is malformed, incomplete, or truncated.
+- A response names a repository that does not match GitHub's owner/name
+  grammar. Such a name could otherwise break the row layout.
+
+In these cases the section never reads `(none)` and never shows a partial
+list. The other sections still print. The batch loop uses no here-string or
+other input redirection. A redirection that fails, for example when the shell
+cannot create a temporary file, would skip the loop without an error. Like the
+rest of the dashboard, this section only reads GitHub: it changes no label and
+makes no other write.
 
 ## Local event feed
 
