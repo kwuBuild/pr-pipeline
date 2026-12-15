@@ -18,8 +18,7 @@ endpoints and `~/.codex` writes, so they stall silently after the label flip.
 Scope: the tick process and its children, not the entire session.
 
 The orchestrator is a single Python process (`lib/tick.py`); the skill's
-`SKILL.md` is a lean operator SOP. See `docs/architecture/overview.md` for why the
-control plane is shaped the way it is.
+`SKILL.md` is a lean operator SOP. See the [control plane](../../docs/architecture/control-plane.md) for scheduling and custody decisions.
 
 **Installing.** The repository is its own plugin marketplace, so there is no
 separate registry to add:
@@ -192,7 +191,7 @@ Operator configuration lives in **`~/.claude/pr-pipeline/config.toml`** —
 and one-off runs).
 
 Keep operator values in this file, not in the packaged defaults or target repo.
-See [configuration ownership](../../docs/architecture/overview.md#configuration-ownership)
+See [configuration ownership](../../docs/architecture/security.md#configuration-ownership)
 for the upgrade and trust rationale.
 
 ```toml
@@ -999,8 +998,8 @@ skipped. It is not an exclusive lock and never was: dispatch runs lease →
 launch → relabel, so two ticks that both select an item before either relabel
 lands will both spawn a paid engine, and the loser terminates its own when its
 relabel fails. That bounded acquisition race is unchanged by this section — see
-the lease → launch → relabel step under "File-based handoff" in
-`docs/architecture/overview.md` for why closing it needs
+the [reviewer dispatch lifecycle](../../docs/architecture/data-flow.md#reviewer-dispatch-marker-lifecycle)
+for why closing it needs
 compare-and-swap acquisition.
 
 What is deliberately given up here is the sum across machines: another host's
@@ -2740,8 +2739,7 @@ reconcile means the spawn crashed after starting the engine, and that escalates 
 `ai:needs-human-decision` because a paid engine may be alive and unkillable.
 
 The full rationale, the incident data, and the conditions for revisiting this are
-in `docs/architecture/overview.md` → "Why custody is not inferred, and
-not yet proven".
+in [why custody is not inferred](../../docs/architecture/control-plane.md#why-custody-is-not-inferred-and-not-yet-proven).
 
 ### Retained scratch and harvest evidence
 

@@ -379,11 +379,14 @@ def test_no_operator_surface_runs_the_pipeline_through_uv() -> None:
     puts it in a code block, so that is the surface worth policing.
     """
     # Every surface that shows someone how to run this pipeline, not just the
-    # install-portable subset: `architecture.md` carries a runnable engine
-    # command, and the launcher scripts are read as documentation of themselves.
+    # install-portable subset. Include architecture examples and the launchers.
     surfaces = (
         *_INSTALL_PORTABLE_DOCS,
         REPO_ROOT / "docs/architecture/overview.md",
+        REPO_ROOT / "docs/architecture/control-plane.md",
+        REPO_ROOT / "docs/architecture/data-flow.md",
+        REPO_ROOT / "docs/architecture/engine-execution.md",
+        REPO_ROOT / "docs/architecture/security.md",
         TICK_SH,
         RESOLVE_SH,
     )

@@ -965,6 +965,6 @@ behavior changes. The documentation contract test checks Python symbol targets.
 [pipeline]: ../../skills/tick/lib/pipeline.py
 [engine_wrapper]: ../../skills/tick/engine_wrapper.py
 [skill-trust]: ../../skills/tick/DEBUG.md#why-dangerouslydisablesandbox-true
-[design-reviewer-ctx]: ../architecture/overview.md#engine-dispatch-details
-[design-sandbox-scope]: ../architecture/overview.md#engine-dispatch-details
+[design-reviewer-ctx]: ../architecture/engine-execution.md#reviewer-codex
+[design-sandbox-scope]: ../architecture/security.md#reviewer-isolation
 [reviewer-prompt]: ../../skills/tick/lib/prompts/reviewer.txt

@@ -15,7 +15,16 @@ The guides and references below describe this branch. Check the
 
 ## Understand current behavior
 
-- [Architecture](architecture/overview.md) explains who owns each decision and why.
+Start with the [architecture overview](architecture/overview.md) for a walkthrough
+from issue pickup to human review.
+
+| Question | Reference |
+| --- | --- |
+| What can run next, and when does the loop stop? | [Control plane](architecture/control-plane.md) |
+| Which records prove that a worker finished? | [Data flow](architecture/data-flow.md) |
+| How does each worker receive instructions and start? | [Engine execution](architecture/engine-execution.md) |
+| Who controls credentials, permissions and settings? | [Security](architecture/security.md) |
+
 - [Pipeline internals](reference/pr-pipeline-internals.md) maps those decisions to code.
 - [Reviewer report contract](reference/reviewer-report-contract.md) defines review scope and evidence.
 - [Dashboard snapshots](../skills/status/SNAPSHOT.md), [events](../skills/status/EVENTS.md),

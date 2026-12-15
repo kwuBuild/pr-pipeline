@@ -387,7 +387,7 @@ contributor guides, designs and trial records.
 |---|---|
 | [Operator guide](skills/tick/README.md) | Commands, configuration, engine options, and observability |
 | [Diagnostics](skills/tick/DEBUG.md) | Failed runs, recovery, and invariants |
-| [Architecture](docs/architecture/overview.md) | Why the control plane has its current design |
+| [Architecture](docs/architecture/overview.md) | How the controller, workers and GitHub coordinate a change |
 | [Internals](docs/reference/pr-pipeline-internals.md) | Code map for dispatch, harvest, and custody |
 | [Changelog](CHANGELOG.md) | Changes in each release and upgrade steps |
 
