@@ -11,13 +11,15 @@ import argparse
 import json
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from claude_stream_wrapper import ProgressHeartbeat
 import fixer_reports
 
 
-def engine_argv(*, model: str = "", effort: str = "") -> list[str]:
+def engine_argv(
+    *, model: str = "", effort: str = "", git_settings: Mapping[str, str] | None = None,
+) -> list[str]:
     """The explicit, bounded permission policy shared by dispatch and setup."""
     # This preset already selects workspace-write; the CLI rejects an
     # additional --sandbox flag rather than treating it as redundant.
@@ -30,6 +32,10 @@ def engine_argv(*, model: str = "", effort: str = "") -> list[str]:
         if effort not in {"low", "medium", "high", "xhigh"}:
             raise ValueError("unsupported Codex effort")
         argv += ["-c", f'model_reasoning_effort="{effort}"']
+    # A Codex shell can inherit only the core environment. Forward only the
+    # controller-generated Git settings, never the caller's credentials.
+    for key, value in (git_settings or {}).items():
+        argv += ["-c", f"shell_environment_policy.set.{key}={json.dumps(value)}"]
     return [*argv, "-"]
 
 

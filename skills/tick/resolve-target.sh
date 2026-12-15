@@ -36,24 +36,26 @@ url_repo() {
 }
 
 # Check Git's effective URLs in the caller's cwd, including conditional includes,
-# worktree config and inherited GIT_CONFIG_* overrides. Never re-anchor here.
+# worktree config and inherited GIT_CONFIG_* overrides. Return only the URLs
+# checked in this call, after all destinations agree. Never re-anchor here.
 check_remote() {
-  local expected=$1 remote=$2 urls repo url
+  local expected=$1 remote=$2 fetch urls remaining repo url
   valid_repo "$expected" || fail 'expected target must be owner/name'
   valid_remote "$remote" || fail "unsafe remote name: $remote"
-  urls=$(git remote get-url --all "$remote") || fail "cannot read remote $remote"
-  repo=$(url_repo "$urls") || fail "unsupported fetch destination for $remote"
+  fetch=$(git remote get-url --all "$remote") || fail "cannot read remote $remote"
+  repo=$(url_repo "$fetch") || fail "unsupported fetch destination for $remote"
   same_repo "$repo" "$expected" || fail "fetch destination disagrees with target $expected for $remote"
   urls=$(git remote get-url --push --all "$remote") || fail "cannot read push destinations for $remote"
   # Split in memory. Bash 3.2 backs here-strings with temporary files, and
   # a failed process substitution could silently skip a destination check.
-  urls+=$'\n'
-  while [ -n "$urls" ]; do
-    url=${urls%%$'\n'*}
-    urls=${urls#*$'\n'}
+  remaining=$urls$'\n'
+  while [ -n "$remaining" ]; do
+    url=${remaining%%$'\n'*}
+    remaining=${remaining#*$'\n'}
     repo=$(url_repo "$url") || fail "unsupported push destination for $remote"
     same_repo "$repo" "$expected" || fail "push destination disagrees with target $expected for $remote"
   done
+  printf '%s\n' "$fetch" "$urls"
 }
 
 if [ "$#" -eq 3 ] && [ "$1" = --check-remote ]; then
@@ -100,5 +102,5 @@ if [ -z "$override" ] && [[ "$remotes" == *$'\n'* ]]; then
   fail "multiple remotes require PIPELINE_REPO; candidates: $candidates"
 fi
 
-check_remote "$selected_repo" "$selected_remote"
+check_remote "$selected_repo" "$selected_remote" >/dev/null
 printf '%s\n%s\n' "$selected_repo" "$selected_remote"

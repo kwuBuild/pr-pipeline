@@ -507,6 +507,21 @@ def test_real_queue_nudge_does_not_satisfy_one_heartbeat_limit(loop_repo):
 # --- Helpers ---
 
 
+def install_remote_head(bin_dir, remote="origin"):
+    """Supply a remote HEAD for CLI fixtures without a Git server."""
+    real_git = shutil.which("git")
+    git = bin_dir / "git"
+    git.write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+if args == ["ls-remote", "--exit-code", {remote!r}, "HEAD"]:
+    print("a" * 40 + "\\tHEAD")
+    sys.exit(0)
+os.execv({real_git!r}, ["git", *args])
+""")
+    git.chmod(0o755)
+
+
 def make_loop_repo(tmp_path):
     """Return a consumer checkout and an explicit shim-only environment."""
     repo = tmp_path / "consumer"
@@ -606,6 +621,9 @@ GIT_SHIM = '''
 import os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if args == ["ls-remote", "--exit-code", "origin", "HEAD"]:
+    print(os.environ["LOOP_TEST_SHA"] + "\\tHEAD")
+    sys.exit(0)
 if "fetch" in args:
     # Remote refs were seeded in the real local git repository.
     assert args[-2] == "origin" and args[-1] in ("main", "fix"), args

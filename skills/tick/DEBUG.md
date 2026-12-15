@@ -539,9 +539,13 @@ Every tick log starts with:
 - `startup_context` — Python version, cwd, PATH directories, tick PID.
 - `startup_probe` — whether `gh`, `git`, and `codex` resolved on PATH.
 
-A `startup_probe_failed` entry exits with code 3 before HARVEST. If the tick log
-is empty or missing, the process never reached `main()`; check OS-level spawn
-failures such as E2BIG. Code 3 with no tick log at all and a message naming
+A `startup_probe_failed` entry exits with code 3 before HARVEST. For a
+[Git access failure](README.md#git-access-at-startup), check the named
+transport from the loop's launch environment. A working GitHub API login
+alone does not verify a Git fetch. Fix access and restart the same command.
+
+If the tick log is empty or missing, the process never reached `main()`.
+Check OS-level spawn failures such as E2BIG. Code 3 with no log and a message naming
 Python >= 3.11 is `tick.sh` refusing to launch: no interpreter on PATH satisfies
 the floor, so nothing ran. That is a PATH-precedence problem more often than a
 missing install — a box can have 3.13 and still resolve `python3` to a 3.9 —
