@@ -28,6 +28,9 @@
 #                        and minutes left before the hung-deadline.
 #   PIPELINE STATE     — every open PR/issue carrying an ai: pipeline label,
 #                        grouped by label so the queue is visible at a glance.
+#   HANDED-OFF ISSUES  — open issues with no ai: label and an open closing PR,
+#                        shown with each such PR's number and ai: label;
+#                        two or more open closing PRs read as ambiguous.
 #   PARKED ITEMS       — items with unknown ai: labels and no known workflow
 #                        label; no dispatch query selects these items.
 
@@ -201,6 +204,95 @@ for kind in PRs issues; do
     | sort \
     | awk -F'\t' '{ printf "  %-22s %-6s %s\n", $1, $2, $3 }'
 done
+
+# --- HANDED-OFF ISSUES (GitHub closing-PR linkage) -------------------------
+# When an implementer opens its PR, the issue loses its ai: label and the PR's
+# label carries the stage. Without this section that issue reads as backlog.
+# Candidates are open issues with no ai: label. Their issue-side linkage
+# (closedByPullRequestsReferences, the field _resolve_stage_targets reads) is
+# read through GraphQL in batches of HANDOFF_BATCH, not once per issue.
+# Each batch is validated strictly. Any failed, partial, or malformed batch
+# makes the whole section unavailable, never "(none)". Labels of
+# this repository's PRs come from the ITEMS read above, so a row agrees with
+# the PR's row in PIPELINE STATE.
+HANDOFF_BATCH=100
+HANDOFF_FIELDS='number closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {'
+HANDOFF_FIELDS+=' pageInfo { hasNextPage } nodes { number state repository { nameWithOwner } } }'
+echo
+echo "HANDED-OFF ISSUES (open issues with no ai: label → open closing PR and its label)"
+if [[ -z "$ITEMS" ]]; then
+  echo "  (unavailable — GitHub read failed)"
+elif ! HANDOFF_CHUNKS=$(printf '%s' "$ITEMS" | jq -c --argjson size "$HANDOFF_BATCH" '
+    [.[] | select((has("pull_request") | not)
+                  and all(.labels[]; .name | startswith("ai:") | not))
+         | .number
+         | if . > 0 and . == floor then . else error("invalid issue number") end]
+    | unique | . as $numbers | range(0; length; $size) | $numbers[.:. + $size]'); then
+  echo "  (unavailable — candidate selection failed)"
+else
+  HANDOFFS="[]"
+  while IFS= read -r chunk; do
+    [[ -n "$chunk" ]] || continue
+    if ! query=$(printf '%s' "$chunk" | jq -r --arg fields "$HANDOFF_FIELDS" '
+          "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
+          + (map("i\(.): issue(number: \(.)) { \($fields) }") | join(" ")) + " } }"') \
+       || ! part=$(gh api --hostname github.com graphql \
+            -f owner="${REPO%%/*}" -f name="${REPO#*/}" -f query="$query" </dev/null \
+          | jq -ce --argjson want "$chunk" '
+              def positive: type == "number" and . > 0 and . == floor;
+              def reference: type == "object" and (.number | positive)
+                and (.state == "OPEN" or .state == "CLOSED" or .state == "MERGED")
+                and (.repository | type == "object")
+                and (.repository.nameWithOwner | type == "string"
+                     and test("^[^/ ]+/[^/ ]+$"));
+              def linkage($n): type == "object" and .number == $n
+                and (.closedByPullRequestsReferences | type == "object")
+                and (.closedByPullRequestsReferences.pageInfo | type == "object")
+                and .closedByPullRequestsReferences.pageInfo.hasNextPage == false
+                and (.closedByPullRequestsReferences.nodes | type == "array")
+                and all(.closedByPullRequestsReferences.nodes[]; reference);
+              if type == "object" and (.data | type == "object")
+                and (.data.repository | type == "object")
+                and (.data.repository | keys) == ($want | map("i\(.)") | sort)
+                and ([$want[] as $n | .data.repository["i\($n)"] | linkage($n)] | all)
+              then [$want[] as $n
+                    | .data.repository["i\($n)"].closedByPullRequestsReferences.nodes
+                    | {number: $n, prs: [.[] | select(.state == "OPEN")
+                                         | {number, repo: .repository.nameWithOwner}]}
+                    | select(.prs | length > 0)]
+              else error("invalid closing-PR linkage response") end') \
+       || ! HANDOFFS=$(jq -cn --argjson a "$HANDOFFS" --argjson b "$part" '$a + $b'); then
+      HANDOFFS=""
+      break
+    fi
+  done <<< "$HANDOFF_CHUNKS"
+
+  if [[ -z "$HANDOFFS" ]]; then
+    echo "  (unavailable — GitHub closing-PR linkage read failed)"
+    echo "WARN: GitHub closing-PR linkage unavailable; handed-off issues are not shown." >&2
+  elif ! HANDOFF_ROWS=$(printf '%s' "$ITEMS" | jq -r --argjson handoffs "$HANDOFFS" --arg repo "$REPO" '
+      (map(select(has("pull_request")) | {key: (.number | tostring),
+            value: [.labels[].name | select(startswith("ai:"))]}) | from_entries) as $pr_labels
+      | (map(select(has("pull_request") | not) | {key: (.number | tostring), value: .title})
+         | from_entries) as $titles
+      | $handoffs | sort_by(.number)[]
+      | [.prs[] | if (.repo | ascii_downcase) != ($repo | ascii_downcase) then
+                    "PR \(.repo)#\(.number) (other repository)"
+                  elif $pr_labels[.number | tostring] == null then
+                    "PR #\(.number) ai: label not read"
+                  elif ($pr_labels[.number | tostring] | length) == 0 then
+                    "PR #\(.number) no ai: label"
+                  else "PR #\(.number) \($pr_labels[.number | tostring] | join(","))" end] as $prs
+      | "#\(.number)\t\(if ($prs | length) > 1 then "ambiguous: " else "" end)\($prs | join(", "))\t\(($titles[.number | tostring] // "")[0:60])"
+    '); then
+    echo "  (unavailable — handed-off issue rendering failed)"
+  elif [[ -n "$HANDOFF_ROWS" ]]; then
+    printf '%s\n' "$HANDOFF_ROWS" \
+      | awk -F'\t' '{ printf "  %-6s → %-32s %s\n", $1, $2, $3 }'
+  else
+    echo "  (none)"
+  fi
+fi
 
 echo
 echo "PARKED ITEMS (unknown ai: labels only — no dispatch query selects these)"

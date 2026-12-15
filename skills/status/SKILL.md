@@ -1,6 +1,6 @@
 ---
 name: status
-description: Show a read-only PR-pipeline dashboard — in-flight review/fix engines (PID, stage, time-to-deadline) plus every open PR/issue grouped by ai: pipeline label. Use to see pipeline state at a glance without touching it. Safe to run while a tick/loop is running.
+description: Show a read-only PR-pipeline dashboard — in-flight review/fix engines (PID, stage, time-to-deadline) plus every open PR/issue grouped by ai: pipeline label, and each unlabeled issue that has handed off to its open closing PR. Use to see pipeline state at a glance without touching it. Safe to run while a tick/loop is running.
 ---
 
 # PR Pipeline Status
@@ -94,6 +94,46 @@ The known vocabulary comes from the installed `pipeline.py` constants through
 visible and parked-item classification says unavailable. A failed GitHub read
 also says unavailable, rather than reporting an empty pipeline. The dashboard
 never provisions, renames, or deletes labels.
+
+### Handed-off issues
+
+When an implementer opens its PR, the issue loses its `ai:` label and the PR's
+label carries the task's stage. The issue then has no row in **PIPELINE
+STATE**. **HANDED-OFF ISSUES** shows that link, so the issue does not look like
+backlog:
+
+```text
+HANDED-OFF ISSUES (open issues with no ai: label → open closing PR and its label)
+  #116   → PR #183 ai:ready-for-human       Add a read-only JSON status snapshot for dashboards
+  #120   → ambiguous: PR #190 ai:reviewing, PR #191 no ai: label Two competing PRs
+```
+
+1. The candidates are the open issues in the open-item read that have no `ai:`
+   label. Issues with an `ai:` label keep their ordinary rows, and PRs are never
+   candidates.
+2. The dashboard reads each candidate's `closedByPullRequestsReferences`, the
+   linkage that `pr-pipeline:tick` uses to resolve an issue target to its PR.
+   It reads up to 100 candidates in one GitHub GraphQL request, not one request
+   for each issue.
+3. Only open closing PRs count. A candidate with no open closing PR is backlog
+   and is not listed.
+
+Each row shows the issue number, each open closing PR, and the issue title. The
+PR text has one of these forms:
+
+| PR text | Meaning |
+| --- | --- |
+| `PR #N ai:<label>` | The PR's `ai:` label, from the same open-item read as **PIPELINE STATE**. |
+| `PR #N no ai: label` | The PR is open in this repository and has no `ai:` label. |
+| `PR #N ai: label not read` | The PR is not in the open-item read, for example because it opened after that read. |
+| `PR owner/repo#N (other repository)` | The PR is in another repository. The tick rejects an issue target that has such a PR. |
+
+An issue with two or more open closing PRs reads `ambiguous:` and lists every
+open PR. The tick also refuses to scope such an issue target. When a linkage
+request fails, or a response is malformed, incomplete, or truncated, the whole
+section reads unavailable and stderr shows a warning. It never reads `(none)`
+in that case. The other sections still print. Like the rest of the dashboard,
+this section only reads GitHub: it changes no label and makes no other write.
 
 ## Local event feed
 

@@ -480,7 +480,8 @@ def test_status_identifies_parked_issues_and_prs_across_all_pages(tmp_path):
     assert re.search(r"PR\s+#102\s+ai:legacy, ai:pause", parked), parked
     assert "#103" not in parked and "#104" not in parked
     assert "no dispatch query selects" in parked
-    calls = (repo.parent / "gh-calls").read_text().splitlines()
+    calls = [call for call in (repo.parent / "gh-calls").read_text().splitlines()
+             if " graphql " not in call]
     assert len(calls) == 1
     assert "--paginate" in calls[0] and "--slurp" in calls[0]
     assert "state=open" in calls[0]
@@ -497,6 +498,196 @@ def test_status_reports_unavailable_items_instead_of_false_empty(tmp_path, failu
     assert "unavailable" in parked
     assert "(none)" not in parked
     assert "GitHub" in result.stderr
+    handoffs = handed_off_section(result.stdout)
+    assert "unavailable" in handoffs
+    assert "(none)" not in handoffs
+    assert graphql_queries(repo) == []
+
+
+def test_status_shows_a_handed_off_issue_at_its_closing_pr_label(tmp_path):
+    """An unlabeled issue whose PR carries the stage is not lost from view."""
+    repo = install_status_script(tmp_path)
+    pages = [[
+        status_item(116, "Add JSON status snapshots", ["enhancement"]),
+        status_item(183, "Snapshot PR", ["ai:ready-for-human"], pr=True),
+        status_item(117, "Unlabeled PR handoff", []),
+        status_item(184, "PR without a workflow label", ["documentation"], pr=True),
+    ]]
+    linkage = {116: [closing_pr(183)], 117: [closing_pr(184)]}
+
+    result = run_status(repo, pages=pages, linkage=linkage)
+
+    assert result.returncode == 0, result.stderr
+    section = handed_off_section(result.stdout)
+    assert re.search(
+        r"#116\s+→ PR #183 ai:ready-for-human\s+Add JSON status snapshots", section,
+    ), section
+    assert re.search(r"#117\s+→ PR #184 no ai: label\s+Unlabeled PR handoff", section), section
+    assert "ambiguous" not in section
+
+
+def test_status_marks_an_issue_with_two_open_closing_prs_ambiguous(tmp_path):
+    repo = install_status_script(tmp_path)
+    pages = [[
+        status_item(120, "Two competing PRs", []),
+        status_item(190, "First attempt", ["ai:reviewing"], pr=True),
+        status_item(191, "Second attempt", [], pr=True),
+    ]]
+    linkage = {120: [closing_pr(190), closing_pr(191), closing_pr(150, state="MERGED")]}
+
+    result = run_status(repo, pages=pages, linkage=linkage)
+
+    assert result.returncode == 0, result.stderr
+    section = handed_off_section(result.stdout)
+    row = next(line for line in section.splitlines() if "#120" in line)
+    assert re.search(
+        r"#120\s+→ ambiguous: PR #190 ai:reviewing, PR #191 no ai: label\s+Two competing PRs",
+        row,
+    ), row
+    assert "#150" not in row
+
+
+def test_status_leaves_backlog_and_labeled_issues_out_of_the_handoff_section(tmp_path):
+    """Only an unlabeled issue with an open closing PR has handed off.
+
+    An unlabeled issue whose only closing PRs are closed or merged is
+    backlog, and an issue with any ai: label keeps its ordinary row even when
+    a PR closes it. Neither labeled issues nor PRs are linkage candidates.
+    """
+    repo = install_status_script(tmp_path)
+    pages = [[
+        status_item(130, "Backlog idea", []),
+        status_item(131, "Abandoned attempt", ["bug"]),
+        status_item(13, "still queued", ["ai:available"]),
+        status_item(14, "parked", ["ai:parked"]),
+        status_item(199, "Closes 13", ["ai:reviewing"], pr=True),
+    ]]
+    linkage = {
+        131: [closing_pr(160, state="CLOSED"), closing_pr(161, state="MERGED")],
+        13: [closing_pr(199)],
+        14: [closing_pr(199)],
+    }
+
+    result = run_status(repo, pages=pages, linkage=linkage)
+
+    assert result.returncode == 0, result.stderr
+    section = handed_off_section(result.stdout)
+    assert "(none)" in section
+    for number in ("#130", "#131", "#13 ", "#14 ", "#199"):
+        assert number not in section, section
+    assert re.search(r"ai:available\s+#13\s+still queued", result.stdout), result.stdout
+    assert re.search(r"ai:reviewing\s+#199\s+Closes 13", result.stdout), result.stdout
+    queries = graphql_queries(repo)
+    assert len(queries) == 1
+    requested = sorted(int(n) for n in re.findall(r"issue\(number: (\d+)\)", queries[0]))
+    assert requested == [130, 131]
+
+
+def test_status_names_closing_prs_whose_label_the_dashboard_did_not_read(tmp_path):
+    """A PR outside this repository, or opened after the label read, is still shown."""
+    repo = install_status_script(tmp_path)
+    pages = [[
+        status_item(140, "Fixed from a fork", []),
+        status_item(141, "PR opened mid-render", []),
+    ]]
+    linkage = {
+        140: [closing_pr(5, repository="other-owner/other-repo")],
+        141: [closing_pr(210)],
+    }
+
+    result = run_status(repo, pages=pages, linkage=linkage)
+
+    assert result.returncode == 0, result.stderr
+    section = handed_off_section(result.stdout)
+    assert re.search(r"#140\s+→ PR other-owner/other-repo#5 \(other repository\)", section), section
+    assert re.search(r"#141\s+→ PR #210 ai: label not read", section), section
+
+
+def test_status_reads_closing_pr_linkage_in_batches_not_per_issue(tmp_path):
+    repo = install_status_script(tmp_path)
+    pages = [
+        [status_item(i, f"backlog {i}", []) for i in range(1, 101)],
+        [status_item(i, f"backlog {i}", []) for i in range(101, 151)],
+    ]
+
+    result = run_status(repo, pages=pages, linkage={150: [closing_pr(300)]})
+
+    assert result.returncode == 0, result.stderr
+    queries = graphql_queries(repo)
+    assert len(queries) == 2
+    requested = [int(n) for q in queries for n in re.findall(r"issue\(number: (\d+)\)", q)]
+    assert sorted(requested) == list(range(1, 151))
+    assert re.search(r"#150\s+→ PR #300 ai: label not read", handed_off_section(result.stdout))
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["api", "graphql-errors", "not-json", "missing-alias", "wrong-number",
+     "truncated", "bad-node", "bad-state"],
+)
+def test_status_reports_unavailable_handoffs_when_the_linkage_read_fails(tmp_path, mode):
+    repo = install_status_script(tmp_path)
+    pages = [[
+        status_item(116, "Handed off", []),
+        status_item(183, "Snapshot PR", ["ai:ready-for-human"], pr=True),
+        status_item(101, "parked issue", ["ai:parked"]),
+    ]]
+
+    result = run_status(
+        repo, pages=pages, linkage={116: [closing_pr(183)]}, linkage_mode=mode,
+    )
+
+    assert result.returncode == 0
+    section = handed_off_section(result.stdout)
+    assert "unavailable" in section, section
+    assert "(none)" not in section
+    assert "#116" not in section
+    assert "closing-PR linkage" in result.stderr
+    assert re.search(r"ai:ready-for-human\s+#183", result.stdout), result.stdout
+    parked = result.stdout.split("PARKED ITEMS", 1)[1].split("LAST TICK", 1)[0]
+    assert re.search(r"issue\s+#101\s+ai:parked", parked), parked
+    assert "LAST TICK AUDIT LOG" in result.stdout
+
+
+def test_status_makes_no_github_write_while_reading_handoffs(tmp_path):
+    """Every gh call the dashboard makes is one of its two read shapes.
+
+    The stub refuses and records any other invocation, so a label edit, a
+    REST write, or a GraphQL mutation anywhere in the render fails this test.
+    The guard is exercised directly first so that silence proves something.
+    """
+    repo = install_status_script(tmp_path)
+    pages = [[
+        status_item(116, "Handed off", []),
+        status_item(183, "Snapshot PR", ["ai:ready-for-human"], pr=True),
+    ]]
+    stub = install_gh_stub(repo, pages=pages, linkage={116: [closing_pr(183)]})
+    writes = repo.parent / "gh-writes"
+    for argv in (
+        ["issue", "edit", "116", "--add-label", "ai:reviewing"],
+        ["pr", "edit", "183", "--remove-label", "ai:ready-for-human"],
+        ["api", "--hostname", "github.com", "-X", "PATCH", "repos/o/r/issues/116"],
+        ["api", "--hostname", "github.com", "repos/o/r/issues?state=open",
+         "--method", "POST"],
+        ["api", "--hostname", "github.com", "graphql", "-f", "owner=o", "-f", "name=r",
+         "-f", "query=mutation { addLabelsToLabelable(input: {}) { clientMutationId } }"],
+    ):
+        guarded = subprocess.run(
+            [str(stub), *argv], env=gh_stub_env(repo), capture_output=True, text=True,
+        )
+        assert guarded.returncode != 0, argv
+    assert len(writes.read_text().splitlines()) == 5
+    writes.unlink()
+    (repo.parent / "gh-calls").unlink()
+
+    result = run_status(repo, pages=pages, linkage={116: [closing_pr(183)]})
+
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"#116\s+→ PR #183 ai:ready-for-human", handed_off_section(result.stdout))
+    assert not writes.exists(), writes.read_text()
+    calls = (repo.parent / "gh-calls").read_text().splitlines()
+    assert len(calls) == 2
+    assert len(graphql_queries(repo)) == 1
 
 
 def test_status_keeps_raw_labels_when_python_cannot_classify_parked_items(tmp_path):
@@ -808,6 +999,7 @@ def write_marker_with_heartbeat(
 
 def run_status(
     repo: Path, *, cwd: Path | None = None, pages=None, failure=None,
+    linkage=None, linkage_mode=None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the dashboard with paginated ``gh`` responses and real Python.
 
@@ -820,32 +1012,161 @@ def run_status(
     classification underneath are both production code.
 
     ``cwd`` defaults to ``repo``; pass a linked worktree to exercise the
-    marker-root anchoring.
+    marker-root anchoring. ``linkage`` maps an issue number to the closing
+    PRs the GraphQL read reports (see :func:`closing_pr`); ``linkage_mode``
+    selects one of the stub's failed or malformed linkage responses.
     """
-    stub_bin = repo.parent / "bin"
-    stub_bin.mkdir(exist_ok=True)
-    write_stub(
-        stub_bin / "gh",
-        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$STATUS_GH_LOG"\n'
-        + ('echo "GitHub unavailable" >&2\nexit 1\n' if failure == "api"
-           else 'cat "$STATUS_GH_PAYLOAD"\n'),
+    install_gh_stub(
+        repo, pages=pages, failure=failure, linkage=linkage, linkage_mode=linkage_mode,
     )
-    payload = repo.parent / "gh-payload.json"
-    payload.write_text(json.dumps(pages if pages is not None else [[]]))
-
-    env = os.environ.copy()
-    env["PATH"] = f"{stub_bin}:{env['PATH']}"
-    env["PR_PIPELINE_PYTHON"] = sys.executable
-    env["STATUS_GH_LOG"] = str(repo.parent / "gh-calls")
-    env["STATUS_GH_PAYLOAD"] = str(payload)
     return subprocess.run(
         ["bash", str(repo / ".claude/skills/status/status.sh")],
         cwd=cwd or repo,
-        env=env,
+        env=gh_stub_env(repo),
         check=False,
         capture_output=True,
         text=True,
     )
+
+
+def install_gh_stub(repo: Path, *, pages=None, failure=None, linkage=None, linkage_mode=None) -> Path:
+    """Write the read-only ``gh`` stub and the payloads it serves."""
+    stub_bin = repo.parent / "bin"
+    stub_bin.mkdir(exist_ok=True)
+    stub = stub_bin / "gh"
+    write_stub(stub, f"#!{sys.executable}\n{GH_STUB}")
+    (repo.parent / "gh-payload.json").write_text(
+        json.dumps(pages if pages is not None else [[]]))
+    (repo.parent / "gh-linkage.json").write_text(
+        json.dumps({str(number): prs for number, prs in (linkage or {}).items()}))
+    (repo.parent / "gh-mode.json").write_text(
+        json.dumps({"failure": failure, "linkage": linkage_mode}))
+    return stub
+
+
+def gh_stub_env(repo: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PATH"] = f"{repo.parent / 'bin'}:{env['PATH']}"
+    env["PR_PIPELINE_PYTHON"] = sys.executable
+    env["STATUS_GH_LOG"] = str(repo.parent / "gh-calls")
+    env["STATUS_GH_WRITES"] = str(repo.parent / "gh-writes")
+    env["STATUS_GH_PAYLOAD"] = str(repo.parent / "gh-payload.json")
+    env["STATUS_GH_LINKAGE"] = str(repo.parent / "gh-linkage.json")
+    env["STATUS_GH_MODE"] = str(repo.parent / "gh-mode.json")
+    return env
+
+
+def closing_pr(number: int, *, state: str = "OPEN", repository: str | None = None) -> dict:
+    """One closing-PR reference; ``repository`` defaults to the target repo."""
+    return {"number": number, "state": state, "repository": repository}
+
+
+def handed_off_section(stdout: str) -> str:
+    assert "HANDED-OFF ISSUES" in stdout, stdout
+    return stdout.split("HANDED-OFF ISSUES", 1)[1].split("PARKED ITEMS", 1)[0]
+
+
+def graphql_queries(repo: Path) -> list[str]:
+    """The GraphQL query text of every linkage read, in call order."""
+    queries_log = repo.parent / "gh-queries"
+    if not queries_log.exists():
+        return []
+    return json.loads("[" + ",".join(queries_log.read_text().splitlines()) + "]")
+
+
+# A ``gh`` that serves exactly the dashboard's two reads: the paginated REST
+# open-item read and the GraphQL closing-PR read. Any other invocation — a
+# label edit, a REST write, a GraphQL mutation, or an unknown shape — is
+# recorded in STATUS_GH_WRITES and fails, so a write anywhere is visible.
+GH_STUB = r'''
+import json, os, re, sys
+
+args = sys.argv[1:]
+with open(os.environ["STATUS_GH_LOG"], "a") as log:
+    log.write(" ".join(args) + "\n")
+
+
+def refuse(reason):
+    with open(os.environ["STATUS_GH_WRITES"], "a") as writes:
+        writes.write(f"{reason}: {' '.join(args)}\n")
+    print(f"gh stub refused a non-read call ({reason})", file=sys.stderr)
+    sys.exit(1)
+
+
+def raw_fields(rest):
+    fields = {}
+    while rest:
+        if len(rest) < 2 or rest[0] != "-f" or "=" not in rest[1]:
+            return None
+        key, _, value = rest[1].partition("=")
+        fields[key] = value
+        rest = rest[2:]
+    return fields
+
+
+if args[:3] != ["api", "--hostname", "github.com"] or len(args) < 4:
+    refuse("not a pinned gh api call")
+endpoint, rest = args[3], args[4:]
+with open(os.environ["STATUS_GH_MODE"]) as handle:
+    mode = json.load(handle)
+
+if endpoint == "graphql":
+    fields = raw_fields(rest)
+    if fields is None or set(fields) != {"owner", "name", "query"}:
+        refuse("unexpected graphql arguments")
+    query = fields["query"]
+    if not re.match(r"\s*query\b", query) or "mutation" in query:
+        refuse("graphql mutation")
+    with open(os.environ["STATUS_GH_LOG"].replace("gh-calls", "gh-queries"), "a") as log:
+        log.write(json.dumps(query) + "\n")
+elif not (endpoint.startswith("repos/") and "/issues?" in endpoint
+          and rest == ["--paginate", "--slurp"]):
+    refuse("unexpected or mutating api call")
+
+if mode["failure"] == "api":
+    print("GitHub unavailable", file=sys.stderr)
+    sys.exit(1)
+if endpoint != "graphql":
+    with open(os.environ["STATUS_GH_PAYLOAD"]) as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(0)
+
+linkage_mode = mode["linkage"]
+if linkage_mode == "api":
+    print("GraphQL unavailable", file=sys.stderr)
+    sys.exit(1)
+if linkage_mode == "not-json":
+    print("<html>bad gateway</html>")
+    sys.exit(0)
+if linkage_mode == "graphql-errors":
+    print(json.dumps({"data": None, "errors": [{"message": "Something went wrong"}]}))
+    sys.exit(1)
+
+with open(os.environ["STATUS_GH_LINKAGE"]) as handle:
+    linkage = json.load(handle)
+default_repository = f"{fields['owner']}/{fields['name']}"
+repository = {}
+for alias, number in re.findall(r"(\w+)\s*:\s*issue\(number:\s*(\d+)\)", query):
+    nodes = [{"number": pr["number"], "state": pr["state"],
+              "repository": {"nameWithOwner": pr["repository"] or default_repository}}
+             for pr in linkage.get(number, [])]
+    repository[alias] = {"number": int(number), "closedByPullRequestsReferences": {
+        "pageInfo": {"hasNextPage": False}, "nodes": nodes}}
+
+first = next(iter(repository))
+if linkage_mode == "missing-alias":
+    del repository[first]
+elif linkage_mode == "wrong-number":
+    repository[first]["number"] += 1
+elif linkage_mode == "truncated":
+    repository[first]["closedByPullRequestsReferences"]["pageInfo"]["hasNextPage"] = True
+elif linkage_mode == "bad-node":
+    repository[first]["closedByPullRequestsReferences"]["nodes"].append({"number": "183"})
+elif linkage_mode == "bad-state":
+    repository[first]["closedByPullRequestsReferences"]["nodes"].append(
+        {"number": 9, "state": "DRAFT", "repository": {"nameWithOwner": default_repository}})
+print(json.dumps({"data": {"repository": repository}}))
+'''
 
 
 def status_item(number, title, labels, *, pr=False):
