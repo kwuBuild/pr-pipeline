@@ -578,7 +578,7 @@ if a[:2] == ["pr", "edit"] and "--body-file" in a:
     if (root / "late-head").exists():
         (root / "published-head").write_text("c" * 40)
     if (root / "late-hold").exists():
-        (root / "label").write_text("ai:blocked")
+        (root / "label").write_text("ai:needs-human-decision")
 result = None'''))
     claude = gh.with_name("claude")
     template = revision_for(pipeline.review_reports.handoff(original))

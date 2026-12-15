@@ -5,7 +5,7 @@ vocabulary. The [design document](mission-control-design.md) owns the layout
 and visual language. [Planning design §2.4][plan-state] owns plan state.
 
 Issue #120 builds the monitor, including the planning inputs for
-[§4.2](#42-stage-github-labels), rows 4, 5 and 13. Issue #176 adds the
+[§4.2](#42-stage-github-labels), rows 3, 4 and 12. Issue #176 adds the
 [Goals components](#3d-goals-view) and extends that collector after #120,
 #155 and #157 ([planning design §7, 3A](planning-and-dependency-design.md#7-phase-3-deferred)).
 
@@ -76,22 +76,22 @@ reviewer heartbeat and the 3600-second review deadline
 | Heartbeat | `<worktree>/heartbeat`. The implement/fix stream wrapper and the reviewer's bounded JSONL reader update its mtime, at most once per 5 s, when the engine emits output. The mtime is the only content. |
 | Pickup label | A stage candidate label; other admission checks still apply: `ai:available` (implement), `ai:implemented` or `ai:revised` (review), `ai:changes-requested` (fix). Source: `pipeline.STAGE_PICKUP_LABELS`. |
 | In-flight label | `ai:implementing`, `ai:reviewing`, `ai:fixing`. It means "an engine or a person holds this item". Source: `pipeline.STAGE_IN_FLIGHT_LABELS`. |
-| Hold | `ai:needs-human-decision` or `ai:blocked` (`pipeline.HOLD_LABELS`). A human hold outranks every other label. |
+| Hold | `ai:needs-human-decision` (`pipeline.HOLD_LABELS`). A human hold outranks every other label. |
 | Workflow custody | Who may move labels and advance the stage. A hold moves it to the human. |
 | Process custody | Who owns the running process and its deadline. It never leaves the tick. |
 | Tick evidence | What retained logs say about ticks. Process identity is a separate observation from the #117 classifier. |
 | Event feed | `pr-pipeline events --json` emits [version 1 events](../../skills/status/EVENTS.md#json-lines-version-1) on stdout and [version 1 reader health](../../skills/status/EVENTS.md#reader-health-version-1) on stderr. |
 
-The complete label vocabulary is the 11 `LABEL_*` constants in
+The complete label vocabulary is the 10 `LABEL_*` constants in
 `skills/tick/lib/pipeline.py` (`pipeline.WORKFLOW_LABELS`): `ai:available`,
 `ai:implementing`, `ai:implemented`, `ai:revised`, `ai:reviewing`, `ai:fixing`,
 `ai:changes-requested`, `ai:ready-for-human`, `ai:max-iterations`,
-`ai:needs-human-decision`, `ai:blocked`. `labels.py vocabulary` prints this set
+`ai:needs-human-decision`. `labels.py vocabulary` prints this set
 as JSON. Planning Phase 1 adds the planning labels `ai:goal`, `ai:proposed` and
 `ai:planned` to the vocabulary
 ([planning design §5.7](planning-and-dependency-design.md#57-phase-1-changes-and-verification)). Until then,
 the monitor matches them by name. They are not stage labels, so they never
-count toward section 4.2, row 5, or toward Parked items (C12).
+count toward section 4.2, row 4, or toward Parked items (C12).
 
 ## 1. User questions, in priority order
 
@@ -99,7 +99,7 @@ count toward section 4.2, row 5, or toward Parked items (C12).
 |---|---|---|---|
 | 1 | Is anything stuck or broken? | A stalled or overdue engine spends money. A dead loop leaves finished work unharvested. | Alarm strip (C3) |
 | 2 | Can I trust what I see? | Every other answer is wrong if a source failed or the data is old. | Freshness stamp (S9), Source health (C15) |
-| 3 | What needs me? | The pipeline stops and waits at decision, round-limit, ready, and blocked labels. | Your turn list (C4) |
+| 3 | What needs me? | The pipeline stops and waits at decision, round-limit, and ready labels. | Your turn list (C4) |
 | 4 | Is the pipeline running, and when does the next tick come? | Nothing advances between ticks. | Loop status (C2) |
 | 5 | What is running on this machine, and is it producing output? | Shows spend in progress and early stall signs. | Running here (C6) |
 | 6 | Where is each task, and what happened last? | The main tracking view. | Pipeline map (C7), Task list (C8), Task row (C9) |
@@ -183,9 +183,9 @@ already runs.
 | C2 | Tick outcome and loop evidence | Did the last tick succeed, and what scheduling/process evidence exists? | [`pipeline.py dispatch-scope --log-dir PATH --json`](../../skills/status/SNAPSHOT.md#dispatch-scope-and-tick-evidence) supplies scope, `evidence_state`, timestamps, `tick_state`, `last_successful_tick_completion_at`, `coverage`, `cadence`, `action_counts` and source health. Use current GitHub items for waiting-work counts, `loop_process` for local identity and events for failures and stops. | see section 4.1 | Expand shows scope, source times and recorded action counts. `escalated` and `reverted` count decisions, not confirmed remote changes. | 1 | Announce outcome and activity changes separately in a polite live region. |
 | C3 | Alarm strip | Is anything stuck or broken? | The alarm rules in section 4.6 | hidden (no alarm and every source current; the strip never shows "No alarms" text); "Cannot check: <source> unavailable"; list of alarms | Each alarm names its task ID and title, and opens its Task detail or Source health. The strip lists every alarm; it is never truncated. | 1 | `role="alert"` only for a newly added alarm. The heading carries the count. |
 | C4 | Your turn list | What needs me? | Every item whose section 4.2 class is your turn, including unsupported, conflicting and parked items, grouped by stage; escalation reason from `terminal` event `details.reason` (can be `null`) | empty ("Nothing waiting for you", only when GitHub is current); unavailable; grouped list | Each item shows its ID and title. Open Task detail; open on GitHub. | 1 | Group headings name each reason in text. Ready-for-you and needs-decision are separate groups. |
-| C5 | Summary counters | How much is in each bucket? | Counts from C3, C4, C6, and the issues at Queued (section 4.2, row 14) | number; unknown ("—" with the word "unknown"); stale | Activate moves focus to the section | 1 | Never show 0 for an unknown count. Accessible name such as "Alarms: unknown, GitHub unavailable". |
+| C5 | Summary counters | How much is in each bucket? | Counts from C3, C4, C6, and the issues at Queued (section 4.2, row 13) | number; unknown ("—" with the word "unknown"); stale | Activate moves focus to the section | 1 | Never show 0 for an unknown count. Accessible name such as "Alarms: unknown, GitHub unavailable". |
 | C6 | Running here | What is running on this machine, and is it producing output? | [`tick.py engine-progress --wt-root PATH --json`](../../skills/status/SNAPSHOT.md#engine-progress) supplies `engines`, including per-marker classification, identity, progress, effective threshold and nested read health. Resolve PATH from the Git common directory. | see section 4.3; empty ("No engines on this machine"; the text must not say "nothing is running" because other machines are invisible) | Each row shows the task ID and title. Open Task detail; copy the worktree path (to read `stderr.log`) | 1 | A table with row headers. The progress state is text. |
-| C7 | Pipeline map | Where is all the work? | Stage counts by section 4.2 | per S6; shows the review and fix loop (`ai:changes-requested` → `ai:fixing` → `ai:revised` → `ai:reviewing`) and four ends (Ready for you, Needs decision, Round limit, Blocked; planning Phase 0 removes Blocked) | A station opens its Task list below the map. Stations keep a fixed size, so the map and its arrows never move when a count changes. | 1 | The map is a list in DOM order. Loop arrows have a text description. |
+| C7 | Pipeline map | Where is all the work? | Stage counts by section 4.2 | per S6; shows the review and fix loop (`ai:changes-requested` → `ai:fixing` → `ai:revised` → `ai:reviewing`) and three ends (Ready for you, Needs decision, Round limit) | A station opens its Task list below the map. Stations keep a fixed size, so the map and its arrows never move when a count changes. | 1 | The map is a list in DOM order. Loop arrows have a text description. |
 | C8 | Task list | Where is each task, and what happened last? | Open GitHub items with an `ai:` label, with their `title`; issue-to-PR grouping from `pr_handoff` events (`issue_number`, `pr_number`) or the PR's `closingIssuesReferences` (GitHub GraphQL read); for each issue at `ai:available`, its open closing PRs from the issue's `closedByPullRequestsReferences`, which also returns unlabeled PRs and PRs from other repositories, and who added its `ai:available` label (the issue's `LABELED_EVENT` timeline items); newest event per task from `events --json` | normal; empty (no labeled open items); filtered empty; unavailable; stale | Default sort by S1 class: alarm, your turn, warning, unknown or stale, normal, waiting; within one class, by number. This order is not a queue position. Filter by station; a station's token preview uses the same order. Select opens Task detail. | 1 | Keyboard list or grid. The selected row has `aria-selected`. |
 | C9 | Task row | One task at a glance | S2 with the item title, S1 (stage and condition), S8, S3 (last output), S4, and the newest event `message` (display text only; never parsed) | union of sections 4.2 to 4.4 | Select; open on GitHub | 1 | The row reads as one sentence to a screen reader. |
 | C10 | Task detail | What is the full state of this task? | The item title (GitHub REST `title`); labels (S7); stage and condition (section 4); marker fields; the recorded failure counter `.claude/worktrees/<N>-attempts` (PR, shared by review and fix) or `.claude/worktrees/issue-<N>-attempts` (section 4.4, "Recorded failure counter"); review round count (GAP 6); cost (S10); worktree path | loading; normal; not in the current open-item snapshot (section 4.2); no retained events | Open issue or PR on GitHub; copy worktree path. | 1 | The panel heading shows the ID and the title. Focus moves to the heading on open. Escape closes the panel and returns focus to the row. |
@@ -388,28 +388,27 @@ process is not running (row 3) raises the alarm described above.
 
 Source: the paginated open-item read that `status.sh` uses
 (`gh api repos/<repo>/issues?state=open&per_page=100 --paginate --slurp`).
-Only workflow labels count, except that rows 4 and 13 also read the planning
-labels and row 13 reads the issue's sub-issue count (REST
+Only workflow labels count, except that rows 3 and 12 also read the planning
+labels and row 12 reads the issue's sub-issue count (REST
 `sub_issues_summary.total`). Planning labels are not stage labels, so they never
-count toward row 5. Holds are `pipeline.HOLD_LABELS`.
+count toward row 4. The hold is `pipeline.HOLD_LABELS`.
 
 | Order | Shown as | Rule | Class |
 |---|---|---|---|
 | 1 | Unknown | No successful GitHub read yet, or the item is missing from a read that failed. After a failure, show the last good stage with a stale flag. | unknown |
 | 2 | Needs decision | The labels include `ai:needs-human-decision`. It outranks every other label. | your turn |
-| 3 | Blocked | The labels include `ai:blocked`. | your turn |
-| 4 | Unsupported workflow label for this item type | A known stage label is on an entity that its stage does not accept: implement labels require issues; review/fix labels require PRs. A planning label on a PR is also unsupported: planning labels belong on issues, and from planning Phase 1 on, `tick` starts no reviewer or fixer for such a PR ([planning design §5.4](planning-and-dependency-design.md#54-dispatch-order-and-launch-check)). Show exact labels and explain that this combination is not dispatched. | your turn |
-| 5 | Conflicting labels | Two or more non-hold workflow labels, not counting planning labels, except one in-flight label with its own stage's pickup label (a known partial relabel; show the in-flight stage with an "extra label" flag). Also an issue at `ai:available` that an open PR already closes, or whose `ai:available` someone other than the operator added (C8): from planning Phase 1 on, `tick` skips it ([planning design §2.4](planning-and-dependency-design.md#24-how-a-view-shows-plan-state), issue rows 7 and 8; [D18](planning-and-dependency-design.md#3-decisions)). Name who added the label. | your turn |
-| 6 | Round limit | `ai:max-iterations`. Reviewer harvest or fixer admission sets it when the round cap (`max_iterations`) is used; approval at the cap still promotes. | your turn |
-| 7 | Ready for you | `ai:ready-for-human` | your turn |
-| 8 | Fixing | `ai:fixing` | see 4.3 |
-| 9 | Reviewing | `ai:reviewing` | see 4.3 |
-| 10 | Implementing | `ai:implementing` | see 4.3 |
-| 11 | Waiting for fixer | `ai:changes-requested` | waiting |
-| 12 | Awaiting review / re-review | `ai:implemented` / `ai:revised` | waiting |
-| 13 | Planning | An issue that matches no earlier row and carries `ai:goal`, `ai:proposed` or `ai:planned`, or that has one or more sub-issues (a Goal, [planning design D6](planning-and-dependency-design.md#3-decisions)). It is not a map station: the Goals view shows it by [planning design §2.4](planning-and-dependency-design.md#24-how-a-view-shows-plan-state). With `ai:available` too, show it as Conflicting labels. From planning Phase 1 on, `tick` never dispatches such an issue ([planning design §2.1](planning-and-dependency-design.md#21-label-rules)). The `tick` installed before Phase 1 does not know these rules and dispatches the issue at `ai:available`, so the monitor shows that combination as Conflicting labels either way. | planning; your turn with `ai:available` |
-| 14 | Queued | Issue at `ai:available` that no open PR closes and whose label the operator added (row 5 takes the others) | waiting; author eligibility is not asserted in initial Phase 1 (gap 13) |
-| 15 | Parked / unsupported combination | Only unknown `ai:` labels, or a labeled item matched no defined stage rule. Keep its raw labels visible. | your turn (owner decides) |
+| 3 | Unsupported workflow label for this item type | A known stage label is on an entity that its stage does not accept: implement labels require issues; review/fix labels require PRs. A planning label on a PR is also unsupported: planning labels belong on issues, and from planning Phase 1 on, `tick` starts no reviewer or fixer for such a PR ([planning design §5.4](planning-and-dependency-design.md#54-dispatch-order-and-launch-check)). Show exact labels and explain that this combination is not dispatched. | your turn |
+| 4 | Conflicting labels | Two or more non-hold workflow labels, not counting planning labels, except one in-flight label with its own stage's pickup label (a known partial relabel; show the in-flight stage with an "extra label" flag). Also an issue at `ai:available` that an open PR already closes, or whose `ai:available` someone other than the operator added (C8): from planning Phase 1 on, `tick` skips it ([planning design §2.4](planning-and-dependency-design.md#24-how-a-view-shows-plan-state), issue rows 7 and 8; [D18](planning-and-dependency-design.md#3-decisions)). Name who added the label. | your turn |
+| 5 | Round limit | `ai:max-iterations`. Reviewer harvest or fixer admission sets it when the round cap (`max_iterations`) is used; approval at the cap still promotes. | your turn |
+| 6 | Ready for you | `ai:ready-for-human` | your turn |
+| 7 | Fixing | `ai:fixing` | see 4.3 |
+| 8 | Reviewing | `ai:reviewing` | see 4.3 |
+| 9 | Implementing | `ai:implementing` | see 4.3 |
+| 10 | Waiting for fixer | `ai:changes-requested` | waiting |
+| 11 | Awaiting review / re-review | `ai:implemented` / `ai:revised` | waiting |
+| 12 | Planning | An issue that matches no earlier row and carries `ai:goal`, `ai:proposed` or `ai:planned`, or that has one or more sub-issues (a Goal, [planning design D6](planning-and-dependency-design.md#3-decisions)). It is not a map station: the Goals view shows it by [planning design §2.4](planning-and-dependency-design.md#24-how-a-view-shows-plan-state). With `ai:available` too, show it as Conflicting labels. From planning Phase 1 on, `tick` never dispatches such an issue ([planning design §2.1](planning-and-dependency-design.md#21-label-rules)). The `tick` installed before Phase 1 does not know these rules and dispatches the issue at `ai:available`, so the monitor shows that combination as Conflicting labels either way. | planning; your turn with `ai:available` |
+| 13 | Queued | Issue at `ai:available` that no open PR closes and whose label the operator added (row 4 takes the others) | waiting; author eligibility is not asserted in initial Phase 1 (gap 13) |
+| 14 | Parked / unsupported combination | Only unknown `ai:` labels, or a labeled item matched no defined stage rule. Keep its raw labels visible. | your turn (owner decides) |
 | — | (merged into its PR) | Issue with no `ai:` label and exactly one open closing PR: the PR's stage is the task's stage | — |
 
 An item that is absent from the current open-item read is shown as "not in the
@@ -558,7 +557,7 @@ links each item to GitHub.
 | "Tick finished · nothing to harvest yet" feed entries | Main | Tick summaries are not events. They are also noise. | Show the last tick in C2 only. |
 | "Changes requested · 2 blocking findings" | Main | Counts are by severity (`blocker`, `major`, `minor`) and can be `null`. "Blocking" is not a recorded term. | "Changes requested" from `review_handoff` `details.label`, with the severity counts when `finding_counts` is non-null. |
 | Free-text task narratives ("Fixing 2 blocking findings from the first review") | Main | No engine narrative exists. | Newest event `message`. |
-| Linear track Issue → Implement → Review → Fix → Ready | Main | After a fix, the PR returns to review, not to Ready. Four ends exist, not one (three after planning Phase 0 removes Blocked). | The pipeline map loop and ends (C7). |
+| Linear track Issue → Implement → Review → Fix → Ready | Main | After a fix, the PR returns to review, not to Ready. Three ends exist, not one. | The pipeline map loop and ends (C7). |
 | "Waiting on you = decision + ready" as one number | Main | It merges two different responses. | Separate groups in C4. |
 | Duplicate counters (TASKS, RUNNING, STALLED, WAITING) beside the station map | InstrumentPanel | Repeats the map counts. | One set: C5. |
 | Issue picker that lists every unlabelled issue | Main | Issues by other authors are never dispatched. | No picker: Mission Control is read-only. |

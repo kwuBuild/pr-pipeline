@@ -275,7 +275,7 @@ issue matches row 16.
 | 1 | Closed as `COMPLETED` | Done |
 | 2 | Closed for another reason: dropped | Not shown. It counts as completed for its Goal's close and for the issues it blocks, and it does not count toward progress (D19). |
 | 3 | `ai:needs-human-decision` | Needs you: needs decision |
-| 4 | A PR stage label, from `ai:implemented` to `ai:max-iterations` | Needs you: check labels. An issue cannot carry a PR stage, and `tick` does not dispatch it ([component inventory §4.2](mission-control-components.md#42-stage-github-labels), row 4). |
+| 4 | A PR stage label, from `ai:implemented` to `ai:max-iterations` | Needs you: check labels. An issue cannot carry a PR stage, and `tick` does not dispatch it ([component inventory §4.2](mission-control-components.md#42-stage-github-labels), row 3). |
 | 5 | No `ai:` label, and one or more open closing PRs | Count every open closing PR, with or without labels. Two or more: Needs you, with each PR. Exactly one with an `ai:` label: the PR's stage, by the Mission Control stage rules ([component inventory §4.2](mission-control-components.md#42-stage-github-labels)). The PR is Needs you when its stage's class is "your turn", and In pipeline otherwise. An unknown `ai:` label beside a stage label does not change the stage (§2.1, rule 5). Exactly one with no `ai:` label: the PR is outside the pipeline, and row 16 decides. |
 | 6 | `ai:implementing` | In pipeline |
 | 7 | `ai:goal`, `ai:proposed`, or `ai:planned`, together with `ai:available`; or `ai:available` that someone other than the operator added | Needs you: check labels. A label change stopped halfway, or the view names who added the label. `tick` does not start the issue (§2.1, §5.4). |
@@ -317,7 +317,7 @@ matching rule decides:
 A Goal that carries `ai:proposed` shows a Proposal marker in every section.
 
 **Mission Control's own stage rules.** The Mission Control
-[component inventory](mission-control-components.md#42-stage-github-labels) (§4.2, rows 4, 5, and 13) classifies `ai:goal`,
+[component inventory](mission-control-components.md#42-stage-github-labels) (§4.2, rows 3, 4, and 12) classifies `ai:goal`,
 `ai:proposed`, and `ai:planned` as planning labels, and a Goal by its
 sub-issues. It leaves their items to the Goals view, not to Your turn, and
 shows a planning label with `ai:available`, or on a PR, as needing the
@@ -689,7 +689,7 @@ The operator plans Goal `G` with the sub-issues `A`, `B`, and `C`.
   implementation reference. Goal #147 holds the work:
   - #175 adds the Goals view to the
     [Mission Control design](mission-control-design.md). The stage rules
-    already follow §2.4 (component inventory §4.2, rows 4, 5, and 13).
+    already follow §2.4 (component inventory §4.2, rows 3, 4, and 12).
   - #176 builds it, after #120, #155, and #157.
 - **3B. Unattended planning.** An engine that drafts, reviews, or promotes plans
   without the operator. The contracts that the earlier revision built for it

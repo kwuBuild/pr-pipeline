@@ -1941,10 +1941,10 @@ def _converge_pipeline_labels(
     transition that actually landed completes its bookkeeping through the
     already-converged early return on that retry.
 
-    ``ai:needs-human-decision`` and ``ai:blocked`` are human holds: when either
-    is present, convergence refuses to touch the labels and fails closed. Even
-    an escalation cannot replace one human hold with another; the operator's
-    current label set is the durable custody authority.
+    ``ai:needs-human-decision`` is the human hold: when it is present,
+    convergence refuses to touch the labels and fails closed, even for an
+    escalation to that same label. The operator's current label set is the
+    durable custody authority.
 
     Hold targets are the one exception to the already-converged contract above.
     When the remote already sits at exactly the hold this call wanted to set,
@@ -4059,11 +4059,11 @@ def _observed_hold_label(labels: Sequence[str]) -> str:
 
     The executor re-reads this exact label before it releases the in-flight
     label, so it has to be a hold the item demonstrably has. Inferring it from
-    the two members :data:`pipeline.HOLD_LABELS` happens to hold today would
-    name a different label the moment a third is added, and the release would
-    then fail its pre-check on every tick — stranding the completion behind a
-    permanently pinned admission slot. Deriving it from the intersection keeps
-    that impossible by construction.
+    the one member :data:`pipeline.HOLD_LABELS` holds today would name a label
+    the item does not carry the moment a second hold is added, and the release
+    would then fail its pre-check on every tick — stranding the completion
+    behind a permanently pinned admission slot. Deriving it from the
+    intersection keeps that impossible by construction.
 
     ``ai:needs-human-decision`` wins a tie because it is the terminal escalation
     label; the remainder is ordered only to keep the choice deterministic.
@@ -4522,11 +4522,11 @@ def _reconcile_one(
     # after a partially applied GitHub transition — in every stage, because
     # every stage's harvest routes label transitions through convergence.
     # Retain/harvest through the marker-owned label, then let harvest converge
-    # the complete remote set. Exception: the tick never produces ai:blocked
-    # and only pairs ai:needs-human-decision with an in-flight label when its
-    # own harvest target is that label, so either hold coexisting with pipeline
-    # custody is treated as human-set — it outranks a completed marker, and the
-    # hold gate below returns before any convergence or harvest can run.
+    # the complete remote set. Exception: the tick only pairs
+    # ai:needs-human-decision with an in-flight label when its own harvest
+    # target is that label, so the hold coexisting with pipeline custody is
+    # treated as human-set — it outranks a completed marker, and the hold gate
+    # below returns before any convergence or harvest can run.
     #
     # "Treated as" rather than "is": a dispatched implementer or fixer runs
     # under the operator's full environment and can reach `gh pr edit`, so it
@@ -12025,8 +12025,8 @@ def _resume_answered_holds(
     removes ``ai:needs-human-decision`` and adds ``ai:changes-requested`` in
     one edit. Every other case keeps the hold:
 
-    - ``ai:blocked`` or any workflow label other than
-      ``ai:changes-requested`` is present;
+    - any other ``ai:`` label, known or unknown, except
+      ``ai:changes-requested``, is present;
     - the PR is in flight this tick, or a local dispatch marker exists;
     - the approved comment already started a fix (see
       :func:`_record_approved_input`);
@@ -15560,9 +15560,10 @@ def _observe_only_state(scope: OnlyScope) -> pipeline.TargetCadenceState:
 
     ``terminal`` reports a *settled* scope: every item is closed or merged,
     carries ``ai:needs-human-decision`` (the human hold outranks any other
-    label), carries exactly one of ``ai:ready-for-human``,
-    ``ai:max-iterations``, or ``ai:blocked``, or is an open unlabelled issue
-    that handed off to its closing PR, which this observation saw open.
+    label), carries exactly one of ``ai:ready-for-human`` or
+    ``ai:max-iterations``, or is an open unlabelled issue that handed off to
+    its closing PR, which this observation saw open. An item that carries only
+    an unknown ``ai:`` label is parked, not settled.
     Cadence stops a settled list at once when no local engine remains;
     otherwise the list stops only through quiet heartbeats.
 
@@ -15637,7 +15638,6 @@ def _observe_only_state(scope: OnlyScope) -> pipeline.TargetCadenceState:
 _ONLY_SETTLED_LABELS = frozenset({
     pipeline.LABEL_READY_FOR_HUMAN,
     pipeline.LABEL_MAX_ITERATIONS,
-    pipeline.LABEL_BLOCKED,
 })
 
 
@@ -15646,7 +15646,8 @@ def _only_item_settled(labels: Sequence[str], *, handed_off: bool) -> bool:
 
     ``ai:needs-human-decision`` settles the item beside any other label,
     the same human-hold priority as target completion. Another settled label
-    must stand alone, so a hold beside an in-flight label stays unsettled. An
+    must stand alone, so ``ai:max-iterations`` beside an in-flight label stays
+    unsettled, and an unknown ``ai:`` label never settles the item. An
     unlabelled issue is settled only when ``handed_off`` says its closing PR
     is in scope and open; that PR then decides completion.
     """

@@ -299,7 +299,7 @@ def test_dispatch_implementers_skips_human_hold_candidate() -> None:
 
     def gh_text_side_effect(*args: str, **_kwargs: object) -> str:
         if ".labels[].name" in args:
-            return "ai:available\nai:blocked"
+            return "ai:available\nai:needs-human-decision"
         return "Issue body text"
 
     with mock.patch("tick.gh_json") as gh_json_mock:
@@ -951,7 +951,7 @@ def test_dispatch_fixers_skips_human_hold_candidate() -> None:
 
     def gh_text_side_effect(*args: str, **_kwargs: object) -> str:
         if ".labels[].name" in args:
-            return "ai:changes-requested\nai:blocked"
+            return "ai:changes-requested\nai:needs-human-decision"
         return "42"
 
     with mock.patch("tick.gh_text", side_effect=gh_text_side_effect):

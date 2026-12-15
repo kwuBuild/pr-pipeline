@@ -1901,14 +1901,14 @@ def test_cadence_names_human_custody_when_wedged_at_the_admission_cap() -> None:
         has_actionable_queue=True,
         at_capacity=False,
         is_quiescent=False,
-        held_items=("pr #41 (ai:needs-human-decision)", "pr #42 (ai:blocked)"),
+        held_items=("pr #41 (ai:needs-human-decision)", "pr #42 (ai:needs-human-decision)"),
     )
 
     assert decision.stop is False
     assert decision.reason == (
         "actionable queue non-empty → wake 270s"
         "; awaiting human decision: pr #41 (ai:needs-human-decision), "
-        "pr #42 (ai:blocked)"
+        "pr #42 (ai:needs-human-decision)"
     )
 
 
@@ -5354,18 +5354,37 @@ def test_pickup_eligibility_rejects_an_in_flight_label() -> None:
     assert verdict.blocking == (pipeline.LABEL_REVIEWING,)
 
 
-@pytest.mark.parametrize(
-    "hold", [pipeline.LABEL_BLOCKED, pipeline.LABEL_NEEDS_HUMAN],
-)
-def test_pickup_eligibility_rejects_a_human_hold(hold: str) -> None:
+def test_pickup_eligibility_rejects_a_human_hold() -> None:
     """A hold coexisting with a pickup label is human-set and outranks it."""
     verdict = pipeline.resolve_pickup_eligibility(
-        [pipeline.LABEL_AVAILABLE, hold], entity="issue", stage="implement",
+        [pipeline.LABEL_AVAILABLE, pipeline.LABEL_NEEDS_HUMAN],
+        entity="issue", stage="implement",
     )
 
     assert verdict.label == ""
     assert "hold label" in verdict.reason
-    assert verdict.blocking == (hold,)
+    assert verdict.blocking == (pipeline.LABEL_NEEDS_HUMAN,)
+
+
+def test_needs_human_decision_is_the_only_hold() -> None:
+    assert pipeline.HOLD_LABELS == frozenset({pipeline.LABEL_NEEDS_HUMAN})
+    assert "ai:blocked" not in pipeline.WORKFLOW_LABELS
+
+
+def test_pickup_eligibility_parks_a_removed_blocked_label_without_holding() -> None:
+    """``ai:blocked`` is an unknown label now. Alone it is parked: no pickup
+    label selects it, and the verdict does not call it a hold. Beside a pickup
+    label it holds nothing, so the item dispatches."""
+    parked = pipeline.resolve_pickup_eligibility(["ai:blocked"], entity="issue")
+    beside_pickup = pipeline.resolve_pickup_eligibility(
+        [pipeline.LABEL_AVAILABLE, "ai:blocked"], entity="issue", stage="implement",
+    )
+
+    assert parked.label == ""
+    assert "hold" not in parked.reason
+    assert parked.reason.startswith("no single pickup label")
+    assert parked.blocking == ()
+    assert beside_pickup.label == pipeline.LABEL_AVAILABLE
 
 
 def test_pickup_eligibility_rejects_a_label_owned_by_another_stage() -> None:

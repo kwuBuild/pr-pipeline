@@ -536,7 +536,7 @@ custody; unrelated work still needs its own ticks.
 An issue target follows the same closing PR that dispatch resolves. When an open
 issue has no `ai:` label and has one open closing PR, implementation has handed
 off to that PR. The PR determines completion. If the issue still has a workflow
-label, both the issue and the PR must be terminal or closed. A blocked or
+label, both the issue and the PR must be terminal or closed. A parked or
 in-flight issue therefore cannot be hidden by a terminal PR. Handoff requires
 the selected PR to remain open in the completion observation. If it closed or
 merged after scope resolution while the issue remains open and unlabelled,
@@ -546,9 +546,10 @@ The existing human-hold priority applies: `ai:needs-human-decision` is terminal
 even beside another workflow label, including a live engine's label. The reason
 names all observed labels, and stopping does not release the marker.
 
-Non-dispatchable does not mean finished. A target with `ai:blocked`, no `ai:`
-label and no closing PR, or conflicting workflow labels reports `not terminal`
-and continues polling. Quiet heartbeats do not stop an unfinished target.
+Non-dispatchable does not mean finished. A target that is parked (it carries
+only `ai:` labels outside the vocabulary), has no `ai:` label and no closing PR,
+or has conflicting workflow labels reports `not terminal` and continues
+polling. Quiet heartbeats do not stop an unfinished target.
 Unreadable scope, item, or control-plane state stays on the short poll and
 cannot prove completion. No target check bypasses startup or reconciliation
 failures.
@@ -645,9 +646,10 @@ tick: no listed item is dispatchable and this machine owns no engine.
    - It is closed or merged.
    - It carries `ai:needs-human-decision`. This hold outranks any other label,
      the same priority as [target completion](#target-completion-and-cadence).
-   - It carries exactly one label, and that label is `ai:ready-for-human`,
-     `ai:max-iterations`, or `ai:blocked`. A hold beside an in-flight label
-     is not settled.
+   - It carries exactly one label, and that label is `ai:ready-for-human` or
+     `ai:max-iterations`. Either label beside an in-flight label is not
+     settled. A parked item, which carries only `ai:` labels outside the
+     vocabulary, is not settled.
    - It is an open listed issue with no `ai:` label whose closing PR is in the
      scope and was observed open in the same tick. That issue has handed off
      to the PR, so the PR decides completion.
@@ -917,7 +919,7 @@ if the release then fails: the comment has promised the operator the output is
 in the harvest-evidence archive, and a live promise must not point at nothing.
 
 The durable workflow authority is the GitHub human-hold label itself:
-`ai:needs-human-decision` or `ai:blocked`. There is deliberately no local
+`ai:needs-human-decision`. There is deliberately no local
 custody receipt. The completed-result branch does keep a controller-owned comment
 receipt long enough to suppress reposts after a crash; it records publication,
 not ownership, and is retired after the archive lands. The hold label remains
@@ -1736,8 +1738,8 @@ that happens to match:
 
 Those gates all read state the harvest captured earlier in the tick. Immediately
 before `gh pr edit`, one more read re-establishes authority against GitHub as it
-is *now*: the PR's labels, head, and body. A hold (`ai:blocked`,
-`ai:needs-human-decision`) added since reconcile wins over a completed engine
+is *now*: the PR's labels, head, and body. A hold (`ai:needs-human-decision`)
+added since reconcile wins over a completed engine
 result, and a head or body that moved since classification means the candidate was
 judged against something else. Any of the three abandons the whole harvest for
 this tick — no body, no comment, no relabel — and the scratch, marker, candidate,
@@ -1995,8 +1997,10 @@ At the cap, the tick sets `ai:max-iterations` and launches no fixer. This covers
 repeated fix → human decision → reply cycles and subsequent re-review. An approved
 candidate uses an available round; its optional review marker does not make it a
 previously spent round. Historical controller reviews retain their existing count.
-`ai:blocked`, `ai:max-iterations`, and in-flight labels keep the hold. The loop
-does not wake for a comment; resume occurs on the next tick that runs.
+Any other `ai:` label beside the hold, except `ai:changes-requested`, keeps
+the hold: `ai:max-iterations`, an in-flight label, or a label outside the
+vocabulary. The loop does not wake for a comment; resume occurs on the next
+tick that runs.
 
 Before launch, dispatch records the source ID in
 `WT_ROOT/.receipts/pr-<N>-approved-inputs.json`. Resume refuses a consumed input.

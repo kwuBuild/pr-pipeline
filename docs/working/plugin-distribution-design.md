@@ -518,8 +518,7 @@ command. This also stops `--loop`.
 Provisioning has to handle the reverse drift too: an `ai:`-prefixed label that
 exists on the target but is not in `LABEL_*`. This repository carried three
 (`ai:in-queue`, `ai:recheck`, `ai:permission-pending`), which is how the case was
-found; they have since been reconciled by the owner, so a reader checking today
-will find the `ai:` set here equal to the eleven `LABEL_*` constants. An adopter
+found; they have since been reconciled by the owner. An adopter
 repository can acquire the same drift from an earlier tool, a fork, or a human's
 own convention.
 

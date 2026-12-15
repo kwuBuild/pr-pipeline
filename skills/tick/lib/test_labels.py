@@ -103,6 +103,31 @@ def test_provision_accepts_a_concurrent_create_only_after_rereading(label_repo, 
     assert set(json.loads(state.read_text())) == pipeline.WORKFLOW_LABELS
 
 
+def test_removed_blocked_label_is_neither_provisioned_nor_required(label_repo):
+    """``ai:blocked`` left the vocabulary: setup never creates it, and the tick's
+    startup check accepts a repository that has never had it."""
+    repo, script, state, log = label_repo
+
+    provisioned = run_labels(repo, script, "provision")
+
+    assert provisioned.returncode == 0, provisioned.stderr
+    assert "ai:blocked" not in json.loads(state.read_text())
+    assert all(call[2] != "ai:blocked" for call in create_calls(log))
+
+    state.write_text(json.dumps({
+        name: {"color": "ededed"}
+        for name in pipeline.WORKFLOW_LABELS - {"ai:blocked"}
+    }))
+    verified = subprocess.run(
+        [sys.executable, "-c",
+         "import labels; labels.verify('elsewhere/project'); print('verified')"],
+        cwd=script.parent, capture_output=True, text=True, timeout=30,
+    )
+
+    assert verified.returncode == 0, verified.stderr
+    assert verified.stdout.strip() == "verified"
+
+
 def test_vocabulary_cli_needs_neither_a_repository_nor_github(label_repo):
     repo, script, state, log = label_repo
     result = run_labels(repo.parent, script, "vocabulary")

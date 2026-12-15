@@ -559,7 +559,7 @@ def test_events_unconfirmed_terminal_episode_survives_resume_and_ends_on_recover
     ]
 
 
-@pytest.mark.parametrize("label", [None, "", "ai:reviewing", "ai:blocked", [], {}])
+@pytest.mark.parametrize("label", [None, "", "ai:reviewing", "ai:parked", [], {}])
 def test_events_unconfirmed_nonterminal_transition_does_not_become_a_milestone(consumer, label):
     repo, _ = consumer
     cursor = mark(consumer)

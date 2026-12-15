@@ -74,7 +74,7 @@ def test_issue_handoff_follows_terminal_closing_pr(target_reads):
 
 
 @pytest.mark.parametrize("issue_label,pr_label", [
-    ("ai:blocked", "ai:ready-for-human"),
+    ("ai:parked", "ai:ready-for-human"),
     ("ai:implementing", "ai:ready-for-human"),
     ("ai:available", "ai:ready-for-human"),
     ("ai:needs-human-decision", "ai:implemented"),
@@ -90,7 +90,7 @@ def test_issue_does_not_finish_with_an_unfinished_stage(target_reads, issue_labe
 
 @pytest.mark.parametrize("payload", [
     {"state": "OPEN", "labels": []},
-    {"state": "OPEN", "labels": [{"name": "ai:blocked"}]},
+    {"state": "OPEN", "labels": [{"name": "ai:parked"}]},
     {"state": "OPEN", "labels": [
         {"name": "ai:ready-for-human"}, {"name": "ai:changes-requested"},
     ]},
@@ -224,7 +224,7 @@ def test_one_shot_unknown_marker_state_overrides_terminal_target():
     assert "state unknown" in decision.reason
 
 
-@pytest.mark.parametrize("other_label", ["ai:reviewing", "ai:blocked"])
+@pytest.mark.parametrize("other_label", ["ai:reviewing", "ai:parked"])
 def test_terminal_human_hold_keeps_its_existing_label_precedence(target_reads, other_label):
     items, _ = target_reads
     items[("pr", 7)] = {"state": "OPEN", "labels": [
