@@ -39,17 +39,22 @@ url_repo() {
 # worktree config and inherited GIT_CONFIG_* overrides. Return only the URLs
 # checked in this call, after all destinations agree. Never re-anchor here.
 check_remote() {
-  local expected=$1 remote=$2 fetch urls repo url
+  local expected=$1 remote=$2 fetch urls remaining repo url
   valid_repo "$expected" || fail 'expected target must be owner/name'
   valid_remote "$remote" || fail "unsafe remote name: $remote"
   fetch=$(git remote get-url --all "$remote") || fail "cannot read remote $remote"
   repo=$(url_repo "$fetch") || fail "unsupported fetch destination for $remote"
   same_repo "$repo" "$expected" || fail "fetch destination disagrees with target $expected for $remote"
   urls=$(git remote get-url --push --all "$remote") || fail "cannot read push destinations for $remote"
-  while IFS= read -r url; do
+  # Split in memory. Bash 3.2 backs here-strings with temporary files, and
+  # a failed process substitution could silently skip a destination check.
+  remaining=$urls$'\n'
+  while [ -n "$remaining" ]; do
+    url=${remaining%%$'\n'*}
+    remaining=${remaining#*$'\n'}
     repo=$(url_repo "$url") || fail "unsupported push destination for $remote"
     same_repo "$repo" "$expected" || fail "push destination disagrees with target $expected for $remote"
-  done <<< "$urls"
+  done
   printf '%s\n' "$fetch" "$urls"
 }
 
@@ -74,7 +79,10 @@ fi
 selected_remote=
 selected_repo=
 matches=0
-while IFS= read -r remote; do
+remaining=$remotes$'\n'
+while [ -n "$remaining" ]; do
+  remote=${remaining%%$'\n'*}
+  remaining=${remaining#*$'\n'}
   # This name reaches exact engine permissions and shell prompt text.
   valid_remote "$remote" ||
     fail "unsafe remote name: $remote; candidates: $candidates"
@@ -86,7 +94,7 @@ while IFS= read -r remote; do
   selected_remote=$remote
   selected_repo=${override:-$repo}
   matches=$((matches + 1))
-done <<< "$remotes"
+done
 
 [ "$matches" -eq 1 ] || fail "expected one matching GitHub remote (PIPELINE_REPO=${override:-unset}); candidates: $candidates"
 # With no override, multiple distinct remotes cannot silently select a target.

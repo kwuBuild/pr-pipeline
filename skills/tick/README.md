@@ -2270,6 +2270,11 @@ deferred.
 
 #### DISPATCH SCOPE
 
+For scripts, use the [version 1 snapshots](../status/SNAPSHOT.md).
+`pipeline.py dispatch-scope --json` reports retained scheduling and outcome
+evidence. `tick.py engine-progress --json` reports marker observations and the
+separate local loop classification.
+
 This separate banner names the newest tick's dispatch scope and
 how current that evidence is:
 
@@ -2391,7 +2396,9 @@ or change desktop notifications. Existing alerts remain in place.
 History is bounded by tick-log retention and may lack old issue-to-PR links.
 An engine result is an observation; a proposed PR creation is not confirmation
 that the PR opened. Scripts should use the versioned JSON-lines format, not
-parse human text. See [Event feed contract](../status/EVENTS.md) for event kinds,
+parse human text. In JSON mode, drain both the event stream on stdout and
+[polling health](../status/EVENTS.md#reader-health-version-1) on stderr.
+See [Event feed contract](../status/EVENTS.md) for event kinds,
 filters, follow/restart behavior, failure handling, and the output schema.
 
 ### Milestone watch

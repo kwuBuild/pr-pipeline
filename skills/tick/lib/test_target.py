@@ -111,6 +111,16 @@ def test_remote_names_cannot_widen_a_push_grant(repository, remote):
         pipeline.resolve_target(repository)
 
 
+def test_validation_returns_fetch_and_all_checked_push_urls(repository):
+    fetch = "https://github.com/one/repo"
+    pushes = ["git@github.com:one/repo.git", "ssh://git@github.com/one/repo"]
+    git(repository, "remote", "add", "upstream", fetch)
+    for url in pushes:
+        git(repository, "config", "--add", "remote.upstream.pushurl", url)
+    target = pipeline.ResolvedTarget("one/repo", "upstream")
+    assert pipeline.validate_target_context(target, cwd=repository) == {fetch, *pushes}
+
+
 @pytest.mark.parametrize("push_urls", [
     ["https://github.com/other/repo"],
     ["https://github.com/one/repo", "https://github.com/other/repo"],

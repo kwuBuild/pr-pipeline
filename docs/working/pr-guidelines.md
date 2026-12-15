@@ -367,7 +367,7 @@ An issue being actively implemented MUST carry `ai:implementing`. The label tran
 | Label | Meaning | What happens next |
 |---|---|---|
 | `ai:available` | Ready for implementation | Agent picks it up |
-| `ai:implementing` | Agent working on it | PR opens → label removed |
+| `ai:implementing` | Agent working on it | PR opens → label removed; the PR's label carries the stage |
 | `ai:blocked` | Waiting on dependency / decision | Owner unblocks |
 
 ### PR states (review pipeline)
@@ -473,7 +473,7 @@ Check the result with `gh pr view <number> --json labels` or
   gh issue edit <number> --add-label ai:blocked --remove-label ai:available --remove-label ai:implementing
   gh issue comment <number> --body "<what is blocked and what would unblock it>"
   ```
-- **When raising the PR:** Push the branch, create a PR that references the issue (`Closes #N`), then add `ai:implemented` to the PR and remove `ai:implementing` from the issue. This keeps exactly one pipeline label on the work and leaves the issue in a state a dispatcher will pick up; it frees no concurrency budget, because the pipeline's spend cap counts the dispatch markers on the machine running the tick, never labels:
+- **When raising the PR:** Push the branch, create a PR that references the issue (`Closes #N`), then add `ai:implemented` to the PR and remove `ai:implementing` from the issue. This keeps exactly one pipeline label on the work. The issue then has no `ai:` label, so no dispatch query selects it again. Its open closing PR carries the task's stage until the merge closes the issue; see [target completion](../../skills/tick/README.md#target-completion-and-cadence). Removing the label frees no concurrency budget, because the pipeline's spend cap counts the dispatch markers on the machine running the tick, never labels:
   ```bash
   gh pr edit <pr-number> --add-label ai:implemented
   gh issue edit <issue-number> --remove-label ai:implementing
