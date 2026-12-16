@@ -21,7 +21,7 @@ and finding references through the existing authenticated comment history.
 |---|---|---|---|
 | Binary | `claude -p` or opt-in `codex exec` | `claude -p` or opt-in `codex exec` | `codex exec` (via `engine_wrapper.py`) |
 | Permission mode | `--permission-mode auto` (config/CLI can select `dontAsk`) | `--permission-mode auto` (config/CLI can select `dontAsk`) | `-s read-only` (sandbox) |
-| Pre-approved tools | `--allowedTools` ([`tick._engine_allowed_tools`][tick]); auto may approve more | `--allowedTools` ([`tick._engine_allowed_tools`][tick]); auto may approve more | None (read-only sandbox enforces) |
+| Pre-approved tools | `--allowedTools` ([`tick._engine_allowed_tools`][tick]); auto may approve more | `--allowedTools` ([`tick._engine_allowed_tools`][tick]); auto may approve more | None pre-approved. See [reviewer](#reviewer) for escalation. |
 | Model (default) | whatever `claude` resolves (no `--model` flag) | whatever `claude` resolves / `deepseek-v4-pro[1m]` (claude-ds) | operator's `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`), else `gpt-5.5` |
 | Engine and model override | `impl_engine`/`impl_model` config keys; `--impl-engine`/`--impl-model` flags | `fix_engine`/`fix_model` config keys; `--fix-engine`/`--fix-model` flags; blank inherits the implementer route (model only on the same engine) | `review_model` config key; `--review-model` flag |
 | Reasoning effort | `impl_effort` config key or `--impl-effort` → `CLAUDE_CODE_EFFORT_LEVEL` (Codex: `model_reasoning_effort`); blank: not set on claude, `max` on claude-ds | `fix_effort` config key or `--fix-effort`; blank inherits `impl_effort` within the Claude family or within Codex | `review_effort` config key or `--review-effort`, else operator's codex config, else `high` |
@@ -629,7 +629,10 @@ and no workflow or security decision consumes these telemetry fields.
 
 ### Reviewer
 
-Permission model: `-s read-only` (read-only sandbox) ([`tick._dispatch_one_reviewer`][tick]).
+[`tick._dispatch_one_reviewer`][tick] starts with `-s read-only`.
+[Automatic approval](../../skills/tick/README.md#automatic-approval-for-review-commands)
+adds two fixed Codex configuration values. Approved commands can execute
+outside the sandbox. See [reviewer isolation](../architecture/security.md#reviewer-isolation).
 
 Claude's `permission_mode` setting does not apply here. Codex 0.155.1 exposes
 `codex exec --approve-for-me` for automatic approval review, but that shortcut
@@ -640,7 +643,7 @@ reviewer's read-only boundary, so dispatch does not use it. The deprecated
 
 The reviewer runs via `codex exec`, which is non-interactive by design. A review
 only reads the worktree and emits structured JSON (the tick posts the review comment
-at harvest, not the reviewer itself). The read-only sandbox blocks filesystem
+at harvest, not the reviewer itself). Without escalation the sandbox blocks filesystem
 writes ([reviewer sandbox rationale][design-sandbox-scope]), so the full bypass
 (`--dangerously-bypass-approvals-and-sandbox`) is unnecessary and is not used.
 
@@ -703,7 +706,7 @@ its own session.
 
 | Control | Implementer/Fixer | Reviewer |
 |---|---|---|
-| Pre-approved tools | Narrow `--allowedTools`; auto may approve more, deny rules still apply | N/A (read-only sandbox) |
+| Pre-approved tools | Narrow `--allowedTools`; auto may approve more, deny rules still apply | None pre-approved |
 | Sandbox mode | None imposed by tick (operator settings apply) | Read-only (`-s read-only`) |
 | Env scrub | None (trusted local engine inherits the parent env) | scrub-dir (`HOME`/`CODEX_HOME` redirect) |
 | User config blocked | No | Yes (`--ignore-user-config`) |

@@ -86,16 +86,30 @@ if (( $# > 1 )) || [[ $# == 1 && "$1" != --sandbox-only ]]; then
   echo "Usage: preflight.sh [--sandbox-only]" >&2
   exit 2
 fi
+auto="${PR_PIPELINE_REVIEW_AUTO_APPROVAL:-0}"
 if [[ "$(uname -s)" == Linux ]]; then
-  if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" 2>&1; then
+  if "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" 2>&1; then
+    echo "PASS(sandbox): $version read context and a Git diff and rejected a workspace write."
+  elif [[ $? == 42 && "$auto" == 1 && $# == 0 ]]; then
+    echo "WARN: native sandbox unavailable. Testing commands with automatic approval."
+  else
     echo "FAIL(sandbox): check system bubblewrap and AppArmor. See DEBUG.md, Reviewer sandbox posture."
     exit 1
   fi
-  echo "PASS(sandbox): $version read context and a Git diff and rejected a workspace write."
   if [[ ${1:-} == --sandbox-only ]]; then exit 0; fi
 elif [[ ${1:-} == --sandbox-only ]]; then
   echo "FAIL(sandbox): --sandbox-only requires Linux."
   exit 1
+fi
+
+if [[ "$auto" == 1 ]]; then
+  if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" --auto; then
+    echo "FAIL: automatic approval reviewer could not verify command access."
+    exit 1
+  fi
+  echo "PREFLIGHT OK — reviewer command output and report verified with automatic approval."
+  echo "Approved commands may run outside the read-only sandbox."
+  exit 0
 fi
 
 work="$(mktemp -d)"

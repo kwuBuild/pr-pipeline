@@ -131,16 +131,47 @@ pages of open issues and PRs.
 ### Reviewer access
 
 Run preflight on each host before the first review and after changes to the
-Codex CLI or sandbox policy. The tick checks the CLI version.
+Codex CLI, sandbox policy or approval setting. The tick checks the CLI version.
 It does not run preflight for you. Stop if preflight fails.
 
-Codex uses a read-only sandbox to inspect the
-checkout. On Linux, preflight first runs a local command inside the Codex
+Codex starts with a read-only sandbox. On Linux, preflight first runs a local command inside the Codex
 sandbox without login or a model call. The command must read a generated
 context value, recover a second value from a staged Git diff and observe a
 denied write. Run `pr-pipeline preflight --sandbox-only` for this check alone.
 If it fails, see [reviewer sandbox diagnostics](DEBUG.md#reviewer-sandbox-posture).
 The authenticated preflight also checks the structured report.
+
+#### Automatic approval for review commands
+
+For a trusted target, an operator can allow Codex to review requests for
+commands outside the sandbox. Run both commands from the target checkout.
+Replace 42 with the intended PR number.
+
+```bash
+PR_PIPELINE_REVIEW_AUTO_APPROVAL=1 pr-pipeline preflight
+PR_PIPELINE_REVIEW_AUTO_APPROVAL=1 pr-pipeline tick --loop pr:42
+```
+
+Only the exact value `1` enables this policy. It applies to every reviewer
+and re-review in the invocation. Keep it scoped to the intended command.
+Dispatch records `review_auto_approval` in the tick log. Writer settings,
+Git pushes and GitHub label ownership stay unchanged.
+
+**Approved commands can run outside read-only restrictions** with the OS
+account's permissions. Codex decides which requests to approve. The prompt
+asks for local inspection and verification only. That instruction and the
+scrubbed environment cannot enforce a filesystem or network boundary for
+approved commands. Assess the code, discussion and host before opting in.
+
+On Linux, only the known Bubblewrap loopback denial can proceed after a
+failed native check. A writable workspace or other probe failure stops
+preflight. The opt-in authenticated check makes one model call in a disposable
+repository using the configured reviewer model and effort. It requires two
+fresh values in successful command output and a valid ready report. A pass
+proves those reads worked. It cannot certify isolation or guarantee approval
+for later commands. The separate `--sandbox-only` check always tests native
+access without login. If review evidence remains unavailable, the reviewer
+must request a human decision.
 
 ### Run the pipeline
 
@@ -1361,7 +1392,7 @@ first, so queued Codex implementers and fixers wait for it; see
 The Codex reviewer runs independently of the writer cooldown. Usage comes from Codex counters. Existing Claude markers
 remain recoverable.
 
-The reviewer remains a separate read-only Codex session. Using Codex for both
+The reviewer runs in a separate Codex session. Using Codex for both
 writing and review does not establish different model families. Author-led
 checks cannot advance a PR to independent approval.
 
@@ -1491,7 +1522,7 @@ settle what a denied command does to an otherwise healthy headless run (design
 open question 12.3); it records only whether the command ran.
 
 **Codex permission controls depend on the stage.** The reviewer runs with
-`-s read-only`, `--ignore-user-config` and `--ignore-rules`. The optional
+`-s read-only`, `--ignore-user-config` and `--ignore-rules`. See [reviewer access](#reviewer-access) for opt-in escalation. The optional
 implementer and fixer use `--approve-for-me`, which selects workspace-write
 and automatic review for actions that need escalation. The Codex dispatch
 marker records this preset. See [Optional Codex write stages](#optional-codex-write-stages)

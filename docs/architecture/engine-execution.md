@@ -64,8 +64,7 @@ enforce):
   verdict is captured cleanly without scraping interleaved logs. Dispatch does
   not pass this flag itself; `engine_wrapper.py` injects `-o <temp>` and
   handles the file under the [reviewer lifecycle](data-flow.md#reviewer-dispatch-marker-lifecycle).
-- `-s read-only` — non-mutating sandbox, the same safety posture
-  `codex review` defaulted to and the same mode the preflight probes.
+- `-s read-only` — initial command sandbox. See [reviewer isolation](security.md#reviewer-isolation) for the opt-in escalation policy.
 - `--ephemeral` — no session files persisted to disk.
 - `--ignore-user-config` — the operator's steerable `~/.codex/config.toml` is
   not loaded; auth still resolves via `CODEX_HOME`. Because this discards the
@@ -145,7 +144,7 @@ the pre-retarget comment must not suppress the fresh round's post — the posted
 comment is what the next fixer dispatch reads as its findings handoff.
 
 The reviewer gets:
-- Read-only sandbox (`-s read-only`) — blocks filesystem writes
+- Read-only sandbox (`-s read-only`) for commands without escalation
 - The committed diff, self-scoped against the pinned base SHA
 - Fresh PR and governing issue bodies plus complete attributed discussion,
   fetched by the trusted tick. The prompt points to ignored worktree files under
@@ -229,8 +228,12 @@ host restriction. That outcome prints a warning and verifies detection
 only. A successful probe establishes access for the tested command on
 that host. It cannot establish complete reviewer isolation.
 
-The authenticated probe validates the review schema and separately
+The default authenticated probe validates the review schema and separately
 reports an **unverified model-reported signal** about write denial.
+With [automatic approval](../../skills/tick/README.md#automatic-approval-for-review-commands),
+preflight checks fresh context and diff evidence from successful Codex
+command events and the final protocol 2 report. This replaces the two
+default model calls. The wrapper and harvest protocol stay the same.
 
 **Version check.** The preflight script and `tick.verify_codex_bin` both
 require at least `codex-cli 0.142.5`. A newer version can pass. If the

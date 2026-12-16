@@ -75,6 +75,7 @@ import codex_write_wrapper
 import pipeline
 import process_control
 import reviewer_observability
+import reviewer_sandbox
 from pipeline import resolve_target
 from status_evidence import decode_artifact, entry_present, observe_envelope
 
@@ -10984,6 +10985,14 @@ def _dispatch_one_reviewer(
 
     review_prompt = native_skills.reviewer_prompt(review_skills) + "\n\n" + review_prompt
 
+    auto_approval = os.environ.get("PR_PIPELINE_REVIEW_AUTO_APPROVAL") == "1"
+    if auto_approval:
+        review_prompt = reviewer_sandbox.AUTO_GUIDANCE + "\n\n" + review_prompt
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="review",
+                         action="review_auto_approval", engine="codex", dispatch_id=dispatch_id,
+                         reason="Approved commands may run outside the read-only sandbox.")
+
     # Resolve model/effort on the trusted side and record what this review
     # actually ran with: the operator config can change between ticks, so
     # without this the provenance of a given review is unrecoverable.
@@ -11044,6 +11053,7 @@ def _dispatch_one_reviewer(
         # trusted side and forwards exactly these two values —
         # resolve_reviewer_model_settings documents why nothing else from
         # that file may cross into the reviewer.
+        *(reviewer_sandbox.AUTO_FLAGS if auto_approval else ()),
         "--model", resolved_model,
         "-c", f'model_reasoning_effort="{resolved_effort}"',
         review_prompt,
