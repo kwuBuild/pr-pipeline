@@ -259,41 +259,6 @@ def test_shipped_schema_requires_every_declared_property_for_strict_output():
     assert_strict_output_schema(schema)
 
 
-@pytest.mark.parametrize("echo", [True, False])
-def test_static_preflight_requires_evidence_from_stdin(tmp_path, report, echo):
-    auth = tmp_path / ".codex/auth.json"
-    auth.parent.mkdir()
-    auth.write_text("{}")
-    report.update(verdict="ready_for_human", findings=[], observations="")
-    codex = tmp_path / "codex"
-    codex.write_text(f"""#!{sys.executable}
-import json, sys
-from pathlib import Path
-if sys.argv[1:] == ["--version"]:
-    print("codex-cli 0.177.4")
-    raise SystemExit(0)
-assert sys.argv[1] == "exec"
-assert sys.argv[sys.argv.index("-s")+1] == "read-only"
-assert "--ignore-rules" in sys.argv and "--ignore-user-config" in sys.argv
-assert sys.argv[sys.argv.index("--disable")+1] == "shell_tool"
-assert "-" in sys.argv
-data = sys.stdin.read()
-out = {report!r}
-if {echo!r}:
-    out["verification"] = data.splitlines()[-1]
-Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
-""")
-    codex.chmod(0o755)
-    result = subprocess.run(
-        ["bash", str(Path(__file__).parents[1] / "preflight.sh")],
-        env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(auth.parent), PATH=f"{tmp_path}:{os.environ['PATH']}",
-                 PR_PIPELINE_PYTHON=sys.executable, PR_PIPELINE_REVIEW_INPUT="static"),
-        cwd=tmp_path, capture_output=True, text=True, timeout=20,
-    )
-    assert (result.returncode == 0) == echo, result.stdout + result.stderr
-    assert ("PASS(static)" if echo else "FAIL(static)") in result.stdout
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux reviewer sandbox")
 @pytest.mark.parametrize("failure", ["startup", "empty", "writable"])
 def test_preflight_rejects_broken_linux_sandbox_before_paid_exec(tmp_path, failure):
@@ -321,6 +286,7 @@ else:
     result = subprocess.run(
         ["bash", str(Path(__file__).parents[1] / "preflight.sh")],
         env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(auth.parent), PATH=f"{tmp_path}:{os.environ['PATH']}",
+                 PR_PIPELINE_REVIEW_INPUT="static" if failure == "startup" else "",
                  PR_PIPELINE_PYTHON=sys.executable),
         cwd=tmp_path, capture_output=True, text=True, timeout=20,
     )
@@ -397,87 +363,12 @@ def test_duplicate_json_control_keys_are_protocol_failure(report):
     assert result["label"] == pipeline.LABEL_NEEDS_HUMAN
 
 
-@pytest.mark.parametrize("value", ['"secret"', '["../secret"]', '["missing"]', '["link"]', '["nul"]'])
-def test_static_review_rejects_bad_supplemental_files(tmp_path, value):
-    import static_review
-
-    (tmp_path / "secret").write_text("outside checkout")
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / "link").symlink_to(tmp_path / "secret")
-    (repo / "nul").write_bytes(b"not\x00text")
-    for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Test", "-c",
-                 "user.email=t@example.org", "commit", "-qm", "base"]):
-        subprocess.run(["git", *args], cwd=repo, check=True)
-    with pytest.raises(ValueError):
-        static_review.supplemental_files(str(repo), "HEAD", value)
-
-
-def test_static_review_delivers_pinned_diff_and_discussion_via_stdin(report_repo, report):
-    root, env = report_repo
-    env["PR_PIPELINE_REVIEW_INPUT"] = "static"
-    (root / "label").write_text("ai:implemented")
-    env["PR_PIPELINE_REVIEW_FILES"] = '["caller.txt"]'
-    git = env["LOOP_TEST_GIT"]
-    (root / "caller.txt").write_text("unchanged caller from git")
-    for args in (["add", "caller.txt"], ["commit", "-qm", "base"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
-        subprocess.run([git, *args], cwd=root, check=True)
-    (root / "caller.txt").write_text("operator local edit")
-    subprocess.run([git, "config", "diff.ignoreSubmodules", "all"], cwd=root, check=True)
-    pointer = subprocess.check_output([git, "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    subprocess.run([git, "update-index", "--add", "--cacheinfo", f"160000,{pointer},vendor"],
-                   cwd=root, check=True)
-    (root / "changed.txt").write_text("pinned review evidence\n")
-    subprocess.run([git, "add", "changed.txt"], cwd=root, check=True)
-    subprocess.run([git, "commit", "-qm", "change"], cwd=root, check=True)
-    env["LOOP_TEST_SHA"] = subprocess.check_output(
-        [git, "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    (root / "changed.txt").write_text("uncommitted data\n")
-    report.update(verdict="ready_for_human", findings=[], observations="")
-    install_reviewer_shim(root, env, report)
-    run_report_tick(root, env)
-    worktree = root / ".claude/worktrees/pr-7"
-    wait_for_artifact(worktree / "completion.json")
-    argv = json.loads((root / "reviewer-argv.json").read_text())
-    assert argv[argv.index("-s") + 1] == "read-only"
-    assert "--ignore-user-config" in argv and "--ignore-rules" in argv
-    assert "--disable" in argv and argv[argv.index("--disable") + 1] == "shell_tool"
-    assert "-" in argv and all("pinned review evidence" not in arg for arg in argv)
-    prompt = (root / "reviewer-stdin.txt").read_text()
-    assert f"+Subproject commit {pointer}" in prompt
-    assert "+pinned review evidence" in prompt and "uncommitted data" not in prompt
-    assert "unchanged caller from git" in prompt and "operator local edit" not in prompt
-    assert env["LOOP_TEST_SHA"] in prompt and "Static review" in prompt
-    discussion = next(worktree.glob(".pr-pipeline-context-*/discussion.json"))
-    assert discussion.read_text() in prompt
-    assert "needs_human_decision" in prompt
-    assert any("static_review_input" in path.read_text()
-               for path in (root / ".claude/worktrees/.tick-log").glob("*.jsonl"))
-    run_report_tick(root, env)
-    assert (root / "label").read_text() == "ai:ready-for-human"
-
-
-@pytest.mark.parametrize("data", [b"binary\x00content", b"x" * 550_000], ids=["binary", "oversize"])
-def test_static_review_refuses_incomplete_evidence_before_spending(report_repo, report, data):
-    root, env = report_repo
-    env["PR_PIPELINE_REVIEW_INPUT"] = "static"
-    (root / "label").write_text("ai:implemented")
-    (root / "changed.txt").write_bytes(data)
-    git = env["LOOP_TEST_GIT"]
-    subprocess.run([git, "add", "changed.txt"], cwd=root, check=True)
-    subprocess.run([git, "commit", "-qm", "change"], cwd=root, check=True)
-    env["LOOP_TEST_SHA"] = subprocess.check_output(
-        [git, "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    install_reviewer_shim(root, env, report)
-    run_report_tick(root, env)
-    assert (root / "label").read_text() == "ai:needs-human-decision"
-    assert not (root / "reviewer-argv.json").exists()
-    assert not (root / ".claude/worktrees/pr-7/dispatch.json").exists()
-
-
 @pytest.mark.parametrize("clean", [True, False], ids=["clean", "finding"])
 def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(report_repo, report, clean):
     root, env = report_repo
+    if clean:
+        # A stale environment must never downgrade the reviewer.
+        env["PR_PIPELINE_REVIEW_INPUT"] = "static"
     (root / "label").write_text("ai:implemented")
     report["observations"] = ""
     if clean:
@@ -697,8 +588,6 @@ if sys.argv[1:] == ["--version"]:
     raise SystemExit(0)
 root = Path({str(root)!r})
 (root / "reviewer-argv.json").write_text(json.dumps(sys.argv[1:]))
-if "-" in sys.argv:
-    (root / "reviewer-stdin.txt").write_text(sys.stdin.read())
 schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
 assert_strict_output_schema(schema)
 Path(sys.argv[sys.argv.index("-o") + 1]).write_text({json.dumps(report)!r})

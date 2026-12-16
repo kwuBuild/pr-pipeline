@@ -10875,13 +10875,11 @@ def _dispatch_one_reviewer(
         )
         return
 
-    review_values = {
-        "pr_title": pr_title, "pr_body": pr_body,
-        "fixer_summary": fixer_summary or "No published fixer summary.",
-        "original_review": original_review or "No originating review available for this round.",
-    }
     context_values = _write_pr_discussion(
-        wt_dir, discussion, review_values,
+        wt_dir, discussion,
+        {"pr_title": pr_title, "pr_body": pr_body,
+         "fixer_summary": fixer_summary or "No published fixer summary.",
+         "original_review": original_review or "No originating review available for this round."},
         pr_number=pr_number, stage="review", engine="codex", tick_log=tick_log,
     )
     if context_values is None:
@@ -10972,11 +10970,6 @@ def _dispatch_one_reviewer(
         "..", "engine_wrapper.py",
     )
 
-    static_input = os.environ.get("PR_PIPELINE_REVIEW_INPUT") == "static"
-    if static_input:
-        # Keep oversized values in the stdin payload instead of file references.
-        context_values.update(review_values)
-
     review_prompt = load_prompt_template("reviewer", {
         "pr_number": pr_number,
         "base_ref": base_ref,
@@ -10989,25 +10982,7 @@ def _dispatch_one_reviewer(
         "report_allowance": pipeline.review_reports.AUTHOR_ALLOWANCE,
     })
 
-    review_stdin = None
-    if static_input:
-        import static_review
-
-        try:
-            review_stdin = static_review.prepare(
-                root=checkout_root, base=base_sha, head=head_sha, prompt=review_prompt,
-                discussion_file=context_values["discussion_file"], skills=review_skills,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError):
-            _escalate_dispatch_setup_failure(
-                entity="pr", number=pr_number, pre_label=pre_label, stage="review",
-                reason="Static review requires a complete UTF-8 text diff and context within "
-                       f"{static_review.MAX_INPUT_BYTES} bytes. Check Git and the evidence size.",
-                engine="codex", tick_log=tick_log, cleanup_dir=wt_dir,
-            )
-            return
-    else:
-        review_prompt = native_skills.reviewer_prompt(review_skills) + "\n\n" + review_prompt
+    review_prompt = native_skills.reviewer_prompt(review_skills) + "\n\n" + review_prompt
 
     # Resolve model/effort on the trusted side and record what this review
     # actually ran with: the operator config can change between ticks, so
@@ -11015,10 +10990,6 @@ def _dispatch_one_reviewer(
     resolved_model, resolved_effort = resolve_reviewer_model_settings(
         model_override=review_model, effort_override=review_effort,
     )
-    if static_input and tick_log:
-        tick_log.log(pr=pr_number, phase="dispatch", stage="review",
-                     action="static_review_input", reason="pinned diff and discussion via stdin",
-                     engine="codex", dispatch_id=dispatch_id)
     if tick_log:
         tick_log.log(
             pr=pr_number, phase="dispatch", stage="review",
@@ -11050,7 +11021,6 @@ def _dispatch_one_reviewer(
         *(["--fix-round", fix_round] if fix_round else []),
         "--head-sha", head_sha,
         "--pre-label", pre_label,
-        *(["--static-review"] if static_input else []),
         "--",
         "codex", "exec",
         "--json",
@@ -11076,7 +11046,7 @@ def _dispatch_one_reviewer(
         # that file may cross into the reviewer.
         "--model", resolved_model,
         "-c", f'model_reasoning_effort="{resolved_effort}"',
-        *(["--disable", "shell_tool", "-"] if static_input else [review_prompt]),
+        review_prompt,
     ]
 
     stderr_fh = None
@@ -11084,7 +11054,7 @@ def _dispatch_one_reviewer(
         stderr_fh = open(os.path.join(wt_dir, "stderr.log"), "wb")
         proc = subprocess.Popen(
             engine_cmd,
-            stdin=review_stdin if static_input else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=stderr_fh,
             cwd=wt_dir,
@@ -11103,8 +11073,6 @@ def _dispatch_one_reviewer(
             )
         return
     finally:
-        if review_stdin is not None:
-            review_stdin.close()
         if stderr_fh is not None:
             try:
                 stderr_fh.close()

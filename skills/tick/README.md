@@ -131,10 +131,10 @@ pages of open issues and PRs.
 ### Reviewer access
 
 Run preflight on each host before the first review and after changes to the
-Codex CLI, sandbox policy or input mode. The tick checks the CLI version.
-It does not run preflight for you. Choose the same mode for both commands.
+Codex CLI or sandbox policy. The tick checks the CLI version.
+It does not run preflight for you. Stop if preflight fails.
 
-**Shell review (default).** Codex uses a read-only sandbox to inspect the
+Codex uses a read-only sandbox to inspect the
 checkout. On Linux, preflight first runs a local command inside the Codex
 sandbox without login or a model call. The command must read a generated
 context value, recover a second value from a staged Git diff and observe a
@@ -142,40 +142,7 @@ denied write. Run `pr-pipeline preflight --sandbox-only` for this check alone.
 If it fails, see [reviewer sandbox diagnostics](DEBUG.md#reviewer-sandbox-posture).
 The authenticated preflight also checks the structured report.
 
-**Static review (opt-in).** On a host that cannot start a sandboxed command,
-select this mode explicitly for the preflight and the tick. For example, to
-review PR 42 with an installed launcher, run the following commands.
-
-```bash
-PR_PIPELINE_REVIEW_INPUT=static pr-pipeline preflight
-PR_PIPELINE_REVIEW_INPUT=static pr-pipeline tick --loop pr:42
-```
-
-The static preflight makes one authenticated model call. It checks that a
-valid report returns a fresh token supplied on standard input. It makes no
-claim about shell readiness. During review, the controller sends the complete
-launch discussion, review instructions, installed review guidance and pinned
-Git diff with 60 lines of surrounding context through an anonymous file on
-standard input. The reviewer keeps the read-only policy and has its shell
-tool disabled. It cannot run tests or seek additional files. It must identify
-the review as static and request a human decision if required evidence is
-missing. Static reviews can still request changes or advance to human review.
-
-For unchanged callers or other relevant files, set `PR_PIPELINE_REVIEW_FILES`
-to a JSON array of up to 16 repository-relative paths on the static tick.
-For example, use `PR_PIPELINE_REVIEW_FILES='["src/caller.py"]'`. Files must
-be regular UTF-8 text blobs tracked at the pinned PR head. The controller
-rejects invalid paths, symlinks, missing files and binary data. Select only
-files appropriate to send to the model. The same selection applies to every
-review in the loop, so prefer a single PR target.
-
-The controller logs `static_review_input` when it prepares this mode. It
-escalates before launch if the diff is empty, binary or unreadable, or if
-the combined UTF-8 input exceeds 256,000 bytes. It never silently truncates
-the diff or switches modes. The setting affects every review and re-review
-in that tick or loop. It does not change implementer or fixer permissions.
-
-### Run with the default reviewer
+### Run the pipeline
 
 ```bash
 # 1. One-time: verify the Codex binary and schema (required before first reviewer dispatch)

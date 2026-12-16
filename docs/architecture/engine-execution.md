@@ -53,8 +53,8 @@ human decision cannot rest on prose-scraping.
 
 Bare `codex exec` removes the conflict entirely. It takes a full prompt **and**
 honors `--output-schema` for the final message, so the reviewer scopes the diff
-itself by default. In static mode, the controller supplies the pinned diff
-and the reviewer returns a typed verdict. Neither path uses `--base`.
+itself (`git diff <base-sha>...HEAD`, with the base SHA carried in the prompt)
+and returns a typed verdict — no `--base` flag, no sentinel-in-prose recovery.
 Verified flags on `codex-cli 0.142.5` (the version floor preflight and dispatch
 enforce):
 
@@ -219,8 +219,8 @@ never saw.
 ## Reviewer preflight
 
 Run [preflight](../../skills/tick/SKILL.md#run-procedure) on the dispatch
-host with the selected [reviewer access mode](../../skills/tick/README.md#reviewer-access).
-The default Linux probe runs a real sandbox command before authenticated
+host as described in [reviewer access](../../skills/tick/README.md#reviewer-access).
+The Linux probe runs a real sandbox command before authenticated
 checks. CI runs that command on Ubuntu independently of the Python test
 matrix, which uses a stub Codex CLI. Ubuntu 22.04 requires successful
 reads and a denied write. Ubuntu 24.04 also accepts a diagnosed loopback
@@ -229,12 +229,8 @@ host restriction. That outcome prints a warning and verifies detection
 only. A successful probe establishes access for the tested command on
 that host. It cannot establish complete reviewer isolation.
 
-The default authenticated probe validates the review schema and separately
-reports an **unverified model-reported signal** about write denial. The
-static mode instead verifies receipt of a fresh token over standard input.
-It keeps the read-only policy, disables the shell tool and supplies the
-pinned diff and context through the wrapper. Both modes use the same
-ownership, report validation and publication rules.
+The authenticated probe validates the review schema and separately
+reports an **unverified model-reported signal** about write denial.
 
 **Version check.** The preflight script and `tick.verify_codex_bin` both
 require at least `codex-cli 0.142.5`. A newer version can pass. If the

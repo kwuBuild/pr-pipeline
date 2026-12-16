@@ -59,7 +59,6 @@ def run_engine(
     heartbeat_path: str | None = None,
     engine_cmd: list[str],
     marker_template: dict[str, object],
-    static_review: bool = False,
 ) -> int:
     """Run an engine with atomic ownership and completion envelope.
 
@@ -72,7 +71,6 @@ def run_engine(
         heartbeat_path: Optional mtime-only output signal beside the result.
         engine_cmd: The engine command to execute (e.g. codex exec ...).
         marker_template: Marker fields to merge with process identity.
-        static_review: Forward the controller’s anonymous input file to Codex.
 
     Returns:
         The engine's exit code.
@@ -114,7 +112,7 @@ def run_engine(
         cmd = _patch_output_flag(engine_cmd, temp_result)
         proc = subprocess.Popen(
             cmd,
-            stdin=sys.stdin if static_review else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             stdout=(
                 subprocess.PIPE
                 if observation_path is not None or heartbeat_path is not None
@@ -349,7 +347,6 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--head-sha", required=True, help="Pinned head SHA")
     p_run.add_argument("--fix-round", default="", help="Pinned no-change fixer round")
     p_run.add_argument("--report-protocol-version", type=int, choices=[pipeline.review_reports.VERSION])
-    p_run.add_argument("--static-review", action="store_true")
     p_run.add_argument("--pre-label", required=True, help="Pre-dispatch label")
     p_run.add_argument("engine_cmd", nargs=argparse.REMAINDER, help="Engine command after --")
 
@@ -391,7 +388,6 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_path=args.heartbeat,
         engine_cmd=engine_cmd,
         marker_template=marker_template,
-        static_review=args.static_review,
     )
 
 

@@ -507,16 +507,14 @@ package and ask the host administrator to check the kernel audit log for
 AppArmor namespace or capability denials. CI exercises its own Ubuntu runner.
 It cannot attest to a different host's policy.
 
-Keep host policy intact. Use [static review](README.md#reviewer-access) for a
-text change that can be assessed from the supplied evidence, or use a
-compatible host for shell review. Repeat preflight for the selected mode.
-An existing human hold still requires operator resolution.
+Keep host policy intact. Stop reviewer dispatch on this host until the
+[reviewer access check](README.md#reviewer-access) passes. A successful
+probe on another host does not clear this failure.
 
 The reviewer engine runs bare `codex exec` unattended with a read-only sandbox
 (`-s read-only`, the same mode preflight probes), not
-`--dangerously-bypass-approvals-and-sandbox`. The default reviewer reads the PR worktree.
-The static reviewer receives the evidence on standard input. Both emit a
-schema-validated verdict. Harvest posts the review comment and flips
+`--dangerously-bypass-approvals-and-sandbox`. The reviewer reads the PR worktree
+and emits a schema-validated verdict; harvest posts the review comment and flips
 labels, so the engine needs no write, push, or `gh` access.
 
 The reviewer also passes `--ignore-rules`, `--ignore-user-config`, a scrubbed

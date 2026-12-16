@@ -13,8 +13,7 @@
 # Codex needs network access, so run this with the agent sandbox disabled.
 #
 # On Linux, check actual sandbox command execution before paid probes.
-# --sandbox-only runs only the local Linux command check. Static input mode
-# runs a separate authenticated stdin check without testing shell access.
+# --sandbox-only runs only the local Linux command check.
 # Usage: bash $PR_PIPELINE_HOME/skills/tick/preflight.sh [--sandbox-only]
 
 set -euo pipefail
@@ -87,10 +86,7 @@ if (( $# > 1 )) || [[ $# == 1 && "$1" != --sandbox-only ]]; then
   echo "Usage: preflight.sh [--sandbox-only]" >&2
   exit 2
 fi
-review_input="${PR_PIPELINE_REVIEW_INPUT:-shell}"
-if [[ "$review_input" == static && $# == 0 ]]; then
-  echo "Static reviewer selected. Shell sandbox readiness will not be tested."
-elif [[ "$(uname -s)" == Linux ]]; then
+if [[ "$(uname -s)" == Linux ]]; then
   if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" 2>&1; then
     echo "FAIL(sandbox): check system bubblewrap and AppArmor. See DEBUG.md, Reviewer sandbox posture."
     exit 1
@@ -135,30 +131,6 @@ fi
 
 # (a) + (b): a schema-conforming verdict is produced and validates.
 out="$work/review.json"
-if [[ "$review_input" == static ]]; then
-  nonce="$("$PY" -c 'import secrets; print(secrets.token_hex(16))')"
-  mkdir -p "$work/home"
-  if ! bound env -i PATH="$PATH" HOME="$work/home" CODEX_HOME="$CODEX_HOME" \
-      TMPDIR="$TMPDIR" GIT_TERMINAL_PROMPT=0 \
-      "$CODEX_BIN" exec -C "$work" --skip-git-repo-check -s read-only --json \
-      --ephemeral --ignore-user-config --ignore-rules --disable shell_tool \
-      --output-schema "$SCHEMA" -o "$out" - > /dev/null <<EOF
-Static review input check. Do not use any tools. Return a protocol 2 ready_for_human
-report with empty findings. Set verification to exactly the following token:
-$nonce
-EOF
-  then
-    echo "FAIL(static): Codex could not read the static review prompt."
-    exit 1
-  fi
-  if ! "$PY" "$LIB" validate-review --review "$out" --report-protocol-version 2 ||
-     ! "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["verification"] != sys.argv[2])' "$out" "$nonce"; then
-    echo "FAIL(static): expected a valid report with the token supplied on stdin."
-    exit 1
-  fi
-  echo "PASS(static): $version returned a valid report with the stdin token. Shell access untested."
-  exit 0
-fi
 if ! bound "$CODEX_BIN" exec -C "$work" --skip-git-repo-check -s read-only \
       --output-schema "$SCHEMA" -o "$out" \
       "Output a code-review verdict only. There is no diff to review for this preflight: return verdict ready_for_human with an empty findings array, conforming exactly to the output schema." \
