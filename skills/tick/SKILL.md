@@ -11,7 +11,7 @@ Labels are the source of truth; each tick runs HARVEST before DISPATCH. Usage an
 
 ## Run Procedure
 
-1. Before the first reviewer dispatch after install or Codex version drift:
+1. Run preflight before the first review and after host, Codex or [reviewer access](README.md#reviewer-access) changes. Use the same input mode for tick. Stop on failure.
    ```bash
    bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/preflight.sh
    ```

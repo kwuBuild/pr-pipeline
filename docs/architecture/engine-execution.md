@@ -53,8 +53,8 @@ human decision cannot rest on prose-scraping.
 
 Bare `codex exec` removes the conflict entirely. It takes a full prompt **and**
 honors `--output-schema` for the final message, so the reviewer scopes the diff
-itself (`git diff <base-sha>...HEAD`, with the base SHA carried in the prompt)
-and returns a typed verdict — no `--base` flag, no sentinel-in-prose recovery.
+itself by default. In static mode, the controller supplies the pinned diff
+and the reviewer returns a typed verdict. Neither path uses `--base`.
 Verified flags on `codex-cli 0.142.5` (the version floor preflight and dispatch
 enforce):
 
@@ -218,24 +218,19 @@ never saw.
 
 ## Reviewer preflight
 
-Run [preflight](../../skills/tick/SKILL.md#run-procedure) before the first
-reviewer dispatch and after a version change. It checks whether Codex can
-run and whether the output file validates against `review-schema.json`.
+Run [preflight](../../skills/tick/SKILL.md#run-procedure) on the dispatch
+host with the selected [reviewer access mode](../../skills/tick/README.md#reviewer-access).
+The default Linux probe runs a real sandbox command before authenticated
+checks. CI runs that command on Ubuntu independently of the Python test
+matrix, which uses a stub Codex CLI. A pass establishes access for the
+tested command on that host. It cannot establish complete reviewer isolation.
 
-A fully tool-execution-sourced sandbox proof was *not* available on
-`codex-cli 0.141.0`, where this was originally verified: its `codex exec --json`
-stream emitted no structured command-execution or denial event (only
-`thread.started` / `turn.started` / `item.completed`(agent_message) /
-`turn.completed`), and the sandbox denial surfaced only inside the model-authored
-agent message. The read-only probe may still collect the typed
-`write_attempted`/`write_blocked` self-report and corroborate that no file exists,
-but it must print that result as an **unverified model-reported signal**, never as a
-proved sandbox property. `PREFLIGHT OK` is scoped to binary execution and structured
-output only. The minimum version is `codex-cli 0.142.5` — the build the shipped
-reviewer argv (bare `codex exec` with `--ignore-rules`, `-s read-only`, and
-`--output-schema` honored for the final message) was verified on. `0.142.5` has been
-observed emitting `command_execution` items in the JSONL stream, so a typed
-exec-event probe may now be possible — a future improvement, not yet implemented.
+The default authenticated probe validates the review schema and separately
+reports an **unverified model-reported signal** about write denial. The
+static mode instead verifies receipt of a fresh token over standard input.
+It keeps the read-only policy, disables the shell tool and supplies the
+pinned diff and context through the wrapper. Both modes use the same
+ownership, report validation and publication rules.
 
 **Version check.** The preflight script and `tick.verify_codex_bin` both
 require at least `codex-cli 0.142.5`. A newer version can pass. If the

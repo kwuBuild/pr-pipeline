@@ -91,9 +91,9 @@ jobs:
       #
       # A stub is the right shape here, not a real install. The probe only calls
       # shutil.which -- it never executes the binary -- and the suite already
-      # mocks every actual codex invocation, so installing the real CLI would
-      # buy no additional coverage: it cannot authenticate and must not make
-      # paid calls from CI. The `--version` line is here so anything that shells
+      # mocks every actual codex invocation. The separate reviewer-sandbox
+      # job exercises the real CLI without credentials or paid calls.
+      # The `--version` line is here so anything that shells
       # out for a version check sees a string above the pinned minimum.
       #
       # This is the same PATH-interception seam the process-level smoke harness
@@ -121,6 +121,22 @@ jobs:
       # shorter macOS job frees its runner slot sooner for the next queued job.
       - name: Test
         run: python -m pytest skills/ -q -n auto
+
+  reviewer-sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Linux sandbox and Codex
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          npm install --prefix "$RUNNER_TEMP/reviewer" @openai/codex@0.177.4
+          echo "$RUNNER_TEMP/reviewer/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Exercise read-only sandbox without model credentials
+        run: bash skills/tick/preflight.sh --sandbox-only
 
   plugin-manifests:
     # Users install this repository with `/plugin install`, which enforces Claude
