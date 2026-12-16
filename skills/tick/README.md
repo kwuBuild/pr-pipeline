@@ -145,7 +145,9 @@ The authenticated preflight also checks the structured report.
 
 For a trusted target, an operator can allow Codex to review requests for
 commands outside the sandbox. Run both commands from the target checkout.
-Replace 42 with the intended PR number.
+If it has multiple remotes, set `PIPELINE_REPO=owner/name` for both commands
+so that exactly one GitHub remote matches. Replace 42 with the intended PR
+number.
 
 ```bash
 PR_PIPELINE_REVIEW_AUTO_APPROVAL=1 pr-pipeline preflight
@@ -165,9 +167,12 @@ approved commands. Assess the code, discussion and host before opting in.
 
 On Linux, only the known Bubblewrap loopback denial can proceed after a
 failed native check. A writable workspace or other probe failure stops
-preflight. If the pipeline configuration resolver reports errors, the opt-in
-check prints them and stops before calling the model. Otherwise, it makes one
-call in a disposable repository using the configured reviewer model and effort.
+preflight.
+
+The opt-in check resolves the same Git target as tick and loads its pipeline
+configuration. If either step fails, preflight prints the diagnostic and
+stops before calling the model. Otherwise, it makes one call in a disposable
+repository using the configured reviewer model and effort.
 It requires two fresh values in successful command output and a valid ready
 report. A pass proves those reads worked. It cannot certify isolation or
 guarantee approval for later commands. The separate `--sandbox-only` check

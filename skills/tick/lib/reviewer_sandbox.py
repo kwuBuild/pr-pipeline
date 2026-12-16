@@ -87,11 +87,9 @@ def check_approval(binary: str, repo: Path, env: dict[str, str], context: str, c
     if not auth.is_file():
         raise RuntimeError("Missing Codex login. Run codex login first.")
     (Path(env["CODEX_HOME"]) / "auth.json").symlink_to(auth.resolve())
-    try:
-        target = pipeline.resolve_target().repo
-    except ValueError:
-        target = ""
-    config = pipeline.resolve_config(target)
+    # Resolve the operator's checkout before running Codex in the disposable repo.
+    target = pipeline.resolve_target()
+    config = pipeline.resolve_config(target.repo)
     if config.errors:
         raise RuntimeError("Invalid pipeline configuration: " + "; ".join(config.errors))
     model, effort = tick.resolve_reviewer_model_settings(

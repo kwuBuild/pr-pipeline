@@ -300,12 +300,23 @@ else:
 
 @pytest.mark.parametrize("case", [
     "ok", "missing", "failed", "malformed", "invalid", "denied", "sandbox-only", "invalid-config",
+    "ambiguous-target",
 ])
 def test_auto_approval_preflight_checks_real_command_evidence(tmp_path, report, case, monkeypatch):
+    monkeypatch.delenv("PIPELINE_REPO", raising=False)
+    target = tmp_path / "target"
+    subprocess.run(["git", "init", "-q", str(target)], check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/example/project.git"],
+                   cwd=target, check=True)
+    if case == "ambiguous-target":
+        subprocess.run(["git", "remote", "add", "upstream", "https://github.com/other/project.git"],
+                       cwd=target, check=True)
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("PR_PIPELINE_CONFIG", str(config))
     if case == "invalid-config":
-        config = tmp_path / "config.toml"
         config.write_text("[defaults]\nreview_model = 123\n")
-        monkeypatch.setenv("PR_PIPELINE_CONFIG", str(config))
+    else:
+        config.write_text('[repos."example/project"]\nreview_model = "custom-reviewer"\n')
     auth = tmp_path / ".codex/auth.json"
     auth.parent.mkdir()
     auth.write_text("{}")
@@ -323,6 +334,9 @@ if sys.argv[1] == "sandbox":
     raise SystemExit(1)
 Path({str(tmp_path / 'paid')!r}).touch()
 assert sys.argv[1] == "exec"
+case = {case!r}
+if case == "ok":
+    assert sys.argv[sys.argv.index("--model")+1] == "custom-reviewer"
 assert "GH_TOKEN" not in os.environ
 assert (Path(os.environ["CODEX_HOME"]) / "auth.json").exists()
 assert sys.argv[sys.argv.index("-s")+1] == "read-only"
@@ -333,7 +347,6 @@ data = Path('discussion.json').read_text()
 diff = subprocess.check_output(['git', 'diff', '--cached', '--', 'candidate'], text=True)
 out = {report!r}
 out["verification"] = data + diff
-case = {case!r}
 if case == 'invalid':
     del out["reasoning"]
 if case == 'denied':
@@ -347,17 +360,20 @@ for text in [data, diff]:
     print(json.dumps(dict(type="item.completed", item=item)))
 """)
     codex.chmod(0o755)
-    cmd = ["bash", str(Path(__file__).parents[1] / "preflight.sh")]
+    cmd = ["bash", str(Path(__file__).parents[1] / "pr-pipeline.sh"), "preflight"]
     if case == "sandbox-only":
         cmd.append("--sandbox-only")
-    result = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    result = subprocess.run(cmd, cwd=target, capture_output=True, text=True, timeout=20,
         env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(auth.parent),
+                 PR_PIPELINE_HOME=str(Path(__file__).parents[3]),
                  GH_TOKEN="fixture", PATH=f"{tmp_path}:{os.environ['PATH']}",
                  PR_PIPELINE_REVIEW_AUTO_APPROVAL="1", PR_PIPELINE_PYTHON=sys.executable))
-    expect_paid = case not in ("sandbox-only", "invalid-config")
+    expect_paid = case not in ("sandbox-only", "invalid-config", "ambiguous-target")
     assert (tmp_path / "paid").exists() == expect_paid, result.stdout + result.stderr
     if case == "invalid-config":
         assert "[defaults] review_model: expected a string, got int" in result.stderr
+    if case == "ambiguous-target":
+        assert "target: expected one matching GitHub remote" in result.stderr
     assert (result.returncode == 0) == (case == "ok"), result.stdout + result.stderr
     assert ("PREFLIGHT OK" in result.stdout) == (case == "ok")
     assert "PASS(sandbox)" not in result.stdout
