@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mission Control · PR Pipeline</title>
+<style>
+:root{color-scheme:dark;--white:#F2F2F0;--muted:#A3A3A8;--alarm:#FF7A1A;--line:#ffffff18;
+ --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--module:#ffffff09}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1100px 520px at 18% -8%,#ffffff12,transparent 62%),#0A0B0D;
+ color:var(--white);font:14px/20px -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+ padding:24px clamp(16px,3vw,40px) 48px;min-height:100vh;overflow-wrap:anywhere}
+main,.stack{display:flex;flex-direction:column;gap:24px;min-width:0}
+main{max-width:1240px;margin:auto}
+h1,h2,h3,p,ol,ul{margin:0}
+h1{font-size:34px;line-height:40px;letter-spacing:-.02em}
+h2{font-size:22px;line-height:28px;font-weight:600}
+h3,.brand{font-size:15px;font-weight:600}
+p,.muted,small,time{color:var(--muted)}
+small,.small,time{font-size:12px;line-height:16px}
+.label{font-size:11px;line-height:14px;letter-spacing:.08em;text-transform:uppercase;font-weight:600;color:var(--muted)}
+code,.mono,time{font-family:var(--mono)}
+b{font-weight:600}
+section,header,dialog{border:1px solid var(--line);border-radius:24px;box-shadow:inset 0 1px #ffffff0a}
+section{padding:20px 22px;background:#131417;min-width:0}
+header,dialog{background:#1e1f23}
+@supports(backdrop-filter:blur(24px)){header,dialog{background:#1e1f238c;backdrop-filter:blur(24px) saturate(160%)}}
+header{padding:10px 16px;border-radius:20px}
+header .line+.line{margin-top:8px}
+.line,.row,.between{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
+.between{justify-content:space-between}
+.row{border-top:1px solid var(--line);padding:10px 0}
+.grow{flex:1 1 200px;min-width:0}
+.fold{display:grid;grid-template-columns:1.55fr 1fr;gap:24px}
+.fold>*{min-width:0}
+.pad{margin-top:16px}
+.module{border:1px solid var(--line);border-radius:16px;padding:12px;background:var(--module)}
+.chip{display:inline-flex;gap:6px;flex-wrap:wrap;align-items:center;border:1px solid #ffffff26;border-radius:999px;
+ font-size:12px;line-height:16px;padding:3px 9px;max-width:100%}
+button,a,summary,select{cursor:pointer;color:inherit;font:inherit;min-height:36px}
+a,button,select{display:inline-flex;align-items:center;justify-content:center;gap:7px;max-width:100%}
+button,select{background:#ffffff0f;border:1px solid #ffffff24;border-radius:999px;padding:0 12px;
+ transition:background .16s ease-out;text-align:left}
+a{color:var(--white);text-underline-offset:3px}
+summary{padding:8px 0}
+button:hover,button[aria-pressed=true],select:hover{background:#ffffff24}
+a:hover,summary:hover{color:var(--muted)}
+:focus-visible{outline:2px solid var(--white);outline-offset:2px}
+[tabindex="-1"]:focus{outline-offset:3px}
+button.plain{background:none;border:0;border-radius:8px;justify-content:start;padding:0}
+button.plain:hover{text-decoration:underline;text-underline-offset:3px}
+[hidden],:empty.hide-empty{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#summary{font-size:15px;color:var(--muted);gap:0 8px}
+#summary a{color:inherit;text-decoration:none}
+#summary a:hover{text-decoration:underline}
+#alarms,.station.danger{border-color:#ff7a1a66}
+.alarm,#summary .alarm{color:var(--alarm)}
+.mark{display:inline-block;width:10px;height:10px;border:1.5px solid var(--muted);
+ border-radius:50%;vertical-align:baseline;flex:none;margin-right:5px}
+.mark.unknown{border-style:dotted;text-align:center;width:14px;height:14px;font:bold 10px/12px var(--mono)}
+.mark.normal,.mark.turn{border-color:var(--white)}
+.mark.turn,.mark.dot,.mark.breathing{background:var(--white)}
+.mark.turn,.mark.attention{border-radius:2px}
+.mark.dim{background:#6e6e74}
+.mark.recorded{border-style:dashed}
+.mark.alarm{background:var(--alarm);border-color:var(--alarm)}
+.mark.alarm:not(.attention){border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
+#scroll{overflow-x:auto;padding:8px 0;overscroll-behavior-x:contain}
+#map{display:grid;position:relative;grid-template-columns:repeat(5,168px);grid-template-rows:repeat(2,204px);
+ gap:88px;list-style:none;padding:0;width:max-content;margin:6px auto}
+.station{width:168px;height:204px;border-radius:16px;border:1px solid var(--line);background:var(--module);
+ padding:10px 12px;position:relative;display:flex;gap:6px;flex-direction:column}
+.station.selected{border-color:#f2f2f08c;background:#ffffff0f}
+.station.selected.danger{border-color:var(--alarm)}
+.station:nth-child(7){grid-column:3}
+.station:nth-child(-n+4)::after,.station:nth-child(8)::after,
+.station:nth-child(4)::before,.station:nth-child(7)::before{position:absolute;content:"";background:#66676B;
+ width:88px;height:10px;left:100%;top:calc(50% - 5px);
+ clip-path:polygon(0 41%,90% 41%,90% 0,100% 50%,90% 100%,90% 59%,0 59%)}
+.station:nth-child(8)::after{left:-89px;transform:rotate(180deg)}
+.station:nth-child(4)::before{top:calc(100% + 40px);left:39px;transform:rotate(90deg)}
+.station:nth-child(7)::before{top:-50px;left:39px;transform:rotate(-90deg)}
+.edge{position:absolute;white-space:nowrap;color:var(--muted);font-size:12px;line-height:16px}
+.approve{left:100%;width:88px;text-align:center;top:76px}
+.changes{top:calc(100% + 27px);left:98px}
+.revised{bottom:calc(100% + 36px);right:98px}
+.starts{top:114px;right:100%;width:88px;text-align:center}
+.hold{bottom:calc(100% + 10px);left:0}
+.stage{display:block;flex:none;width:100%;border:0;border-radius:8px;padding:0;background:none}
+.stage::after{content:"";position:absolute;inset:0;border-radius:16px}
+.stage .between{gap:4px;flex-wrap:nowrap}
+.stage .label{font-size:11px;line-height:1.28;letter-spacing:.035em}
+.total{flex:none;white-space:nowrap;font:500 20px/24px var(--mono)}
+.identity{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+ font:10px/1.3 var(--mono);color:var(--muted);margin-top:5px}
+.preview{display:flex;flex-direction:column;align-items:start;gap:6px}
+.preview button{position:relative;height:28px;min-height:28px;max-width:100%;border-radius:10px;
+ padding:0 8px;white-space:nowrap;font:12px var(--mono);gap:4px}
+.preview .more{background:transparent;font:500 12px system-ui;padding:0 5px;border-color:#ffffff40}
+.preview button:hover{background:#ffffff24}
+.preview .turn{background:var(--white);color:#0a0b0d}
+.preview .turn .mark{background:#0a0b0d}
+.preview .alarm{border-color:#ff7a1a66}
+.caption{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;line-height:14px;color:var(--muted)}
+table{border-collapse:collapse;width:100%;table-layout:fixed;text-align:left}
+td,th{border-top:1px solid var(--line);vertical-align:top;padding:12px 8px 12px 0}
+th{font-weight:500}
+td:last-child{width:25%}
+table small,.item small{display:block;margin:4px 0}
+.meter{height:5px;background:#ffffff15;border-radius:3px;margin:6px 0}
+.meter div{height:100%;background:currentColor;border-radius:inherit}
+#feed{max-height:430px;overflow:auto}
+details pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/18px var(--mono);color:var(--muted)}
+dialog{color:var(--white);padding:24px;width:min(560px,96vw);max-height:92dvh;margin:auto 24px auto auto;
+ box-shadow:0 24px 80px #0009}
+dialog::backdrop{background:#0009}
+dialog ol{padding-left:22px}
+dialog h3{margin:20px 0 6px}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@keyframes breathe{0%,100%{opacity:1;box-shadow:0 0 10px #f2f2f0bf}50%{opacity:.5;box-shadow:0 0 2px #f2f2f033}}
+@media(prefers-reduced-motion:no-preference){
+ body:not(.paused) .breathing{animation:breathe 2.4s ease-in-out infinite}
+ body:not(.paused) .enter{animation:rise .6s ease-out both}
+}
+.paused *{transition:none}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+@media(max-width:980px){.fold{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:620px){
+ body{padding:12px}
+ section,header,dialog{padding:16px}
+ main,.stack,.fold{gap:16px}
+ h1{font-size:28px;line-height:34px}
+ table,tbody,tr,th,td,td:last-child{display:block;width:100%}
+ td{border:0;padding:2px 0 10px}
+ dialog{margin:auto 0 0;width:100%;max-width:100%;border-radius:24px 24px 0 0}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="between">
+  <div class="line"><span class="brand"><span aria-hidden="true">● ● ○　</span>Mission Control</span>
+   <code id="host" class="muted"></code><span class="chip">Engines shown: this machine only</span></div>
+  <div class="line small"><a id="fresh" href="#health">Source health</a><button id="motion" aria-pressed="false">Pause motion</button></div>
+ </div>
+ <div id="schedule" class="line small"></div>
+ <div class="sr" id="outcomeChange" aria-live="polite"></div><div class="sr" id="activityChange" aria-live="polite"></div>
+ <div class="sr" id="sourceChange" aria-live="polite"></div><div id="newAlarms" class="sr"></div>
+</header>
+<div><h1 id="title">Pipeline</h1><div id="summary" class="line"></div></div>
+<section id="loading" role="status">Loading observations…</section>
+<div id="work" class="stack" hidden>
+ <section id="alarms" tabindex="-1" aria-labelledby="alarmTitle" hidden></section>
+ <section id="pipeline" tabindex="-1" aria-label="Pipeline map">
+  <div class="between"><h2>Pipeline map</h2><button id="all">All tasks</button></div>
+  <p id="mapStatus" class="small"></p>
+  <div id="scroll" tabindex="0" role="region" aria-label="Stage stations" aria-describedby="arrows">
+   <ol id="map"></ol>
+  </div>
+  <p class="sr" id="arrows">Queued to Implementing to Awaiting review to Reviewing. Approval leads to Ready for you.
+  Requested changes lead to Waiting for fixer, then Fixing, then back to Awaiting review.</p>
+  <div id="tasks" tabindex="-1" hidden></div>
+ </section>
+ <div class="fold">
+  <section id="running" tabindex="-1" aria-label="Running on this machine"></section>
+  <section id="turn" tabindex="-1" aria-label="Your turn"></section>
+ </div>
+ <section aria-label="Recent events">
+  <div class="between"><h2>Recent events</h2><div class="line small">
+   <select id="filter" aria-label="Filter by task"></select><button id="pause" aria-pressed="false">Pause updates</button>
+  </div></div>
+  <div id="cooldowns"></div><p id="stream" class="pad"></p>
+  <div id="feed" role="log" aria-live="polite" aria-relevant="additions" tabindex="0" class="pad"></div>
+ </section>
+ <section id="health" tabindex="-1" aria-label="Source health"></section>
+</div>
+<dialog id="sheet" aria-labelledby="heading"><div class="between"><span class="label">Task detail</span>
+ <button id="close">Close</button></div><div id="detail"></div></dialog>
+</main>
+<script>
+"use strict";
+// Only markup made by this tag can bypass escaping. Never interpolate JSON into the document.
+class Markup { constructor(value) { this.value = value } }
+function escapeText(value) {
+  if (value instanceof Markup) return value.value;
+  if (Array.isArray(value)) return value.map(escapeText).join("");
+  return String(value ?? "unknown").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function html(strings,...values) {
+  return new Markup(strings.reduce((s,v,i)=>s+v+(i<values.length?escapeText(values[i]):""),""));
+}
+const $=id=>document.getElementById(id);
+let data, tasks, station, selected, opener, frozen, previousEvents, previousPositions, previousAlarms=new Set();
+let ageClock=0, eventList=[], animationIds=new Set();
+const reduce=matchMedia("(prefers-reduced-motion: reduce)");
+const motion=()=>!reduce.matches&&!document.body.classList.contains("paused");
+const count=n=>n??"— unknown";
+const unavailable=name=>data.sources[name].error||data.sources[name].stale||["loading","replaying"].includes(data.sources[name].status);
+const explain=name=>data.sources[name].stale?"stale":data.sources[name].error?"unavailable":data.sources[name].status;
+function fill(id,markup) {
+  const box=$(id);
+  if(box.content===markup.value)return;
+  const focused=box.contains(document.activeElement)?document.activeElement.id:null;
+  const expanded=[...box.querySelectorAll("details[open]")].map(node=>node.id);
+  box.innerHTML=box.content=markup.value;
+  for(const key of expanded)if($(key))$(key).open=true;
+  if(focused)$(focused)?.focus({preventScroll:true});
+}
+function stamp(ts,relative=false) {
+  if(!Number.isFinite(ts))return "unknown";
+  const date=new Date(ts*1000), full=date.toLocaleString(), age=ageClock-ts;
+  let text=date.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+  if(relative!=="clock"&&(ts>data.now||!relative))text=full;
+  else if(relative===true) text=age<60?"<1 min ago":age<3600?Math.floor(age/60)+" min ago":
+       age<86400?Math.floor(age/3600)+" h ago":Math.floor(age/86400)+" d ago";
+  return html`<time datetime="${date.toISOString()}" title="${full}" tabindex="0">${text}</time>`;
+}
+const glyph=(level,extra="")=>html`<span class="mark ${level} ${extra}" aria-hidden="true">${level==="unknown"?"?":""}</span>`;
+function indicator(signal,rule) {
+  const extra=["breathing","dot","dim"].find(k=>signal[k])||"";
+  return html`<span tabindex="0" title="${rule} · ${signal.level}" class="${signal.level}">${glyph(signal.level,extra)}${signal.text}</span>`;
+}
+const pretty=value=>JSON.stringify(value,(_,v)=>v??"unknown",2);
+const inspect=(id,title,record)=>html`<details id="${id}"><summary id="open-${id}">${title}</summary><pre>${pretty(record)}</pre></details>`;
+const keyOf=e=>e.entity+"-"+e.number;
+const label=key=>key?.replace(/^pr-/,"PR ").replace(/^issue-/,"#")||"?";
+const eventId=e=>JSON.stringify([e.id,e.generation]);
+const name=t=>t.key.startsWith("pr-")?"Pull request "+t.key.slice(3):"Issue "+t.key.slice(6);
+const taskTitle=t=>html`<code>${label(t.key)}</code> ${t.title}`;
+const external=t=>/^(pr|issue)-\d+$/.test(t.key)?html`<a class="small" target="_blank" rel="noopener noreferrer"
+ href="https://github.com/${data.repo}/${t.key.startsWith("pr-")?"pull":"issues"}/${t.key.split("-")[1]}">GitHub ↗</a>`:"";
+function openTask(t,where) {
+  return html`<button class="plain" id="${where}-${t.key}" data-task="${t.key}" aria-label="${name(t)}: ${t.title}"><b>${taskTitle(t)}</b></button>`;
+}
+function indexTasks(){
+  const index=new Map(), rank=["alarm","turn","warning","unknown","normal","waiting"];
+  function ensure(key) {
+    if(!index.has(key))index.set(key,{key,title:"Title unknown",stage:"Unknown",events:[],labels:[],present:false});
+    return index.get(key);
+  }
+  for(const [key,item] of Object.entries(data.items||{}))
+    Object.assign(ensure(key),item,{present:true,stage:item.stage||"No workflow stage"});
+  for(const row of data.engines||[])ensure(row.name).engine=row;
+  for(const e of data.events)if(e.entity!=="pipeline")ensure(keyOf(e)).events.push(e);
+  if(selected)ensure(selected);
+  for(const t of index.values()){
+    const current=!unavailable("GitHub");
+    t.turn=current&&data.your_turn.includes(t.stage);
+    t.custody=current&&data.in_flight.includes(t.stage)&&!t.engine&&data.engines!==null;
+    t.attention=data.attention[t.key];
+    t.level=t.attention||t.engine?.condition.level==="alarm"?"alarm":!current?"unknown":
+      t.turn?"turn":t.custody||t.stage==="Unknown"?"unknown":t.engine?.condition.level||
+      (data.in_flight.includes(t.stage)?"unknown":"waiting");
+    if(t.issues?.length){
+      const ids=new Set(t.issues.map(n=>"issue-"+n));
+      t.events=data.events.filter(e=>keyOf(e)===t.key||ids.has(keyOf(e)));
+    }
+    t.latest=t.events.at(-1);
+    t.retry=t.events.findLast(e=>["cooldown","retry"].includes(e.event));
+    t.terminal=t.events.findLast(e=>e.event==="terminal"&&keyOf(e)===t.key);
+    t.route=t.events.findLast(e=>e.event==="launch"&&e.dispatch_id&&e.dispatch_id===t.engine?.dispatch_id);
+  }
+  tasks=new Map([...index.entries()].sort(([,a],[,b])=>rank.indexOf(a.level)-rank.indexOf(b.level)||a.number-b.number));
+}
+function reportChange(id,text){
+  if($(id).textContent!==text)$(id).textContent=text;
+}
+function toolbar(){
+  const {loop,schedule:s,outcome:o,tick,counts:c}=data;
+  $("title").textContent="Pipeline · "+data.repo;
+  $("host").textContent=data.host;
+  fill("fresh",html`GitHub ${unavailable("GitHub")?explain("GitHub"):stamp(data.sources.GitHub.at,true)} · Source health`);
+  const process=loop.reason==="record_missing"?"No loop record on this machine":
+    loop.state==="not_running"?"Loop record remains · recorded process is not running":
+    "Loop process "+loop.state+" · "+loop.reason.replaceAll("_"," ");
+  fill("schedule",html`<span class="chip">${indicator(s,"Tick scheduling evidence")} ${s.wake?stamp(s.wake,"clock"):""}</span>
+    <span>${indicator(o,"Latest retained tick outcome")} ${tick?.last_completed_tick_at?stamp(tick.last_completed_tick_at,true):""}</span>
+    <span class="muted">${process}${s.retained?html` (PID ${loop.record?.pid}) · recent tick evidence remains`:""}</span>
+    ${"waiting" in s?html`<span>${count(s.waiting)} items at a pickup label · no tick since ${stamp(tick?.tick_started_at??tick?.tick_completed_at)}</span>`:""}
+    ${o.level==="warning"?tick?.cadence?.reason:""}
+    <a href="#health">Tick details</a>`);
+  reportChange("outcomeChange",o.text);
+  reportChange("activityChange",s.text+" · "+process);
+  reportChange("sourceChange",data.unavailable.length?"Cannot check "+data.unavailable.join(", "):"");
+  fill("summary",html`<a href="#pipeline">${count(c.tasks)} tasks</a> ·
+    <a href="${data.alarms.length||data.unavailable.length?"#alarms":"#health"}" class="${data.alarms.length?"alarm":""}">${count(c.alarms)} alarms</a> ·
+    <a href="#turn">${count(c.turn)} waiting on you</a> ·
+    <a href="#running">${count(c.engines)} engines on this machine</a> ·
+    <a href="#pipeline">${count(c.queued)} queued</a>`);
+  $("alarms").hidden=!data.alarms.length&&!data.unavailable.length;
+  const ids=new Set(data.alarms.map(a=>(a.key||"Pipeline")+" "+a.text));
+  const added=[...ids].filter(k=>!previousAlarms.has(k));
+  if(added.length)fill("newAlarms",html`<span role="alert">${added.join(". ")}</span>`);
+  else fill("newAlarms",html``);
+  previousAlarms=ids;
+  fill("alarms",html`<h2 class="label ${data.alarms.length?"alarm":""}" id="alarmTitle">${count(c.alarms)} alarms${data.unavailable.length&&data.alarms.length?" · "+data.alarms.length+" observed":""}</h2>
+    ${data.unavailable.map(k=>html`<div class="row">${glyph("unknown")}Cannot check · ${k} ${data.sources[k]?explain(k):"unavailable"} <a href="#health">Source health</a></div>`)}
+    ${data.alarms.map((a,i)=>html`<div class="row">${glyph("alarm",a.text.startsWith("Attention")?"attention":"")}
+      <div class="grow">${a.key?openTask(tasks.get(a.key),"alarm"+i):""} ${a.text}</div>
+      ${a.key?external(tasks.get(a.key)):html`<a href="#health">Source health</a>`}</div>`)}`);
+}
+const edges={
+  Reviewing:html`<span class="edge approve">approved</span><span class="edge changes">changes<br>requested</span>`,
+  Fixing:html`<span class="edge revised">revised</span>`,
+  "Waiting for fixer":html`<span class="edge starts">fixer<br>starts</span>`,
+  "Needs decision":html`<span class="edge hold">Human hold · can apply at any stage</span>`
+};
+function caption(stage,rows) {
+  if(stage==="Round limit")return "No further automatic fix round";
+  const retry=rows.map(t=>t.retry?.ts).filter(Number.isFinite);
+  return retry.length?"Retry recorded · "+new Date(Math.max(...retry)*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false}):"";
+}
+function tokens(stage,rows,limit) {
+  const hidden=rows.length>limit?rows.slice(limit-1):[];
+  const more=hidden.filter(t=>t.level==="alarm").length;
+  return html`${rows.slice(0,rows.length-hidden.length).map(t=>{
+    const cond=t.engine?.condition;
+    const minutes=cond?.text.match(/(\d+) min/)?.[1];
+    const hint=t.attention?"attn":minutes?minutes+"m":
+      t.level==="unknown"?"?":t.labels.includes("ai:revised")?"re":t.level==="alarm"?"alarm":"";
+    return html`<button class="${t.level}" data-task="${t.key}" id="map-${t.key}"
+      title="${t.stage} · ${t.attention?"Attention":cond?.text||t.level}" aria-label="${name(t)}: ${t.title}, ${t.stage}, ${t.level}">
+      ${glyph(t.level,t.attention?"attention":cond?.breathing?"breathing":cond?.dot?"dot":cond?.dim?"dim":"")}${label(t.key)}${hint?" · "+hint:""}</button>`;
+  })}${hidden.length?html`<button class="more" id="more-${stage.replaceAll(" ","")}" data-station="${stage}"
+    aria-label="Show all ${rows.length} ${stage} tasks, ${more} alarms not shown">+${hidden.length} more${more?" · "+more+" alarms":""}</button>`:""}`;
+}
+function pipeline(){
+  const rows=[...tasks.values()].filter(t=>t.present&&t.stage!=="No workflow stage"&&t.stage!=="Planning");
+  const stale=unavailable("GitHub"), unknown=data.counts.tasks===null;
+  $("mapStatus").textContent=stale?"GitHub "+explain("GitHub")+(data.items?" · previous stages are stale":""):
+    unknown?"Some stages are unknown. Check the issue labels and operator context.":"";
+  const groups=Object.keys(data.stations).map(stage=>rows.filter(t=>t.stage===stage));
+  fill("map",html`${Object.entries(data.stations).map(([stage,labels],i)=>{
+    const group=groups[i], alarms=group.filter(t=>t.level==="alarm").length;
+    const text=caption(stage,group);
+    const total=stale||(unknown&&stage==="Queued")?null:group.length;
+    return html`<li class="station ${alarms?"danger":""} ${stage===station?"selected":""}">
+      <button class="stage" data-station="${stage}" aria-pressed="${stage===station}" id="stage${i}"
+       aria-label="${stage}: ${count(total)} tasks, ${alarms} observed alarms. ${labels.join(", ")}. ${text}">
+       <span class="between"><b class="label">${stage}</b><span class="total">${total??"—"}</span></span>
+       <span class="identity">${labels.map(l=>html`<span>${l}</span><br>`)}</span></button>
+      <div class="preview">${stale?html`<small>${glyph("unknown")}GitHub ${explain("GitHub")}</small>`:
+         group.length?tokens(stage,group,3):html`<small>${total===null?"Unknown":"Empty"}</small>`}</div>
+      ${text?html`<span class="caption" title="${text}">${text}</span>`:""}${edges[stage]||""}</li>`;
+  })}`);
+  document.querySelectorAll(".station").forEach((box,i)=>{
+    const preview=box.querySelector(".preview"),control=box.querySelector(".stage");
+    const stage=control.dataset.station;
+    if(!stale&&groups[i].length&&preview.dataset.fit){
+      preview.innerHTML=tokens(stage,groups[i],3).value;
+    }
+    const cap=box.querySelector(".caption");
+    if(cap)cap.hidden=false;
+    const over=()=>preview.offsetTop+preview.offsetHeight>box.clientHeight-10;
+    if(cap&&cap.offsetTop+cap.scrollHeight>box.clientHeight-10)cap.hidden=true;
+    for(let n=2;n>=1&&over()&&!stale&&groups[i].length;n--){
+      preview.innerHTML=tokens(stage,groups[i],n).value;
+      preview.dataset.fit=String(n);
+    }
+    const more=preview.querySelector(".more");
+    if(more&&more.scrollWidth>more.clientWidth)more.textContent=more.textContent.replace(" more","");
+    if(more&&more.scrollWidth>more.clientWidth)more.style.fontSize="10px";
+    const shown=preview.querySelectorAll("[data-task]").length;
+    control.setAttribute("aria-label",control.getAttribute("aria-label").split(" Preview")[0]+" Preview "+shown+" shown.");
+  });
+  $("tasks").hidden=!station;
+  if(!station)return;
+  const chosen=rows.filter(t=>station==="All tasks"||t.stage===station);
+  fill("tasks",html`<div class="between pad"><h3>${station} · ${stale?"stale":count(unknown&&station==="Queued"?null:chosen.length)}</h3>
+    <button id="clear">Close list</button></div><p>${caption(station,chosen)}</p>
+    ${chosen.length?html`<table aria-label="${station} tasks"><tbody>${chosen.map(t=>taskRow(t,"list"))}</tbody></table>`:
+      html`<p>${stale||unknown?"Task list unavailable":station==="All tasks"?"No labeled open items":"No tasks here"}</p>`}`);
+}
+function badge(t) {
+  const row=t.engine;
+  if(!row)return "";
+  return html`<small>${row.engine} · ${row.stage} · model ${t.route?.details.model} · effort ${t.route?.details.effort}</small>`;
+}
+function deadline(t){
+  const row=t.engine;
+  if(!row||row.condition.text.includes("unavailable"))return "";
+  if(row.classification==="launching")return "Launch lease";
+  const start=row.start_time, end=row.deadline;
+  if(!Number.isFinite(end))return "Deadline unknown";
+  if(!Number.isFinite(start)||end<=start)return html`Deadline ${stamp(end)}`;
+  if(!Number.isFinite(row.observed_at))return "Deadline unknown";
+  const used=Math.min(100,Math.max(0,100*(row.observed_at-start)/(end-start)));
+  const text=row.classification==="hung"?"Overdue":Math.max(0,Math.ceil((end-row.observed_at)/60))+
+    " min left of "+Math.ceil((end-start)/60)+(used>80?" · under 20%":"");
+  return html`<div class="meter ${row.classification==="hung"?"alarm":""}" role="meter" aria-label="Deadline"
+   aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(used)}" aria-valuetext="${text}">
+   <div style="width:${used}%"></div></div><small>${text}</small>`;
+}
+function flags(t) {
+  const flags=[];
+  if(unavailable("GitHub"))flags.push("GitHub unavailable · stale labels");
+  if(t.attention)flags.push("Attention · "+t.attention.join(", "));
+  if(t.stage==="Needs decision"){
+    if(t.engine?.classification==="live"&&!t.engine.condition.text.includes("unavailable"))flags.push("Held, engine still running");
+    if(t.terminal?.details.label==="ai:needs-human-decision"&&t.terminal.details.reason)flags.push(t.terminal.details.reason);
+  }
+  if(t.stage==="Unsupported workflow label")flags.push("This item type and label combination is not dispatched");
+  if(t.stage==="Parked")flags.push("No dispatch query selects these labels");
+  if(t.labels.includes("ai:revised"))flags.push("Re-review");
+  if(data.in_flight.includes(t.stage)&&t.labels.some(v=>["ai:available","ai:implemented","ai:changes-requested","ai:revised"].includes(v)))flags.push("Extra label");
+  if(t.actor)flags.push("ai:available added by "+t.actor);
+  for(const [repo,n] of t.closing||[]) flags.push("Open closing PR · "+repo+"#"+n);
+  if(t.retry)flags.push(html`${t.retry.event} · ${t.retry.details.domain} · ${stamp(t.retry.ts)} · until ${stamp(t.retry.details.cooldown_until)}`);
+  if(t.children)flags.push(t.children+" sub-issues");
+  if(t.issues?.length)flags.push("Closes "+t.issues.map(n=>"#"+n).join(", "));
+  return flags.map(f=>html`<small>${f}</small>`);
+}
+function chips(t){
+  return t.labels.map(l=>html`<span class="chip mono">${l}${l==="ai:needs-human-decision"?" · hold":
+   ["ai:planned","ai:goal","ai:proposed"].includes(l)?"":!data.vocabulary?" · vocabulary unavailable":
+   data.vocabulary.includes(l)?"":" · unknown"}</span>`);
+}
+function progress(t) {
+  if(t.custody)return html`${glyph("unknown")}Custody unknown`;
+  if(!t.engine)return data.engines?"":html`${glyph("unknown")}Engines unavailable`;
+  const e=t.engine;
+  return html`${indicator(e.condition,"engine-progress · "+e.condition.text)}
+    ${e.identity==="unknown"?html`<small>Identity not verified</small>`:""}`;
+}
+function copy(t) {
+  return html`<button class="small" data-copy="${t.key}">Copy worktree path</button>`;
+}
+function taskRow(t,where) {
+  return html`<tr aria-selected="${selected===t.key}"><th scope="row">${openTask(t,where)}${badge(t)}
+    ${where==="list"?html`<small>${t.latest?.message??(unavailable("Events")?"Events unavailable":"No retained events")}</small>`:""}</th>
+    <td>${t.stage} ${progress(t)}${flags(t)}</td>
+    <td>${deadline(t)}${where==="running"&&t.engine?copy(t):external(t)}</td></tr>`;
+}
+function lists(){
+  const all=[...tasks.values()], local=all.filter(t=>t.engine||t.custody);
+  fill("running",html`<h2>Running on this machine</h2>
+    <div class="pad">${!data.engines?"Engines unavailable":!data.engines.length?"No engines on this machine":""}</div>
+    ${unavailable("GitHub")?html`<p>Markerless items unavailable · GitHub ${explain("GitHub")}</p>`:""}
+    ${local.length?html`<table aria-label="Local engines and custody"><tbody>${local.map(t=>taskRow(t,"running"))}</tbody></table>`:""}
+    ${local.some(t=>t.custody)?html`<p class="module small">Custody unknown. This may be another machine, a manual pickup, or a dead engine.
+      Check status on every dispatch host and ask anyone who picked up the item. Confirm release with the owner before editing labels.</p>`:""}`);
+  fill("turn",html`<h2>Your turn</h2>
+    ${data.counts.turn===null?html`<p class="pad">Your turn unavailable · ${unavailable("GitHub")?"GitHub "+explain("GitHub"):"issue stage unknown"}</p>`:
+      !data.counts.turn?html`<p class="pad">Nothing waiting for you</p>`:""}
+    ${data.your_turn.map(reason=>{
+      const group=all.filter(t=>t.turn&&t.stage===reason);
+      return group.length?html`<h3 class="label pad">${glyph("turn")}${reason}</h3>
+        ${group.map(t=>html`<div class="row item"><div class="grow">${openTask(t,"turn")}${flags(t)}${chips(t)}</div>${external(t)}</div>`)}`:"";
+    })}`);
+}
+function historyNote(){
+  return html`<p class="small">${data.incomplete||!data.reader?.history_complete?"Incomplete history. ":""}
+    Retained local history starts at ${stamp(data.reader?.oldest_retained_at)}. Up to 50 earlier tick logs plus the newest.
+    Other machines’ events are not included. Confirmed silent outcomes (requeue and held-result publication) are missing from this feed.</p>`;
+}
+function feed(){
+  const health=data.sources.Events;
+  $("stream").textContent=health.error?(data.reader?.read_failure?"Retrying failed poll · ":"Events unavailable · ")+health.error:
+    health.stale?"Events stale":!data.reader?"Replaying history":"Streaming · "+data.reader.status;
+  const records=data.records;
+  fill("cooldowns",html`${!records?"Cooldown records unavailable":records.cooldowns.map(c=>html`<p class="module pad">
+    ${glyph("recorded")}Recorded provider cooldown · ${c.domain} · ${c.reason} · file updated ${stamp(c.recorded_at)} · until ${stamp(c.until)}</p>`)}
+    ${(records?.errors||[]).map(e=>html`<p>Record unavailable · ${e}</p>`)}`);
+  if(frozen)return;
+  const filter=$("filter").value;
+  fill("filter",html`<option value="">All events</option>${[...tasks.values()].filter(t=>t.events.length).map(t=>
+    html`<option value="${t.key}">${label(t.key)}</option>`)}`);
+  $("filter").value=filter;
+  const events=filter?tasks.get(filter)?.events||[]:data.events;
+  const list=events.slice(-100).reverse();
+  const ids=list.map(eventId);
+  // Keep the live log's existing nodes. Announce only the newly added batch.
+  const box=$("feed"), pinned=box.scrollTop===0;
+  // REST can arrive after the initial replay. Refresh titles in place
+  // without announcing every old event again.
+  for(const button of box.querySelectorAll("[data-task]")){
+    const task=tasks.get(button.dataset.task);
+    if(!task)continue;
+    const title=name(task)+": "+task.title;
+    if(button.getAttribute("aria-label")!==title){
+      button.setAttribute("aria-label",title);
+      button.firstElementChild.innerHTML=taskTitle(task).value;
+    }
+  }
+  if(!list.length){
+    box.textContent=unavailable("Events")?"Events unavailable":"No retained events";
+  }else if(JSON.stringify(ids)!==JSON.stringify(eventList)){
+    const existing=new Map([...box.children].map(node=>[node.dataset.id,node]));
+    if(!existing.size)box.replaceChildren();
+    for(const [key,node] of existing)if(!ids.includes(key))node.remove();
+    const batch=document.createDocumentFragment();
+    for(const e of list){
+      if(existing.has(eventId(e)))continue;
+      const row=document.createElement("div");
+      row.className="row";
+      row.dataset.id=eventId(e);
+      row.innerHTML=html`${stamp(e.ts)}<div class="grow">${e.message}</div>
+        ${e.entity==="pipeline"?e.event:openTask(tasks.get(keyOf(e)),"evt"+e.id+e.generation)}`.value;
+      batch.append(row);
+    }
+    box.prepend(batch);
+    // Late events and changes of filter can interleave with existing rows.
+    const all=new Map([...box.children].map(node=>[node.dataset.id,node]));
+    ids.forEach((id,i)=>{
+      if(box.children[i]!==all.get(id))box.insertBefore(all.get(id),box.children[i]);
+    });
+    if(pinned)box.scrollTop=0;
+  }
+  eventList=ids;
+}
+function health(){
+  const parked=[...tasks.values()].filter(t=>["Parked","Conflicting labels","Unsupported workflow label","Unknown"].includes(t.stage)&&t.present);
+  fill("health",html`<h2>Source health</h2><p class="pad">${data.repo} · ${data.host} · Python ${data.python}</p>
+   <p>Issue label actor comparison uses the standalone invocation’s operator (${data.operator}). An existing loop may have different settings.</p>
+   ${Object.entries(data.sources).map(([key,s])=>html`<div class="row"><b>${key}</b>
+    <span>${glyph(s.error||s.stale?"unknown":s.status==="ok"?"normal":"waiting")}${explain(key)} ${s.error||""}</span>
+    <span>Last successful read ${stamp(s.at)}</span></div>`)}
+   ${historyNote()}
+   ${inspect("tickInfo","Tick evidence · escalated and reverted count decisions only",data.tick)}
+   ${inspect("scopeInfo","Scope used for current pickup count",data.schedule.scope??data.tick?.scope)}
+   ${inspect("loopInfo","Loop process and record",data.loop)}
+   ${inspect("readerInfo","Reader health",data.reader)}
+   ${inspect("engineInfo","Engine evidence by marker",data.engines?.map(row=>[row.name,row.source_health]))}
+   ${(data.relationship_errors||[]).map(error=>html`<p>GitHub relationships unavailable · ${error}</p>`)}
+   <h3 class="pad">Parked, conflicting and unsupported items</h3>
+   ${!data.vocabulary?"Vocabulary unavailable · raw labels only":""}
+   ${unavailable("GitHub")?"GitHub unavailable":!parked.length&&data.vocabulary?"None":""}
+   ${parked.map(t=>html`<div class="row">${openTask(t,"health")} ${t.stage} ${chips(t)} ${external(t)}</div>`)}`);
+}
+function totals(events) {
+  const results=events.filter(e=>e.event==="result").map(e=>e.details);
+  function sum(get){
+    const values=results.map(get).filter(Number.isFinite);
+    return values.length?Number(values.reduce((a,b)=>a+b).toFixed(6)):"unknown";
+  }
+  return html`<h3>Retained results · partial</h3>
+    <p>Provider-reported estimate from retained local results · USD ${sum(d=>d.reported_cost?.unit==="USD"?d.reported_cost.amount:null)}</p>
+    <p>Duration ${sum(d=>d.duration_ms)} ms · input ${sum(d=>d.input_tokens)} tokens (cached ${sum(d=>d.cached_input_tokens)}) · output ${sum(d=>d.output_tokens)} tokens</p>`;
+}
+function detail() {
+  const t=tasks.get(selected);
+  if(!t)return;
+  const counter=data.records?.counters[t.key];
+  const review=t.events.findLast(e=>e.event==="review_handoff")?.details;
+  const round=t.events.findLast(e=>e.event==="review_handoff"||e.event==="terminal"&&e.details.label==="ai:max-iterations")?.details;
+  const findings=review?.finding_counts;
+  const row=t.engine;
+  fill("detail",html`<h2 id="heading" tabindex="-1" class="pad">${taskTitle(t)}</h2>
+   <div class="line">${external(t)} ${glyph(t.level)}${t.stage}</div>
+   ${unavailable("GitHub")?"GitHub unavailable · last labels uncertain":!t.present?"Not in the current open-item snapshot":""}
+   <div class="item">${chips(t)} ${flags(t)}</div>
+   ${(t.issues||[]).map(n=>html`<a href="https://github.com/${data.repo}/issues/${n}" target="_blank" rel="noopener noreferrer">Issue #${n} ↗</a> `)}
+   <p class="small pad">Author eligibility unknown · provider cooldown applicability unknown. This view cannot verify an existing loop’s configuration.</p>
+   ${t.kind==="issue"&&t.labels.includes("ai:available")?html`<p>Label actor ${t.actor} · standalone operator ${data.operator} · sub-issues ${t.children}</p>`:""}
+   ${t.kind==="pr"?html`<p>PR pickup actor unknown</p>`:""}
+   <h3>Local evidence</h3>
+   <div class="module">${progress(t)}${badge(t)}${deadline(t)}
+    ${row?html`<p>${row.condition.note||""}</p>
+      <p>Started ${stamp(row.start_time)} · deadline ${stamp(row.deadline)}</p>
+      <p>Progress source ${row.progress_source} · silence threshold ${row.effective_threshold_seconds} s</p>
+      ${inspect("markerInfo","Snapshot and read health",row)}
+      <code class="small">${data.root}/${t.key}</code> ${copy(t)}`:data.engines?"No local marker":""}
+    <p>Recorded failure counter · ${counter??(data.records&&counter===undefined?"no record":"unknown")}</p>
+   </div>
+   ${t.kind==="pr"||round?html`<h3>Review</h3>
+    <p>Round ${round?.rounds} of ${round?.max_iterations}</p>
+    <p>Review outcome ${review?.outcome} · head ${review?.head_sha}</p>
+    <p>${findings?html`${findings.blocker} blocker · ${findings.major} major · ${findings.minor} minor`:"Finding counts unknown"}</p>`:""}
+   ${totals(t.events)}
+   <h3>Task timeline</h3>${historyNote()}
+   ${unavailable("Events")?"Events unavailable":!t.events.length?"No retained events":""}
+   <ol>${t.events.map((e,i)=>html`<li>${inspect("history"+i,html`${stamp(e.ts)} · ${label(keyOf(e))} · ${e.message}`,e.details)}</li>`)}</ol>`);
+}
+function positions(){
+  return new Map([...document.querySelectorAll("#map [data-task]")].map(node=>
+    [node.dataset.task,{node,stage:node.closest("li").querySelector(".stage").dataset.station,rect:node.getBoundingClientRect()}]));
+}
+function handoffs(){
+  const next=positions();
+  if(!motion())animationIds.clear();
+  if(previousEvents&&motion())for(const e of data.events){
+    if(previousEvents.has(eventId(e))||!["pr_handoff","revision_handoff","review_handoff"].includes(e.event))continue;
+    const dest=e.event==="pr_handoff"?"pr-"+e.details.pr_number:keyOf(e);
+    animationIds.add(dest);
+    const old=previousPositions.get(keyOf(e));
+    if(old)previousPositions.set(dest,old);
+  }
+  for(const key of animationIds){
+    const old=previousPositions?.get(key), current=next.get(key);
+    if(!current||!old)continue;
+    const x=old.rect.left-current.rect.left,y=old.rect.top-current.rect.top;
+    if(old.stage!==current.stage&&motion()){
+      current.node.animate([{transform:"translate("+x+"px,"+y+"px)"},{transform:"none"}],{duration:280,easing:"ease-out"});
+      animationIds.delete(key);
+    }
+  }
+  previousEvents=new Set(data.events.map(eventId));
+  previousPositions=next;
+}
+function render(){
+  if(!ageClock||data.now-ageClock>=30)ageClock=data.now;
+  indexTasks();toolbar();pipeline();lists();feed();health();detail();handoffs();
+}
+function choose(next){
+  station=next;
+  pipeline();
+  if(!next){$("all").focus();return}
+  $("tasks").focus();
+}
+document.addEventListener("click",async event=>{
+  const button=event.target.closest("button");
+  if(!button)return;
+  const {task,station:stage,copy:key}=button.dataset;
+  if(task){
+    selected=task;opener=button.id;
+    button.closest("tr")?.setAttribute("aria-selected","true");
+    detail();$("sheet").showModal();$("sheet").scrollTop=0;$("heading").focus();
+  }else if(stage)choose(stage);
+  else if(key){
+    try{await navigator.clipboard.writeText(data.root+"/"+key);button.textContent="Copied"}
+    catch{button.textContent="Copy unavailable"}
+  }
+});
+$("all").onclick=()=>choose("All tasks");
+$("tasks").onclick=e=>{if(e.target.id==="clear")choose(null)};
+$("close").onclick=()=>$("sheet").close();
+$("sheet").onclose=()=>{
+  selected=null;
+  document.querySelectorAll("[aria-selected=true]").forEach(node=>node.setAttribute("aria-selected","false"));
+  ($(opener)||$("all")).focus({preventScroll:true});
+};
+$("motion").onclick=()=>{
+  const paused=document.body.classList.toggle("paused");
+  if(paused)document.getAnimations().forEach(a=>a.cancel());
+  $("motion").setAttribute("aria-pressed",paused);
+  $("motion").textContent=paused?"Resume motion":"Pause motion";
+};
+$("pause").onclick=()=>{
+  frozen=!frozen;
+  $("pause").setAttribute("aria-pressed",!!frozen);
+  $("pause").textContent=frozen?"Resume updates":"Pause updates";
+  $("filter").disabled=frozen;
+  if(!frozen)feed();
+};
+$("filter").onchange=feed;
+async function refresh(){
+  try{
+    const response=await fetch("/api/state",{cache:"no-store",signal:AbortSignal.timeout(10000)});
+    if(!response.ok)throw Error();
+    data=await response.json();
+    if(data.target_error)throw Error(data.target_error);
+    const first=$("work").hidden;
+    $("work").hidden=false;
+    $("loading").hidden=true;
+    render();
+    if(first)document.querySelectorAll("#work section").forEach((el,i)=>{
+      el.style.animationDelay=i*60+"ms";el.classList.add("enter");
+      setTimeout(()=>el.classList.remove("enter"),1200);
+    });
+  }catch(error){
+    $("loading").hidden=false;
+    $("work").hidden=true;
+    if($("sheet").open)$("sheet").close();
+    $("loading").textContent=data?.target_error?"Target unavailable · "+data.target_error:"Monitor unavailable · retrying";
+    for(const id of ["summary","schedule","fresh"])fill(id,html``);
+    if(!data?.target_error)console.warn(error);
+  }
+  setTimeout(refresh,5000);
+}
+refresh();
+</script>
+</body>
+</html>

@@ -94,6 +94,12 @@ visible and parked-item classification says unavailable. A failed GitHub read
 also says unavailable, rather than reporting an empty pipeline. The dashboard
 never provisions, renames, or deletes labels.
 
+## Local web monitor
+
+Run `pr-pipeline monitor` from the target repository for a shared, read-only
+browser view of the stages, alarms, local engines and retained events. See
+[Mission Control](MONITOR.md) for startup, access and evidence limits.
+
 ## Local event feed
 
 For a retained history or a continuously updating terminal feed, run the
