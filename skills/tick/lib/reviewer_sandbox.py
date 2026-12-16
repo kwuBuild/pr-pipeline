@@ -30,10 +30,13 @@ print(diff, end="")
 def probe(binary: str, root: Path) -> None:
     home = root / "home"
     home.mkdir()
+    # Codex installs helper aliases only outside its temporary directory.
+    (home / "tmp").mkdir()
     repo = root / "repo"
     repo.mkdir()
     env = {
         "PATH": os.environ["PATH"], "HOME": str(home),
+        "TMPDIR": str(home / "tmp"),
         "CODEX_HOME": str(home / ".codex"), "GIT_TERMINAL_PROMPT": "0",
     }
     (home / ".codex").mkdir()

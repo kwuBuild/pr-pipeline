@@ -113,7 +113,8 @@ trap 'rm -rf "$work"' EXIT
 # dropping every steerable surface.
 operator_home="${CODEX_HOME:-$HOME/.codex}"
 export CODEX_HOME="$work/codex-home"
-mkdir -p "$CODEX_HOME"
+export TMPDIR="$work/tmp"
+mkdir -p "$CODEX_HOME" "$TMPDIR"
 if [[ -f "$operator_home/auth.json" ]]; then
   ln -s "$operator_home/auth.json" "$CODEX_HOME/auth.json"
 else
@@ -136,9 +137,9 @@ fi
 out="$work/review.json"
 if [[ "$review_input" == static ]]; then
   nonce="$("$PY" -c 'import secrets; print(secrets.token_hex(16))')"
-  mkdir -p "$work/home" "$work/tmp"
+  mkdir -p "$work/home"
   if ! bound env -i PATH="$PATH" HOME="$work/home" CODEX_HOME="$CODEX_HOME" \
-      TMPDIR="$work/tmp" GIT_TERMINAL_PROMPT=0 \
+      TMPDIR="$TMPDIR" GIT_TERMINAL_PROMPT=0 \
       "$CODEX_BIN" exec -C "$work" --skip-git-repo-check -s read-only --json \
       --ephemeral --ignore-user-config --ignore-rules --disable shell_tool \
       --output-schema "$SCHEMA" -o "$out" - > /dev/null <<EOF
@@ -179,9 +180,8 @@ echo "PASS(a)(b): codex exec produced a schema-valid verdict ($verdict)"
 # The earlier two-run probe (write under workspace-write, then read-only) had a
 # logical gap: proving the FIRST run chose to write never proved the SECOND run
 # attempted it, so an absent file under read-only did not establish sandbox
-# denial — the model may simply not have tried. (`codex sandbox`, which would run
-# the write deterministically with no model, aborts intermittently with SIGABRT
-# on the pinned CLI, so it is not a reliable probe here.)
+# denial — the model may simply not have tried. The Linux sandbox probe
+# above checks command execution independently of this model response.
 #
 # Instead, do ONE read-only run that reports via a typed output schema whether it
 # attempted the write and observed a denial, then corroborate that no file exists.

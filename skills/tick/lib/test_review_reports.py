@@ -351,8 +351,11 @@ from pathlib import Path
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.142.5")
     raise SystemExit(0)
+import os
+assert Path(os.environ["TMPDIR"]).is_dir()
+assert not Path(os.environ["CODEX_HOME"]).is_relative_to(os.environ["TMPDIR"])
 if sys.argv[1] == "sandbox":
-    import os, subprocess
+    import subprocess
     assert sys.argv[2:5] == ["-c", 'sandbox_mode="read-only"', "--"]
     assert not (Path(os.environ["CODEX_HOME"]) / "auth.json").exists()
     assert "GH_TOKEN" not in os.environ
