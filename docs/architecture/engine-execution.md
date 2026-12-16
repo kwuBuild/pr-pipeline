@@ -64,8 +64,7 @@ enforce):
   verdict is captured cleanly without scraping interleaved logs. Dispatch does
   not pass this flag itself; `engine_wrapper.py` injects `-o <temp>` and
   handles the file under the [reviewer lifecycle](data-flow.md#reviewer-dispatch-marker-lifecycle).
-- `-s read-only` — non-mutating sandbox, the same safety posture
-  `codex review` defaulted to and the same mode the preflight probes.
+- `-s read-only` — initial command sandbox. See [reviewer isolation](security.md#reviewer-isolation) for the opt-in escalation policy.
 - `--ephemeral` — no session files persisted to disk.
 - `--ignore-user-config` — the operator's steerable `~/.codex/config.toml` is
   not loaded; auth still resolves via `CODEX_HOME`. Because this discards the
@@ -145,7 +144,7 @@ the pre-retarget comment must not suppress the fresh round's post — the posted
 comment is what the next fixer dispatch reads as its findings handoff.
 
 The reviewer gets:
-- Read-only sandbox (`-s read-only`) — blocks filesystem writes
+- Read-only sandbox (`-s read-only`) for commands without escalation
 - The committed diff, self-scoped against the pinned base SHA
 - Fresh PR and governing issue bodies plus complete attributed discussion,
   fetched by the trusted tick. The prompt points to ignored worktree files under
@@ -218,24 +217,23 @@ never saw.
 
 ## Reviewer preflight
 
-Run [preflight](../../skills/tick/SKILL.md#run-procedure) before the first
-reviewer dispatch and after a version change. It checks whether Codex can
-run and whether the output file validates against `review-schema.json`.
+Run [preflight](../../skills/tick/SKILL.md#run-procedure) on the dispatch
+host as described in [reviewer access](../../skills/tick/README.md#reviewer-access).
+The Linux probe runs a real sandbox command before authenticated
+checks. CI runs that command on Ubuntu independently of the Python test
+matrix, which uses a stub Codex CLI. Ubuntu 22.04 requires successful
+reads and a denied write. Ubuntu 24.04 also accepts a diagnosed loopback
+permission failure when a separate Bubblewrap command confirms the same
+host restriction. That outcome prints a warning and verifies detection
+only. A successful probe establishes access for the tested command on
+that host. It cannot establish complete reviewer isolation.
 
-A fully tool-execution-sourced sandbox proof was *not* available on
-`codex-cli 0.141.0`, where this was originally verified: its `codex exec --json`
-stream emitted no structured command-execution or denial event (only
-`thread.started` / `turn.started` / `item.completed`(agent_message) /
-`turn.completed`), and the sandbox denial surfaced only inside the model-authored
-agent message. The read-only probe may still collect the typed
-`write_attempted`/`write_blocked` self-report and corroborate that no file exists,
-but it must print that result as an **unverified model-reported signal**, never as a
-proved sandbox property. `PREFLIGHT OK` is scoped to binary execution and structured
-output only. The minimum version is `codex-cli 0.142.5` — the build the shipped
-reviewer argv (bare `codex exec` with `--ignore-rules`, `-s read-only`, and
-`--output-schema` honored for the final message) was verified on. `0.142.5` has been
-observed emitting `command_execution` items in the JSONL stream, so a typed
-exec-event probe may now be possible — a future improvement, not yet implemented.
+The default authenticated probe validates the review schema and separately
+reports an **unverified model-reported signal** about write denial.
+With [automatic approval](../../skills/tick/README.md#automatic-approval-for-review-commands),
+preflight checks fresh context and diff evidence from successful Codex
+command events and the final protocol 2 report. This replaces the two
+default model calls. The wrapper and harvest protocol stay the same.
 
 **Version check.** The preflight script and `tick.verify_codex_bin` both
 require at least `codex-cli 0.142.5`. A newer version can pass. If the

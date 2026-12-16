@@ -12,7 +12,9 @@
 #
 # Codex needs network access, so run this with the agent sandbox disabled.
 #
-# Usage: bash $PR_PIPELINE_HOME/skills/tick/preflight.sh
+# On Linux, check actual sandbox command execution before paid probes.
+# --sandbox-only runs only the local Linux command check.
+# Usage: bash $PR_PIPELINE_HOME/skills/tick/preflight.sh [--sandbox-only]
 
 set -euo pipefail
 
@@ -80,6 +82,36 @@ if (( ! version_ok )); then
   exit 1
 fi
 
+if (( $# > 1 )) || [[ $# == 1 && "$1" != --sandbox-only ]]; then
+  echo "Usage: preflight.sh [--sandbox-only]" >&2
+  exit 2
+fi
+auto="${PR_PIPELINE_REVIEW_AUTO_APPROVAL:-0}"
+if [[ "$(uname -s)" == Linux ]]; then
+  if "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" 2>&1; then
+    echo "PASS(sandbox): $version read context and a Git diff and rejected a workspace write."
+  elif [[ $? == 42 && "$auto" == 1 && $# == 0 ]]; then
+    echo "WARN: native sandbox unavailable. Testing commands with automatic approval."
+  else
+    echo "FAIL(sandbox): check system bubblewrap and AppArmor. See DEBUG.md, Reviewer sandbox posture."
+    exit 1
+  fi
+  if [[ ${1:-} == --sandbox-only ]]; then exit 0; fi
+elif [[ ${1:-} == --sandbox-only ]]; then
+  echo "FAIL(sandbox): --sandbox-only requires Linux."
+  exit 1
+fi
+
+if [[ "$auto" == 1 ]]; then
+  if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" --auto; then
+    echo "FAIL: automatic approval reviewer could not verify command access."
+    exit 1
+  fi
+  echo "PREFLIGHT OK — reviewer command output and report verified with automatic approval."
+  echo "Approved commands may run outside the read-only sandbox."
+  exit 0
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -89,12 +121,14 @@ trap 'rm -rf "$work"' EXIT
 # would leave codex unauthenticated; instead build a minimal home that symlinks only
 # auth.json (no config.toml/plugins/rules/hooks/skills), preserving login while
 # dropping every steerable surface.
+operator_home="${CODEX_HOME:-$HOME/.codex}"
 export CODEX_HOME="$work/codex-home"
-mkdir -p "$CODEX_HOME"
-if [[ -f "$HOME/.codex/auth.json" ]]; then
-  ln -s "$HOME/.codex/auth.json" "$CODEX_HOME/auth.json"
+export TMPDIR="$work/tmp"
+mkdir -p "$CODEX_HOME" "$TMPDIR"
+if [[ -f "$operator_home/auth.json" ]]; then
+  ln -s "$operator_home/auth.json" "$CODEX_HOME/auth.json"
 else
-  echo "FAIL: no '$HOME/.codex/auth.json' — codex is not logged in. Run 'codex login' first."
+  echo "FAIL: no '$operator_home/auth.json' — codex is not logged in. Run 'codex login' first."
   exit 1
 fi
 
@@ -132,9 +166,8 @@ echo "PASS(a)(b): codex exec produced a schema-valid verdict ($verdict)"
 # The earlier two-run probe (write under workspace-write, then read-only) had a
 # logical gap: proving the FIRST run chose to write never proved the SECOND run
 # attempted it, so an absent file under read-only did not establish sandbox
-# denial — the model may simply not have tried. (`codex sandbox`, which would run
-# the write deterministically with no model, aborts intermittently with SIGABRT
-# on the pinned CLI, so it is not a reliable probe here.)
+# denial — the model may simply not have tried. The Linux sandbox probe
+# above checks command execution independently of this model response.
 #
 # Instead, do ONE read-only run that reports via a typed output schema whether it
 # attempted the write and observed a denial, then corroborate that no file exists.

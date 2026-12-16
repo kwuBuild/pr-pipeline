@@ -259,6 +259,126 @@ def test_shipped_schema_requires_every_declared_property_for_strict_output():
     assert_strict_output_schema(schema)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux reviewer sandbox")
+@pytest.mark.parametrize("failure", ["startup", "empty", "writable"])
+def test_preflight_rejects_broken_linux_sandbox_before_paid_exec(tmp_path, failure):
+    """A startup failure must never count as a successful write denial."""
+    codex = tmp_path / "codex"
+    codex.write_text(f"""#!{sys.executable}
+import subprocess, sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.177.4")
+elif sys.argv[1] == "sandbox":
+    if {failure!r} == "startup":
+        print("bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted", file=sys.stderr)
+        raise SystemExit(1)
+    if {failure!r} == "writable":
+        raise SystemExit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)
+else:
+    Path({str(tmp_path / "paid")!r}).touch()
+    raise SystemExit(1)
+""")
+    codex.chmod(0o755)
+    auth = tmp_path / ".codex/auth.json"
+    auth.parent.mkdir()
+    auth.write_text("{}")
+    result = subprocess.run(
+        ["bash", str(Path(__file__).parents[1] / "preflight.sh")],
+        env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(auth.parent), PATH=f"{tmp_path}:{os.environ['PATH']}",
+                 PR_PIPELINE_REVIEW_INPUT="static" if failure == "startup" else "",
+                 PR_PIPELINE_REVIEW_AUTO_APPROVAL="0" if failure == "startup" else "1",
+                 PR_PIPELINE_PYTHON=sys.executable),
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode != 0 and "PREFLIGHT OK" not in result.stdout
+    assert not (tmp_path / "paid").exists()
+    assert "FAIL(sandbox)" in result.stdout
+    if failure == "startup":
+        assert "RTM_NEWADDR" in result.stdout and "AppArmor" in result.stdout
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "missing", "failed", "malformed", "invalid", "denied", "sandbox-only", "invalid-config",
+    "ambiguous-target",
+])
+def test_auto_approval_preflight_checks_real_command_evidence(tmp_path, report, case, monkeypatch):
+    monkeypatch.delenv("PIPELINE_REPO", raising=False)
+    target = tmp_path / "target"
+    subprocess.run(["git", "init", "-q", str(target)], check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/example/project.git"],
+                   cwd=target, check=True)
+    if case == "ambiguous-target":
+        subprocess.run(["git", "remote", "add", "upstream", "https://github.com/other/project.git"],
+                       cwd=target, check=True)
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("PR_PIPELINE_CONFIG", str(config))
+    if case == "invalid-config":
+        config.write_text("[defaults]\nreview_model = 123\n")
+    else:
+        config.write_text('[repos."example/project"]\nreview_model = "custom-reviewer"\n')
+    auth = tmp_path / ".codex/auth.json"
+    auth.parent.mkdir()
+    auth.write_text("{}")
+    report.update(verdict="ready_for_human", findings=[], observations="")
+    codex = tmp_path / "codex"
+    codex.write_text(f"""#!{sys.executable}
+import json, os, sys, subprocess
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.177.4")
+    raise SystemExit(0)
+if sys.argv[1] == "sandbox":
+    assert not (Path(os.environ["CODEX_HOME"]) / "auth.json").exists()
+    print("bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted", file=sys.stderr)
+    raise SystemExit(1)
+Path({str(tmp_path / 'paid')!r}).touch()
+assert sys.argv[1] == "exec"
+case = {case!r}
+if case == "ok":
+    assert sys.argv[sys.argv.index("--model")+1] == "custom-reviewer"
+assert "GH_TOKEN" not in os.environ
+assert (Path(os.environ["CODEX_HOME"]) / "auth.json").exists()
+assert sys.argv[sys.argv.index("-s")+1] == "read-only"
+for flag in ('approval_policy="on-request"', 'approvals_reviewer="auto_review"',
+             '--ignore-rules', '--ignore-user-config', '--json', '--ephemeral'):
+    assert flag in sys.argv
+data = Path('discussion.json').read_text()
+diff = subprocess.check_output(['git', 'diff', '--cached', '--', 'candidate'], text=True)
+out = {report!r}
+out["verification"] = data + diff
+if case == 'invalid':
+    del out["reasoning"]
+if case == 'denied':
+    out["verdict"] = "needs_human_decision"
+Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
+for text in [data, diff]:
+    if case == "missing" and text == diff:
+        continue
+    item = dict(type="command_execution", status="completed", aggregated_output=text,
+                exit_code={{'failed': 1, 'malformed': False}}.get(case, 0))
+    print(json.dumps(dict(type="item.completed", item=item)))
+""")
+    codex.chmod(0o755)
+    cmd = ["bash", str(Path(__file__).parents[1] / "pr-pipeline.sh"), "preflight"]
+    if case == "sandbox-only":
+        cmd.append("--sandbox-only")
+    result = subprocess.run(cmd, cwd=target, capture_output=True, text=True, timeout=20,
+        env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(auth.parent),
+                 PR_PIPELINE_HOME=str(Path(__file__).parents[3]),
+                 GH_TOKEN="fixture", PATH=f"{tmp_path}:{os.environ['PATH']}",
+                 PR_PIPELINE_REVIEW_AUTO_APPROVAL="1", PR_PIPELINE_PYTHON=sys.executable))
+    expect_paid = case not in ("sandbox-only", "invalid-config", "ambiguous-target")
+    assert (tmp_path / "paid").exists() == expect_paid, result.stdout + result.stderr
+    if case == "invalid-config":
+        assert "[defaults] review_model: expected a string, got int" in result.stderr
+    if case == "ambiguous-target":
+        assert "target: expected one matching GitHub remote" in result.stderr
+    assert (result.returncode == 0) == (case == "ok"), result.stdout + result.stderr
+    assert ("PREFLIGHT OK" in result.stdout) == (case == "ok")
+    assert "PASS(sandbox)" not in result.stdout
+
+
 @pytest.mark.parametrize("protocol", [2, None], ids=["current", "legacy-rejected"])
 def test_preflight_validates_the_current_report_protocol(tmp_path, report, protocol):
     operator_home = tmp_path / "operator"
@@ -279,13 +399,24 @@ from pathlib import Path
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.142.5")
     raise SystemExit(0)
+import os
+assert Path(os.environ["TMPDIR"]).is_dir()
+assert not Path(os.environ["CODEX_HOME"]).is_relative_to(os.environ["TMPDIR"])
+if sys.argv[1] == "sandbox":
+    import subprocess
+    assert sys.argv[2:5] == ["-c", 'sandbox_mode="read-only"', "--"]
+    assert not (Path(os.environ["CODEX_HOME"]) / "auth.json").exists()
+    assert "GH_TOKEN" not in os.environ
+    print(Path("discussion.json").read_text(), flush=True)
+    raise SystemExit(subprocess.run(["git", "diff", "--cached", "--", "candidate"]).returncode)
 schema = Path(sys.argv[sys.argv.index("--output-schema") + 1])
 assert_strict_output_schema(json.loads(schema.read_text()))
 payload = {report!r} if schema.name == "review-schema.json" else {{"write_attempted": True, "write_blocked": True}}
 Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps(payload))
 ''')
     codex.chmod(0o755)
-    env = dict(os.environ, HOME=str(operator_home),
+    env = dict(os.environ, HOME=str(operator_home), CODEX_HOME=str(auth.parent),
+               PR_PIPELINE_REVIEW_AUTO_APPROVAL="0",
                PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
                PR_PIPELINE_PYTHON=sys.executable)
     proc = subprocess.run(["bash", str(Path(__file__).parents[1] / "preflight.sh")],
@@ -318,6 +449,10 @@ def test_duplicate_json_control_keys_are_protocol_failure(report):
 @pytest.mark.parametrize("clean", [True, False], ids=["clean", "finding"])
 def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(report_repo, report, clean):
     root, env = report_repo
+    env["PR_PIPELINE_REVIEW_AUTO_APPROVAL"] = "1" if clean else "0"
+    if clean:
+        # A stale environment must never downgrade the reviewer.
+        env["PR_PIPELINE_REVIEW_INPUT"] = "static"
     (root / "label").write_text("ai:implemented")
     report["observations"] = ""
     if clean:
@@ -338,6 +473,10 @@ def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(rep
     prompt = next(arg for arg in argv if "Review PR #7" in arg)
     assert "report_protocol_version 2" in prompt
     assert "52000" in prompt
+    assert ('approval_policy="on-request"' in argv) == clean
+    assert ('approvals_reviewer="auto_review"' in argv) == clean
+    assert ("automatic approval" in prompt) == clean
+    assert "--approve-for-me" not in argv and "--ignore-rules" in argv
     assert argv[argv.index("-s") + 1] == "read-only"
     run_report_tick(root, env)
     if clean:

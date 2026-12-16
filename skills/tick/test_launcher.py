@@ -211,6 +211,20 @@ def test_ci_proves_both_ends_of_the_range_the_resolver_will_pick() -> None:
     assert "3.11" in tested, "CI no longer tests the floor the code requires"
 
 
+def test_ci_runs_real_linux_reviewer_sandbox_without_model_calls() -> None:
+    workflow = CI_YML.read_text()
+    job = re.search(r"^  reviewer-sandbox:\n((?:    .*\n|\n)+)", workflow, re.M)
+    assert job is not None
+    steps = job.group(1)
+    assert "ubuntu-22.04" in steps and "ubuntu-24.04" in steps
+    assert "FAIL(sandbox)" in steps and "Failed RTM_NEWADDR" in steps
+    assert "actions/setup-python" in steps
+    assert "bubblewrap" in steps
+    assert "npm install" in steps and "@openai/codex@" in steps
+    assert "bash skills/tick/preflight.sh --sandbox-only" in steps
+    assert "secrets." not in steps
+
+
 def test_ci_shellcheck_resolves_the_scripts_it_is_told_to_follow() -> None:
     """`-x` alone does not follow a `# shellcheck source=` directive.
 

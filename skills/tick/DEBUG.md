@@ -499,6 +499,20 @@ updating with it — see "The install path resolves in two different places".
 
 ## Reviewer sandbox posture
 
+On Linux, use `bash skills/tick/preflight.sh --sandbox-only` from the pipeline
+checkout. A failure such as `bwrap: loopback: Failed RTM_NEWADDR: Operation not
+permitted` can occur **before** a command starts. An absent output file alone
+cannot distinguish this from a denied write. Check the system Bubblewrap
+package and ask the host administrator to check the kernel audit log for
+AppArmor namespace or capability denials. CI exercises its own Ubuntu runner.
+It cannot attest to a different host's policy.
+
+Keep host policy intact. For the loopback denial, see
+[automatic approval](README.md#automatic-approval-for-review-commands).
+Stop dispatch until preflight passes on this host with the intended policy.
+A successful opt-in probe leaves the native failure visible. Do not retry
+an approval denial or substitute a partial review.
+
 The reviewer engine runs bare `codex exec` unattended with a read-only sandbox
 (`-s read-only`, the same mode preflight probes), not
 `--dangerously-bypass-approvals-and-sandbox`. The reviewer reads the PR worktree
@@ -512,7 +526,7 @@ subcommand writes prose into every output channel and ignores `--output-schema`.
 The base SHA travels in the prompt rather than `--base` because `--base` is
 review-subcommand-only.
 
-Residual risk: the read-only sandbox blocks writes and command-level network, but
+Approved commands can run outside the sandbox. Even without escalation,
 model-run commands can still read the filesystem, and posted review text is
 public. Until externally sandboxed review exists, the trusted-author/trusted-repo
 dispatch gate is the primary control.

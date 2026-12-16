@@ -108,6 +108,15 @@ that evidence.
 
 ## Reviewer isolation
 
+The reviewer starts with `-s read-only`. With
+[operator opt-in](../../skills/tick/README.md#automatic-approval-for-review-commands),
+the launcher adds `approval_policy="on-request"` and
+`approvals_reviewer="auto_review"`. Approved actions can run outside that
+sandbox, including commands that could write files or contact a network.
+The policy covers all eligible requests in the session. The guidance to
+retry only required local checks after startup failure is a prompt rule.
+The controller retains the same candidate gates and environment allowlist.
+
 **Reviewer isolation (trust boundary).** `-s read-only` sandboxes the *filesystem*
 only — not the network and not out-of-process tools — and it still permits *reads*, so
 the reviewer (running over candidate-controlled code, a prompt-injection surface that

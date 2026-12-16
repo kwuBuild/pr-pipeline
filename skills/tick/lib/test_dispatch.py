@@ -5477,8 +5477,9 @@ def test_parse_cli_args_keeps_loop_when_flags_are_well_formed() -> None:
     assert parsed["target"] == "pr:591"
 
 
+@pytest.mark.parametrize("setting", [None, "1", "true"])
 def test_reviewer_dispatch_forwards_resolved_model_settings(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, setting,
 ) -> None:
     """The emitted codex argv carries the resolved model and effort.
 
@@ -5486,6 +5487,11 @@ def test_reviewer_dispatch_forwards_resolved_model_settings(
     a changed operator config must reach the engine.
     """
     from tick import _dispatch_one_reviewer  # type: ignore[import-untyped]
+
+    if setting is None:
+        monkeypatch.delenv("PR_PIPELINE_REVIEW_AUTO_APPROVAL", raising=False)
+    else:
+        monkeypatch.setenv("PR_PIPELINE_REVIEW_AUTO_APPROVAL", setting)
 
     wt_root = tmp_path / "worktrees"
     wt_root.mkdir()
@@ -5536,14 +5542,10 @@ def test_reviewer_dispatch_forwards_resolved_model_settings(
     assert 'model_reasoning_effort="xhigh"' in config_overrides, (
         f"resolved effort must reach the engine, got: {config_overrides}"
     )
-    assert not [
-        c for c in config_overrides
-        if not c.startswith("model_reasoning_effort=")
-    ], (
-        f"reviewer must forward exactly one -c override (the effort); "
-        f"operator sandbox/mcp/hook config must never be splatted through, "
-        f"got: {config_overrides}"
-    )
+    expected = ['model_reasoning_effort="xhigh"']
+    if setting == "1":
+        expected = ['approval_policy="on-request"', 'approvals_reviewer="auto_review"', *expected]
+    assert config_overrides == expected, "only fixed review policy and effort may reach Codex"
 
 
 def test_reviewer_auth_symlink_follows_codex_home(tmp_path: Path) -> None:

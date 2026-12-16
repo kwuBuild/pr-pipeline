@@ -91,9 +91,9 @@ jobs:
       #
       # A stub is the right shape here, not a real install. The probe only calls
       # shutil.which -- it never executes the binary -- and the suite already
-      # mocks every actual codex invocation, so installing the real CLI would
-      # buy no additional coverage: it cannot authenticate and must not make
-      # paid calls from CI. The `--version` line is here so anything that shells
+      # mocks every actual codex invocation. The separate reviewer-sandbox
+      # job exercises the real CLI without credentials or paid calls.
+      # The `--version` line is here so anything that shells
       # out for a version check sees a string above the pinned minimum.
       #
       # This is the same PATH-interception seam the process-level smoke harness
@@ -121,6 +121,45 @@ jobs:
       # shorter macOS job frees its runner slot sooner for the next queued job.
       - name: Test
         run: python -m pytest skills/ -q -n auto
+
+  reviewer-sandbox:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install Linux sandbox and Codex
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          npm install --prefix "$RUNNER_TEMP/reviewer" @openai/codex@0.177.4
+          echo "$RUNNER_TEMP/reviewer/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Exercise read-only sandbox without model credentials
+        shell: bash
+        run: |
+          # Require success on 22.04. Only accept the known 24.04 failure
+          # when an independent Bubblewrap invocation reproduces it.
+          if bash skills/tick/preflight.sh --sandbox-only 2>&1 | tee "$RUNNER_TEMP/probe.log"; then
+            grep -F 'PASS(sandbox)' "$RUNNER_TEMP/probe.log"
+          else
+            test "${{ matrix.os }}" = ubuntu-24.04
+            grep -F 'FAIL(sandbox)' "$RUNNER_TEMP/probe.log"
+            denial='bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted'
+            grep -F "$denial" "$RUNNER_TEMP/probe.log"
+            if bwrap --ro-bind / / --unshare-net -- true 2>"$RUNNER_TEMP/bwrap.log"; then
+              exit 1
+            fi
+            grep -Fx "$denial" "$RUNNER_TEMP/bwrap.log"
+            echo "::warning::Shell review unavailable on this runner. Preflight detected the host restriction."
+          fi
 
   plugin-manifests:
     # Users install this repository with `/plugin install`, which enforces Claude
