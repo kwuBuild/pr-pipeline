@@ -92,6 +92,8 @@ def check_approval(binary: str, repo: Path, env: dict[str, str], context: str, c
     except ValueError:
         target = ""
     config = pipeline.resolve_config(target)
+    if config.errors:
+        raise RuntimeError("Invalid pipeline configuration: " + "; ".join(config.errors))
     model, effort = tick.resolve_reviewer_model_settings(
         model_override=config.review_model, effort_override=config.review_effort,
     )

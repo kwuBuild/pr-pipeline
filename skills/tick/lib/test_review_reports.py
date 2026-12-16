@@ -298,8 +298,14 @@ else:
         assert "RTM_NEWADDR" in result.stdout and "AppArmor" in result.stdout
 
 
-@pytest.mark.parametrize("case", ["ok", "missing", "failed", "malformed", "invalid", "denied", "sandbox-only"])
-def test_auto_approval_preflight_checks_real_command_evidence(tmp_path, report, case):
+@pytest.mark.parametrize("case", [
+    "ok", "missing", "failed", "malformed", "invalid", "denied", "sandbox-only", "invalid-config",
+])
+def test_auto_approval_preflight_checks_real_command_evidence(tmp_path, report, case, monkeypatch):
+    if case == "invalid-config":
+        config = tmp_path / "config.toml"
+        config.write_text("[defaults]\nreview_model = 123\n")
+        monkeypatch.setenv("PR_PIPELINE_CONFIG", str(config))
     auth = tmp_path / ".codex/auth.json"
     auth.parent.mkdir()
     auth.write_text("{}")
@@ -348,7 +354,10 @@ for text in [data, diff]:
         env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(auth.parent),
                  GH_TOKEN="fixture", PATH=f"{tmp_path}:{os.environ['PATH']}",
                  PR_PIPELINE_REVIEW_AUTO_APPROVAL="1", PR_PIPELINE_PYTHON=sys.executable))
-    assert (tmp_path / "paid").exists() == (case != "sandbox-only"), result.stdout + result.stderr
+    expect_paid = case not in ("sandbox-only", "invalid-config")
+    assert (tmp_path / "paid").exists() == expect_paid, result.stdout + result.stderr
+    if case == "invalid-config":
+        assert "[defaults] review_model: expected a string, got int" in result.stderr
     assert (result.returncode == 0) == (case == "ok"), result.stdout + result.stderr
     assert ("PREFLIGHT OK" in result.stdout) == (case == "ok")
     assert "PASS(sandbox)" not in result.stdout

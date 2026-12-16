@@ -165,13 +165,14 @@ approved commands. Assess the code, discussion and host before opting in.
 
 On Linux, only the known Bubblewrap loopback denial can proceed after a
 failed native check. A writable workspace or other probe failure stops
-preflight. The opt-in authenticated check makes one model call in a disposable
-repository using the configured reviewer model and effort. It requires two
-fresh values in successful command output and a valid ready report. A pass
-proves those reads worked. It cannot certify isolation or guarantee approval
-for later commands. The separate `--sandbox-only` check always tests native
-access without login. If review evidence remains unavailable, the reviewer
-must request a human decision.
+preflight. If the pipeline configuration resolver reports errors, the opt-in
+check prints them and stops before calling the model. Otherwise, it makes one
+call in a disposable repository using the configured reviewer model and effort.
+It requires two fresh values in successful command output and a valid ready
+report. A pass proves those reads worked. It cannot certify isolation or
+guarantee approval for later commands. The separate `--sandbox-only` check
+always tests native access without login. If review evidence remains
+unavailable, the reviewer must request a human decision.
 
 ### Run the pipeline
 
