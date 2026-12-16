@@ -123,12 +123,19 @@ jobs:
         run: python -m pytest skills/ -q -n auto
 
   reviewer-sandbox:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - name: Install Linux sandbox and Codex
         run: |
           sudo apt-get update
@@ -136,7 +143,23 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/reviewer" @openai/codex@0.177.4
           echo "$RUNNER_TEMP/reviewer/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Exercise read-only sandbox without model credentials
-        run: bash skills/tick/preflight.sh --sandbox-only
+        shell: bash
+        run: |
+          # Require success on 22.04. Only accept the known 24.04 failure
+          # when an independent Bubblewrap invocation reproduces it.
+          if bash skills/tick/preflight.sh --sandbox-only 2>&1 | tee "$RUNNER_TEMP/probe.log"; then
+            grep -F 'PASS(sandbox)' "$RUNNER_TEMP/probe.log"
+          else
+            test "${{ matrix.os }}" = ubuntu-24.04
+            grep -F 'FAIL(sandbox)' "$RUNNER_TEMP/probe.log"
+            denial='bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted'
+            grep -F "$denial" "$RUNNER_TEMP/probe.log"
+            if bwrap --ro-bind / / --unshare-net -- true 2>"$RUNNER_TEMP/bwrap.log"; then
+              exit 1
+            fi
+            grep -Fx "$denial" "$RUNNER_TEMP/bwrap.log"
+            echo "::warning::Shell review unavailable on this runner. Preflight detected the host restriction."
+          fi
 
   plugin-manifests:
     # Users install this repository with `/plugin install`, which enforces Claude

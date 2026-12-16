@@ -222,8 +222,12 @@ Run [preflight](../../skills/tick/SKILL.md#run-procedure) on the dispatch
 host with the selected [reviewer access mode](../../skills/tick/README.md#reviewer-access).
 The default Linux probe runs a real sandbox command before authenticated
 checks. CI runs that command on Ubuntu independently of the Python test
-matrix, which uses a stub Codex CLI. A pass establishes access for the
-tested command on that host. It cannot establish complete reviewer isolation.
+matrix, which uses a stub Codex CLI. Ubuntu 22.04 requires successful
+reads and a denied write. Ubuntu 24.04 also accepts a diagnosed loopback
+permission failure when a separate Bubblewrap command confirms the same
+host restriction. That outcome prints a warning and verifies detection
+only. A successful probe establishes access for the tested command on
+that host. It cannot establish complete reviewer isolation.
 
 The default authenticated probe validates the review schema and separately
 reports an **unverified model-reported signal** about write denial. The
