@@ -613,13 +613,14 @@ review, never approval or a machine judgment that the reasoning is correct.
 
 Reviewer dispatch reads the latest published recheck summary on revised PRs,
 resolves the originating review by that fingerprint from the same comment
-snapshot, and puts both complete bodies in the prompt as context for independent
-evaluation. The reviewer explicitly checks every original finding, including
-those omitted by the fixer, against the current code. For new reports and legacy no-change rounds,
-a missing fingerprint or a deleted/edited original retains the PR for retry
-without launching or relabelling; it never substitutes a newer review.
-Operators must restore the exact original comment or requeue a fresh review
-at `ai:implemented`. Legacy fixer markers without this fingerprint cannot
+snapshot, and checks its current [eligibility](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
+It supplies both complete bodies inline or by file for independent evaluation.
+The reviewer checks every original finding against the current code, including
+those omitted by the fixer. For new reports and legacy no-change rounds, a
+missing fingerprint or a deleted, edited or ineligible original retains the PR
+for retry. Dispatch skips launch and leaves the label unchanged.
+Operators can verify the original input and its eligibility or requeue a
+fresh review at `ai:implemented`. Legacy fixer markers without this fingerprint cannot
 complete the no-change path; pushed-fix behavior remains compatible.
 The fingerprint binds content, not comment authorship (tracked separately).
 Reviewer dispatch pins the summary's no-change token as `fix_round` in the

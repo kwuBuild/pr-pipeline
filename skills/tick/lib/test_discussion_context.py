@@ -19,6 +19,9 @@ def github():
     records = {('owner/repo', 'pullRequest', 42): pr,
                ('owner/repo', 'issue', 7): issue,
                ('other/repo', 'issue', 7): other}
+    for (repo, _, number), record in records.items():
+        record.update(repository={'nameWithOwner': repo}, number=number,
+                      timelineItems={'filteredCount': 0, 'nodes': []})
     connections = {
         ('PR', 'closingIssuesReferences'): [[{'number': 7, 'repository': {
             'name': 'repo', 'owner': {'login': 'owner'}}}, {'number': 7, 'repository': {
@@ -60,7 +63,7 @@ def github():
         if isinstance(page, Exception):
             raise page
         return {'data': {'node': {field: {
-            'nodes': copy.deepcopy(page),
+            'nodes': copy.deepcopy(page), 'totalCount': sum(len(p) for p in pages if isinstance(p, list)),
             'pageInfo': {'hasNextPage': index + 1 < len(pages),
                          'endCursor': str(index + 1)},
         }}}}
@@ -80,8 +83,67 @@ def test_full_discussion_preserves_sources_threads_and_qualified_issues(github):
     assert thread['isResolved'] and thread['isOutdated']
     assert thread['comments'][-1]['replyTo'] == {'id': 'TC1'}
     assert thread['comments'][-1]['originalCommit']['oid'] == 'b' * 40
-    assert context['issues'][0]['comments'][0]['author']['login'] == 'owner'
+    assert context['issues'][0]['comments'][0]['author']['login'] == TRUSTED_AUTHOR
     assert any(c.get('cursor') == '1' and c.get('id') == 'T1' for c in calls)
+
+
+def test_unrenamed_pr_with_unrelated_timeline_activity(github):
+    import discussion_context
+    import pipeline
+    import tick
+    read, records, _, calls = github
+    pr = records[('owner/repo', 'pullRequest', 42)]
+    pr['timelineItems'] = {'totalCount': 24, 'filteredCount': 0, 'nodes': []}
+    history = discussion_context.acquire(read, 'owner/repo', 42, tick._summary_closure)
+    view, _ = discussion_context.worker_view(history, pipeline.DiscussionPolicy(TRUSTED_AUTHOR))
+    assert view['pr']['title'] == pr['title']
+    assert all('filteredCount' in c['query'] for c in calls if 'query Source' in c['query'])
+
+
+def test_policy_checks_query_fields_and_preserves_full_controller_data(github):
+    import discussion_context
+    import pipeline
+    import tick
+    read, records, connections, calls = github
+    pr = records[('owner/repo', 'pullRequest', 42)]
+    pr.update(lastEditedAt='2026-01-03T00:00:00Z', editor={'login': TRUSTED_AUTHOR},
+              includesCreatedEdit=True, timelineItems={'filteredCount': 3, 'nodes': [
+                  {'actor': {'login': TRUSTED_AUTHOR}, 'currentTitle': pr['title']}]})
+    for page in connections[('T1', 'comments')]:
+        page[0]['author'] = {'login': 'outsider'}
+    connections[('PR', 'reviews')][0][0].pop('editor')
+    history = discussion_context.acquire(read, 'owner/repo', 42, tick._summary_closure)
+    original = copy.deepcopy(history)
+    view, counts = discussion_context.worker_view(history, pipeline.DiscussionPolicy(TRUSTED_AUTHOR))
+    assert history == original
+    assert view['pr']['title'] == pr['title'] and view['pr']['body'] == pr['body']
+    assert view['pr']['reviewThreads'] == view['pr']['reviews'] == []
+    assert counts == {'author_or_editor': 2, 'unknown_provenance': 1}
+    for call in calls:
+        query = call['query']
+        assert ('filteredCount' if 'query Source' in query else 'totalCount') in query
+        if 'query Source' in query:
+            assert 'RENAMED_TITLE_EVENT' in query and 'currentTitle' in query
+            assert 'repository { nameWithOwner }' in query
+        if any(field in query for field in ('query Source', 'comments(first:', 'reviews(first:')):
+            assert 'lastEditedAt editor { login } includesCreatedEdit' in query
+
+
+@pytest.mark.parametrize('bad', [
+    {'author': {'login': 'alice'}},
+    {'timelineItems': None},
+    {'timelineItems': {'filteredCount': 1, 'nodes': []}},
+    {'timelineItems': {'filteredCount': 1, 'nodes': [{'currentTitle': 'old', 'actor': {'login': TRUSTED_AUTHOR}}]}},
+])
+def test_discussion_permission_cannot_replace_issue_authority_or_incomplete_title_history(github, bad):
+    import discussion_context
+    import pipeline
+    import tick
+    read, records, _, _ = github
+    records[('other/repo', 'issue', 7)].update(bad)
+    history = discussion_context.acquire(read, 'owner/repo', 42, tick._summary_closure)
+    with pytest.raises(discussion_context.ContextError):
+        discussion_context.worker_view(history, pipeline.DiscussionPolicy(TRUSTED_AUTHOR, ('alice',)))
 
 
 def test_linked_issues_do_not_require_rendered_body(github):
@@ -115,7 +177,7 @@ def test_failed_later_page_is_unknown_not_partial(github, connection):
     import tick
     read, _, connections, _ = github
     connections[connection].append(subprocess.CalledProcessError(1, 'gh', stderr='denied page'))
-    with pytest.raises(discussion_context.ContextError, match='denied page'):
+    with pytest.raises(discussion_context.ContextError, match='read failed'):
         discussion_context.acquire(read, 'owner/repo', 42, tick._summary_closure)
 
 
@@ -241,7 +303,8 @@ def test_dispatch_failed_source_does_not_launch_or_change_labels(tmp_path, monke
     popen.assert_not_called()
     relabel.assert_not_called()
     assert not (root / 'pr-42' / 'dispatch.json').exists()
-    assert any('thread page unavailable' in entry.get('reason', '') for entry in log.tail())
+    assert any('PullRequestReviewThread comments' in entry.get('reason', '') for entry in log.tail())
+    assert 'thread page unavailable' not in str(log.tail())
 
 
 @pytest.mark.parametrize('field,value', [('line', '9'), ('isResolved', None), ('resolvedBy', []), ('diffSide', 'UNKNOWN')])
@@ -282,12 +345,13 @@ def test_failed_context_write_preserves_retry_label(tmp_path, monkeypatch, stage
     assert any('disk full' in row.get('reason', '') for row in log.tail())
 
 
-def test_graphql_error_without_data_preserves_exact_cause(github):
+def test_graphql_error_without_data_hides_response_text(github):
     import discussion_context
     import tick
-    with pytest.raises(discussion_context.ContextError, match='access denied'):
+    with pytest.raises(discussion_context.ContextError, match='GraphQL errors') as error:
         discussion_context.acquire(lambda *args: {'data': None, 'errors': [{'message': 'access denied'}]},
                                    'owner/repo', 42, tick._summary_closure)
+    assert 'access denied' not in str(error.value)
 
 
 @pytest.mark.parametrize('info,nodes', [
@@ -300,7 +364,16 @@ def test_graphql_error_without_data_preserves_exact_cause(github):
 ])
 def test_incomplete_pagination_metadata_is_unknown(info, nodes):
     import discussion_context
-    response = {'data': {'node': {'comments': {'nodes': nodes, 'pageInfo': info}}}}
+    response = {'data': {'node': {'comments': {'totalCount': len(nodes), 'nodes': nodes, 'pageInfo': info}}}}
+    with pytest.raises(discussion_context.ContextError):
+        discussion_context.pages(lambda *args: response, 'PR', 'PullRequest', 'comments', 'id')
+
+
+@pytest.mark.parametrize('count,ids', [(3, ['one']), (2, ['one', 'one']), (True, ['one'])])
+def test_discussion_rejects_incomplete_or_duplicate_history(count, ids):
+    import discussion_context
+    response = {'data': {'node': {'comments': {'nodes': [{'id': i} for i in ids],
+                'totalCount': count, 'pageInfo': {'hasNextPage': False, 'endCursor': 'end'}}}}}
     with pytest.raises(discussion_context.ContextError):
         discussion_context.pages(lambda *args: response, 'PR', 'PullRequest', 'comments', 'id')
 
@@ -308,7 +381,7 @@ def test_incomplete_pagination_metadata_is_unknown(info, nodes):
 def test_repeated_cursor_cannot_loop_forever():
     import discussion_context
     response = {'data': {'node': {'comments': {'nodes': [{'id': 'C'}],
-                'pageInfo': {'hasNextPage': True, 'endCursor': 'same'}}}}}
+                'totalCount': 3, 'pageInfo': {'hasNextPage': True, 'endCursor': 'same'}}}}}
     with pytest.raises(discussion_context.ContextError, match='pagination did not advance'):
         discussion_context.pages(lambda *args: response, 'PR', 'PullRequest', 'comments', 'id')
 
@@ -337,7 +410,8 @@ def test_large_selected_report_remains_readable_and_complete(tmp_path):
 
 def source(identity, title='Title', body='Body'):
     return {'id': identity, 'url': 'https://github.com/owner/repo/' + identity,
-            'title': title, 'body': body, 'author': {'login': 'owner'},
+            'title': title, 'body': body, 'author': {'login': TRUSTED_AUTHOR},
+            'lastEditedAt': None, 'editor': None, 'includesCreatedEdit': False,
             'createdAt': '2026-01-01T00:00:00Z', 'updatedAt': '2026-01-02T00:00:00Z'}
 
 

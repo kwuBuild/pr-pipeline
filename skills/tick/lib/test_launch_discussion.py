@@ -119,7 +119,9 @@ def test_real_launcher_retries_failed_page_without_engine(discussion_repo, stage
     assert (repo / 'label').read_text() == label
     assert not (repo / '.claude/worktrees/pr-7').exists()
     entries = [json.loads(line) for path in (repo / '.claude/worktrees/.tick-log').glob('tick-*.jsonl') for line in path.read_text().splitlines()]
-    assert any('requested discussion page unavailable' in entry.get('reason', '') for entry in entries)
+    assert any('PullRequest comments' in entry.get('reason', '') and 'read failed' in entry['reason']
+               for entry in entries)
+    assert_no_excluded_text(repo)
     data['discussion']['PR']['comments'][-1] = [source('C2', body='Recovered page')]
     (repo / 'context.json').write_text(json.dumps(data))
     run_launch(repo, env)
@@ -189,14 +191,149 @@ def test_real_launcher_requires_only_linked_or_primary_issue(discussion_repo, st
     assert issue_reads(repo) == ['example/loop#7']
 
 
+@pytest.mark.parametrize('stage', ['review', 'fix'])
+@pytest.mark.parametrize('args', [(), ('pr:7',), ('--only', 'pr:7')])
+def test_launch_filters_every_discussion_surface(discussion_repo, stage, args):
+    repo, env = discussion_repo
+    env['LOOP_TEST_STAGE'] = stage
+    (repo / 'label').write_text('ai:implemented' if stage == 'review' else 'ai:changes-requested')
+    if args:
+        with Path(env['PR_PIPELINE_CONFIG']).open('a') as config:
+            config.write('approved_reviewers=["Alice"]\n')
+    length = 22000 if args else 12
+    body = '## Summary\nCloses #7\n' + '漢' * length + 'PR tail'
+    contract = 'ä' * length + 'issue tail'
+    write_context(repo, body, [issue_ref('other/contracts', 7)], {
+        'other/contracts#7': {'title': 'EXCLUDED-issue-title', 'body': contract},
+    })
+    data = json.loads((repo / 'context.json').read_text())
+    data['pr']['title'] = 'EXCLUDED-pr-title'
+    for record in (data['pr'], data['issues']['other/contracts#7']):
+        record['timelineItems'] = {'filteredCount': 1, 'nodes': [
+            {'actor': {'login': 'outsider'}, 'currentTitle': record['title']}]}
+    outsider = {'login': 'outsider'}
+    approved = {'login': 'alice'}
+    review = dict(state='COMMENTED', submittedAt='2026-01-01T00:00:00Z', commit=None)
+    location = dict(path='file.py', line=12, originalLine=10)
+    inline = dict(**location, diffHunk='eligible hunk', commit=None, originalCommit=None, replyTo=None)
+    foreign = dict(author=outsider, url='EXCLUDED-url')
+    data['discussion'] = {
+        'PR': {
+            'comments': [[source('C1', body='Operator clarification')],
+                         [dict(source('C2', body='x' * 30000 + 'EXCLUDED-late'), **foreign),
+                          dict(source('C3', body='Reviewer note'), author=approved,
+                               lastEditedAt='2026-05-01T00:00:00Z', editor={'login': 'Alice'}),
+                          dict(source('C4', body='EXCLUDED-edit'), author=approved,
+                               lastEditedAt='2026-05-01T00:00:00Z', editor=outsider)]],
+            'reviews': [[dict(source('R1', body='Eligible review'), **review),
+                         dict(source('R2', body='EXCLUDED-review'), **foreign, **review)]],
+            'reviewThreads': [[dict(location, id='T', path='EXCLUDED-path', startLine=None,
+                                    originalStartLine=None, diffSide='RIGHT', startDiffSide=None,
+                                    isResolved=True, isOutdated=False,
+                                    resolvedBy={'login': 'EXCLUDED-resolver'})]],
+        },
+        'T': {'comments': [[dict(source('EXCLUDED-parent', body='EXCLUDED-root'), **foreign,
+                                 **dict(inline, diffHunk='EXCLUDED-hunk', path='EXCLUDED-file'))],
+                           [dict(source('TC2', body='Kept reply'),
+                                 **dict(inline, replyTo={'id': 'EXCLUDED-parent'}),
+                                 author={'login': 'test-owner', 'extra': 'EXCLUDED-extra'}),
+                            dict(source('TC3', body='EXCLUDED-nested'), **foreign, **inline)]]},
+        'ISSUE:other/contracts#7': {'comments': [
+            [source('I1', body='Keep this issue note')],
+            [dict(source('I2', body='EXCLUDED-issue'), **foreign),
+             dict(source('I3', body='EXCLUDED-deleted'), author=None),
+             dict(source('I4', body='EXCLUDED-unknown-edit'), includesCreatedEdit=None)]]},
+    }
+    (repo / 'context.json').write_text(json.dumps(data))
+    run_launch(repo, env, args)
+    wt = repo / '.claude/worktrees/pr-7'
+    assert (wt / 'dispatch.json').exists(), (repo / 'launch.stderr').read_text()
+    proof = await_proof(wt)
+    assert proof['error'] == ''
+    assert_no_excluded_text(repo)
+    context = proof['context']
+    assert context['pr']['body'] == body
+    assert context['issues'][0]['body'] == contract
+    assert context['issues'][0]['comments'][0]['body'] == 'Keep this issue note'
+    assert [c['body'] for c in context['pr']['comments']] == (
+        ['Operator clarification', 'Reviewer note'] if args else ['Operator clarification'])
+    assert context['pr']['reviews'][0]['body'] == 'Eligible review'
+    [reply] = context['pr']['reviewThreads'][0]['comments']
+    assert (reply['body'], reply['diffHunk']) == ('Kept reply', 'eligible hunk')
+    assert (repo / 'label').read_text() == ('ai:reviewing' if stage == 'review' else 'ai:fixing')
+    [event] = [row for p in (wt.parent / '.tick-log').glob('*.jsonl')
+               for row in map(json.loads, p.read_text().splitlines()) if row.get('action') == 'discussion_filtered']
+    assert event['details'] == {'title': 2, 'resolver': 1, 'unknown_provenance': 1,
+                                'author_or_editor': 7 if args else 8}
+    if args:
+        file = next(wt.glob('.pr-pipeline-context-*/pr_body.json'))
+        assert str(file) in proof['prompt']
+        excerpt = ''.join(json.loads(file.read_text())['textParts'])
+        if stage == 'review':
+            assert excerpt == body
+        else:
+            assert excerpt.startswith('## Summary\nCloses #7')
+            contract_file = next(wt.glob('.pr-pipeline-context-*/issue_contract.json'))
+            assert str(contract_file) in proof['prompt']
+            assert '(title withheld)' in ''.join(json.loads(contract_file.read_text())['textParts'])
+    else:
+        assert body in proof['prompt']
+        if stage == 'fix':
+            assert '(title withheld)\n\n' + contract in proof['prompt']
+
+
+@pytest.mark.parametrize('stage', ['review', 'fix'])
+@pytest.mark.parametrize('fault', [
+    'foreign-pr-edit', 'wrong-issue-repo', 'unknown-issue-author', 'missing-provenance',
+    'renamed-title-only', 'inaccessible-issue',
+])
+def test_untrusted_governing_source_retains_pickup(discussion_repo, stage, fault):
+    repo, env = discussion_repo
+    env['LOOP_TEST_STAGE'] = stage
+    label = 'ai:implemented' if stage == 'review' else 'ai:changes-requested'
+    (repo / 'label').write_text(label)
+    issue = {'title': 'EXCLUDED-title', 'body': 'EXCLUDED-contract'}
+    pr = {'body': '## Summary\nCloses #7\n' + 'x' * 30000 + 'EXCLUDED-pr-tail',
+          'closingIssuesReferences': [issue_ref('other/contracts', 7)]}
+    if fault == 'foreign-pr-edit':
+        pr.update(lastEditedAt='2026-01-03T00:00:00Z', editor={'login': 'outsider'},
+                  includesCreatedEdit=True)
+    elif fault == 'wrong-issue-repo':
+        issue.update(repository={'nameWithOwner': 'example/loop'})
+    elif fault == 'unknown-issue-author':
+        issue.update(author=None)
+    elif fault == 'missing-provenance':
+        issue.update(includesCreatedEdit=None)
+    elif fault == 'renamed-title-only':
+        issue.update(body=None, timelineItems={'filteredCount': 1, 'nodes': [
+            {'actor': None, 'currentTitle': issue['title']}]})
+    else:
+        issue = 'read-failure'
+    (repo / 'context.json').write_text(json.dumps({'pr': pr, 'issues': {'other/contracts#7': issue}}))
+    run_launch(repo, env)
+    root = repo / '.claude/worktrees'
+    assert (repo / 'label').read_text() == label
+    assert not (root / 'pr-7').exists()
+    assert not (root / '.receipts/pr-7-approved-inputs.json').exists()
+    assert_no_excluded_text(repo)
+
+
 # --- Helpers ---
 
 
-def run_launch(repo, env):
+def assert_no_excluded_text(repo):
+    files = [repo / 'launch.stderr', repo / 'launch.stdout', *(repo / '.claude').rglob('*')]
+    leaked = [str(p.relative_to(repo)) for p in files
+              if not p.is_symlink() and p.is_file() and b'EXCLUDED-' in p.read_bytes()]
+    assert not leaked
+
+
+def run_launch(repo, env, args=('pr:7',)):
     launcher = os.environ.get('CONTEXT_PROOF_LAUNCHER', str(Path(__file__).parents[1] / 'tick.sh'))
-    result = subprocess.run(['bash', launcher, 'pr:7'], cwd=repo, env=env,
+    result = subprocess.run(['bash', launcher, *args], cwd=repo, env=env,
                             capture_output=True, text=True, timeout=90)
     (repo / 'launch.stderr').write_text(result.stderr)
+    (repo / 'launch.stdout').write_text(result.stdout)
     assert result.returncode == 0, result.stderr
 
 
@@ -234,7 +371,8 @@ try:
     proof['head'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 except Exception as exc:
     proof['error'] = str(exc)
-Path('engine-consumption.json').write_text(json.dumps(proof))
+Path('proof.tmp').write_text(json.dumps(proof))
+Path('proof.tmp').replace('engine-consumption.json')
 if review:
     print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message',
         'text': json.dumps({'verdict': 'changes_requested', 'findings': []})}}))

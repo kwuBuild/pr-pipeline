@@ -60,11 +60,7 @@ def test_cli_preserves_complete_authored_report(offline_tick, authored_report, i
     decision = json.loads(records[0].read_text())
     assert decision["normalizations"] == ["CRLF to LF"]
     assert decision["outcome"] == "authored"
-    from unittest import mock
-    with mock.patch("tick.gh_json", return_value={
-        "body": live["body"], "closingIssuesReferences": [],
-    }):
-        context = tick._fixer_pr_context(12)
+    context = tick._fixer_pr_context({"pr": {"body": live["body"]}, "issues": []})
     assert context is not None
     provenance = context.body_provenance
     assert provenance.summary_closes == 7
@@ -381,7 +377,6 @@ def test_hash_prefixed_title_is_preserved_independently(tmp_path):
 ], ids=["ordered", "nested-tilde", "marker-fence", "nested-sibling", "tabs", "shifted-sibling", "relative-indent"])
 @pytest.mark.parametrize("primary", [False, True], ids=["example-only", "real-primary"])
 def test_cli_list_fences_share_primary_authority(offline_tick, example, primary):
-    from unittest import mock
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
     body = "## Summary\n" + ("Closes #7\n" if primary else "Example only.\n") + "\n" + example
@@ -402,8 +397,7 @@ def test_cli_list_fences_share_primary_authority(offline_tick, example, primary)
     assert live.get("existing_pr")
     assert body in live["body"]
     assert live["pr_labels"] == ["ai:implemented"]
-    with mock.patch("tick.gh_json", return_value={"body": live["body"], "closingIssuesReferences": []}):
-        context = tick._fixer_pr_context(12)
+    context = tick._fixer_pr_context({"pr": {"body": live["body"]}, "issues": []})
     provenance = context.body_provenance
     assert provenance.summary_closes == 7
     assert provenance.closes == ("#7", "#999")

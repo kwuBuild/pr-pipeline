@@ -695,7 +695,10 @@ elif a[:2] == ["api", "graphql"]:
         if record == "read-failure":
             sys.exit(1)
         return {"id": identity, "url": "https://github.com/example/loop/" + identity,
-                "title": "Fixture title", "author": {"login": "owner"},
+                "title": "Fixture title", "author": {"login": "test-owner"},
+                "lastEditedAt": None, "editor": None, "includesCreatedEdit": False,
+                "repository": {"nameWithOwner": repository}, "number": int(values["number"]),
+                "timelineItems": {"nodes": [], "filteredCount": 0},
                 "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", **record}
     if "--slurp" in a:
         result = [{"data": {"repository": {"pullRequest": {"reviews": {"totalCount": 0, "nodes": [],
@@ -723,9 +726,10 @@ elif a[:2] == ["api", "graphql"]:
         index = int(values.get("cursor", "0"))
         nodes = pages[index]
         if nodes == "read-failure":
-            print("requested discussion page unavailable", file=sys.stderr)
+            print("EXCLUDED-page-error", file=sys.stderr)
             sys.exit(1)
-        result = {"data": {"node": {field: {"nodes": nodes, "pageInfo": {
+        result = {"data": {"node": {field: {"nodes": nodes,
+            "totalCount": sum(len(p) for p in pages if isinstance(p, list)), "pageInfo": {
             "hasNextPage": index + 1 < len(pages), "endCursor": str(index + 1)}}}}}
 elif a[0] == "api" and "/labels?" in a[1]:
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]

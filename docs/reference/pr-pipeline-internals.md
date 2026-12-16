@@ -192,7 +192,7 @@ for discovery, permissions, required guidance, and the Phase A/B obligations.
 Harvest validates result structure, not compliance with skill instructions.
 
 Both reviewer and fixer dispatch call `discussion_context.acquire` for fresh
-PR and governing issue bodies and complete discussion. The helper paginates
+PR and governing issue bodies and the full controller history. The helper paginates
 closing references, comments, submitted reviews, threads and each thread's
 replies independently. Qualified issue validation reuses #33's repository and
 nullable-body rules. GitHub's reported issue links select the governing sources;
@@ -200,7 +200,15 @@ when the list is empty, the existing `tick._summary_closure` selects the primary
 issue for a stacked PR. No rendered HTML or general prose scan is required.
 Raw replacement provenance remains separate.
 
-`tick._write_pr_discussion` writes the complete attributed data into an ignored,
+`tick._read_pr_discussion` calls `discussion_context.worker_view` before any
+excerpt, file or prompt is built. It binds the governing sources to their
+qualified identities and the operator, checks the latest rename separately
+and projects eligible records and metadata. `pipeline.DiscussionPolicy`
+uses the resolved operator and reviewer list for both roles, fixer selection
+and pinned re-review input. Controller history, hold release and round counting
+still use their own complete reads and stricter marker rules.
+
+`tick._write_pr_discussion` writes the complete eligible discussion into an ignored,
 uniquely named directory inside the stage worktree before launch. Large selected
 reports also move to files. A failed required read or write retains the pickup
 label for retry without launching. Existing scratch cleanup owns these files.

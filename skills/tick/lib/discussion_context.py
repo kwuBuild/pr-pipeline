@@ -1,14 +1,20 @@
 """Fresh, attributed GitHub discussion data. Never a source of control records."""
 from __future__ import annotations
 
-import json
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
-SOURCE_FIELDS = 'id url title body author { login } createdAt updatedAt'
-COMMENT_FIELDS = 'id url body author { login } createdAt updatedAt'
+import pipeline
+
+COMMENT_FIELDS = '''id url body author { login } createdAt updatedAt
+    lastEditedAt editor { login } includesCreatedEdit'''
+SOURCE_FIELDS = COMMENT_FIELDS + ''' number repository { nameWithOwner } title
+    timelineItems(last: 1, itemTypes: [RENAMED_TITLE_EVENT]) {
+      filteredCount nodes { ... on RenamedTitleEvent { actor { login } currentTitle } }
+    }'''
 REVIEW_FIELDS = COMMENT_FIELDS + ' submittedAt state commit { oid }'
 THREAD_FIELDS = '''id path line originalLine startLine originalStartLine
     diffSide startDiffSide isResolved isOutdated resolvedBy { login }'''
@@ -67,12 +73,12 @@ def request(read: Callable[..., Any], query: str, variables: dict[str, object], 
     try:
         response = read(*args)
     except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-        detail = getattr(exc, 'stderr', None) or str(exc)
-        raise ContextError(f'{source}: {detail}') from exc
+        # Neither CLI stderr nor GraphQL errors are trusted diagnostic text.
+        raise ContextError(f'{source}: read failed') from exc
     if not isinstance(response, dict):
         raise ContextError(f'{source}: invalid GraphQL response')
     if response.get('errors'):
-        raise ContextError(f'{source}: GraphQL errors: {json.dumps(response["errors"])}')
+        raise ContextError(f'{source}: GraphQL errors')
     if not isinstance(response.get('data'), dict):
         raise ContextError(f'{source}: missing GraphQL data')
     return response['data']
@@ -99,29 +105,40 @@ def source_record(read: Callable[..., Any], repo: str, number: int, kind: str) -
     query = f'''query Source($owner: String!, $name: String!, $number: Int!) {{
       repository(owner: $owner, name: $name) {{ {kind}(number: $number) {{ {SOURCE_FIELDS} }} }}
     }}'''
-    label = f'{repo} {kind} #{number}'
-    data = request(read, query, dict(owner=owner, name=name, number=number), label)
+    data = request(read, query, dict(owner=owner, name=name, number=number), kind)
     repository = data.get('repository')
-    return attributed(repository.get(kind) if isinstance(repository, dict) else None, label, title=True)
+    item = attributed(repository.get(kind) if isinstance(repository, dict) else None, kind, title=True)
+    identity = item.get('repository')
+    if (not isinstance(identity, dict) or not pipeline.same_repository(identity.get('nameWithOwner'), repo)
+            or type(item.get('number')) is not int or item['number'] != number):
+        raise ContextError(f'{kind}: mismatched repository or number')
+    return item
 
 
 def pages(read: Callable[..., Any], identity: str, kind: str, field: str, fields: str) -> list[dict]:
     """Paginate one connection independently, including nested thread replies."""
     query = f'''query DiscussionPage($id: ID!, $cursor: String) {{
       node(id: $id) {{ ... on {kind} {{
-        {field}(first: 100, after: $cursor) {{ nodes {{ {fields} }}
+        {field}(first: 100, after: $cursor) {{ totalCount nodes {{ {fields} }}
           pageInfo {{ hasNextPage endCursor }} }}
       }} }}
     }}'''
-    result, seen = [], set()
+    result: list[dict] = []
+    seen: set[str] = set()
+    ids: set[str] = set()
+    total = None
     variables: dict[str, object] = {'id': identity}
+    label = f'{kind} {field}'
     while True:
-        label = f'{kind} {identity} {field} after {variables.get("cursor", "start")}'
         data = request(read, query, variables, label)
         node = data.get('node')
         connection = node.get(field) if isinstance(node, dict) else None
         if not isinstance(connection, dict) or not isinstance(connection.get('nodes'), list):
             raise ContextError(f'{label}: missing connection/nodes')
+        count = connection.get('totalCount')
+        if type(count) is not int or count < 0 or (total is not None and count != total):
+            raise ContextError(f'{label}: invalid or changing total')
+        total = count
         info = connection.get('pageInfo')
         if not isinstance(info, dict) or type(info.get('hasNextPage')) is not bool or 'endCursor' not in info:
             raise ContextError(f'{label}: missing pageInfo')
@@ -129,18 +146,27 @@ def pages(read: Callable[..., Any], identity: str, kind: str, field: str, fields
             raise ContextError(f'{label}: invalid endCursor')
         if any(not isinstance(item, dict) for item in connection['nodes']):
             raise ContextError(f'{label}: malformed node')
-        result.extend(connection['nodes'])
-        if not info['hasNextPage']:
-            return result
-        cursor = info['endCursor']
-        if not isinstance(cursor, str) or not cursor or cursor in seen or not connection['nodes']:
+        nodes, cursor = connection['nodes'], info['endCursor']
+        if len(nodes) > 100 or (nodes and (not cursor or cursor in seen)) or (
+                not nodes and (info['hasNextPage'] or result)):
             raise ContextError(f'{label}: pagination did not advance')
+        if field != 'closingIssuesReferences':
+            for item in nodes:
+                key = item.get('id')
+                if not isinstance(key, str) or not key or key in ids:
+                    raise ContextError(f'{label}: missing or duplicate id')
+                ids.add(key)
+        result.extend(nodes)
+        if not info['hasNextPage']:
+            if len(result) != total:
+                raise ContextError(f'{label}: incomplete history')
+            return result
         seen.add(cursor)
         variables['cursor'] = cursor
 
 
 def comments(read: Callable[..., Any], identity: str, kind: str, fields: str = COMMENT_FIELDS) -> list[dict]:
-    records = [attributed(item, f'{kind} {identity} comment')
+    records = [attributed(item, f'{kind} comment')
                for item in pages(read, identity, kind, 'comments', fields)]
     return sorted(records, key=lambda item: item['createdAt'])
 
@@ -181,7 +207,7 @@ def readable(data: Any) -> Any:
 
 def acquire(read: Callable[..., Any], repo: str, number: int,
             primary_issue: Callable[[str], int]) -> dict:
-    """Read all required sources afresh; never return an incomplete acquisition."""
+    """Read controller-only history. Only worker_view may prepare it for delivery."""
     pr = source_record(read, repo, number, 'pullRequest')
     refs = pages(read, pr['id'], 'PullRequest', 'closingIssuesReferences', REFERENCE_FIELDS)
     identities = governing_issues(refs)
@@ -198,11 +224,13 @@ def acquire(read: Callable[..., Any], repo: str, number: int,
     pr['comments'] = comments(read, pr['id'], 'PullRequest')
     reviews = []
     for item in pages(read, pr['id'], 'PullRequest', 'reviews', REVIEW_FIELDS):
-        item = attributed(item, f'{repo} PR #{number} review')
+        item = attributed(item, 'PullRequest review')
         if not isinstance(item.get('state'), str) or 'submittedAt' not in item or 'commit' not in item:
             raise ContextError('review: missing state/submission/commit metadata')
         if item['state'] == 'PENDING':
             continue  # Unsubmitted drafts are not part of the public discussion.
+        if item['state'] not in ('APPROVED', 'DISMISSED', 'COMMENTED', 'CHANGES_REQUESTED'):
+            raise ContextError('review: unknown state')
         if not isinstance(item['submittedAt'], str):
             raise ContextError('review: missing submittedAt')
         nullable_object(item, 'commit', 'oid', 'review')
@@ -238,3 +266,100 @@ def acquire(read: Callable[..., Any], repo: str, number: int,
     pr['reviewThreads'] = threads
     pr.update(repository=repo, number=number)
     return {'pr': pr, 'issues': issues}
+
+
+def trusted_title(record: dict, operator: str) -> bool:
+    """Body edit fields do not authenticate a rename. Check the latest event."""
+    timeline = record.get('timelineItems')
+    if not isinstance(timeline, dict):
+        raise ContextError('missing title history')
+    # GitHub counts all timeline events in totalCount, even with itemTypes.
+    count, nodes = timeline.get('filteredCount'), timeline.get('nodes')
+    if (type(count) is not int or count < 0 or not isinstance(nodes, list)
+            or len(nodes) != min(count, 1)):
+        raise ContextError('incomplete title history')
+    if not nodes:
+        return True  # Original title of the authenticated source.
+    event = nodes[0]
+    if not isinstance(event, dict) or event.get('currentTitle') != record['title']:
+        raise ContextError('title history does not match the current title')
+    actor = event.get('actor')
+    return isinstance(actor, dict) and actor.get('login') == operator
+
+
+def evidence(record: dict) -> dict:
+    """Project only attributed content. Never serialize a GraphQL response verbatim."""
+    return {key: record[key] for key in ('id', 'url', 'createdAt', 'updatedAt', 'body')} | {
+        'author': {'login': record['author']['login']},
+    }
+
+
+def worker_view(history: dict, policy: pipeline.DiscussionPolicy) -> tuple[dict, dict[str, int]]:
+    """Build the sole worker view after complete acquisition, without changing history."""
+    omitted: Counter[str] = Counter()
+
+    def eligible(record: dict) -> bool:
+        try:
+            if policy.allows_text(record):
+                return True
+            omitted['author_or_editor'] += 1
+        except ValueError:
+            omitted['unknown_provenance'] += 1
+        return False
+
+    def governing(record: dict) -> dict:
+        if (not pipeline.trusted_issue_candidate(record, trusted_author=policy.operator)
+                or not eligible(record)):
+            raise ContextError('untrusted governing body or edit provenance, operator review required')
+        title = record['title']
+        if not trusted_title(record, policy.operator):
+            if not record['body'].strip():
+                raise ContextError('untrusted title-only instructions, operator review required')
+            title = '(title withheld)'
+            omitted['title'] += 1
+        return evidence(record) | {
+            'repository': record['repository'], 'number': record['number'], 'title': title,
+            'comments': [evidence(item) for item in record['comments'] if eligible(item)],
+        }
+
+    raw = history['pr']
+    # PR conversation comments can be control records. Even a removed header
+    # must retain the existing unknown-author and edited-operator failure path.
+    pipeline.trusted_comment_history(raw['comments'], trusted_author=policy.operator)
+    pr = governing(raw)
+    issues = [governing(issue) for issue in history['issues']]
+    pr['reviews'] = []
+    for review in raw['reviews']:
+        if eligible(review):
+            pr['reviews'].append(evidence(review) | {
+                'submittedAt': review['submittedAt'], 'state': review['state'],
+                'commit': {'oid': review['commit']['oid']} if review['commit'] else None,
+            })
+    pr['reviewThreads'] = []
+    for thread in raw['reviewThreads']:
+        kept = [item for item in thread['comments'] if eligible(item)]
+        if not kept:
+            continue
+        ids = {item['id'] for item in kept}
+        # A permitted reply can outlive its excluded parent. Use its own
+        # location and never copy the excluded path, hunk or reply target.
+        visible = {key: thread[key] for key in (
+            'id', 'line', 'originalLine', 'startLine', 'originalStartLine',
+            'diffSide', 'startDiffSide', 'isResolved', 'isOutdated')}
+        visible.update(path=kept[0]['path'], resolvedBy=None, comments=[])
+        resolver = thread['resolvedBy']
+        if resolver and policy.allows_login(resolver['login']):
+            visible['resolvedBy'] = {'login': resolver['login']}
+        elif resolver:
+            omitted['resolver'] += 1
+        for item in kept:
+            reply = evidence(item) | {
+                key: item[key] for key in ('path', 'line', 'originalLine', 'diffHunk')
+            }
+            for key in ('commit', 'originalCommit'):
+                reply[key] = {'oid': item[key]['oid']} if item[key] else None
+            parent = item['replyTo']
+            reply['replyTo'] = {'id': parent['id']} if parent and parent['id'] in ids else None
+            visible['comments'].append(reply)
+        pr['reviewThreads'].append(visible)
+    return {'pr': pr, 'issues': issues}, dict(omitted)
