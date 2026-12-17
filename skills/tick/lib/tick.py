@@ -13515,8 +13515,10 @@ def main(
         sys.stderr.flush()
         return LOCK_HELD_EXIT_CODE
 
+    observer = None
     try:
         if loop:
+            observer = _start_notifications()
             return _run_loop_locked(
                 parsed_target, impl_engine, model,
                 review_model, review_effort, permission_mode,
@@ -13530,6 +13532,46 @@ def main(
         ).exit_code
     finally:
         tick_lock.release()
+        if observer is not None:
+            _finish_notifications(observer)
+
+
+def _start_notifications() -> subprocess.Popen[bytes] | None:
+    """The observer sees only the common checkout's public event stream."""
+    try:
+        if not (pipeline.operator_config_path().parent / "notifications").exists():
+            return None
+        return subprocess.Popen(
+            [sys.executable, "-I", "-B", str(Path(__file__).with_name("notifications.py")), "_watch"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError:
+        print("tick: cannot start notifications, check pr-pipeline notify", file=sys.stderr)
+        return None
+
+
+def _finish_notifications(observer: subprocess.Popen[bytes]) -> None:
+    """EOF requests one final scan. Never hold the tick lock for delivery."""
+    try:
+        assert observer.stdin is not None
+        observer.stdin.close()
+        if observer.wait(timeout=8):
+            print("tick: check pr-pipeline notify for undelivered alerts", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        # Stop the whole private session while its leader is still unreaped.
+        # If the leader already exited, the sender retains the delivery lock
+        # and enforces its own deadline.
+        try:
+            os.killpg(observer.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            observer.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        print("tick: notification drain timed out, run pr-pipeline notify retry", file=sys.stderr)
+    except OSError:
+        print("tick: notification observer unavailable", file=sys.stderr)
 
 
 def _lock_held_cadence() -> pipeline.CadenceSettings:

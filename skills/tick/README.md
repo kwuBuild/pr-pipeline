@@ -2398,11 +2398,139 @@ parse human text. In JSON mode, drain both the event stream on stdout and
 See [Event feed contract](../status/EVENTS.md) for event kinds,
 filters, follow/restart behavior, failure handling, and the output schema.
 
+### Detached notifications — `notify`
+
+Enable notifications once from a target checkout. The next native
+`tick --loop` starts a local reader automatically. It works in Linux and
+macOS terminals, including detached sessions. The loop process must survive
+the disconnect. The reader needs no open chat, model, or desktop.
+
+Use the current launcher. If an older copy reports an unknown command,
+rerun `bash "$PR_PIPELINE_HOME/skills/tick/install-launcher.sh"` from an
+installation with `PR_PIPELINE_HOME` set to its absolute path. Use the same install, checkout
+and operator profile for setup, status and the loop.
+
+Choose **one** destination. Without an explicit subscription the loop sends
+nothing through this channel. Existing macOS alerts are independent.
+
+| Command from the target checkout | Destination |
+|---|---|
+| `pr-pipeline notify enable` | Private local inbox only. No outbound alert. |
+| `pr-pipeline notify enable --ntfy` | Inbox and a [subscribed ntfy topic](https://docs.ntfy.sh/publish/). Enter the full HTTPS topic URL at the hidden prompt. |
+| `pr-pipeline notify enable --webhook` | Inbox and an HTTP receiver that accepts a JSON POST. Enter its HTTPS URL at the hidden prompt. |
+
+For push, subscribe on the receiving device first. Use a private destination
+you control. Anyone who knows an unprotected topic can read or publish to it.
+The service sees the repository, item number, event time and outcome.
+A URL can carry a secret. Do not paste it in chat, a GitHub comment or a
+command line. Noninteractive setup reads one URL from standard input.
+HTTP is allowed only on `127.0.0.1` for a local receiver. Redirects fail.
+
+```bash
+pr-pipeline notify test            # Send a test to the configured remote destination
+pr-pipeline notify                 # Show the route type, pending count and last 20 alerts
+pr-pipeline tick --loop '#27'      # Run in a persistent terminal on the host
+pr-pipeline notify retry           # Scan retained events and retry pending delivery
+pr-pipeline notify disable         # Stop sending and keep the inbox
+```
+
+Check the actual receiver for the test. An HTTP 2xx response records
+`accepted` and proves transport acceptance only. A JSON webhook receives
+`id`, `repo`, `event`, `timestamp`, `message` and `url`. An ntfy POST uses a
+plain text body, a repository title and a click link. For an issue or PR,
+the [ntfy sequence ID](https://docs.ntfy.sh/publish/#updating-notifications)
+lets supporting clients update that item's notification in place. The
+inbox keeps each milestone. The sender excludes PR and issue titles,
+prompts, raw diagnostics and discussion text. Each request includes
+`Idempotency-Key`. A receiver should deduplicate that value because an
+interruption after acceptance and before local acknowledgement can repeat
+a POST.
+
+The inbox uses the same seven [milestones](#milestone-watch) as the session
+watch. A launch names the role. A terminal alert reports the outcome and
+the review limit counts when known. A targeted stop can link directly to the
+closing PR. Per-command activity, heartbeats and tick summaries stay quiet.
+Use `pr-pipeline events` locally for full details.
+
+**Scope and recovery.** One subscription covers the common checkout and its
+linked worktrees. It starts at the end of the retained logs on enable.
+The reader scans the checkout's subsequent milestones, including work
+harvested outside a dispatch list. The next loop or `notify retry` can also
+pick up retained events written between loops. A standalone tick starts no
+reader. The reader cannot report a process death without a log entry or
+recover records permanently lost before capture.
+
+Restore any logs moved aside for maintenance **before enabling**. The reader
+can only mark the files it sees at enable. For each of those files it keeps
+the latest position and the IDs of the milestones it skipped at enable.
+Both survive a gap while the reader scans available logs and retries pending
+alerts. The reader recognizes files by device and inode. If the consumed
+bytes still match, it resumes at the saved position. If the log was truncated
+or rewritten in place, it scans again and excludes unchanged milestones from
+before enable, even if a later append has disappeared.
+
+The reader drops positions for later logs when they disappear. If a log
+returns, the inbox recognizes each captured milestone by repository, device,
+inode, byte offset and a digest of the original record. An unchanged record
+keeps its alert ID across renames, gaps and restarts. A record with different
+bytes at the same offset can produce a new alert, even for the same item
+and timestamp. A copy with a new inode or a record moved to another offset
+can also produce a new alert.
+
+The operator's configuration directory holds a private
+`notifications/<checkout-hash>/inbox.sqlite` file. It contains the destination
+URL in plaintext, the reader position and alert history. Keep it outside
+the target and its worktrees. Directories require owner-only access and
+the database must be private. To switch destinations, finish pending
+delivery to the original destination, disable, then enable the new one.
+Enabling again starts at the end of the current logs. Use separate checkouts
+for separate repositories. The observer verifies the repository at startup.
+The source logs belong to the whole checkout and do not identify their
+GitHub repository independently.
+
+The reader saves alerts and the new log position in one SQLite transaction.
+Its delivery lock serializes retries and configuration changes independently
+of the tick lock. The HTTP sender shares the delivery lock and enforces
+its own four-second deadline, including name resolution. If the reader or
+a manual command dies, the sender can still finish the request. Until it
+exits, `disable` and `retry` report that delivery is busy. Wait and run the
+command again. A successful `disable` prevents new requests.
+
+Failures leave alerts pending. The reader retries while the loop runs,
+backing off from five seconds to five minutes.
+After releasing the tick lock the controller gives the reader up to eight
+seconds for a final scan and delivery. A failure leaves the tick result
+unchanged. Check stderr and the inbox. Run `notify retry` after repairing
+the destination. Pending alerts survive log pruning. No service keeps
+retrying after loop exit.
+
+The reader checks the saved cursor's structure and checksum before capture
+and delivery. An older cursor may contain only the latest positions.
+On upgrade the reader checks the bytes up to each protected position when
+that log is available. It remembers the milestone IDs in that verified
+portion and adds a checksum if needed. Pending alerts keep their original
+IDs. An upgrade cannot recover positions already discarded by the old reader.
+
+If the previously read bytes changed before the upgrade could verify them, the reader
+stops. Restore the original log in place and run `pr-pipeline notify retry`.
+The reader also stops if the cursor is missing, malformed or fails its
+checksum. If you cannot restore the log or cursor, inspect retained events
+with `pr-pipeline events`. To reset the cursor, run
+`pr-pipeline notify disable`, enable the same destination,
+then run `pr-pipeline notify retry`. This preserves pending alerts and skips
+uncaptured history up to the new enable point.
+
+If the subscription is missing while alerts are pending, the inbox cannot
+verify the original destination. Enabling any destination fails, even if
+you enter the original URL. Stop the loop and preserve the private inbox.
+Restore a known-good backup for this checkout before retrying. Check for
+missing or repeated deliveries against the receiver and the saved inbox.
+
 ### Milestone watch
 
-The milestone watch tells the operator when a native-loop run reaches a
-milestone, without a terminal to watch and without a model polling the logs.
-The tick skill runs it with `tick.sh --loop`
+When no [outbound route](#detached-notifications--notify) is configured,
+a session with both Claude tools can deliver notifications itself.
+The tick skill pairs this watch with `tick.sh --loop`
 ([Run Procedure](SKILL.md#run-procedure) step 3).
 
 The watch has two parts. A **milestone cursor** is a small JSON file that
@@ -2481,12 +2609,15 @@ tokens. Each milestone costs one model turn; a single issue run is about 4 to
 **Failure outcomes.**
 
 - `Monitor` or `PushNotification` is not available. The session tells the
-  operator that the run falls back to the loop's exit notification alone.
+  operator whether detached delivery is active. Without it, an exit notice
+  depends on the host. A detached shell cannot wake an inactive chat.
+  For live in-chat monitoring, keep the turn open while the filtered
+  milestone reader runs. Relay each new milestone and verify the exit
+  against the loop log before ending the turn.
 - `--mark` fails, or the reader cannot read the cursor. The reader exits
   non-zero and reports nothing. A missing, malformed, or other-repository
   cursor exits `2`; the reader never falls back to skipping history. The
-  session tells the operator that the run falls back to the exit
-  notification alone.
+  session reports the failure and any remaining delivery path.
 - The loop exits without a stop, startup failure, or crash record, for
   example after a signal or a held tick lock. The session stops the watch
   with `TaskStop`, reports any remaining milestones from the cursor, and does

@@ -396,6 +396,37 @@ def test_events_milestones_reject_an_unusable_cursor(consumer, tmp_path, content
     assert "cannot read milestone cursor" in result.stderr
 
 
+@pytest.mark.parametrize("damage", ["files", "digest", "offset", "duplicate"])
+def test_malformed_positions_do_not_replay_or_advance_milestones(consumer, damage):
+    repo, _ = consumer
+    append(repo, "tick-001.jsonl", row("launch", stage="implement", number=27))
+    cursor = Path(mark(consumer))
+    state = json.loads(cursor.read_text())
+    position = state["files"][0]
+    if damage == "files":
+        state["files"] = {}
+    elif damage == "digest":
+        position["digest"] = "00"
+    elif damage == "offset":
+        position["undelivered"] = [position["offset"]]
+    else:
+        state["files"].append(dict(position, generation=1))
+    damaged = json.dumps(state)
+    cursor.write_text(damaged)
+    result = run_events(consumer, "--milestones", "--cursor", str(cursor), "--json")
+    assert result.returncode == 2 and "cannot read milestone cursor" in result.stderr
+    assert not result.stdout and cursor.read_text() == damaged
+
+
+def test_marked_log_with_two_names_can_resume(consumer):
+    repo, _ = consumer
+    log = append(repo, "tick-001.jsonl", row("launch", stage="implement", number=27))
+    log.with_name("tick-002.jsonl").hardlink_to(log)
+    cursor = mark(consumer)
+    result = run_events(consumer, "--milestones", "--cursor", cursor, "--json")
+    assert result.returncode == 0 and not result.stdout
+
+
 def test_events_milestones_resume_keeps_issue_linkage_delivered_before_the_restart(consumer):
     repo, _ = consumer
     cursor = mark(consumer)

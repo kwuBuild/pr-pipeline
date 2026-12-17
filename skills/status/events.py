@@ -257,6 +257,10 @@ class Cursor:
     expected: bytes | None = None  # Saved digest of the bytes before ``delivered``.
 
 
+class UnverifiedPosition(ValueError):
+    """A pinned legacy position cannot be verified against the retained log."""
+
+
 class EventReader:
     """Incrementally read complete lines; retain only the current log window."""
 
@@ -272,6 +276,19 @@ class EventReader:
         self.last_successful_poll_at: float | None = None
         # Positions restored from a milestone cursor, until their file is read.
         self.restored: dict[tuple[int, int], Cursor] = {}
+        # A subscriber pins the record IDs it skipped at opt-in, independently
+        # of the advancing file positions. Older positions have no ID set yet.
+        self.pinned: dict[tuple[int, int], frozenset[str] | None] = {}
+        self.missing: dict[tuple[int, int], Cursor] = {}
+        self.include_record_ids = False
+
+    def pin(self, cursor: Cursor, delivered: set[str] | None = None) -> None:
+        # Include milestones hidden by episode suppression. A later rewrite
+        # can remove the record that made them duplicates.
+        self.pinned[cursor.identity] = frozenset(
+            event["record_id"] for event in cursor.events
+            if "record_id" in event and (delivered is None or event["id"] in delivered)
+        )
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:
@@ -331,6 +348,7 @@ class EventReader:
             with opened as stream:
                 stat = os.fstat(stream.fileno())
                 file_identity = (stat.st_dev, stat.st_ino)
+                skipped = self.pinned.get(file_identity) or ()
                 # Renames retain the cursor and record IDs of the same inode.
                 cursor = known.get(file_identity, self.files.get(path))
                 if cursor is not None and cursor.identity == file_identity and cursor.expected is not None:
@@ -400,6 +418,14 @@ class EventReader:
                     if cursor.oldest_at is None or entry["ts"] < cursor.oldest_at:
                         cursor.oldest_at = entry["ts"]
                     if event is not None:
+                        if self.include_record_ids and event["event"] in MILESTONES:
+                            # A file generation depends on the rotations this reader
+                            # saw. A durable consumer must recognize the same bytes
+                            # after retirement, even if later joins change the event.
+                            record_digest = hashlib.sha256(line).hexdigest()
+                            event["record_id"] = f"{stat.st_dev}:{stat.st_ino}:{offset}:{record_digest}"
+                            if event["record_id"] in skipped:
+                                delivered.add(event_id)
                         if offset < cursor.delivered and offset not in cursor.undelivered:
                             delivered.add(event_id)
                         cursor.events.append(event)
@@ -426,6 +452,9 @@ class EventReader:
         if remaining == 0 and digest.digest() == saved.expected:
             return Cursor(saved.identity, saved.generation, delivered=saved.delivered,
                           undelivered=saved.undelivered)
+        if saved.identity in self.pinned and self.pinned[saved.identity] is None:
+            # The old digest is the only evidence of what to exclude.
+            raise UnverifiedPosition
         self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
         return Cursor(saved.identity, saved.generation + 1)
 
@@ -478,8 +507,9 @@ class EventReader:
         # to a name we have not seen yet. Retry once before reporting churn.
         previous = self.restored | {c.identity: c for c in self.files.values()}
         for _ in range(2):
-            scanned, delivered = self._scan(previous.copy())
-            retiring = previous.keys() - {c.identity for c in scanned.values()}
+            scanned, delivered = self._scan(self.missing | previous)
+            visible = {c.identity for c in scanned.values()}
+            retiring = previous.keys() - visible
             if not retiring or self._same_window(scanned):
                 break
         else:
@@ -487,9 +517,22 @@ class EventReader:
         # An I/O failure above leaves the entire previous window available
         # for retry, even when a replacement preceded its renamed predecessor.
         self.files = scanned
+        for cursor in scanned.values():
+            if cursor.identity in self.pinned and self.pinned[cursor.identity] is None:
+                # Upgrade only the verified prefix, excluding new appends.
+                self.pin(cursor, delivered)
         self.consumed.update(delivered)
-        # A restored position whose file is gone has nothing left to read.
         self.restored.clear()
+        # Check rotations when a file first disappears, not on every later poll.
+        for identity in self.missing.keys() & visible:
+            del self.missing[identity]
+        for identity in sorted(retiring & self.pinned.keys()):
+            cursor = previous[identity]
+            if cursor.expected is None:
+                # Convert a live position to the same resume state as a restart.
+                cursor = Cursor(identity, cursor.generation, delivered=cursor.offset,
+                                expected=cursor.digest.digest())
+            self.missing[identity] = cursor
         # Timestamps have second precision. Break ties by file and numeric
         # record position, never by the decimal offset embedded in an opaque ID.
         ordered = [(event["ts"], path.name, index, event)
@@ -561,21 +604,29 @@ class EventReader:
                 self.consumed.add(event["id"])
         return output
 
-    def save(self, path: Path) -> None:
-        """Persist delivered positions; replace the file atomically.
+    def checkpoint(self) -> dict[str, Any]:
+        """Snapshot delivered positions for a file or a transactional consumer.
 
         Each file records the offset read so far, a digest of the bytes before
         it, and the offsets of records before it that were not reported, such
         as a PR record that an issue filter can select after later linkage.
         """
         files = []
-        for c in self.files.values():
-            undelivered = sorted(int(e["id"].rsplit(":", 1)[1]) for e in c.events
-                                 if e["id"] not in self.consumed and not e["event"].startswith("_"))
+        for c in (*self.files.values(), *self.missing.values()):
+            if c.expected is not None:
+                offset, digest = c.delivered, c.expected
+                undelivered = sorted(c.undelivered)
+            else:
+                offset, digest = c.offset, c.digest.digest()
+                undelivered = sorted(int(e["id"].rsplit(":", 1)[1]) for e in c.events
+                                     if e["id"] not in self.consumed and not e["event"].startswith("_"))
             files.append({"dev": c.identity[0], "ino": c.identity[1], "generation": c.generation,
-                          "offset": c.offset, "digest": c.digest.digest().hex(),
-                          "undelivered": undelivered})
-        state = {"version": CURSOR_VERSION, "repo": self.repo, "files": files}
+                          "offset": offset, "digest": digest.hex(), "undelivered": undelivered})
+        return {"version": CURSOR_VERSION, "repo": self.repo, "files": files}
+
+    def save(self, path: Path) -> None:
+        """Replace the cursor file atomically."""
+        state = self.checkpoint()
         fd, temporary = tempfile.mkstemp(prefix=".milestones-", dir=path.parent)
         try:
             with os.fdopen(fd, "w") as stream:
@@ -589,20 +640,41 @@ class EventReader:
     def load(self, path: Path) -> None:
         """Restore a saved cursor; raise ValueError when it cannot be used."""
         try:
-            state = json.loads(path.read_text())
-            if (not isinstance(state, dict) or state.get("version") != CURSOR_VERSION
-                    or state.get("repo") != self.repo):
-                raise ValueError("written for another repository or version")
-            for item in state["files"]:
-                file_identity = (item["dev"], item["ino"])
-                values = (*file_identity, item["generation"], item["offset"], *item["undelivered"])
-                if not all(type(v) is int and v >= 0 for v in values):
-                    raise ValueError("malformed position")
-                self.restored[file_identity] = Cursor(
-                    file_identity, item["generation"], delivered=item["offset"],
-                    undelivered=frozenset(item["undelivered"]), expected=bytes.fromhex(item["digest"]))
+            self.restore(json.loads(path.read_text()))
         except (OSError, UnicodeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"cannot read milestone cursor {path}: {exc}") from exc
+
+    def restore(self, state: dict[str, Any], *, allow_undelivered: bool = True) -> None:
+        """Validate all positions before making any available to the next poll."""
+        if (not isinstance(state, dict) or type(state.get("version")) is not int
+                or state["version"] != CURSOR_VERSION or state.get("repo") != self.repo):
+            raise ValueError("written for another repository or version")
+        if not isinstance(state.get("files"), list):
+            raise ValueError("malformed file list")
+        positions = {}
+        for item in state["files"]:
+            if not isinstance(item, dict):
+                raise ValueError("malformed position")
+            identity = (item.get("dev"), item.get("ino"))
+            generation, offset = item.get("generation"), item.get("offset")
+            digest, undelivered = item.get("digest"), item.get("undelivered")
+            if (not all(type(v) is int and v >= 0 for v in (*identity, generation, offset))
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+                raise ValueError("malformed position")
+            if (not isinstance(undelivered, list) or (undelivered and not allow_undelivered)
+                    or not all(type(v) is int and 0 <= v < offset for v in undelivered)
+                    or undelivered != sorted(set(undelivered))):
+                raise ValueError("malformed undelivered offsets")
+            # Two names can refer to the same log, but cannot disagree on its position.
+            if identity in positions and positions[identity] != item:
+                raise ValueError("conflicting positions")
+            positions[identity] = item
+        self.restored = {
+            identity: Cursor(identity, item["generation"], delivered=item["offset"],
+                             undelivered=frozenset(item["undelivered"]), expected=bytes.fromhex(item["digest"]))
+            for identity, item in positions.items()
+        }
 
 
 def render(event: dict[str, Any]) -> str:

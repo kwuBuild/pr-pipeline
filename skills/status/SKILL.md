@@ -96,6 +96,10 @@ never provisions, renames, or deletes labels.
 
 ## Local event feed
 
+For the optional private inbox and delivery status, run `pr-pipeline notify`.
+The [native loop observer](../tick/README.md#detached-notifications--notify)
+owns delivery independently of this read-only status command.
+
 For a retained history or a continuously updating terminal feed, run the
 standalone launcher from the target repository:
 
