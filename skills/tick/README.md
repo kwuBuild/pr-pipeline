@@ -2465,8 +2465,15 @@ can only mark the files it sees at enable. It keeps their last positions
 even if some or all of them disappear during the subscription. It continues
 to scan available logs and retry pending alerts. When the original files
 return with their consumed bytes intact, it resumes at the saved positions.
-It recognizes files by device and inode. A copy with a new identity or a
-rewritten prefix can be read from the beginning.
+It recognizes files by device and inode.
+
+The reader drops positions for later logs when they disappear. If a log
+returns, the inbox recognizes each captured milestone by repository, device,
+inode, byte offset and a digest of the original record. An unchanged record
+keeps its alert ID across renames, gaps and restarts. A record with different
+bytes at the same offset can produce a new alert, even for the same item
+and timestamp. A copy with a new inode or a record moved to another offset
+can also produce a new alert.
 
 The operator's configuration directory holds a private
 `notifications/<checkout-hash>/inbox.sqlite` file. It contains the destination
@@ -2498,7 +2505,10 @@ retrying after loop exit.
 The reader validates the saved cursor before it captures or sends alerts.
 It checks the structure and a checksum of the saved positions. On the first
 successful scan of an older cursor, the reader protects all its known
-positions and adds a checksum if needed. If the cursor is
+positions and adds a checksum if needed. This keeps records captured under
+the old alert IDs from being sent again when those files return unchanged.
+Pending alerts keep their original IDs. An upgrade cannot recover positions
+already discarded by the old reader. If the cursor is
 missing, malformed or fails its checksum, the reader stops. Inspect
 retained events with `pr-pipeline events`.
 To resume, run `pr-pipeline notify disable`, enable the same destination,

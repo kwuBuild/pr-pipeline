@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import select
@@ -191,10 +192,11 @@ def test_retry_resumes_returning_log_without_sending_pre_enable_history(checkout
         f"PR #{number} reviewer started" for number in numbers]
 
 
-def test_live_observer_keeps_opt_in_log_but_retires_later_ticks(checkout, receiver):
+def test_live_observer_retires_replacement_without_replaying_it_on_restart(checkout, receiver):
     log = log_path(checkout)
     append(checkout, "launch", number=500)
     notify(checkout, "enable", "--webhook", input=receiver.url)
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
     append(checkout, "launch", number=501)
     with subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).with_name("notifications.py")),
                            "_watch"], cwd=checkout[0], env=checkout[1], stdin=subprocess.PIPE) as proc:
@@ -204,6 +206,9 @@ def test_live_observer_keeps_opt_in_log_but_retires_later_ticks(checkout, receiv
             hidden = log.rename(log.with_suffix(".away"))
             append(checkout, "launch", number=502)
             assert receiver.arrived.wait(10)
+            # Wait for the observer to commit the acknowledgement before removal.
+            wait_for_lock(database.parent / "delivery.lock", timeout=5)
+            replacement = log.rename(log.with_suffix(".later"))
             hidden.replace(log)
             append(checkout, "launch", number=503)
         finally:
@@ -211,11 +216,65 @@ def test_live_observer_keeps_opt_in_log_but_retires_later_ticks(checkout, receiv
         assert proc.wait(timeout=10) == 0
     assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
         f"PR #{number} reviewer started" for number in (501, 502, 503)]
-    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
     with closing(sqlite3.connect(database)) as db:
         saved = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
         position, = saved["files"]
         assert position["ino"] == log.stat().st_ino and position["offset"] == log.stat().st_size
+        accepted = db.execute("SELECT id, state FROM alerts ORDER BY rowid").fetchall()
+        assert accepted == [(headers["Idempotency-Key"], "accepted") for headers in receiver.headers_seen]
+
+        # A fresh reader has no cursor for the displaced post-enable file.
+        replacement.replace(log)
+        notify(checkout, "retry")
+        assert db.execute("SELECT id, state FROM alerts ORDER BY rowid").fetchall() == accepted
+        assert len(receiver.receipts) == 3
+
+
+def test_retired_log_rewritten_at_same_offset_still_delivers_new_outcome(checkout, receiver):
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "notify_terminal_label", number=226, entity="pr", label="ai:ready-for-human")
+    notify(checkout, "retry")
+    log = log_path(checkout)
+    hidden = log.rename(log.with_suffix(".away"))
+    notify(checkout, "retry")
+
+    # Same inode, offset, timestamp, item and kind, but a different decision.
+    hidden.write_text(hidden.read_text().replace("ai:ready-for-human", "ai:max-iterations"))
+    hidden.rename(log)
+    notify(checkout, "retry")
+    assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
+        "PR #226 ready for human review", "PR #226 reached the review limit"]
+
+
+def test_upgrade_preserves_post_enable_position_with_legacy_alert_id(checkout, receiver):
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=502)
+    notify(checkout, "retry")
+    log = log_path(checkout)
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
+    with closing(sqlite3.connect(database)) as db:
+        # Recreate an older subscription with a generation-based accepted ID.
+        original = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        position, = original["files"]
+        assert position["at_enable"] is False
+        state = {key: original[key] for key in ("version", "repo", "files")}
+        state["checksum"] = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+        record = f'{position["dev"]}:{position["ino"]}:{position["generation"]}:0'
+        identity = [state["repo"], record, 1797474490, "launch", "pr", 502]
+        payload = json.loads(receiver.receipts[0][1])
+        payload["id"] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        with db:
+            db.execute("UPDATE alerts SET id=?, payload=?", (payload["id"], json.dumps(payload)))
+            db.execute("UPDATE subscription SET cursor=?", (json.dumps(state),))
+
+        hidden = log.rename(log.with_suffix(".away"))
+        notify(checkout, "retry")
+        hidden.rename(log)
+        append(checkout, "launch", number=503)
+        notify(checkout, "retry")
+        assert db.execute("SELECT state FROM alerts WHERE id=?", (payload["id"],)).fetchone() == ("accepted",)
+    assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
+        "PR #502 reviewer started", "PR #503 reviewer started"]
 
 
 @pytest.mark.parametrize("endpoint", [
@@ -569,7 +628,9 @@ def test_existing_cursor_gains_a_checksum_without_replaying_history(checkout, re
     assert not receiver.receipts
 
 
-@pytest.mark.parametrize("damage", ["missing", "short digest", "undelivered", "changed digest", "invalid flag"])
+@pytest.mark.parametrize("damage", [
+    "missing", "short digest", "undelivered", "changed digest", "invalid flag", "unknown alert IDs",
+])
 def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receiver, damage):
     append(checkout, "launch", number=500)
     notify(checkout, "enable", "--webhook", input=receiver.url)
@@ -586,6 +647,10 @@ def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receive
             state["files"][0]["digest"] = "00" * 32
         elif damage == "invalid flag":
             state["files"][0]["at_enable"] = 0
+        elif damage == "unknown alert IDs":
+            state.pop("checksum")
+            state["alert_ids"] = "unknown"
+            state["checksum"] = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
         cursor = None if damage == "missing" else json.dumps(state)
         with db:
             db.execute("UPDATE subscription SET cursor=?", (cursor,))

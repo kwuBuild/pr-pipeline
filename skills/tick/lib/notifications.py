@@ -29,6 +29,7 @@ import pipeline
 
 
 POST_TIMEOUT = 4
+ALERT_ID_SCHEME = "record-v1"
 OUTCOMES = {
     "ai:ready-for-human": "ready for human review",
     "ai:needs-human-decision": "needs a human decision",
@@ -188,7 +189,7 @@ def alert(item):
     if number:
         url += f'/{"pull" if entity == "pr" else "issues"}/{number}'
     # Local reader IDs include inode numbers. Keep those off the wire.
-    identity = [item["repo"], item["id"], item["ts"], kind, entity, number]
+    identity = [item["repo"], item["record_id"]]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     return dict(id=key, event=kind, repo=item["repo"], message=message,
                 url=url, timestamp=events.timestamp(item["ts"]))
@@ -202,6 +203,7 @@ def cursor_checksum(state):
 
 def save_position(reader):
     state = reader.checkpoint()
+    state["alert_ids"] = ALERT_ID_SCHEME
     for item in state["files"]:
         item["at_enable"] = (item["dev"], item["ino"]) in reader.pinned
     state["checksum"] = cursor_checksum(state)
@@ -222,13 +224,16 @@ def restore_position(reader, cursor):
                 raise ValueError
         # Notifications consume the full batch and never defer offsets.
         reader.restore(state, allow_undelivered=False)
-        # Older cursors cannot distinguish opt-in logs from later ticks.
-        # Protect all their known positions on the first upgrade.
+        # Older inbox keys include a reader generation. Keep every position
+        # known at upgrade so those records cannot return under new keys.
+        legacy = "alert_ids" not in state
+        if not legacy and state["alert_ids"] != ALERT_ID_SCHEME:
+            raise ValueError
         for item in state["files"]:
             at_enable = item.get("at_enable", True)
             if not isinstance(at_enable, bool):
                 raise ValueError
-            if at_enable:
+            if at_enable or legacy:
                 reader.pinned.add((item["dev"], item["ino"]))
     except (ValueError, RecursionError):
         raise Refused("invalid notification cursor, disable then re-enable "
@@ -237,6 +242,7 @@ def restore_position(reader, cursor):
 
 def capture(db, reader, route):
     """Never advance the cursor without preserving the corresponding messages."""
+    reader.include_record_ids = True
     rows = [alert(event) for event in reader.poll() if event["event"] in events.MILESTONES]
     position = save_position(reader)
     with db:

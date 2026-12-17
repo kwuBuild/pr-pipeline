@@ -276,6 +276,7 @@ class EventReader:
         # those positions across gaps, never the missing files' event lists.
         self.pinned: set[tuple[int, int]] = set()
         self.missing: dict[tuple[int, int], Cursor] = {}
+        self.include_record_ids = False
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:
@@ -404,6 +405,12 @@ class EventReader:
                     if cursor.oldest_at is None or entry["ts"] < cursor.oldest_at:
                         cursor.oldest_at = entry["ts"]
                     if event is not None:
+                        if self.include_record_ids and event["event"] in MILESTONES:
+                            # A file generation depends on the rotations this reader
+                            # saw. A durable consumer must recognize the same bytes
+                            # after retirement, even if later joins change the event.
+                            record_digest = hashlib.sha256(line).hexdigest()
+                            event["record_id"] = f"{stat.st_dev}:{stat.st_ino}:{offset}:{record_digest}"
                         if offset < cursor.delivered and offset not in cursor.undelivered:
                             delivered.add(event_id)
                         cursor.events.append(event)
