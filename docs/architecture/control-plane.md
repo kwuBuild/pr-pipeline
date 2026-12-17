@@ -22,6 +22,14 @@ two issues through both phases.
 
 ## Loop and cadence
 
+For [detached notifications](../../skills/tick/README.md#detached-notifications--notify),
+the native loop starts a separate observer. The observer reads the local
+event feed and commits its position and alerts together in the operator's
+inbox. It has no role in dispatch or workflow decisions. After releasing
+the tick lock, the controller closes its pipe to the observer and bounds
+the final delivery wait. A failed delivery leaves the alert pending and
+preserves the loop's exit status.
+
 Each tick computes its next wake from the state it observes. The native
 `--loop` waits inside the controller process. The optional harness `/loop`
 uses `ScheduleWakeup` between invocations. The default cadence uses two

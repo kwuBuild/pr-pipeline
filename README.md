@@ -174,8 +174,9 @@ puts a second provider's review between the code and you.
 - `git`, `jq`, and Python 3.11 or later. The pipeline uses only the Python
   standard library.
 
-Desktop notifications appear only on macOS. On Linux, the tick log still
-records each event.
+Built-in desktop alerts run on macOS. For alerts after you close a chat
+on either platform, [enable detached notifications](skills/tick/README.md#detached-notifications--notify)
+and run a native loop in a persistent terminal.
 
 ## Quick start
 

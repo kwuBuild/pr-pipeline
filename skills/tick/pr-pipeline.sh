@@ -4,7 +4,7 @@
 set -uo pipefail
 
 usage() {
-  echo 'Usage: pr-pipeline {tick|status|events|preflight|labels} [arguments...]'
+  echo 'Usage: pr-pipeline {tick|status|events|notify|preflight|labels} [arguments...]'
 }
 
 setup_error() {
@@ -19,6 +19,7 @@ case "${1:-}" in
   tick) target=skills/tick/tick.sh ;;
   status) target=skills/status/status.sh ;;
   events) target=skills/status/events.sh ;;
+  notify) target=skills/tick/lib/notifications.py ;;
   preflight) target=skills/tick/preflight.sh ;;
   labels) target=skills/tick/lib/labels.py ;;
   *) usage >&2; exit 2 ;;
@@ -51,7 +52,7 @@ fi
 
 # Keep the target checkout as cwd and replace this process so signals and exit
 # status reach the existing entry points without another supervising wrapper.
-if [[ "$command_name" == labels ]]; then
+if [[ "$command_name" == labels || "$command_name" == notify ]]; then
   [[ -f "$install_root/skills/tick/resolve-python.sh" ]] \
     || setup_error 'The resolved install is missing resolve-python.sh.'
   # shellcheck source=resolve-python.sh
@@ -59,6 +60,9 @@ if [[ "$command_name" == labels ]]; then
   if ! interpreter="$(pr_pipeline_resolve_python)"; then
     pr_pipeline_python_requirement_error
     exit 3
+  fi
+  if [[ "$command_name" == notify ]]; then
+    exec "$interpreter" -I -B "$install_root/$target" "$@"
   fi
   exec "$interpreter" "$install_root/$target" "$@"
 fi

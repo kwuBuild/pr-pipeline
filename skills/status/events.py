@@ -561,8 +561,8 @@ class EventReader:
                 self.consumed.add(event["id"])
         return output
 
-    def save(self, path: Path) -> None:
-        """Persist delivered positions; replace the file atomically.
+    def checkpoint(self) -> dict[str, Any]:
+        """Snapshot delivered positions for a file or a transactional consumer.
 
         Each file records the offset read so far, a digest of the bytes before
         it, and the offsets of records before it that were not reported, such
@@ -575,7 +575,11 @@ class EventReader:
             files.append({"dev": c.identity[0], "ino": c.identity[1], "generation": c.generation,
                           "offset": c.offset, "digest": c.digest.digest().hex(),
                           "undelivered": undelivered})
-        state = {"version": CURSOR_VERSION, "repo": self.repo, "files": files}
+        return {"version": CURSOR_VERSION, "repo": self.repo, "files": files}
+
+    def save(self, path: Path) -> None:
+        """Replace the cursor file atomically."""
+        state = self.checkpoint()
         fd, temporary = tempfile.mkstemp(prefix=".milestones-", dir=path.parent)
         try:
             with os.fdopen(fd, "w") as stream:
@@ -589,20 +593,23 @@ class EventReader:
     def load(self, path: Path) -> None:
         """Restore a saved cursor; raise ValueError when it cannot be used."""
         try:
-            state = json.loads(path.read_text())
-            if (not isinstance(state, dict) or state.get("version") != CURSOR_VERSION
-                    or state.get("repo") != self.repo):
-                raise ValueError("written for another repository or version")
-            for item in state["files"]:
-                file_identity = (item["dev"], item["ino"])
-                values = (*file_identity, item["generation"], item["offset"], *item["undelivered"])
-                if not all(type(v) is int and v >= 0 for v in values):
-                    raise ValueError("malformed position")
-                self.restored[file_identity] = Cursor(
-                    file_identity, item["generation"], delivered=item["offset"],
-                    undelivered=frozenset(item["undelivered"]), expected=bytes.fromhex(item["digest"]))
+            self.restore(json.loads(path.read_text()))
         except (OSError, UnicodeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"cannot read milestone cursor {path}: {exc}") from exc
+
+    def restore(self, state: dict[str, Any]) -> None:
+        """Restore the same cursor format used by the command-line reader."""
+        if (not isinstance(state, dict) or state.get("version") != CURSOR_VERSION
+                or state.get("repo") != self.repo):
+            raise ValueError("written for another repository or version")
+        for item in state["files"]:
+            file_identity = (item["dev"], item["ino"])
+            values = (*file_identity, item["generation"], item["offset"], *item["undelivered"])
+            if not all(type(v) is int and v >= 0 for v in values):
+                raise ValueError("malformed position")
+            self.restored[file_identity] = Cursor(
+                file_identity, item["generation"], delivered=item["offset"],
+                undelivered=frozenset(item["undelivered"]), expected=bytes.fromhex(item["digest"]))
 
 
 def render(event: dict[str, Any]) -> str:
