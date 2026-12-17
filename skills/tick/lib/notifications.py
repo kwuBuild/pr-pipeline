@@ -202,6 +202,8 @@ def cursor_checksum(state):
 
 def save_position(reader):
     state = reader.checkpoint()
+    for item in state["files"]:
+        item["at_enable"] = (item["dev"], item["ino"]) in reader.pinned
     state["checksum"] = cursor_checksum(state)
     return json.dumps(state)
 
@@ -220,6 +222,14 @@ def restore_position(reader, cursor):
                 raise ValueError
         # Notifications consume the full batch and never defer offsets.
         reader.restore(state, allow_undelivered=False)
+        # Older cursors cannot distinguish opt-in logs from later ticks.
+        # Protect all their known positions on the first upgrade.
+        for item in state["files"]:
+            at_enable = item.get("at_enable", True)
+            if not isinstance(at_enable, bool):
+                raise ValueError
+            if at_enable:
+                reader.pinned.add((item["dev"], item["ino"]))
     except (ValueError, RecursionError):
         raise Refused("invalid notification cursor, disable then re-enable "
                       "to start at the end of the current logs") from None
@@ -262,6 +272,7 @@ def subscribe(db, reader, mode, route, current):
         if current["fingerprint"] != binding:
             raise Refused("pending alerts require the original destination")
     reader.poll()  # Start at the end of retained history, before the next loop.
+    reader.pinned = {cursor.identity for cursor in reader.files.values()}
     with db:
         db.execute("DELETE FROM subscription")
         db.execute("INSERT INTO subscription VALUES (?, ?, ?, ?, ?)",

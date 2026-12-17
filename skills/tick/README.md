@@ -2457,8 +2457,16 @@ linked worktrees. It starts at the end of the retained logs on enable.
 The reader scans the checkout's subsequent milestones, including work
 harvested outside a dispatch list. The next loop or `notify retry` can also
 pick up retained events written between loops. A standalone tick starts no
-reader. A missing log, a record pruned before capture or an unlogged process
-death cannot produce an alert.
+reader. The reader cannot report a process death without a log entry or
+recover records permanently lost before capture.
+
+Restore any logs moved aside for maintenance **before enabling**. The reader
+can only mark the files it sees at enable. It keeps their last positions
+even if some or all of them disappear during the subscription. It continues
+to scan available logs and retry pending alerts. When the original files
+return with their consumed bytes intact, it resumes at the saved positions.
+It recognizes files by device and inode. A copy with a new identity or a
+rewritten prefix can be read from the beginning.
 
 The operator's configuration directory holds a private
 `notifications/<checkout-hash>/inbox.sqlite` file. It contains the destination
@@ -2488,8 +2496,9 @@ the destination. Pending alerts survive log pruning. No service keeps
 retrying after loop exit.
 
 The reader validates the saved cursor before it captures or sends alerts.
-It checks the structure and a checksum of the saved positions. Older
-cursors gain a checksum on the next successful scan. If the cursor is
+It checks the structure and a checksum of the saved positions. On the first
+successful scan of an older cursor, the reader protects all its known
+positions and adds a checksum if needed. If the cursor is
 missing, malformed or fails its checksum, the reader stops. Inspect
 retained events with `pr-pipeline events`.
 To resume, run `pr-pipeline notify disable`, enable the same destination,

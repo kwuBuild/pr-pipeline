@@ -162,6 +162,62 @@ def test_failed_send_survives_restart_and_log_pruning(checkout, receiver):
     assert "0 pending" in notify(checkout).stdout
 
 
+@pytest.mark.parametrize("partial", [False, True], ids=["empty", "partial"])
+def test_retry_resumes_returning_log_without_sending_pre_enable_history(checkout, receiver, partial):
+    log = log_path(checkout)
+    append(checkout, "launch", number=500)
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=501)
+    receiver.code = 503
+    notify(checkout, "retry", code=1)
+
+    hidden = log.rename(log.with_suffix(".away"))
+    if partial:
+        append(checkout, "launch", number=502)
+    receiver.code = 204
+    notify(checkout, "retry")
+    assert "0 pending" in notify(checkout).stdout
+    assert receiver.receipts[0] == receiver.receipts[1]
+    if partial:
+        assert "PR #502" in json.loads(receiver.receipts[2][1])["message"]
+        log.rename(log.with_name("tick-002.jsonl"))
+
+    hidden.rename(log)
+    append(checkout, "launch", number=503)
+    notify(checkout, "retry")
+    notify(checkout, "retry")
+    numbers = [501, 501, 502, 503] if partial else [501, 501, 503]
+    assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
+        f"PR #{number} reviewer started" for number in numbers]
+
+
+def test_live_observer_keeps_opt_in_log_but_retires_later_ticks(checkout, receiver):
+    log = log_path(checkout)
+    append(checkout, "launch", number=500)
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=501)
+    with subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).with_name("notifications.py")),
+                           "_watch"], cwd=checkout[0], env=checkout[1], stdin=subprocess.PIPE) as proc:
+        try:
+            assert receiver.arrived.wait(10)
+            receiver.arrived.clear()
+            hidden = log.rename(log.with_suffix(".away"))
+            append(checkout, "launch", number=502)
+            assert receiver.arrived.wait(10)
+            hidden.replace(log)
+            append(checkout, "launch", number=503)
+        finally:
+            proc.stdin.close()  # The same observer performs the final scan.
+        assert proc.wait(timeout=10) == 0
+    assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
+        f"PR #{number} reviewer started" for number in (501, 502, 503)]
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
+    with closing(sqlite3.connect(database)) as db:
+        saved = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        position, = saved["files"]
+        assert position["ino"] == log.stat().st_ino and position["offset"] == log.stat().st_size
+
+
 @pytest.mark.parametrize("endpoint", [
     "https://user:private-key@example.invalid/topic", "http://example.invalid/private-key",
     "file:///private-key", "http://127.0.0.1.evil/private-key", "https://example.invalid:bad/private-key",
@@ -498,24 +554,29 @@ def test_existing_cursor_gains_a_checksum_without_replaying_history(checkout, re
     notify(checkout, "enable", "--webhook", input=receiver.url)
     database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
     with closing(sqlite3.connect(database)) as db:
-        state = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
-        state.pop("checksum", None)
+        original = db.execute("SELECT cursor FROM subscription").fetchone()[0]
+        state = json.loads(original)
+        state.pop("checksum")
+        state["files"][0].pop("at_enable", None)
         with db:
             db.execute("UPDATE subscription SET cursor=?", (json.dumps(state),))
+        log = log_path(checkout)
+        hidden = log.rename(log.with_suffix(".away"))
         notify(checkout, "retry")
-        saved = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
-        assert saved.pop("checksum") and saved == state
+        assert json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0]) == json.loads(original)
+        hidden.rename(log)
+        notify(checkout, "retry")
     assert not receiver.receipts
 
 
-@pytest.mark.parametrize("damage", ["missing", "short digest", "undelivered", "changed digest"])
+@pytest.mark.parametrize("damage", ["missing", "short digest", "undelivered", "changed digest", "invalid flag"])
 def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receiver, damage):
     append(checkout, "launch", number=500)
     notify(checkout, "enable", "--webhook", input=receiver.url)
     database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
     with closing(sqlite3.connect(database)) as db:
         state = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
-        if damage in {"short digest", "undelivered"}:
+        if damage in {"short digest", "undelivered", "invalid flag"}:
             state.pop("checksum", None)  # Also reject malformed pre-checksum cursors.
         if damage == "short digest":
             state["files"][0]["digest"] = "00"
@@ -523,6 +584,8 @@ def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receive
             state["files"][0]["undelivered"] = [0]
         elif damage == "changed digest":
             state["files"][0]["digest"] = "00" * 32
+        elif damage == "invalid flag":
+            state["files"][0]["at_enable"] = 0
         cursor = None if damage == "missing" else json.dumps(state)
         with db:
             db.execute("UPDATE subscription SET cursor=?", (cursor,))

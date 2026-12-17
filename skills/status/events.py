@@ -272,6 +272,10 @@ class EventReader:
         self.last_successful_poll_at: float | None = None
         # Positions restored from a milestone cursor, until their file is read.
         self.restored: dict[tuple[int, int], Cursor] = {}
+        # A subscriber can pin the positions it skipped at opt-in. Keep only
+        # those positions across gaps, never the missing files' event lists.
+        self.pinned: set[tuple[int, int]] = set()
+        self.missing: dict[tuple[int, int], Cursor] = {}
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:
@@ -478,8 +482,9 @@ class EventReader:
         # to a name we have not seen yet. Retry once before reporting churn.
         previous = self.restored | {c.identity: c for c in self.files.values()}
         for _ in range(2):
-            scanned, delivered = self._scan(previous.copy())
-            retiring = previous.keys() - {c.identity for c in scanned.values()}
+            scanned, delivered = self._scan(self.missing | previous)
+            visible = {c.identity for c in scanned.values()}
+            retiring = previous.keys() - visible
             if not retiring or self._same_window(scanned):
                 break
         else:
@@ -488,8 +493,17 @@ class EventReader:
         # for retry, even when a replacement preceded its renamed predecessor.
         self.files = scanned
         self.consumed.update(delivered)
-        # A restored position whose file is gone has nothing left to read.
         self.restored.clear()
+        # Check rotations when a file first disappears, not on every later poll.
+        for identity in self.missing.keys() & visible:
+            del self.missing[identity]
+        for identity in sorted(retiring & self.pinned):
+            cursor = previous[identity]
+            if cursor.expected is None:
+                # Convert a live position to the same resume state as a restart.
+                cursor = Cursor(identity, cursor.generation, delivered=cursor.offset,
+                                expected=cursor.digest.digest())
+            self.missing[identity] = cursor
         # Timestamps have second precision. Break ties by file and numeric
         # record position, never by the decimal offset embedded in an opaque ID.
         ordered = [(event["ts"], path.name, index, event)
@@ -569,12 +583,16 @@ class EventReader:
         as a PR record that an issue filter can select after later linkage.
         """
         files = []
-        for c in self.files.values():
-            undelivered = sorted(int(e["id"].rsplit(":", 1)[1]) for e in c.events
-                                 if e["id"] not in self.consumed and not e["event"].startswith("_"))
+        for c in (*self.files.values(), *self.missing.values()):
+            if c.expected is not None:
+                offset, digest = c.delivered, c.expected
+                undelivered = sorted(c.undelivered)
+            else:
+                offset, digest = c.offset, c.digest.digest()
+                undelivered = sorted(int(e["id"].rsplit(":", 1)[1]) for e in c.events
+                                     if e["id"] not in self.consumed and not e["event"].startswith("_"))
             files.append({"dev": c.identity[0], "ino": c.identity[1], "generation": c.generation,
-                          "offset": c.offset, "digest": c.digest.digest().hex(),
-                          "undelivered": undelivered})
+                          "offset": offset, "digest": digest.hex(), "undelivered": undelivered})
         return {"version": CURSOR_VERSION, "repo": self.repo, "files": files}
 
     def save(self, path: Path) -> None:
