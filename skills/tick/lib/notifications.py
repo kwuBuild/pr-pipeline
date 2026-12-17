@@ -205,7 +205,11 @@ def save_position(reader):
     state = reader.checkpoint()
     state["alert_ids"] = ALERT_ID_SCHEME
     for item in state["files"]:
-        item["at_enable"] = (item["dev"], item["ino"]) in reader.pinned
+        identity = (item["dev"], item["ino"])
+        item["at_enable"] = identity in reader.pinned
+        skipped = reader.pinned.get(identity)
+        if skipped is not None:
+            item["skipped"] = sorted(skipped)
     state["checksum"] = cursor_checksum(state)
     return json.dumps(state)
 
@@ -218,7 +222,8 @@ def restore_position(reader, cursor):
         if not isinstance(state, dict):
             raise ValueError
         # Older positions gain a checksum on the first successful capture.
-        if "checksum" in state:
+        checksummed = "checksum" in state
+        if checksummed:
             expected = state.pop("checksum")
             if expected != cursor_checksum(state):
                 raise ValueError
@@ -233,8 +238,16 @@ def restore_position(reader, cursor):
             at_enable = item.get("at_enable", True)
             if not isinstance(at_enable, bool):
                 raise ValueError
-            if at_enable or legacy:
-                reader.pinned.add((item["dev"], item["ino"]))
+            identity = (item["dev"], item["ino"])
+            if "skipped" in item:
+                skipped = item["skipped"]
+                pattern = rf'{item["dev"]}:{item["ino"]}:[0-9]+:[0-9a-f]{{64}}'
+                if (not checksummed or not at_enable or not isinstance(skipped, list)
+                        or not all(isinstance(key, str) and re.fullmatch(pattern, key) for key in skipped)):
+                    raise ValueError
+                reader.pinned[identity] = frozenset(skipped)
+            elif at_enable or legacy:
+                reader.pinned[identity] = None
     except (ValueError, RecursionError):
         raise Refused("invalid notification cursor, disable then re-enable "
                       "to start at the end of the current logs") from None
@@ -243,7 +256,12 @@ def restore_position(reader, cursor):
 def capture(db, reader, route):
     """Never advance the cursor without preserving the corresponding messages."""
     reader.include_record_ids = True
-    rows = [alert(event) for event in reader.poll() if event["event"] in events.MILESTONES]
+    try:
+        batch = reader.poll()
+    except events.UnverifiedPosition:
+        raise Refused("cannot verify the old notification cursor, restore the original logs "
+                      "or disable then re-enable to start at the current end") from None
+    rows = [alert(event) for event in batch if event["event"] in events.MILESTONES]
     position = save_position(reader)
     with db:
         db.executemany("INSERT INTO alerts VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
@@ -277,8 +295,10 @@ def subscribe(db, reader, mode, route, current):
             raise Refused("pending alerts have no subscription, restore the original inbox from backup")
         if current["fingerprint"] != binding:
             raise Refused("pending alerts require the original destination")
-    reader.poll()  # Start at the end of retained history, before the next loop.
-    reader.pinned = {cursor.identity for cursor in reader.files.values()}
+    reader.include_record_ids = True
+    reader.poll()
+    for cursor in reader.files.values():
+        reader.pin(cursor)
     with db:
         db.execute("DELETE FROM subscription")
         db.execute("INSERT INTO subscription VALUES (?, ?, ?, ?, ?)",

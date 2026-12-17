@@ -257,6 +257,10 @@ class Cursor:
     expected: bytes | None = None  # Saved digest of the bytes before ``delivered``.
 
 
+class UnverifiedPosition(ValueError):
+    """A pinned legacy position cannot be verified against the retained log."""
+
+
 class EventReader:
     """Incrementally read complete lines; retain only the current log window."""
 
@@ -272,11 +276,19 @@ class EventReader:
         self.last_successful_poll_at: float | None = None
         # Positions restored from a milestone cursor, until their file is read.
         self.restored: dict[tuple[int, int], Cursor] = {}
-        # A subscriber can pin the positions it skipped at opt-in. Keep only
-        # those positions across gaps, never the missing files' event lists.
-        self.pinned: set[tuple[int, int]] = set()
+        # A subscriber pins the record IDs it skipped at opt-in, independently
+        # of the advancing file positions. Older positions have no ID set yet.
+        self.pinned: dict[tuple[int, int], frozenset[str] | None] = {}
         self.missing: dict[tuple[int, int], Cursor] = {}
         self.include_record_ids = False
+
+    def pin(self, cursor: Cursor, delivered: set[str] | None = None) -> None:
+        # Include milestones hidden by episode suppression. A later rewrite
+        # can remove the record that made them duplicates.
+        self.pinned[cursor.identity] = frozenset(
+            event["record_id"] for event in cursor.events
+            if "record_id" in event and (delivered is None or event["id"] in delivered)
+        )
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:
@@ -336,6 +348,7 @@ class EventReader:
             with opened as stream:
                 stat = os.fstat(stream.fileno())
                 file_identity = (stat.st_dev, stat.st_ino)
+                skipped = self.pinned.get(file_identity) or ()
                 # Renames retain the cursor and record IDs of the same inode.
                 cursor = known.get(file_identity, self.files.get(path))
                 if cursor is not None and cursor.identity == file_identity and cursor.expected is not None:
@@ -411,6 +424,8 @@ class EventReader:
                             # after retirement, even if later joins change the event.
                             record_digest = hashlib.sha256(line).hexdigest()
                             event["record_id"] = f"{stat.st_dev}:{stat.st_ino}:{offset}:{record_digest}"
+                            if event["record_id"] in skipped:
+                                delivered.add(event_id)
                         if offset < cursor.delivered and offset not in cursor.undelivered:
                             delivered.add(event_id)
                         cursor.events.append(event)
@@ -437,6 +452,9 @@ class EventReader:
         if remaining == 0 and digest.digest() == saved.expected:
             return Cursor(saved.identity, saved.generation, delivered=saved.delivered,
                           undelivered=saved.undelivered)
+        if saved.identity in self.pinned and self.pinned[saved.identity] is None:
+            # The old digest is the only evidence of what to exclude.
+            raise UnverifiedPosition
         self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
         return Cursor(saved.identity, saved.generation + 1)
 
@@ -499,12 +517,16 @@ class EventReader:
         # An I/O failure above leaves the entire previous window available
         # for retry, even when a replacement preceded its renamed predecessor.
         self.files = scanned
+        for cursor in scanned.values():
+            if cursor.identity in self.pinned and self.pinned[cursor.identity] is None:
+                # Upgrade only the verified prefix, excluding new appends.
+                self.pin(cursor, delivered)
         self.consumed.update(delivered)
         self.restored.clear()
         # Check rotations when a file first disappears, not on every later poll.
         for identity in self.missing.keys() & visible:
             del self.missing[identity]
-        for identity in sorted(retiring & self.pinned):
+        for identity in sorted(retiring & self.pinned.keys()):
             cursor = previous[identity]
             if cursor.expected is None:
                 # Convert a live position to the same resume state as a restart.

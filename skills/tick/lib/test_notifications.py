@@ -192,6 +192,64 @@ def test_retry_resumes_returning_log_without_sending_pre_enable_history(checkout
         f"PR #{number} reviewer started" for number in numbers]
 
 
+@pytest.mark.parametrize("watch", [False, True], ids=["retry", "observer"])
+@pytest.mark.parametrize("rewrite", [False, True], ids=["truncate", "rewrite"])
+def test_suffix_change_does_not_export_pre_enable_milestones(checkout, receiver, watch, rewrite):
+    append(checkout, "launch", number=500)
+    log = log_path(checkout)
+    boundary = log.stat().st_size
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=501)
+
+    def change_suffix():
+        with log.open("r+b") as stream:
+            if rewrite:
+                stream.seek(boundary)
+                suffix = stream.read()
+                stream.seek(boundary)
+                stream.write(suffix.replace(b"501", b"502"))
+            else:
+                stream.truncate(boundary)
+
+    if watch:
+        with subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).with_name("notifications.py")),
+                               "_watch"], cwd=checkout[0], env=checkout[1], stdin=subprocess.PIPE) as proc:
+            try:
+                assert receiver.arrived.wait(10)
+                change_suffix()
+            finally:
+                proc.stdin.close()  # Final scan uses the same in-memory reader.
+            assert proc.wait(timeout=10) == 0
+    else:
+        notify(checkout, "retry")
+        change_suffix()
+        notify(checkout, "retry")
+
+    notify(checkout, "retry")
+    numbers = [501, 502] if rewrite else [501]
+    assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
+        f"PR #{number} reviewer started" for number in numbers]
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT id, state FROM alerts ORDER BY rowid").fetchall() == [
+            (headers["Idempotency-Key"], "accepted") for headers in receiver.headers_seen]
+
+
+def test_rewrite_cannot_expose_an_attention_duplicate_skipped_at_enable(checkout, receiver):
+    append(checkout, "kill_failed", number=500)
+    append(checkout, "kill_failed", number=500)
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    log = log_path(checkout)
+    original = log.read_bytes()
+    # The second record is no longer a duplicate, but it predates opt-in.
+    log.write_bytes(original.replace(b"500", b"501", 1))
+    notify(checkout, "retry")
+    log.write_bytes(original)
+    notify(checkout, "retry")
+    (_, data), = receiver.receipts
+    assert "PR #501" in json.loads(data)["message"]
+
+
 def test_live_observer_retires_replacement_without_replaying_it_on_restart(checkout, receiver):
     log = log_path(checkout)
     append(checkout, "launch", number=500)
@@ -616,20 +674,59 @@ def test_existing_cursor_gains_a_checksum_without_replaying_history(checkout, re
         original = db.execute("SELECT cursor FROM subscription").fetchone()[0]
         state = json.loads(original)
         state.pop("checksum")
+        state.pop("alert_ids")
         state["files"][0].pop("at_enable", None)
+        state["files"][0].pop("skipped")
         with db:
             db.execute("UPDATE subscription SET cursor=?", (json.dumps(state),))
         log = log_path(checkout)
         hidden = log.rename(log.with_suffix(".away"))
         notify(checkout, "retry")
-        assert json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0]) == json.loads(original)
+        during_gap = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        checksum = during_gap.pop("checksum")
+        assert checksum == hashlib.sha256(json.dumps(during_gap, sort_keys=True).encode()).hexdigest()
+        assert during_gap["files"][0]["at_enable"] is True
         hidden.rename(log)
+        append(checkout, "launch", number=501)
         notify(checkout, "retry")
-    assert not receiver.receipts
+        upgraded = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        assert upgraded["files"][0]["skipped"] == json.loads(original)["files"][0]["skipped"]
+        log.write_text(log.read_text().replace("501", "502"))
+        notify(checkout, "retry")
+    assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
+        "PR #501 reviewer started", "PR #502 reviewer started"]
+
+
+def test_upgrade_refuses_to_guess_skipped_records_after_rewrite(checkout, receiver):
+    append(checkout, "launch", number=500)
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=501)
+    notify(checkout, "retry")
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
+    with closing(sqlite3.connect(database)) as db:
+        state = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        state.pop("checksum")
+        state["files"][0].pop("skipped")
+        state["checksum"] = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+        with db:
+            db.execute("UPDATE subscription SET cursor=?", (json.dumps(state),))
+        log = log_path(checkout)
+        original = log.read_bytes()
+        log.write_bytes(original.replace(b"501", b"502"))
+        failed = notify(checkout, "retry", code=1)
+        assert "cursor" in failed.stderr and "re-enable" in failed.stderr
+        assert db.execute("SELECT cursor FROM subscription").fetchone() == (json.dumps(state),)
+        log.write_bytes(original)
+        notify(checkout, "retry")
+        log.write_bytes(original.replace(b"501", b"502"))
+        notify(checkout, "retry")
+    assert [json.loads(data)["message"] for _, data in receiver.receipts] == [
+        "PR #501 reviewer started", "PR #502 reviewer started"]
 
 
 @pytest.mark.parametrize("damage", [
     "missing", "short digest", "undelivered", "changed digest", "invalid flag", "unknown alert IDs",
+    "invalid skipped ID", "missing checksum",
 ])
 def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receiver, damage):
     append(checkout, "launch", number=500)
@@ -639,6 +736,7 @@ def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receive
         state = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
         if damage in {"short digest", "undelivered", "invalid flag"}:
             state.pop("checksum", None)  # Also reject malformed pre-checksum cursors.
+            state["files"][0].pop("skipped")
         if damage == "short digest":
             state["files"][0]["digest"] = "00"
         elif damage == "undelivered":
@@ -647,9 +745,14 @@ def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receive
             state["files"][0]["digest"] = "00" * 32
         elif damage == "invalid flag":
             state["files"][0]["at_enable"] = 0
-        elif damage == "unknown alert IDs":
+        elif damage == "missing checksum":
             state.pop("checksum")
-            state["alert_ids"] = "unknown"
+        elif damage in {"unknown alert IDs", "invalid skipped ID"}:
+            state.pop("checksum")
+            if damage == "unknown alert IDs":
+                state["alert_ids"] = "unknown"
+            else:
+                state["files"][0]["skipped"] = ["0:0:0:" + "a" * 64]
             state["checksum"] = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
         cursor = None if damage == "missing" else json.dumps(state)
         with db:

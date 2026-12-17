@@ -2461,11 +2461,13 @@ reader. The reader cannot report a process death without a log entry or
 recover records permanently lost before capture.
 
 Restore any logs moved aside for maintenance **before enabling**. The reader
-can only mark the files it sees at enable. It keeps their last positions
-even if some or all of them disappear during the subscription. It continues
-to scan available logs and retry pending alerts. When the original files
-return with their consumed bytes intact, it resumes at the saved positions.
-It recognizes files by device and inode.
+can only mark the files it sees at enable. For each of those files it keeps
+the latest position and the IDs of the milestones it skipped at enable.
+Both survive a gap while the reader scans available logs and retries pending
+alerts. The reader recognizes files by device and inode. If the consumed
+bytes still match, it resumes at the saved position. If the log was truncated
+or rewritten in place, it scans again and excludes unchanged milestones from
+before enable, even if a later append has disappeared.
 
 The reader drops positions for later logs when they disappear. If a log
 returns, the inbox recognizes each captured milestone by repository, device,
@@ -2502,16 +2504,19 @@ unchanged. Check stderr and the inbox. Run `notify retry` after repairing
 the destination. Pending alerts survive log pruning. No service keeps
 retrying after loop exit.
 
-The reader validates the saved cursor before it captures or sends alerts.
-It checks the structure and a checksum of the saved positions. On the first
-successful scan of an older cursor, the reader protects all its known
-positions and adds a checksum if needed. This keeps records captured under
-the old alert IDs from being sent again when those files return unchanged.
-Pending alerts keep their original IDs. An upgrade cannot recover positions
-already discarded by the old reader. If the cursor is
-missing, malformed or fails its checksum, the reader stops. Inspect
-retained events with `pr-pipeline events`.
-To resume, run `pr-pipeline notify disable`, enable the same destination,
+The reader checks the saved cursor's structure and checksum before capture
+and delivery. An older cursor may contain only the latest positions.
+On upgrade the reader checks the bytes up to each protected position when
+that log is available. It remembers the milestone IDs in that verified
+portion and adds a checksum if needed. Pending alerts keep their original
+IDs. An upgrade cannot recover positions already discarded by the old reader.
+
+If the previously read bytes changed before the upgrade could verify them, the reader
+stops. Restore the original log in place and run `pr-pipeline notify retry`.
+The reader also stops if the cursor is missing, malformed or fails its
+checksum. If you cannot restore the log or cursor, inspect retained events
+with `pr-pipeline events`. To reset the cursor, run
+`pr-pipeline notify disable`, enable the same destination,
 then run `pr-pipeline notify retry`. This preserves pending alerts and skips
 uncaptured history up to the new enable point.
 
