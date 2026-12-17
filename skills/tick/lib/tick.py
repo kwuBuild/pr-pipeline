@@ -13558,8 +13558,9 @@ def _finish_notifications(observer: subprocess.Popen[bytes]) -> None:
         if observer.wait(timeout=8):
             print("tick: check pr-pipeline notify for undelivered alerts", file=sys.stderr)
     except subprocess.TimeoutExpired:
-        # This unreaped child leads a private session. A sender blocked on DNS
-        # can otherwise outlive the observer and post after delivery is disabled.
+        # Stop the whole private session while its leader is still unreaped.
+        # If the leader already exited, the sender retains the delivery lock
+        # and enforces its own deadline.
         try:
             os.killpg(observer.pid, signal.SIGKILL)
         except OSError:

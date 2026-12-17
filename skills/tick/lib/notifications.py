@@ -10,6 +10,7 @@ import json
 import os
 import re
 import select
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -27,6 +28,7 @@ import events
 import pipeline
 
 
+POST_TIMEOUT = 4
 OUTCOMES = {
     "ai:ready-for-human": "ready for human review",
     "ai:needs-human-decision": "needs a human decision",
@@ -89,7 +91,7 @@ def read_route(mode):
 
 
 def post(url, mode, message):
-    """One HTTP request, without redirects. The parent enforces a wall-clock bound."""
+    """One HTTP request, without redirects."""
     target = endpoint(url)
     connection = (http.client.HTTPSConnection if target.scheme == "https"
                   else http.client.HTTPConnection)(target.hostname, target.port, timeout=3)
@@ -115,11 +117,14 @@ def post(url, mode, message):
         connection.close()
 
 
-def send(url, mode, message):
+def send(url, mode, message, lock_fd):
+    # flock follows the open file description. If the parent dies, the
+    # sender's copy keeps disable and other senders out until it exits.
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-B", __file__, "_post"],
-            input=json.dumps([url, mode, message]).encode(), timeout=4,
+            input=json.dumps([url, mode, message]).encode(), timeout=POST_TIMEOUT,
+            pass_fds=(lock_fd,),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         return result.returncode == 0
@@ -189,10 +194,41 @@ def alert(item):
                 url=url, timestamp=events.timestamp(item["ts"]))
 
 
+def cursor_checksum(state):
+    # A damaged but full-length log digest would otherwise look like a log
+    # replacement. Check the stored position independently of the live logs.
+    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+
+
+def save_position(reader):
+    state = reader.checkpoint()
+    state["checksum"] = cursor_checksum(state)
+    return json.dumps(state)
+
+
+def restore_position(reader, cursor):
+    try:
+        if not isinstance(cursor, str):
+            raise ValueError
+        state = json.loads(cursor)
+        if not isinstance(state, dict):
+            raise ValueError
+        # Older positions gain a checksum on the first successful capture.
+        if "checksum" in state:
+            expected = state.pop("checksum")
+            if expected != cursor_checksum(state):
+                raise ValueError
+        # Notifications consume the full batch and never defer offsets.
+        reader.restore(state, allow_undelivered=False)
+    except (ValueError, RecursionError):
+        raise Refused("invalid notification cursor, disable then re-enable "
+                      "to start at the end of the current logs") from None
+
+
 def capture(db, reader, route):
     """Never advance the cursor without preserving the corresponding messages."""
     rows = [alert(event) for event in reader.poll() if event["event"] in events.MILESTONES]
-    position = json.dumps(reader.checkpoint())
+    position = save_position(reader)
     with db:
         db.executemany("INSERT INTO alerts VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
                        [(item["id"], json.dumps(item), "pending" if route else "local") for item in rows])
@@ -200,12 +236,12 @@ def capture(db, reader, route):
     return position
 
 
-def deliver(db, route, mode, limit=None):
+def deliver(db, route, mode, lock_fd, limit=None):
     """Ack each accepted POST separately. Limit work between observer scans."""
     rows = db.execute("SELECT id, payload FROM alerts WHERE state='pending' ORDER BY rowid LIMIT ?",
                       (limit if limit else -1,)).fetchall()
     for key, payload in rows:
-        if not send(route, mode, json.loads(payload)):
+        if not send(route, mode, json.loads(payload), lock_fd):
             return False
         with db:
             db.execute("UPDATE alerts SET state='accepted' WHERE id=?", (key,))
@@ -220,13 +256,16 @@ def subscribe(db, reader, mode, route, current):
     if current and current["mode"] != "off":
         raise Refused("disable the existing subscription before changing it")
     binding = fingerprint(mode, route)
-    if current and current["fingerprint"] != binding and pending(db):
-        raise Refused("pending alerts require the original destination")
+    if pending(db):
+        if current is None:
+            raise Refused("pending alerts have no subscription, restore the original inbox from backup")
+        if current["fingerprint"] != binding:
+            raise Refused("pending alerts require the original destination")
     reader.poll()  # Start at the end of retained history, before the next loop.
     with db:
         db.execute("DELETE FROM subscription")
         db.execute("INSERT INTO subscription VALUES (?, ?, ?, ?, ?)",
-                   (reader.repo, mode, route, json.dumps(reader.checkpoint()), binding))
+                   (reader.repo, mode, route, save_position(reader), binding))
     print(f"{reader.repo} notifications enabled ({mode})")
 
 
@@ -250,7 +289,7 @@ def exclusive(directory, *, wait):
             fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused("notification delivery busy, try again shortly") from None
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -265,7 +304,7 @@ def subscription(db, repo):
     mode, route = row["mode"], row["route"]
     if mode != "off":
         if (mode not in {"local", "ntfy", "webhook"} or not isinstance(route, str)
-                or bool(route) != (mode != "local") or not isinstance(row["cursor"], str)
+                or bool(route) != (mode != "local")
                 or fingerprint(mode, route) != row["fingerprint"]):
             raise Refused("invalid notification subscription")
         if route:
@@ -280,7 +319,7 @@ def observe(db, logs, repo, directory, *, watch):
     read_failed = False
     while True:
         finishing = not watch or bool(select.select([sys.stdin], [], [], events.POLL_SECONDS)[0])
-        with exclusive(directory, wait=watch):
+        with exclusive(directory, wait=watch) as lock_fd:
             row = subscription(db, repo)
             if not row or row["mode"] == "off":
                 if watch:
@@ -288,10 +327,10 @@ def observe(db, logs, repo, directory, *, watch):
                 raise Refused("notifications disabled")
             mode, route, cursor = row["mode"], row["route"], row["cursor"]
             # A manual retry may have advanced the cursor during our wait.
-            if position != cursor:
+            if position is None or position != cursor:
                 reader = events.EventReader(logs, repo)
                 reader.notices = []
-                reader.restore(json.loads(cursor))
+                restore_position(reader, cursor)
             try:
                 position = capture(db, reader, route)
                 read_failed = False
@@ -301,7 +340,7 @@ def observe(db, logs, repo, directory, *, watch):
                 read_failed = True
                 position = None
             if finishing or time.monotonic() >= retry_at:
-                if deliver(db, route, mode, limit=None if finishing else 1):
+                if deliver(db, route, mode, lock_fd, limit=None if finishing else 1):
                     retry_at, delay = 0.0, 5
                 else:
                     if not retry_at or finishing:
@@ -320,7 +359,7 @@ def run(db, logs, repo, directory, action, mode, route):
         row = subscription(db, repo)
         status(db, repo, row["mode"] if row else "off")
         return 0
-    with exclusive(directory, wait=False):
+    with exclusive(directory, wait=False) as lock_fd:
         row = subscription(db, repo)
         if action == "enable":
             reader = events.EventReader(logs, repo)
@@ -331,11 +370,11 @@ def run(db, logs, repo, directory, action, mode, route):
                 db.execute("UPDATE subscription SET mode='off', route=''")
             print("Notifications disabled")
         elif action == "test":
-            if not row or not row["route"]:
+            if not row or row["mode"] not in {"webhook", "ntfy"}:
                 raise Refused("no outbound destination configured")
             test = dict(id=uuid.uuid4().hex, event="test", repo=repo, message="Test notification",
                         url=f"https://github.com/{repo}", timestamp=events.timestamp(time.time()))
-            if not send(row["route"], row["mode"], test):
+            if not send(row["route"], row["mode"], test, lock_fd):
                 raise Refused("destination did not accept the test")
             print("Test accepted by destination")
     return 0
@@ -343,6 +382,11 @@ def run(db, logs, repo, directory, action, mode, route):
 
 def main():
     if sys.argv[1:] == ["_post"]:
+        # DNS can block outside the socket timeout, even after the parent
+        # exits. Use the kernel's default action, independent of Python's GIL.
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        signal.alarm(POST_TIMEOUT)
         return 0 if post(*json.load(sys.stdin)) else 1
     parser = argparse.ArgumentParser(prog="pr-pipeline notify", description=__doc__)
     parser.add_argument("action", choices=["enable", "disable", "test", "status", "retry"],

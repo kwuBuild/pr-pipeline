@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import select
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -63,6 +64,31 @@ def receiver():
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.fixture
+def stalled_resolver(checkout, tmp_path):
+    # Stall resolution in the real HTTP child, before it can connect. A socket
+    # timeout cannot bound resolution. Keep the launcher and delivery code intact.
+    install = tmp_path / "install"
+    shutil.copytree(LAUNCHER.parents[1], install / "skills", ignore=shutil.ignore_patterns("__pycache__"))
+    checkout[1]["PR_PIPELINE_HOME"] = str(install)
+    script = install / "skills/tick/lib/notifications.py"
+    script.rename(script.with_suffix(".source"))
+    script.write_text("""
+import socket, sys, time
+from pathlib import Path
+
+if sys.argv[1:] == ["_post"]:
+    def stall(*args, **kwargs):
+        Path("resolving").touch()
+        time.sleep(20)
+        raise OSError
+    socket.getaddrinfo = stall
+
+exec(compile(Path(__file__).with_suffix(".source").read_text(), __file__, "exec"))
+""")
+    return script
 
 
 def test_detached_loop_reaches_receiver_after_chat_exits(checkout, receiver):
@@ -205,6 +231,34 @@ def test_pending_cannot_be_redirected_by_reconfiguration(checkout, receiver):
     assert receiver.receipts[0] == receiver.receipts[1]
 
 
+def test_disabled_subscription_with_stale_route_cannot_send_a_test(checkout, receiver):
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE subscription SET mode='off'")
+    notify(checkout, "test", code=1)
+    assert not receiver.receipts
+
+
+def test_pending_without_subscription_cannot_be_reassigned(checkout, receiver):
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=33)
+    receiver.code = 503
+    notify(checkout, "retry", code=1)
+    receiver.code = 204
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
+    with closing(sqlite3.connect(database)) as db:
+        with db:
+            db.execute("DELETE FROM subscription")
+        for destination in (receiver.url + "2", receiver.url):
+            rejected = notify(checkout, "enable", "--webhook", input=destination, code=1)
+            assert "pending" in rejected.stderr and "private-key" not in rejected.stderr
+        assert not db.execute("SELECT * FROM subscription").fetchall()
+    notify(checkout, "retry", code=1)
+    assert "1 pending" in notify(checkout).stdout
+    assert len(receiver.receipts) == 1
+
+
 def test_overlapping_sender_cannot_double_post_or_move_cursor(checkout, receiver):
     notify(checkout, "enable", "--webhook", input=receiver.url)
     append(checkout, "launch", number=33)
@@ -220,6 +274,41 @@ def test_overlapping_sender_cannot_double_post_or_move_cursor(checkout, receiver
         assert first.wait(timeout=10) == 0
     notify(checkout, "retry")
     assert len(receiver.receipts) == 1
+
+
+@pytest.mark.parametrize("watch", [False, True], ids=["retry", "observer"])
+def test_parent_death_before_post_keeps_delivery_exclusive_and_bounded(
+    checkout, receiver, stalled_resolver, watch,
+):
+    import tick
+
+    repo, env = checkout
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=54)
+
+    command = ([sys.executable, "-I", "-B", str(stalled_resolver), "_watch"] if watch
+               else ["bash", str(LAUNCHER), "notify", "retry"])
+    with subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.PIPE, start_new_session=True) as parent:
+        try:
+            deadline = time.monotonic() + 10
+            while not (repo / "resolving").exists():
+                assert parent.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            parent.kill()
+            parent.wait(timeout=5)
+            if watch:
+                tick._finish_notifications(parent)
+            for action in ("disable", "retry"):
+                assert "busy" in notify(checkout, action, code=1).stderr
+
+            database, = (Path(env["HOME"]) / "notifications").glob("*/inbox.sqlite")
+            wait_for_lock(database.parent / "delivery.lock", timeout=6)
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+    notify(checkout, "disable")
+    assert "1 pending" in notify(checkout).stdout
+    assert not receiver.receipts
 
 
 def test_interrupted_after_send_retries_same_identity(checkout, receiver):
@@ -251,15 +340,7 @@ def test_hung_receiver_does_not_hold_tick_lock_or_change_loop_exit(checkout, rec
             assert receiver.arrived.wait(30)
             # A normal watch poll can see the stop before the macOS alert
             # finishes. Require lock release while the receiver still waits.
-            with (repo / ".claude/worktrees/.tick.lock").open() as lock:
-                deadline = time.monotonic() + 2.5
-                while True:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        assert time.monotonic() < deadline
-                        time.sleep(0.02)
+            wait_for_lock(repo / ".claude/worktrees/.tick.lock", timeout=2.5)
             _, stderr = proc.communicate(timeout=10)
         finally:
             receiver.release.set()
@@ -412,15 +493,51 @@ def test_unknown_subscription_cannot_redirect_or_move_the_cursor(checkout, recei
         assert db.execute("SELECT cursor FROM subscription").fetchone() == cursor
 
 
-def test_missing_cursor_is_not_a_fresh_approval_to_export_history(checkout, receiver):
+def test_existing_cursor_gains_a_checksum_without_replaying_history(checkout, receiver):
     append(checkout, "launch", number=500)
     notify(checkout, "enable", "--webhook", input=receiver.url)
     database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
-    with closing(sqlite3.connect(database)) as db, db:
-        db.execute("UPDATE subscription SET cursor=NULL")
-    failure = notify(checkout, "retry", code=1)
+    with closing(sqlite3.connect(database)) as db:
+        state = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        state.pop("checksum", None)
+        with db:
+            db.execute("UPDATE subscription SET cursor=?", (json.dumps(state),))
+        notify(checkout, "retry")
+        saved = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        assert saved.pop("checksum") and saved == state
     assert not receiver.receipts
-    assert "Traceback" not in failure.stderr
+
+
+@pytest.mark.parametrize("damage", ["missing", "short digest", "undelivered", "changed digest"])
+def test_invalid_cursor_cannot_export_history_and_can_be_reset(checkout, receiver, damage):
+    append(checkout, "launch", number=500)
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    database, = (Path(checkout[1]["HOME"]) / "notifications").glob("*/inbox.sqlite")
+    with closing(sqlite3.connect(database)) as db:
+        state = json.loads(db.execute("SELECT cursor FROM subscription").fetchone()[0])
+        if damage in {"short digest", "undelivered"}:
+            state.pop("checksum", None)  # Also reject malformed pre-checksum cursors.
+        if damage == "short digest":
+            state["files"][0]["digest"] = "00"
+        elif damage == "undelivered":
+            state["files"][0]["undelivered"] = [0]
+        elif damage == "changed digest":
+            state["files"][0]["digest"] = "00" * 32
+        cursor = None if damage == "missing" else json.dumps(state)
+        with db:
+            db.execute("UPDATE subscription SET cursor=?", (cursor,))
+        failure = notify(checkout, "retry", code=1)
+        assert not receiver.receipts
+        assert "Traceback" not in failure.stderr and "cursor" in failure.stderr
+        assert db.execute("SELECT cursor FROM subscription").fetchone() == (cursor,)
+        assert not db.execute("SELECT * FROM alerts").fetchall()
+
+    notify(checkout, "disable")
+    notify(checkout, "enable", "--webhook", input=receiver.url)
+    append(checkout, "launch", number=501)
+    notify(checkout, "retry")
+    (_, data), = receiver.receipts
+    assert "PR #501" in json.loads(data)["message"]
 
 
 def test_disabled_and_invalid_notifications_leave_real_loop_results_alone(checkout, receiver):
@@ -465,6 +582,18 @@ child.wait()
 
 
 # --- Helpers ---
+
+
+def wait_for_lock(path, timeout):
+    with path.open() as lock:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                assert time.monotonic() < deadline, f"{path.name} still held"
+                time.sleep(0.02)
 
 
 def retry_process(checkout):

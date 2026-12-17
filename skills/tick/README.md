@@ -2473,14 +2473,34 @@ GitHub repository independently.
 
 The reader saves alerts and the new log position in one SQLite transaction.
 Its delivery lock serializes retries and configuration changes independently
-of the tick lock. Each
-outbound request has a four-second limit. Failures leave alerts pending and
-retry while the loop runs, backing off from five seconds to five minutes.
+of the tick lock. The HTTP sender shares the delivery lock and enforces
+its own four-second deadline, including name resolution. If the reader or
+a manual command dies, the sender can still finish the request. Until it
+exits, `disable` and `retry` report that delivery is busy. Wait and run the
+command again. A successful `disable` prevents new requests.
+
+Failures leave alerts pending. The reader retries while the loop runs,
+backing off from five seconds to five minutes.
 After releasing the tick lock the controller gives the reader up to eight
 seconds for a final scan and delivery. A failure leaves the tick result
 unchanged. Check stderr and the inbox. Run `notify retry` after repairing
-the destination. A busy response means another sender owns delivery.
-Pending alerts survive log pruning. No service keeps retrying after loop exit.
+the destination. Pending alerts survive log pruning. No service keeps
+retrying after loop exit.
+
+The reader validates the saved cursor before it captures or sends alerts.
+It checks the structure and a checksum of the saved positions. Older
+cursors gain a checksum on the next successful scan. If the cursor is
+missing, malformed or fails its checksum, the reader stops. Inspect
+retained events with `pr-pipeline events`.
+To resume, run `pr-pipeline notify disable`, enable the same destination,
+then run `pr-pipeline notify retry`. This preserves pending alerts and skips
+uncaptured history up to the new enable point.
+
+If the subscription is missing while alerts are pending, the inbox cannot
+verify the original destination. Enabling any destination fails, even if
+you enter the original URL. Stop the loop and preserve the private inbox.
+Restore a known-good backup for this checkout before retrying. Check for
+missing or repeated deliveries against the receiver and the saved inbox.
 
 ### Milestone watch
 

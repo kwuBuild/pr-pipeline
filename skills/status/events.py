@@ -597,19 +597,37 @@ class EventReader:
         except (OSError, UnicodeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"cannot read milestone cursor {path}: {exc}") from exc
 
-    def restore(self, state: dict[str, Any]) -> None:
-        """Restore the same cursor format used by the command-line reader."""
-        if (not isinstance(state, dict) or state.get("version") != CURSOR_VERSION
-                or state.get("repo") != self.repo):
+    def restore(self, state: dict[str, Any], *, allow_undelivered: bool = True) -> None:
+        """Validate all positions before making any available to the next poll."""
+        if (not isinstance(state, dict) or type(state.get("version")) is not int
+                or state["version"] != CURSOR_VERSION or state.get("repo") != self.repo):
             raise ValueError("written for another repository or version")
+        if not isinstance(state.get("files"), list):
+            raise ValueError("malformed file list")
+        positions = {}
         for item in state["files"]:
-            file_identity = (item["dev"], item["ino"])
-            values = (*file_identity, item["generation"], item["offset"], *item["undelivered"])
-            if not all(type(v) is int and v >= 0 for v in values):
+            if not isinstance(item, dict):
                 raise ValueError("malformed position")
-            self.restored[file_identity] = Cursor(
-                file_identity, item["generation"], delivered=item["offset"],
-                undelivered=frozenset(item["undelivered"]), expected=bytes.fromhex(item["digest"]))
+            identity = (item.get("dev"), item.get("ino"))
+            generation, offset = item.get("generation"), item.get("offset")
+            digest, undelivered = item.get("digest"), item.get("undelivered")
+            if (not all(type(v) is int and v >= 0 for v in (*identity, generation, offset))
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+                raise ValueError("malformed position")
+            if (not isinstance(undelivered, list) or (undelivered and not allow_undelivered)
+                    or not all(type(v) is int and 0 <= v < offset for v in undelivered)
+                    or undelivered != sorted(set(undelivered))):
+                raise ValueError("malformed undelivered offsets")
+            # Two names can refer to the same log, but cannot disagree on its position.
+            if identity in positions and positions[identity] != item:
+                raise ValueError("conflicting positions")
+            positions[identity] = item
+        self.restored = {
+            identity: Cursor(identity, item["generation"], delivered=item["offset"],
+                             undelivered=frozenset(item["undelivered"]), expected=bytes.fromhex(item["digest"]))
+            for identity, item in positions.items()
+        }
 
 
 def render(event: dict[str, Any]) -> str:
