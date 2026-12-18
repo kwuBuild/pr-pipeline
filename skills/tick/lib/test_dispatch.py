@@ -32,6 +32,9 @@ from conftest import (  # type: ignore[import-untyped]
 )
 
 
+pytestmark = pytest.mark.usefixtures("managed_fixer_target")
+
+
 @pytest.fixture(autouse=True)
 def existing_dispatch_sources(monkeypatch):
     """Adapt the older launch fixtures at the acquisition boundary.
@@ -493,7 +496,7 @@ def test_dispatch_one_implementer_creates_worktree_and_launches(
         prompt = (wt_dir / "prompt.txt").read_text()
         assert "$definition-of-done" in prompt
         assert "native Skill tool" not in prompt
-        assert "git push origin HEAD" in prompt
+        assert "Do not push" in prompt
 
     # Must have relabeled the issue
     relabel_mock.assert_called_once_with(
@@ -1536,7 +1539,7 @@ def test_dispatch_one_fixer_escalates_on_worktree_creation_failure(
             return ""
         if args == (
             "-C", str(repo_root), "worktree", "add",
-            "--detach", str(wt_root / "pr-42"), "origin/feature/pr-42",
+            "--detach", str(wt_root / "pr-42"), "base123",
         ):
             raise subprocess.CalledProcessError(1, ["git", "worktree", "add"])
         raise AssertionError(f"unexpected git call: {args!r}")
@@ -1727,7 +1730,7 @@ def test_dispatch_one_fixer_model_selection_matches_implementer(
         assert "native Skill tool" not in prompt
         assert "plain file read cannot replace native" not in prompt
         assert "no separate skill invocation tool" in prompt
-        assert "HEAD:refs/heads/fix-branch" in prompt
+        assert "Do not push" in prompt and "fix-branch" in prompt
     else:
         assert marker["report_transport"] == pipeline.fixer_reports.STRUCTURED_TRANSPORT
         assert "--json-schema" in engine_cmd
@@ -2068,7 +2071,9 @@ def test_reviewer_prompt_carries_injected_pr_metadata(
     }
 
 
-@pytest.mark.parametrize("original_state", ["intact", "edited", "deleted", "unpinned"])
+@pytest.mark.parametrize("original_state", [
+    "intact", "edited", "deleted", "unpinned", "wrong-origin", "wrong-head", "bad-record",
+])
 def test_reviewer_dispatch_pins_no_change_reasoning_and_round(
     tmp_path: Path, original_state: str,
 ) -> None:
@@ -2106,6 +2111,16 @@ def test_reviewer_dispatch_pins_no_change_reasoning_and_round(
                      {"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": summary}, {"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": unrelated_review}])
     expected_round, _ = pipeline.latest_fixer_context(comments, trusted_author="test-owner")
     wt_root = tmp_path / "worktrees"
+    if original_state in {"wrong-origin", "wrong-head", "bad-record"}:
+        import publication
+
+        marker = {"stage": "fix", "pr_number": 42, "dispatch_id": "fix-42-first",
+                  "head_sha": "other" if original_state == "wrong-head" else "abc123",
+                  "review_sha256": pipeline.review_reports.digest(
+                      unrelated_review if original_state == "wrong-origin" else original_review)}
+        receipt = {"dispatch": marker, "status": "pending", "candidate": ""}
+        publication.write(publication.dispatch_path(str(wt_root), marker),
+                          {} if original_state == "bad-record" else receipt)
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     proc = mock.MagicMock(pid=12345)
@@ -3592,12 +3607,7 @@ def test_reviewer_dispatch_fetches_pr_head_before_policy_gate(
 def test_fixer_dispatch_uses_pr_branch_for_worktree(
     tmp_path: Path,
 ) -> None:
-    """Fixer worktree must use the PR branch name so pushes target the right ref.
-
-    Creating a local branch ``fix-{pr}-{ts}`` means ``git push origin HEAD``
-    pushes to ``origin/fix-{pr}-{ts}`` instead of the PR's actual branch.
-    The worktree must check out the PR's ``head_ref`` branch with tracking.
-    """
+    """Stage the exact PR head on a detached, fetched base."""
     from tick import _dispatch_one_fixer  # type: ignore[import-untyped]
 
     wt_root = tmp_path / "worktrees"
@@ -3646,21 +3656,9 @@ def test_fixer_dispatch_uses_pr_branch_for_worktree(
                                         tick_log=None,
                                     )
 
-    # The git worktree or checkout must use the PR branch name "feature-x",
-    # NOT a generated name like "fix-42-<timestamp>"
-    worktree_and_checkout_calls = [
-        c for c in git_calls
-        if ("worktree" in c and "add" in c)
-        or ("checkout" in c)
-    ]
-    # At least one call must reference the PR branch name
-    branch_referenced = any(
-        "feature-x" in str(c) for c in worktree_and_checkout_calls
-    )
-    assert branch_referenced, (
-        f"fixer must use PR branch name 'feature-x' for worktree/checkout, "
-        f"relevant calls: {worktree_and_checkout_calls}"
-    )
+    worktree_and_checkout_calls = [c for c in git_calls if "worktree" in c and "add" in c]
+    assert any("fetch" in c and "feature-x" in c for c in git_calls)
+    assert any("merge" in c and "--squash" in c and c[-1] == "def456" for c in git_calls)
 
     # Must NOT use a generated "fix-42-" branch name in the worktree
     generated_branch_used = any(
@@ -3724,13 +3722,7 @@ def test_implementer_dispatch_uses_bounded_unattended_flags(
     )
     assert engine_cmd[engine_cmd.index("--permission-mode") + 1] == (override or "auto")
     allowed = engine_cmd[engine_cmd.index("--allowedTools") + 1]
-    # The implementer's push permission is EXACT: its worktree checks out its
-    # own branch, so `git push origin HEAD` is the pre-approved remote-mutation
-    # surface (auto can approve other commands). No wildcard — `HEAD*` would admit arbitrary refspec destinations
-    # and command suffixes (e.g. force options).
-    assert "Bash(git push origin HEAD)" in allowed
-    assert "HEAD*" not in allowed
-    assert "HEAD:" not in allowed
+    assert "Bash(git push" not in allowed
     assert engine_cmd[engine_cmd.index("--output-format") + 1] == "stream-json"
     assert "--verbose" in engine_cmd
     # Only the fixer returns a schema-bound report; the implementer keeps
@@ -4016,7 +4008,8 @@ def test_implementer_dispatch_records_its_deadline_and_stall_limits(
                     def capture_marker(path: str, data: str) -> None:
                         Path(path).parent.mkdir(parents=True, exist_ok=True)
                         Path(path).write_text(data)
-                        markers.append(json.loads(data))
+                        if Path(path).name == "dispatch.json":
+                            markers.append(json.loads(data))
 
                     aw_mock.side_effect = capture_marker
                     with mock.patch("subprocess.Popen") as popen_mock:
@@ -4160,13 +4153,7 @@ def test_fixer_dispatch_uses_bounded_unattended_flags(
     )
     assert engine_cmd[engine_cmd.index("--permission-mode") + 1] == (override or "auto")
     allowed = engine_cmd[engine_cmd.index("--allowedTools") + 1]
-    # The fixer's push permission is EXACT and stage-specific: the detached
-    # worktree has no checked-out branch, so the only pre-approved push is the
-    # fully-qualified refspec to this PR's validated head ref. No wildcard,
-    # and no bare-HEAD form either.
-    assert "Bash(git push origin HEAD:refs/heads/fix-branch)" in allowed
-    assert "HEAD*" not in allowed
-    assert "Bash(git push origin HEAD)" not in allowed
+    assert "Bash(git push" not in allowed
     assert engine_cmd[engine_cmd.index("--output-format") + 1] == "stream-json"
     assert "--verbose" in engine_cmd
     # The fixer report travels through Claude Code's structured output, bound
@@ -4178,19 +4165,16 @@ def test_fixer_dispatch_uses_bounded_unattended_flags(
     assert getattr(kwargs["stdin"], "name", "").endswith("prompt.txt")
     assert getattr(kwargs["stdout"], "name", "").endswith("result.json")
 
-    # Production-path proof: the worktree is detached (no local branch custody,
-    # no `checkout -B`), and the prompt's push destination is exactly the
-    # refspec the allowlist permits — prompt and permission cannot drift apart.
     wt_add_calls = [
         c.args for c in git_mock.call_args_list
         if "worktree" in c.args and "add" in c.args
     ]
     assert len(wt_add_calls) == 1
     assert "--detach" in wt_add_calls[0]
-    assert "origin/fix-branch" in wt_add_calls[0]
+    assert any("fetch" in c.args and "fix-branch" in c.args for c in git_mock.call_args_list)
     assert not any("checkout" in c.args for c in git_mock.call_args_list)
     prompt_text = (wt_root / "pr-42" / "prompt.txt").read_text()
-    assert "git push origin HEAD:refs/heads/fix-branch" in prompt_text
+    assert "Do not push" in prompt_text and "fix-branch" in prompt_text
 
 
 def test_fixer_dispatch_rejects_unsafe_head_ref(
@@ -4198,9 +4182,7 @@ def test_fixer_dispatch_rejects_unsafe_head_ref(
 ) -> None:
     """A head ref that fails refspec validation must escalate, never launch.
 
-    The fixer's head_ref is templated into both the push allowlist entry and
-    the prompt; a ref containing glob/option/whitespace characters could widen
-    the exact permission or smuggle arguments, so it fails closed to a human.
+    The controller must reject ambiguous fetch arguments and destination refs.
     """
     from tick import _dispatch_one_fixer  # type: ignore[import-untyped]
 
@@ -4263,7 +4245,8 @@ def test_fixer_dispatch_records_its_deadline_and_stall_limits(
                             def capture_marker(path: str, data: str) -> None:
                                 Path(path).parent.mkdir(parents=True, exist_ok=True)
                                 Path(path).write_text(data)
-                                markers.append(json.loads(data))
+                                if Path(path).name == "dispatch.json":
+                                    markers.append(json.loads(data))
 
                             aw_mock.side_effect = capture_marker
                             with mock.patch(
@@ -4392,7 +4375,7 @@ def test_dispatch_one_fixer_prompt_requires_green_verification_before_sentinel(
     assert "order and exact invocations prescribed by `CLAUDE.md`/`AGENTS.md`" in normalized
     for tool in ("pytest", "ruff", "pyright", "npm", "cargo", "gradle"):
         assert tool not in prompt.replace(str(tmp_path), "<fixture>")
-    assert "every required verification command passes, and the push succeeds" in normalized
+    assert "every required verification command passes, and the local commit is ready" in normalized
     assert "NEEDS_HUMAN_DECISION" in prompt
     assert "Return the report through the structured output" in normalized
     assert "your final chat message is not parsed" in normalized
@@ -4737,7 +4720,7 @@ def test_dispatch_one_fixer_prompt_rechecks_the_declaration_before_the_sentinel(
         "Re-check this assessment against the final diff",
         "Green commands are necessary but not sufficient",
         "Audit call sites, operating modes, failure and interrupted states",
-        "every required verification command passes, and the push succeeds",
+        "every required verification command passes, and the local commit is ready",
     ):
         assert clause in normalized
 
@@ -4895,9 +4878,8 @@ def test_dispatch_one_fixer_resolves_its_bound_skill_from_the_install(
 
     The doc ships with the pipeline, so the operator's installed copy is the
     right one for every target by construction. Probing the fixer's own
-    worktree — a detached checkout of a PR head in a repository the pipeline
-    does not own — asked a question with one answer everywhere but here, and
-    escalated every fix dispatch on every adopter.
+    worktree for that doc failed on adopters whose staged PR did not
+    include a copy of the pipeline.
     """
     import pipeline  # type: ignore[import-untyped]
     from tick import TickLog, _dispatch_one_fixer  # type: ignore[import-untyped]
@@ -5088,17 +5070,17 @@ def test_dispatch_one_implementer_prompt_gates_completion_on_definition_of_done(
     doc = pipeline.skill_doc_path("definition-of-done")
     phase_a = prompt.index(f"Before your first edit, invoke `pr-pipeline:definition-of-done` through the native Skill tool (installed source `{doc}`) and run its Phase A")
     phase_b = prompt.index("before you commit, run the skill's Phase B")
-    commit = prompt.index("Commit, then push")
+    commit = prompt.index("Prepare one local commit")
     assert phase_a < phase_b < commit, (
         "the prompt must order Phase A, then Phase B, then the commit"
     )
     assert (
         "put the skill's Phase B evidence block, with `Proved at:` naming the "
-        "pushed head, under `## Test coverage`"
+        "local head, under `## Test coverage`"
     ) in prompt
     assert (
         "Only output IMPLEMENTATION_COMPLETE after every verification command "
-        "the repository prescribes passes, the push succeeds, and "
+        "the repository prescribes passes, the local commit is ready, and "
         "`.pr-body.md` carries the Phase B evidence block"
     ) in prompt
     # The skill's own exit for a change with no runtime claim, so a doc-only
@@ -6867,14 +6849,12 @@ def test_engine_allowed_tools_invents_no_grant_the_operator_removed(
     cfg.write_text("[defaults]\nverify_tools = []\n", encoding="utf-8")
     monkeypatch.setenv("PR_PIPELINE_CONFIG", str(cfg))
 
-    allowed = tick._engine_allowed_tools(tick._implementer_push_permission())
+    allowed = tick._engine_allowed_tools()
 
     assert "pytest" not in allowed
     assert "npm" not in allowed
     assert "  " not in allowed
-    assert allowed == (
-        f"{tick._ENGINE_ALLOWED_TOOLS_BASE} {tick._implementer_push_permission()}"
-    )
+    assert allowed == tick._ENGINE_ALLOWED_TOOLS_BASE
 
 
 def test_engine_verify_tools_come_from_operator_config(
@@ -6989,10 +6969,8 @@ def test_engine_allowed_tools_carries_the_verification_grant() -> None:
     """
     import tick
 
-    allowed = tick._engine_allowed_tools(tick._implementer_push_permission())
+    allowed = tick._engine_allowed_tools()
 
     for entry in tick._engine_verify_tools():
         assert entry in allowed, f"allowlist is missing the grant {entry!r}"
-    assert tick._implementer_push_permission() in allowed
-    # The git surface stays exact: no wildcard push crept in alongside.
-    assert "Bash(git push *)" not in allowed
+    assert "Bash(git push" not in allowed

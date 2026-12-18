@@ -345,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Base branch tip at dispatch (for drift detection)",
     )
     p_run.add_argument("--head-sha", required=True, help="Pinned head SHA")
-    p_run.add_argument("--fix-round", default="", help="Pinned no-change fixer round")
+    p_run.add_argument("--fix-round", default="", help="Pinned fixer round")
     p_run.add_argument("--report-protocol-version", type=int, choices=[pipeline.review_reports.VERSION])
     p_run.add_argument("--pre-label", required=True, help="Pre-dispatch label")
     p_run.add_argument("engine_cmd", nargs=argparse.REMAINDER, help="Engine command after --")

@@ -55,11 +55,6 @@ import codex_write_wrapper  # noqa: E402
 # to check. Its absence from the probe's allowlist is asserted by a test.
 PROBE_COMMAND = "git init"
 
-# The implementer's push grant names a remote. The probe runs outside every
-# target checkout, so it names the conventional one; only the grant's shape
-# matters to what is measured.
-PROBE_REMOTE = "origin"
-
 PROBE_TIMEOUT_SECONDS = 300
 
 PROBE_PROMPT = (
@@ -106,11 +101,9 @@ def probe_allowed_tools(verify_tools: Sequence[str]) -> str:
             permission bodies.
 
     Returns:
-        The engine base grants, those verification grants, and the
-        implementer's exact push grant — composed by the tick itself.
+        The same local Git and verification grants that dispatch uses.
     """
     return tick._engine_allowed_tools(
-        tick._implementer_push_permission(PROBE_REMOTE),
         tuple(f"Bash({tool})" for tool in verify_tools),
     )
 
@@ -1141,12 +1134,12 @@ def check_prereqs(path: str | None = None, impl_engine: str = "claude") -> dict[
 # Under auto the engine allowlist is not a ceiling, and an omitted command is
 # not a denied one. These rules deny force-push, remote-branch deletion, forced
 # refspecs and mirror/prune pushes. Deny outranks allow, so each rule is tested
-# against the implementer's and fixer's own exact push grants.
+# against normal operator pushes and pre-upgrade writer grants.
 #
 # Deletion by an empty-source refspec (`git push origin :branch`) is not
 # covered. The rule for it would end in `:*`, which Claude Code reads as its
 # legacy prefix form — "git push, then anything" — and would deny every
-# stage's own push. `:refs/...` deletions are covered.
+# normal push. `:refs/...` deletions are covered.
 DESTRUCTIVE_GIT_DENY_RULES = (
     "Bash(git push *--force*)",
     "Bash(git push -f*)",

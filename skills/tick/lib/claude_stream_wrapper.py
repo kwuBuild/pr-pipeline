@@ -14,6 +14,7 @@ from typing import Any
 
 import engine_usage
 import fixer_reports
+import review_reports
 
 # Name of the progress-heartbeat file, written next to the engine's
 # ``result.json`` inside its worktree. Its *mtime* is the whole payload: the
@@ -71,6 +72,12 @@ class ProgressHeartbeat:
             pass
 
 
+def record_type(record: object) -> str:
+    """A missing or malformed type could hide the final writer decision."""
+    kind = record.get("type") if isinstance(record, dict) else None
+    return kind if isinstance(kind, str) and kind == kind.strip() else ""
+
+
 def collect_stream(
     stream: Iterable[str],
     heartbeat: ProgressHeartbeat | None = None,
@@ -81,6 +88,8 @@ def collect_stream(
     ``result`` event per segment, each covering only that segment's usage,
     turns and duration. All of them are returned in stream order so
     :func:`aggregate_results` can publish one whole-session result.
+    A malformed event occupies its segment with an explicit failure so
+    aggregation cannot promote an earlier success.
 
     Args:
         stream: The engine's JSONL stdout, one event per line.
@@ -100,17 +109,25 @@ def collect_stream(
         if heartbeat is not None:
             heartbeat.beat()
         try:
-            event = json.loads(line)
+            event = review_reports.loads(line)
         except (ValueError, RecursionError):
-            continue
-        if not isinstance(event, dict):
+            event = None
+        kind = record_type(event)
+        if not kind:
+            # Ignore preamble noise. A damaged event can be the final segment,
+            # so never leave an earlier success as the terminal result.
+            if line.strip() and (results or line.lstrip().startswith("{")):
+                results.append({
+                    "type": "result", "is_error": True,
+                    "result": "Malformed Claude stream event or duplicate JSON field.",
+                })
             continue
         message = event.get("message")
         blocks = message.get("content") if isinstance(message, dict) else None
         for block in blocks if isinstance(blocks, list) else []:
             if not isinstance(block, dict):
                 continue
-            if (event.get("type") == "assistant"
+            if (kind == "assistant"
                     and block.get("type") == "tool_use" and block.get("name") == "Skill"):
                 args = block.get("input")
                 name = args.get("skill") if isinstance(args, dict) else None
@@ -118,13 +135,13 @@ def collect_stream(
                 if (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", name)
                         and isinstance(identity, str) and len(identity) <= 256 and len(pending) < 64):
                     pending[identity] = name
-            elif event.get("type") == "user" and block.get("type") == "tool_result":
+            elif kind == "user" and block.get("type") == "tool_result":
                 identity = block.get("tool_use_id")
                 name = pending.pop(identity, None) if isinstance(identity, str) else None
                 if (name and block.get("is_error", False) is False
                         and name not in skills and len(skills) < 64):
                     skills.append(name)
-        if event.get("type") == "result":
+        if kind == "result":
             results.append(event)
     return results, skills
 

@@ -15,7 +15,7 @@ import pytest
 import reviewer_observability
 import tick
 from test_only_smoke import only_repo, run_tick, write_items
-from test_smoke_loop import loop_repo, GIT_SHIM
+from test_smoke_loop import loop_repo
 
 
 @pytest.fixture
@@ -194,7 +194,6 @@ def test_real_dispatch_supplies_reviewer_heartbeat_and_limits(loop_repo, argumen
     config = Path(env['PR_PIPELINE_CONFIG'])
     config.write_text(config.read_text() + 'review_timeout_seconds=2400\nengine_stall_seconds=900\nengine_stall_startup_grace_seconds=60\n')
     bin_dir = Path(env['PATH'].split(os.pathsep)[0])
-    (bin_dir / 'git').write_text(f'#!{sys.executable}\n' + GIT_SHIM.replace('("main", "fix")', '("main", "fix", "pull/7/head")'))
     (bin_dir / 'codex').write_text(f'#!{sys.executable}\n' + DISPATCH_ENGINE)
     worktree = repo / '.claude/worktrees/pr-7'
     result = run_tick(repo, env, *arguments)

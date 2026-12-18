@@ -156,6 +156,7 @@ def test_full_text_survives_large_context_and_quoted_tokens(github):
     ('review', 'ai:implemented'), ('review', 'ai:revised'),
     ('fix', 'ai:changes-requested'),
 ])
+@pytest.mark.usefixtures("managed_fixer_target")
 def test_dispatch_supplies_complete_files_and_keeps_selected_review_authority(tmp_path, monkeypatch, github, stage, pre_label):
     import tick
     import pipeline

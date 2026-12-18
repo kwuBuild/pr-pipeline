@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 import tick
+from conftest import legacy_writer_marker
 from test_pr_metadata import completed_implementer
 from test_verification_cli import offline_tick, run_tick
 
@@ -182,10 +183,9 @@ def test_hidden_exemption_reason_is_missing(ending):
 @pytest.mark.parametrize("verification", [False, True])
 def test_cli_retry_refreshes_live_evidence_without_duplicates(offline_tick, evidence, repair, verification):
     root, state, cfg, env = offline_tick
+    if not verification:
+        cfg.write_text(cfg.read_text().replace("verify_tools=[]", 'verify_tools=["sh ./check.sh"]'))
     wt = completed_implementer(root, env)
-    marker = json.loads((wt / "dispatch.json").read_text())
-    marker["verification_unconfigured"] = verification
-    (wt / "dispatch.json").write_text(json.dumps(marker))
     (wt / ".pr-body.md").write_text("fix: initial\n\n## Summary\nCloses #7\n")
     data = json.loads(state.read_text())
     data["fail_pr_label"] = True
@@ -208,19 +208,24 @@ def test_cli_retry_refreshes_live_evidence_without_duplicates(offline_tick, evid
     assert not wt.exists()
 
 
-def test_cli_legacy_existing_pr_gets_notice_without_stale_report(offline_tick):
+@pytest.mark.parametrize("pre_upgrade", [False, True])
+def test_cli_existing_pr_requires_genuine_legacy_dispatch(offline_tick, pre_upgrade):
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
-    marker = json.loads((wt / "dispatch.json").read_text())
-    marker["verification_unconfigured"] = False
-    (wt / "dispatch.json").write_text(json.dumps(marker))
+    legacy_writer_marker(wt, pre_upgrade=pre_upgrade)
     (wt / ".pr-body.md").write_text("fix: stale\n\nStale engine report.")
     body = "Human report with hard break.  \n    Indented continuation.\n<!--"
     data = json.loads(state.read_text())
-    data.update(existing_pr=True, body=body, title="Human title", pr_labels=["ai:changes-requested"])
+    data.update(existing_pr=True, body=body, title="Human title",
+                pr_labels=["ai:changes-requested"] if pre_upgrade else [])
     state.write_text(json.dumps(data))
     run_tick(root, env)
     live = json.loads(state.read_text())
+    if not pre_upgrade:
+        assert live["body"] == body and not live["pr_labels"]
+        assert live["labels"] == ["ai:needs-human-decision"]
+        assert (wt / "result.json").exists() and not (root / "published-head").exists()
+        return
     assert live["body"].startswith("> **Implementation evidence missing:")
     assert body in live["body"]
     assert "Stale engine report" not in live["body"]
@@ -233,9 +238,7 @@ def test_cli_legacy_existing_pr_gets_notice_without_stale_report(offline_tick):
 def test_cli_existing_notice_failure_retains_custody(offline_tick, failure):
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
-    marker = json.loads((wt / "dispatch.json").read_text())
-    marker["verification_unconfigured"] = False
-    (wt / "dispatch.json").write_text(json.dumps(marker))
+    legacy_writer_marker(wt)
     data = json.loads(state.read_text())
     data.update(existing_pr=True, body="Current human report.", fault=failure)
     state.write_text(json.dumps(data))

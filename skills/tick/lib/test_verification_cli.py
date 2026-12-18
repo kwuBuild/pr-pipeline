@@ -12,6 +12,8 @@ import time
 import pytest
 
 from test_review_reports import wait_for_engine_result
+from test_smoke_loop import GIT_SHIM
+from conftest import legacy_writer_marker, publication_remote
 
 
 @pytest.fixture
@@ -32,13 +34,7 @@ def offline_tick(tmp_path):
     cfg.write_text('[operator]\nlogin="operator"\n[defaults]\nverify_tools=[]\n[repos."example/project"]\n')
     state = tmp_path / "github.json"
     state.write_text(json.dumps({"labels": ["ai:available"], "pr_labels": [], "body": "", "head": head}))
-    write_peer(bin_dir / "git", f'''
-import os, sys
-args = sys.argv[1:]
-if "fetch" in args:
-    raise SystemExit(0)  # offline origin/main is already seeded
-os.execv({real_git!r}, [{real_git!r}, *args])
-''')
+    write_peer(bin_dir / "git", GIT_SHIM)
     write_peer(bin_dir / "gh", '''
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -50,10 +46,16 @@ fields = args[args.index("--json") + 1] if "--json" in args else ""
 labels = [{"name": label} for label in s["labels"]]
 issue = {"number": 7, "title": "Work", "author": {"login": "operator"},
          "state": "OPEN", "labels": labels, "body": "Implement the task", "closedByPullRequestsReferences": []}
+if s.get("hold_at") == args[:2] and (args[1] == "create" or "--head" in args or "headRepositoryOwner" in fields):
+    s["labels"].append("ai:needs-human-decision")
+    del s["hold_at"]
+    path.write_text(json.dumps(s))
 if args[:2] == ["repo", "view"] and fields == "defaultBranchRef":
     payload = {"defaultBranchRef": {"name": "main"}}
 elif args[:2] == ["issue", "view"]:
     payload = issue
+    if s.get("closed"):
+        payload["state"] = "CLOSED"
 elif args[:2] == ["issue", "list"]:
     label = args[args.index("--label") + 1] if "--label" in args else ""
     payload = [issue] if label in s["labels"] else []
@@ -78,13 +80,39 @@ elif args[:2] == ["issue", "edit"]:
 elif args[:2] == ["pr", "create"]:
     s["title"] = args[args.index("--title") + 1]
     s["existing_pr"] = True
+    s["head"] = (path.parent / "target/published-head").read_text()
     s["body"] = pathlib.Path(args[args.index("--body-file") + 1]).read_text() if "--body-file" in args else args[args.index("--body") + 1]
-    path.write_text(json.dumps(s)); print("https://github.com/example/project/pull/12"); raise SystemExit
+    if "owner_edit" in s:
+        s["body"] = s.pop("owner_edit")
+    path.write_text(json.dumps(s))
+    if s.get("lost_create_response"):
+        raise SystemExit(1)
+    print("https://github.com/example/project/pull/12"); raise SystemExit
 elif args[:2] == ["pr", "view"]:
+    if "headRepositoryOwner" in fields and "confirm_labels" in s:
+        if s.get("adopt_first"):
+            del s["adopt_first"]
+        else:
+            s["pr_labels"] = s.pop("confirm_labels")
+        path.write_text(json.dumps(s))
     payload = {"labels": [{"name": label} for label in s["pr_labels"]],
                "state": "OPEN", "body": s["body"], "headRefOid": s["head"]}
+    if args[2] == "12":
+        payload["number"] = s.get("view_number", 12)
+        payload["state"] = s.get("pr_state", "OPEN")
+    else:
+        payload["number"] = int(args[2])
+    if (path.parent / "target/published-head").exists():
+        payload.update(headRefName=s.get("branch", "agent/issue-7"), baseRefName="main", isCrossRepository=False,
+                       headRepositoryOwner={"login": "example"}, headRepository={"name": "project"})
+    payload = {key: payload[key] for key in fields.split(",") if key in payload}
 elif args[:2] == ["pr", "list"]:
     payload = [{"number": 12, "isCrossRepository": False}] if s.get("existing_pr") else []
+    if "--head" in args:
+        if s.get("pr_state", "OPEN") != "OPEN" and args[args.index("--state") + 1] == "open":
+            payload = []
+        if s.get("replacement"):
+            payload.insert(0, {"number": 13, "isCrossRepository": False})
 elif args[:2] == ["pr", "comment"]:
     s.setdefault("comments", []).append(pathlib.Path(args[args.index("--body-file") + 1]).read_text())
     path.write_text(json.dumps(s))
@@ -121,16 +149,89 @@ else:
     write_peer(bin_dir / "claude", '''
 import json, pathlib, sys
 pathlib.Path("engine-argv.json").write_text(json.dumps(sys.argv[1:]))
-sys.stdin.read()
-print(json.dumps({"type": "result", "is_error": False,
-                  "result": "VERIFICATION_UNCONFIGURED_WAIVER\\nIMPLEMENTATION_COMPLETE"}))
+import subprocess
+pathlib.Path("feature").write_text("current")
+subprocess.run(["git", "add", "feature"], check=True)
+subprocess.run(["git", "commit", "-qm", "feat: feature\\n\\nWhat:\\nFeature\\n\\nWhy:\\nNeeded"], check=True)
+prompt = sys.stdin.read()
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+waiver = "VERIFICATION_UNCONFIGURED_WAIVER\\n" if "VERIFICATION_UNCONFIGURED_WAIVER" in prompt else ""
+event = {"type": "result", "is_error": False,
+         "result": f"Implementation head: {head}\\n{waiver}IMPLEMENTATION_COMPLETE"}
+print(json.dumps(event))
 ''')
     env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+           "LOOP_TEST_GIT": real_git, "LOOP_TEST_ROOT": str(root), "LOOP_TEST_PR_HEAD": "pull/12/head",
            "PR_PIPELINE_CONFIG": str(cfg), "OFFLINE_GITHUB": str(state),
            "PR_PIPELINE_PYTHON": sys.executable,
            "PIPELINE_TRUSTED_AUTHOR": "operator"}
     env.pop("PIPELINE_REPO", None)
+    publication_remote(root, env, fix=False)
     return root, state, cfg, env
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "truncated", "missing-type", "padded-type", "wrong-engine"])
+def test_cli_rejects_ambiguous_claude_completion(offline_tick, defect):
+    root, state, _, env = offline_tick
+    claude = Path(env["PATH"].split(os.pathsep)[0]) / "claude"
+    with claude.open("a") as peer:
+        # The previous segment succeeded. Never fall back to it after bad output.
+        if defect == "duplicate":
+            peer.write("""print('{"result":' + json.dumps(event["result"].replace(head, "a" * 40))
+      + ',' + json.dumps(event)[1:])\n""")
+        elif defect == "truncated":
+            peer.write("print(json.dumps(event)[:-1])\n")
+        elif defect == "missing-type":
+            peer.write('del event["type"]\nprint(json.dumps(event))\n')
+        elif defect == "padded-type":
+            peer.write('print(json.dumps({"type": " result ", "result": "NEEDS_HUMAN_DECISION"}))\n')
+        else:
+            peer.write("""event.update(engine="codex", engine_exit_status=0, turn_completed=True)
+print(json.dumps(event))
+sys.exit(1)
+""")
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_engine_result(work)
+    captured = json.loads((work / "result.json").read_text())
+    run_tick(root, env)
+    assert not (root / "published-head").exists()
+    assert json.loads(state.read_text())["labels"] == ["ai:needs-human-decision"]
+    if defect == "wrong-engine":
+        assert captured["claude_exit_status"] == 1
+    else:
+        assert captured["is_error"] and "IMPLEMENTATION_COMPLETE" not in captured["result"]
+
+
+@pytest.mark.parametrize("defect", ["missing-head", "exit", "waiver", "replaced-marker", "valid"])
+def test_cli_held_implementation_requires_completion_proof(offline_tick, defect):
+    root, state, _, env = offline_tick
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_engine_result(work)
+    result = work / "result.json"
+    payload = json.loads(result.read_text())
+    if defect == "missing-head":
+        payload["result"] = payload["result"].split("\n", 1)[1]
+    elif defect == "exit":
+        payload["claude_exit_status"] = 1
+    elif defect == "waiver":
+        payload["result"] = payload["result"].replace("VERIFICATION_UNCONFIGURED_WAIVER\n", "")
+    elif defect == "replaced-marker":
+        legacy_writer_marker(work, pre_upgrade=False)
+    result.write_text(json.dumps(payload))
+    data = json.loads(state.read_text())
+    data["labels"].append("ai:needs-human-decision")
+    data["closed"] = defect == "exit"
+    state.write_text(json.dumps(data))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    expected = "IMPLEMENTATION_COMPLETE" if defect == "valid" else "unrecognized"
+    assert f"Engine outcome: `{expected}`" in data["comments"][-1]
+    assert data["labels"] == ["ai:needs-human-decision"]
+    assert not (root / "published-head").exists()
+    [archive] = (work.parent / ".harvest-evidence").glob("issue-7-*/result.json")
+    assert json.loads(archive.read_text()) == payload
 
 
 def test_cli_dispatch_and_harvest_empty_verification(offline_tick):
@@ -149,7 +250,232 @@ def test_cli_dispatch_and_harvest_empty_verification(offline_tick):
     cfg.write_text('[operator]\nlogin="operator"\n[defaults]\nverify_tools=["custom-check *"]\n[repos."example/project"]\n')
     run_tick(root, env)
     assert "Verification unconfigured:" in json.loads(state.read_text())["body"]
+    owner = json.loads((root / ".claude/worktrees/.tick-state/publication/pr-12.json").read_text())
+    assert owner["head"] == (root / "published-head").read_text()
+    assert owner["branch"] == "agent/issue-7" and owner["managed"] is True
 
+
+
+@pytest.mark.parametrize("defect", ["replaced", "missing", "abbreviated", "duplicate", "duplicate-key"])
+def test_cli_requires_verified_implementation_head(offline_tick, defect):
+    root, state, _, env = offline_tick
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_engine_result(work)
+    verified = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work, text=True).strip()
+    result = json.loads((work / "result.json").read_text())
+    line = f"Implementation head: {verified}\n"
+    assert line in result["result"]
+    if defect == "replaced":
+        # A different valid, clean sibling commit passes the structural checks.
+        subprocess.run(["git", "switch", "--detach", "HEAD^"], cwd=work, check=True)
+        (work / "other").write_text("unverified")
+        subprocess.run(["git", "add", "other"], cwd=work, check=True)
+        subprocess.run(["git", "commit", "-qm", "feat: other\n\nWhat:\nOther\n\nWhy:\nNeeded"],
+                       cwd=work, check=True)
+    elif defect == "duplicate-key":
+        other = result["result"].replace(verified, "a" * 40)
+        (work / "result.json").write_text('{"result":' + json.dumps(other) + ',' + json.dumps(result)[1:])
+    else:
+        replacement = {"missing": "", "abbreviated": line.replace(verified, verified[:8]),
+                       "duplicate": line * 2}[defect]
+        result["result"] = result["result"].replace(line, replacement)
+        (work / "result.json").write_text(json.dumps(result))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert not (root / "published-head").exists()
+    assert not data.get("existing_pr") and data["labels"] == ["ai:needs-human-decision"]
+    if defect == "duplicate-key":
+        assert "duplicate" in data["comments"][-1].lower()
+    else:
+        assert ("local HEAD" if defect == "replaced" else "Implementation head:") in data["comments"][-1]
+    [receipt] = (work.parent / ".tick-state/publication").glob("*.json")
+    assert json.loads(receipt.read_text())["status"] == "pending"
+
+
+@pytest.mark.parametrize("race", ["prepared", "up-to-date", "rejected"])
+def test_cli_matching_commit_cannot_prove_branch_creation(offline_tick, race):
+    root, state, _, env = offline_tick
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_engine_result(work)
+    [receipt] = (work.parent / ".tick-state/publication").glob("*.json")
+    candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work, text=True).strip()
+    (root / "published-head").write_text(candidate)
+    if race == "prepared":
+        # Resume at the checkpoint immediately before Git ran. A different
+        # actor has already published the same object and opened the PR.
+        record = json.loads(receipt.read_text())
+        receipt.write_text(json.dumps({**record, "status": "prepared", "candidate": candidate}))
+        subprocess.run(["git", "push", env["LOOP_TEST_REMOTE"], f"{candidate}:refs/heads/agent/issue-7"],
+                       cwd=root, check=True, capture_output=True)
+        state.write_text(json.dumps({**json.loads(state.read_text()), "existing_pr": True,
+                                     "head": candidate, "body": "Owner edit"}))
+    else:
+        env["LOOP_TEST_CREATE_RACE"] = race
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert subprocess.check_output(["git", "rev-parse", "refs/heads/agent/issue-7"],
+                                   cwd=env["LOOP_TEST_REMOTE"], text=True).strip() == candidate
+    assert not (receipt.parent / "pr-12.json").exists()
+    assert not data["pr_labels"] and data["labels"] == ["ai:needs-human-decision"]
+    assert data["body"] == ("Owner edit" if race == "prepared" else "")
+    assert json.loads(receipt.read_text())["status"] == "prepared"
+
+
+@pytest.mark.parametrize("when", ["push", "closed", "create", "prepared", "published"])
+def test_cli_issue_authority_through_implementation_handoff(offline_tick, when):
+    root, state, _, env = offline_tick
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_engine_result(work)
+    [receipt] = (work.parent / ".tick-state/publication").glob("*.json")
+    data = json.loads(state.read_text())
+    if when in ("push", "closed"):
+        # Change the originating issue only when the server accepts the ref.
+        hook = root.parent / "remote.git/hooks/post-receive"
+        write_peer(hook, f"""
+import json, pathlib
+state = pathlib.Path({str(state)!r})
+data = json.loads(state.read_text())
+if {when == 'closed'!r}:
+    data["closed"] = True
+else:
+    data["labels"].append("ai:needs-human-decision")
+state.write_text(json.dumps(data))
+""")
+    elif when == "create":
+        state.write_text(json.dumps({**data, "hold_at": ["pr", "create"]}))
+    else:
+        state.write_text(json.dumps({**data, "fail_pr_label": True}))
+        run_tick(root, env)
+        data = json.loads(state.read_text())
+        assert data["existing_pr"] and not data["pr_labels"]
+        # Resume at either durable checkpoint with a hold after reconciliation.
+        record = json.loads(receipt.read_text())
+        if when == "prepared":
+            # This checkpoint predates PR creation.
+            record.pop("handoff_pr", None)
+        receipt.write_text(json.dumps({**record, "status": when}))
+        # One retry needs a notice edit. The other has only the label left.
+        if when == "prepared":
+            data["body"] = "Owner edit"
+        state.write_text(json.dumps({**data, "fail_pr_label": False, "hold_at": ["pr", "view"]}))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data.get("closed") or "ai:needs-human-decision" in data["labels"]
+    assert bool(data.get("existing_pr")) == (when not in ("push", "closed"))
+    assert not data["pr_labels"]
+    if when == "prepared":
+        assert data["body"] == "Owner edit"
+    assert (work / "dispatch.json").is_file() and (work / "result.json").is_file()
+    assert json.loads(receipt.read_text())["candidate"] == (root / "published-head").read_text()
+
+
+@pytest.mark.parametrize("resume,initial,final", [
+    (False, [], ["ai:changes-requested"]),
+    (True, [], ["ai:reviewing"]),
+    (True, ["ai:reviewing"], ["ai:ready-for-human"]),
+    (True, ["ai:implemented"], []),
+])
+def test_cli_pr_workflow_changes_at_confirmation(offline_tick, resume, initial, final):
+    root, state, cfg, env = offline_tick
+    cfg.write_text(cfg.read_text().replace("verify_tools=[]", 'verify_tools=["custom-check *"]'))
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_engine_result(work)
+    data = json.loads(state.read_text())
+    if resume:
+        state.write_text(json.dumps({**data, "fail_pr_label": True}))
+        run_tick(root, env)
+        data = json.loads(state.read_text())
+        assert data["existing_pr"] and not data["pr_labels"]
+    state.write_text(json.dumps({**data, "fail_pr_label": False, "adopt_first": resume,
+                                 "pr_labels": initial, "confirm_labels": final}))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert "confirm_labels" not in data and data["pr_labels"] == final
+    assert data["labels"] == ["ai:implementing"]
+    assert (work / "dispatch.json").exists() and (work / "result.json").exists()
+    # A stable retry may finish the handoff without resetting a progressed PR.
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == (final or ["ai:implemented"])
+    assert not data["labels"] and not (work / "result.json").exists()
+
+
+@pytest.mark.parametrize("lost_response,terminal,replacement", [
+    (False, "CLOSED", False), (False, "MERGED", True),
+    (True, "CLOSED", False), (True, "CLOSED", True), (True, "OPEN", False),
+    (True, "UNKNOWN", False),
+])
+def test_cli_recovery_cannot_replace_implementation_pr(offline_tick, lost_response, terminal, replacement):
+    root, state, cfg, env = offline_tick
+    cfg.write_text(cfg.read_text().replace("verify_tools=[]", 'verify_tools=["custom-check *"]'))
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_engine_result(work)
+    [receipt] = (work.parent / ".tick-state/publication").glob("*.json")
+    data = json.loads(state.read_text())
+    if lost_response:
+        data["lost_create_response"] = True
+    else:
+        data["confirm_labels"] = ["ai:changes-requested"]
+    state.write_text(json.dumps(data))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["existing_pr"] and data["labels"] == ["ai:implementing"]
+    assert (work / "result.json").exists()
+    assert (receipt.parent / "pr-12.json").exists() == (not lost_response)
+    assert json.loads(receipt.read_text())["handoff_pr"] == ("creating" if lost_response else 12)
+    state.write_text(json.dumps({**data, "lost_create_response": False, "pr_state": terminal,
+                                 "existing_pr": terminal != "UNKNOWN",
+                                 "replacement": replacement, "pr_labels": [], "body": "Owner edit"}))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    calls = [json.loads(line) for line in Path(str(state) + ".calls").read_text().splitlines()]
+    assert sum(args[:2] == ["pr", "create"] for args in calls) == 1
+    assert not (receipt.parent / "pr-13.json").exists()
+    if terminal == "OPEN":
+        assert data["pr_labels"] == ["ai:implemented"] and not data["labels"]
+        assert json.loads(receipt.read_text())["handoff_pr"] == 12
+        assert not (work / "result.json").exists()
+    else:
+        assert not any(args[:2] == ["pr", "edit"] for args in calls)
+        assert data["labels"] == ["ai:needs-human-decision"] and not data["pr_labels"]
+        assert data["body"] == "Owner edit"
+        assert list((work.parent / ".harvest-evidence").glob("issue-7-*/result.json"))
+    assert json.loads(receipt.read_text())["candidate"] == (root / "published-head").read_text()
+
+
+@pytest.mark.parametrize("resume,changed", [
+    (False, "closed"), (False, "branch"),
+    (True, "branch"), (True, "number"), (True, "receipt"),
+])
+def test_cli_checks_pr_identity_before_repairing_notices(offline_tick, resume, changed):
+    root, state, _, env = offline_tick
+    run_tick(root, env)
+    wait_for_engine_result(root / ".claude/worktrees/issue-7")
+    if resume:
+        state.write_text(json.dumps({**json.loads(state.read_text()), "fail_pr_label": True}))
+        run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert bool(data.get("existing_pr")) == resume and not data["pr_labels"]
+    if changed == "closed":
+        data["pr_state"] = "CLOSED"
+    elif changed == "branch":
+        data["branch"] = "other"
+    elif changed == "number":
+        data["view_number"] = 13
+    else:
+        receipt = root / ".claude/worktrees/.tick-state/publication/implement-7.json"
+        receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "handoff_pr": True}))
+    data["body" if resume else "owner_edit"] = "Owner edit"
+    state.write_text(json.dumps({**data, "fail_pr_label": False}))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["body"] == "Owner edit"
+    assert not data["pr_labels"] and data["labels"] == ["ai:needs-human-decision"]
 
 
 @pytest.mark.parametrize("permission_mode", ["auto", "dontAsk"])
@@ -175,7 +501,7 @@ def test_cli_implementer_scope_proof_grants(offline_tick, permission_mode):
         assert any(fnmatchcase(command, grant) for grant in grants), (command, grants)
     for command in ("git init", "git reset --hard", "git push origin HEAD --force"):
         assert not any(fnmatchcase(command, grant) for grant in grants), (command, grants)
-    assert [grant for grant in grants if grant.startswith("git push")] == ["git push origin HEAD"]
+    assert [grant for grant in grants if grant.startswith("git push")] == []
     assert not (wt / "skills").exists()
 
 
@@ -308,7 +634,12 @@ def test_cli_warning_survives_existing_pr_and_unclosed_html(offline_tick, existi
     body = REVISED_PR_BODY + "\n<!--"
     if existing:
         data = json.loads(state.read_text())
-        data.update(existing_pr=True, body=body, pr_labels=["ai:changes-requested"])
+        data.update(fail_pr_label=True)
+        state.write_text(json.dumps(data))
+        run_tick(root, env)
+        data = json.loads(state.read_text())
+        assert data["existing_pr"]
+        data.update(fail_pr_label=False, body=body, pr_labels=["ai:changes-requested"])
         state.write_text(json.dumps(data))
     else:
         (wt / ".pr-body.md").write_text("Title\n" + body)

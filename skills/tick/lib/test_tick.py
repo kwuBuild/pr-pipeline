@@ -23,7 +23,7 @@ from types import ModuleType
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-from conftest import legacy_review
+from conftest import implementer_harvest_decision, legacy_review, writer_harvest_decision
 
 import pytest
 
@@ -3199,7 +3199,6 @@ def test_launch_claude_engine_omits_model_flag_by_default(tmp_path: Path) -> Non
             wt_dir=wt_dir,
             result_path=result_path,
             env={"HOME": "/tmp", "PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)",
         )
 
     cmd = popen.call_args[0][0]
@@ -3226,7 +3225,6 @@ def test_launch_claude_engine_uses_explicit_model(tmp_path: Path) -> None:
             wt_dir=wt_dir,
             result_path=result_path,
             env={"HOME": "/tmp", "PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)",
             model="claude-sonnet-4-6",
         )
 
@@ -3261,7 +3259,6 @@ def test_launch_claude_engine_permission_mode(
             wt_dir=wt_dir,
             result_path=result_path,
             env={"HOME": "/tmp", "PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)",
             **({"permission_mode": override} if override is not None else {}),
         )
 
@@ -3292,7 +3289,6 @@ def test_launch_claude_engine_passes_engine_settings(
             wt_dir=str(tmp_path),
             result_path=str(tmp_path / "result.json"),
             env={"HOME": "/tmp", "PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)",
             engine_settings=settings,
         )
 
@@ -3322,7 +3318,6 @@ def test_launch_claude_engine_rejects_unknown_permission_mode(
             wt_dir=str(tmp_path),
             result_path=str(tmp_path / "result.json"),
             env={"HOME": "/tmp", "PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)",
             permission_mode="ask",
         )
 
@@ -3345,7 +3340,6 @@ def test_launch_claude_engine_wires_trusted_stream_wrapper(tmp_path: Path) -> No
             wt_dir=wt_dir,
             result_path=result_path,
             env={"HOME": "/tmp", "PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)",
         )
 
     cmd = popen.call_args[0][0]
@@ -3378,7 +3372,6 @@ def test_launch_claude_engine_points_the_wrapper_at_the_worktree_heartbeat(
             wt_dir=wt_dir,
             result_path=os.path.join(wt_dir, "result.json"),
             env={"HOME": "/tmp", "PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)",
         )
 
     cmd = popen.call_args[0][0]
@@ -3429,7 +3422,6 @@ def test_launch_claude_engine_writes_the_heartbeat_from_a_relative_worktree(
         wt_dir=rel_wt,
         result_path=os.path.join(rel_wt, "result.json"),
         env=dict(os.environ),
-        push_permission="Bash(git push origin HEAD)",
     )
     assert proc is not None
     assert proc.wait(timeout=30) == 0
@@ -3672,6 +3664,7 @@ def test_dispatch_one_implementer_escalates_when_engine_resolve_fails(
     )
 
 
+@pytest.mark.usefixtures("managed_fixer_target")
 def test_dispatch_one_fixer_resolves_model_for_claude_ds(
     tmp_path: Path,
 ) -> None:
@@ -11356,9 +11349,10 @@ def test_implementer_harvest_requires_pinned_base_before_creating_pr(
     wt_dir = tmp_path / "issue-42"
     wt_dir.mkdir()
     (wt_dir / "result.json").write_text('{"result": "IMPLEMENTATION_COMPLETE"}')
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "dispatch_id": "impl-42-1", **base_field,
-    }))
+    decision = implementer_harvest_decision(wt_dir)
+    marker = json.loads((wt_dir / "dispatch.json").read_text())
+    del marker["base_ref"]
+    (wt_dir / "dispatch.json").write_text(json.dumps({**marker, **base_field}))
     log = mock.Mock()
     with (
         mock.patch("tick.gh_json", return_value=[]),
@@ -11369,16 +11363,16 @@ def test_implementer_harvest_requires_pinned_base_before_creating_pr(
         mock.patch("tick._converge_pipeline_labels", return_value=True) as converge,
         mock.patch("tick._bound_failed_harvest") as failed,
     ):
-        tick._harvest_one_implementer({"pr_number": 42}, str(tmp_path), tick_log=log)
+        tick._harvest_one_implementer(decision, str(tmp_path), tick_log=log)
 
     create.assert_not_called()
     relabel_mock.assert_not_called()
     converge.assert_not_called()
-    failed.assert_called_once()
+    failed.assert_not_called()  # No retry budget belongs to an unknown dispatch.
     assert (wt_dir / "dispatch.json").exists()
     assert (wt_dir / "result.json").exists()
     assert any(
-        "base_ref" in call.kwargs.get("reason", "")
+        call.kwargs.get("action") == "corrupt_marker_escalate"
         for call in log.log.call_args_list
     )
 
@@ -11398,28 +11392,7 @@ def test_harvest_one_implementer_creates_pr_on_create_pr_action(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "implement",
-        "pr_number": 42,
-        "deadline": 9999999999.0,
-        "base_ref": base_ref,
-        "base_sha": "abc123",
-        "head_sha": "",
-        "pre_label": "ai:available",
-        "dispatch_id": "d-42",
-        "pid": 12345,
-        "start_time": 9999999999.0,
-        "pgid": 12345,
-    }))
-
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, base_ref=base_ref, dispatch_id="d-42")
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
@@ -11445,6 +11418,7 @@ def test_harvest_one_implementer_creates_pr_on_create_pr_action(
     # Verify pipeline.harvest_implementation was called with result content
     harvest_impl.assert_called_once_with(
         engine="claude",
+        dispatch_id="d-42",
         verification_unconfigured=False,
         result='{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
         pre_label="ai:available",
@@ -11495,16 +11469,10 @@ def test_harvest_one_implementer_resumes_handoff_for_existing_pr(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude", "stage": "implement", "pr_number": 42,
-        "deadline": 9999999999.0, "base_ref": base_ref, "base_sha": "abc123",
-        "head_sha": "", "pre_label": "ai:available", "dispatch_id": "d-42",
-        "pid": 12345, "start_time": 9999999999.0, "pgid": 12345,
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, base_ref="master", dispatch_id="d-42")
+    if not base_ref:
+        marker = json.loads((wt_dir / "dispatch.json").read_text())
+        (wt_dir / "dispatch.json").write_text(json.dumps({**marker, "base_ref": ""}))
 
     def gh_text_side_effect(*args: str, **_kwargs: object) -> str:
         raise AssertionError(f"unexpected gh_text call: {args}")
@@ -11515,6 +11483,7 @@ def test_harvest_one_implementer_resumes_handoff_for_existing_pr(
     }
     gh_json_reads: list[object] = [
         [{"number": 99, "isCrossRepository": False}], snapshot, snapshot,
+        {"state": "OPEN", "labels": [{"name": "ai:implementing"}]},
     ]
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
@@ -11532,6 +11501,11 @@ def test_harvest_one_implementer_resumes_handoff_for_existing_pr(
                             decision, str(wt_root), tick_log=None, attempts=None,
                         )
 
+    if not base_ref:
+        relabel_mock.assert_not_called()
+        converge_mock.assert_not_called()
+        assert (wt_dir / "result.json").exists()
+        return
     relabel_mock.assert_called_once_with("pr", 99, "", "ai:implemented")
     converge_mock.assert_called_once_with(
         "issue", 42, "",
@@ -11555,16 +11529,7 @@ def test_harvest_one_implementer_resume_preserves_progressed_pr_state(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude", "stage": "implement", "pr_number": 42,
-        "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc123",
-        "head_sha": "", "pre_label": "ai:available", "dispatch_id": "d-42",
-        "pid": 12345, "start_time": 9999999999.0, "pgid": 12345,
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-42")
 
     def gh_text_side_effect(*args: str, **_kwargs: object) -> str:
         raise AssertionError(f"unexpected gh_text call: {args}")
@@ -11614,21 +11579,14 @@ def test_harvest_one_implementer_resume_ignores_cross_repository_pr(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude", "stage": "implement", "pr_number": 42,
-        "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc123",
-        "head_sha": "", "pre_label": "ai:available", "dispatch_id": "d-42",
-        "pid": 12345, "start_time": 9999999999.0, "pgid": 12345,
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-42")
 
     fork_only = [{"number": 666, "isCrossRepository": True}]
     created: list[tuple[str, ...]] = []
 
     def gh_json_side_effect(*args: str, **_kwargs: object) -> object:
+        if args[:2] == ("issue", "view"):
+            return {"state": "OPEN", "labels": [{"name": "ai:implementing"}]}
         if args[:2] == ("pr", "list"):
             return fork_only
         raise AssertionError(f"unexpected gh_json call: {args}")
@@ -11679,16 +11637,7 @@ def test_harvest_one_implementer_resume_retries_on_malformed_label_read(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude", "stage": "implement", "pr_number": 42,
-        "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc123",
-        "head_sha": "", "pre_label": "ai:available", "dispatch_id": "d-42",
-        "pid": 12345, "start_time": 9999999999.0, "pgid": 12345,
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-42")
 
     gh_json_reads: list[object] = [
         [{"number": 99, "isCrossRepository": False}],
@@ -11729,16 +11678,7 @@ def test_harvest_one_implementer_fails_closed_when_pr_lookup_fails(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude", "stage": "implement", "pr_number": 42,
-        "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc123",
-        "head_sha": "", "pre_label": "ai:available", "dispatch_id": "d-42",
-        "pid": 12345, "start_time": 9999999999.0, "pgid": 12345,
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-42")
 
     def gh_json_side_effect(*args: str, **_kwargs: object) -> object:
         if args[:2] == ("pr", "list"):
@@ -11791,28 +11731,7 @@ def test_harvest_one_implementer_logs_failed_label_removal(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "implement",
-        "pr_number": 42,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "abc123",
-        "head_sha": "",
-        "pre_label": "ai:available",
-        "dispatch_id": "d-42",
-        "pid": 12345,
-        "start_time": 9999999999.0,
-        "pgid": 12345,
-    }))
-
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-42")
 
     log_dir = str(tmp_path / "tick-log")
     os.makedirs(log_dir)
@@ -11869,20 +11788,7 @@ def test_harvest_one_implementer_uses_valid_pr_body_file(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "implement",
-        "pr_number": 42,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "abc123",
-        "head_sha": "",
-        "pre_label": "ai:available",
-        "dispatch_id": "d-42",
-        "pid": 12345,
-        "start_time": 9999999999.0,
-        "pgid": 12345,
-    }))
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-42")
     (wt_dir / ".pr-body.md").write_text(
         "Implement PWA icon pipeline\n\n"
         "## Summary\n"
@@ -11901,14 +11807,6 @@ def test_harvest_one_implementer_uses_valid_pr_body_file(
         "## Test plan\n"
         "- [x] `uv run pytest`\n",
     )
-
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 42,
-    }
 
     captured: dict[str, object] = {}
 
@@ -12050,17 +11948,7 @@ def test_harvest_one_implementer_clears_custody_before_reviewer_dispatch(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude", "stage": "implement", "pr_number": 42,
-        "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc123",
-        "head_sha": "", "pre_label": "ai:available", "dispatch_id": "d-42",
-        "pid": 12345, "start_time": 9999999999.0, "pgid": 12345,
-    }))
-
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 42,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-42")
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
@@ -12110,15 +11998,7 @@ def test_harvest_one_implementer_escalates_on_escalate_action(
     )
     # A harvest decision is only reachable behind a valid marker, whose
     # dispatch id the terminal-intent record binds.
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "impl-7-1"}))
-
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
@@ -12165,15 +12045,7 @@ def test_harvest_one_implementer_requeues_transient_result(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "You've hit your session limit"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-quota",
-        "engine": "claude",
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-quota")
     attempts = Attempts(str(wt_root), "issue-")
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
@@ -12219,15 +12091,7 @@ def test_harvest_one_implementer_retains_attempt_on_relabel_failure(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "You've hit your session limit"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-quota",
-        "engine": "claude",
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-quota")
     attempts = Attempts(str(wt_root), "issue-")
 
     with mock.patch("tick.time.time", return_value=1_800_000_000.0):
@@ -12260,15 +12124,7 @@ def test_harvest_one_implementer_does_not_relabel_before_cooldown_persists(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "You've hit your session limit"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-quota",
-        "engine": "claude",
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-quota")
     attempts = Attempts(str(wt_root), "issue-")
 
     with mock.patch("tick.EngineCooldowns.start", side_effect=OSError("disk full")):
@@ -12302,15 +12158,7 @@ def test_harvest_one_implementer_fails_closed_on_corrupt_cooldown_state(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "You've hit your session limit"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-quota",
-        "engine": "claude",
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-quota")
     attempts = Attempts(str(wt_root), "issue-")
 
     with mock.patch("tick.relabel") as relabel_mock:
@@ -12339,15 +12187,7 @@ def test_harvest_one_implementer_escalates_when_attempt_persistence_fails(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "You've hit your session limit"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-quota",
-        "engine": "claude",
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-quota")
     attempts = Attempts(str(wt_root), "issue-")
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
@@ -12404,15 +12244,7 @@ def test_harvest_one_implementer_escalates_third_transient_result(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "You've hit your session limit"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-quota-3",
-        "engine": "claude",
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-quota-3")
     attempts = Attempts(str(wt_root), "issue-")
     attempts.incr(7)
     attempts.incr(7)
@@ -12473,15 +12305,7 @@ def test_harvest_one_implementer_archives_before_transient_exhaustion_label(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "You've hit your session limit"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-quota-3",
-        "engine": "claude",
-    }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-quota-3")
     attempts = Attempts(str(wt_root), "issue-")
     attempts.incr(7)
     attempts.incr(7)
@@ -12516,12 +12340,8 @@ def test_harvest_one_implementer_logs_skills_used(
         "skill_usage_status": "active",
     }))
     dispatch_id = "impl-7-test"
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": dispatch_id}))
+    decision = implementer_harvest_decision(wt_dir, dispatch_id=dispatch_id)
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
@@ -12562,10 +12382,7 @@ def test_harvest_one_implementer_logs_empty_skills_when_log_missing(
     wt_dir.mkdir()
     (wt_dir / "result.json").write_text(json.dumps({"result": "done"}))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir)
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
@@ -12574,9 +12391,7 @@ def test_harvest_one_implementer_logs_empty_skills_when_log_missing(
             "label": "ai:needs-human-decision",
             "sentinel": None,
         }
-        with mock.patch(
-            "tick._converge_pipeline_labels", return_value=True,
-        ):
+        with mock.patch("tick._complete_escalate_transition", return_value=False):
             _harvest_one_implementer(
                 decision, str(wt_root), tick_log=tick_log, attempts=None,
             )
@@ -12611,24 +12426,10 @@ def test_harvest_one_implementer_archives_evidence_on_escalation(
         ],
     }
     (wt_dir / "result.json").write_text(json.dumps(result))
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "implement",
-        "pr_number": 7,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "abc",
-        "head_sha": "abc",
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-test",
-    }))
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-test")
     (wt_dir / "stderr.log").write_text("stderr details\n")
     (wt_dir / "prompt.txt").write_text("prompt details\n")
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
     def assert_complete_archive_before_relabel(*_args: object, **_kwargs: object) -> bool:
@@ -12690,10 +12491,7 @@ def test_harvest_one_implementer_retains_scratch_when_evidence_copy_fails(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "Blocked. NEEDS_HUMAN_DECISION"}),
     )
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir)
 
     with mock.patch("tick.shutil.copy2", side_effect=OSError("disk full")):
         with mock.patch("tick.relabel") as relabel_mock:
@@ -12726,11 +12524,7 @@ def test_harvest_one_implementer_retains_label_when_archive_move_fails(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "Blocked. NEEDS_HUMAN_DECISION"}),
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "impl-7-1"}))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = implementer_harvest_decision(wt_dir)
 
     with mock.patch("tick.os.rename", side_effect=OSError("cross-device move")):
         with mock.patch(
@@ -12760,15 +12554,8 @@ def test_harvest_one_implementer_skips_cleanup_on_gh_failure(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE"}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({"base_ref": "main"}))
+    decision = implementer_harvest_decision(wt_dir)
 
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 3,
-    }
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
@@ -12813,13 +12600,7 @@ def test_harvest_one_implementer_returns_early_when_result_missing(
     wt_dir.mkdir()
     # No result.json written
 
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 5,
-    }
+    decision = implementer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         with mock.patch("tick.cleanup_scratch") as cleanup_mock:
@@ -12847,40 +12628,17 @@ def test_harvest_implementers_routes_harvest_decisions_to_helper(
     (wt_dir / "result.json").write_text(
         '{"result": "IMPLEMENTATION_COMPLETE"}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "implement",
-        "pr_number": 99,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "abc",
-        "head_sha": "",
-        "pre_label": "ai:available",
-        "dispatch_id": "d-99",
-        "pid": 12345,
-        "start_time": 9999999999.0,
-        "pgid": 12345,
-    }))
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="d-99")
+    with (
+        mock.patch("tick.gh_text", side_effect=["99", "OPEN"]),
+        mock.patch("tick.gh_json", return_value={"labels": [{"name": "ai:implementing"}]}),
+        mock.patch("tick._harvest_one_implementer") as harvest,
+    ):
+        result = harvest_implementers(tick_log=None, target=None, wt_root=str(wt_root))
 
-    # Set up GH label state: issue 99 is OPEN with ai:implementing
-    with mock.patch("tick.gh_text") as gh_text_mock:
-        gh_text_mock.side_effect = [
-            "OPEN",                                 # lifecycle check
-            "https://github.com/test-owner/test-repo/pull/100\n",  # PR create
-        ]
-        with mock.patch("tick.gh_json") as gh_json_mock:
-            gh_json_mock.return_value = {
-                "labels": [{"name": "ai:implementing"}],
-            }
-            with mock.patch("tick.cleanup_scratch"):
-                with mock.patch("tick.relabel"):
-                    with mock.patch("tick.gh"):
-                        result = harvest_implementers(
-                            tick_log=None, target=None, wt_root=str(wt_root),
-                        )
-
-    # reconcile_ok — the harvest path should execute
     assert result is True
+    harvest.assert_called_once()
+    assert harvest.call_args.args[0]["reconciled_marker"] == decision["reconciled_marker"]
 
 
 # --- Reviewer harvest side effects ---
@@ -13881,13 +13639,7 @@ def test_harvest_one_implementer_escalates_after_repeated_gh_failures(
     for _ in range(3):
         attempts.incr(3)
 
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 3,
-    }
+    decision = implementer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
@@ -13920,7 +13672,7 @@ def test_harvest_one_implementer_escalates_after_repeated_gh_failures(
     assert "ai:needs-human-decision" in bodies[0]
     assert not wt_dir.is_dir(), "scratch must be cleaned after escalation"
     implementer_archives = list(
-        (wt_root / ".harvest-evidence").glob("issue-3-unknown"),
+        (wt_root / ".harvest-evidence").glob("issue-3-impl-3-1"),
     )
     assert len(implementer_archives) == 1
     assert (implementer_archives[0] / "result.json").is_file()
@@ -13944,13 +13696,7 @@ def test_harvest_one_implementer_increments_attempts_on_gh_failure(
 
     attempts = Attempts(str(wt_root), "issue-")
 
-    decision: dict[str, object] = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 3,
-    }
+    decision = implementer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
@@ -13992,10 +13738,8 @@ def test_harvest_one_fixer_escalates_after_repeated_relabel_failures(
     for _ in range(3):
         attempts.incr(7)
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-7-1"}))
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
         harvest_fix.return_value = {
@@ -14019,9 +13763,7 @@ def test_harvest_one_fixer_escalates_after_repeated_relabel_failures(
     )
     assert len(bodies) == 1, "the capped escalation must explain itself"
     assert not wt_dir.is_dir(), "scratch must be cleaned after escalation"
-    fixer_archives = list((wt_root / ".harvest-evidence").glob("pr-7-unknown"))
-    assert len(fixer_archives) == 1
-    assert (fixer_archives[0] / "result.json").is_file()
+    assert (wt_root / ".harvest-evidence/pr-7-fix-7-1/result.json").is_file()
     assert attempts.read(7) == 0, "attempt counter must be cleared"
 
 
@@ -14343,10 +14085,7 @@ def test_harvest_one_fixer_rechecks_and_relabels(
         "pgid": 12345,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch(
         "tick.gh_json", return_value={"headRefOid": "a" * 40},
@@ -14378,6 +14117,7 @@ def test_harvest_one_fixer_rechecks_and_relabels(
         review_sha256="",
         approved_input_sha256="",
         report_protocol_version=None, review_handoff=None, report_transport=None,
+        publication_error="",
     )
     converge_mock.assert_called_once_with(
         "pr", 12, "ai:revised",
@@ -14422,10 +14162,7 @@ def test_harvest_one_fixer_escalates_when_head_unchanged(
         "pgid": 12345,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
     with mock.patch(
@@ -14475,10 +14212,7 @@ def test_harvest_one_fixer_retains_marker_on_failed_head_read(
         "head_sha": "d" * 40,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     for payload in (
         subprocess.CalledProcessError(1, ["gh"]),
@@ -14518,10 +14252,7 @@ def test_harvest_one_fixer_retains_marker_on_malformed_head_payload(
         "head_sha": "d" * 40,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     for payload in ([], "oid", {"headRefOid": 7}, {"headRefOid": ""}, {}):
         with mock.patch("tick.gh_json", return_value=payload):
@@ -14558,10 +14289,7 @@ def test_harvest_one_fixer_rechecks_when_head_advanced(
         "head_sha": "d" * 40,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch(
         "tick.gh_json", return_value={"headRefOid": "e" * 40},
@@ -14613,10 +14341,7 @@ def test_harvest_one_fixer_skips_head_read_without_marker_head(
         "engine": "claude",
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.gh_json") as gh_json_mock:
         with mock.patch("tick.gh"):
@@ -14651,10 +14376,7 @@ def test_harvest_one_fixer_escalates(
     )
     (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-8-1"}))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
         harvest_fix.return_value = {
@@ -14696,10 +14418,7 @@ def test_harvest_one_fixer_posts_comment_before_relabel(tmp_path: Path) -> None:
         "head_sha": "d" * 40,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     calls: list[str] = []
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
@@ -14742,10 +14461,7 @@ def test_harvest_one_fixer_failed_post_blocks_relabel(tmp_path: Path) -> None:
         "head_sha": "d" * 40,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
         with mock.patch(
@@ -14790,10 +14506,7 @@ def test_harvest_one_fixer_does_not_repost_after_relabel_failure(
         "head_sha": "d" * 40,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
@@ -14849,10 +14562,7 @@ def test_harvest_one_fixer_reposts_when_the_retry_changes_the_decision(
         "head_sha": "d" * 40,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
     with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
@@ -14909,10 +14619,7 @@ def test_harvest_one_fixer_starts_the_configured_transient_cooldown(
         "dispatch_id": "fix-8-quota",
         "engine": "claude-ds",
     }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.time.time", return_value=1_800_000_000.0), \
             mock.patch("tick.gh"), \
@@ -14974,10 +14681,7 @@ def test_harvest_one_fixer_posts_no_comment_on_transient_retry(
         "engine": "claude",
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.gh") as gh_mock:
         with mock.patch("tick._converge_pipeline_labels", return_value=True):
@@ -15022,10 +14726,7 @@ def test_harvest_one_fixer_ignores_branch_controlled_receipt(
     # Branch content masquerading as a controller receipt.
     (wt_dir / "fix-comment.posted").write_text("posted\n")
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
@@ -15059,13 +14760,9 @@ def test_harvest_one_fixer_reposts_for_a_later_dispatch(tmp_path: Path) -> None:
             "head_sha": "d" * 40,
         }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 12,
-    }
-
     bodies: list[str] = []
     write_marker("fix-12-1")
+    decision = writer_harvest_decision(wt_dir)
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
             with mock.patch("tick._converge_pipeline_labels", return_value=True):
@@ -15076,6 +14773,7 @@ def test_harvest_one_fixer_reposts_for_a_later_dispatch(tmp_path: Path) -> None:
             assert len(bodies) == 1
 
             write_marker("fix-12-2")
+            decision = writer_harvest_decision(wt_dir)
             with mock.patch("tick._converge_pipeline_labels", return_value=True):
                 with mock.patch("tick.cleanup_scratch"):
                     _harvest_one_fixer(
@@ -15115,10 +14813,7 @@ def test_harvest_one_fixer_cap_escalation_posts_superseding_comment(
     for _ in range(3):
         attempts.incr(7)
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
@@ -15174,10 +14869,7 @@ def test_harvest_one_fixer_resumes_the_cap_after_a_failed_terminal_relabel(
     for _ in range(3):
         attempts.incr(7)
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
     # The cap's relabel never landed, so the PR still carries the fixer's own
@@ -16700,17 +16392,9 @@ def test_implementer_escalate_finalize_failure_resumes_next_tick_not_held_replay
     (wt_dir / "result.json").write_text(
         '{"result": "NEEDS_HUMAN_DECISION", "exit_status": 0}',
     )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:available",
-        "dispatch_id": "impl-7-1",
-        "engine": "claude",
-    }))
+    decision = implementer_harvest_decision(wt_dir)
     attempts = Attempts(str(wt_root), "issue-")
     tick_log = TickLog.open(str(tmp_path / "logs"))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
 
     # Tick 1: the escalate's relabel lands, the final archive move fails.
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
@@ -16790,10 +16474,7 @@ def test_fixer_escalate_finalize_failure_resumes_next_tick_not_held_replay(
     }))
     attempts = Attempts(str(wt_root))
     tick_log = TickLog.open(str(tmp_path / "logs"))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = writer_harvest_decision(wt_dir)
     bodies: list[str] = []
 
     # Tick 1: the fixer comment posts, the escalate's relabel lands, and the
@@ -16887,10 +16568,7 @@ def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
         "failures": 4,
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies([])):
@@ -16943,10 +16621,7 @@ def test_harvest_one_fixer_gates_its_escalation_comment_on_the_terminal_intent(
     }))
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = writer_harvest_decision(wt_dir)
     bodies: list[str] = []
     # The gate's own failure modes are covered by the transient-exhaustion
     # probe's real OSError; what this test pins is the ordering around it, so
@@ -17021,10 +16696,7 @@ def test_harvest_one_fixer_retires_a_malformed_intent_from_an_earlier_dispatch(
         "stage": "fix",
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies([])):
@@ -17072,10 +16744,7 @@ def test_harvest_one_fixer_cap_escalation_relabels_when_post_fails(
     for _ in range(3):
         attempts.incr(7)
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 7,
-    }
+    decision = writer_harvest_decision(wt_dir)
 
     # Every post fails; the escalate branch's own post failure routes straight
     # into the cap, where the escalation post fails too.
@@ -17116,10 +16785,7 @@ def test_harvest_one_fixer_requeues_transient_result(tmp_path: Path) -> None:
         "dispatch_id": "fix-8-quota",
         "engine": "claude",
     }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    decision = writer_harvest_decision(wt_dir)
     attempts = Attempts(str(wt_root))
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
@@ -17167,10 +16833,7 @@ def test_harvest_one_fixer_escalates_third_transient_result(tmp_path: Path) -> N
         "dispatch_id": "fix-8-quota-3",
         "engine": "claude",
     }))
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    decision = writer_harvest_decision(wt_dir)
     attempts = Attempts(str(wt_root))
     attempts.incr(8)
     attempts.incr(8)
@@ -17241,10 +16904,7 @@ def test_harvest_one_fixer_archives_evidence_on_escalation(
         "dispatch_id": "fix-8-test",
     }))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    decision = writer_harvest_decision(wt_dir)
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
     def assert_complete_archive_before_relabel(*_args: object, **_kwargs: object) -> bool:
@@ -17302,10 +16962,7 @@ def test_harvest_one_fixer_logs_skills_used(tmp_path: Path) -> None:
     dispatch_id = "fix-8-telemetry"
     (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": dispatch_id}))
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    decision = writer_harvest_decision(wt_dir)
     tick_log = TickLog.open(str(tmp_path / "logs"))
 
     with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
@@ -17340,10 +16997,8 @@ def test_harvest_one_fixer_retains_scratch_when_evidence_copy_fails(
     (wt_dir / "result.json").write_text(
         json.dumps({"result": "Blocked. NEEDS_HUMAN_DECISION"}),
     )
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 8,
-    }
+    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-8-1"}))
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.shutil.copy2", side_effect=OSError("disk full")):
         with mock.patch("tick.gh"):
@@ -17372,10 +17027,8 @@ def test_harvest_one_fixer_skips_cleanup_on_relabel_failure(
         '{"result": "FIXES_PUSHED_RECHECK_NEEDED"}',
     )
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 4,
-    }
+    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-4-1"}))
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
         harvest_fix.return_value = {
@@ -17406,10 +17059,8 @@ def test_harvest_one_fixer_returns_early_when_result_missing(
     wt_dir.mkdir()
     # No result.json
 
-    decision: dict[str, object] = {
-        "action": "harvest", "label": "", "kill": False,
-        "identity": "matched", "pr_number": 6,
-    }
+    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-6-1"}))
+    decision = writer_harvest_decision(wt_dir)
 
     with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
         with mock.patch("tick.cleanup_scratch") as cleanup_mock:
@@ -18613,6 +18264,7 @@ def test_dispatch_one_implementer_escalates_when_label_flip_fails_and_kill_fails
     )
 
 
+@pytest.mark.usefixtures("managed_fixer_target")
 def test_dispatch_one_fixer_escalates_when_label_flip_fails_and_kill_fails(
     tmp_path: Path,
 ) -> None:
@@ -18662,6 +18314,7 @@ def test_dispatch_one_fixer_escalates_when_label_flip_fails_and_kill_fails(
     )
 
 
+@pytest.mark.usefixtures("managed_fixer_target")
 def test_dispatch_one_fixer_escalates_when_engine_resolve_fails(
     tmp_path: Path,
 ) -> None:
@@ -23007,7 +22660,7 @@ def gh_json_no_holds(*args: str, **_kwargs: object) -> object:
     a malformed payload that correctly fails closed.
     """
     if len(args) > 1 and args[1] == "view":
-        return {"labels": []}
+        return {"state": "OPEN", "labels": []}
     return []
 
 

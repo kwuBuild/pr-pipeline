@@ -4,24 +4,27 @@ Commit hygiene in this repo is a hard requirement.
 
 ## Default History Shape
 
-Keep revisions inspectable during review and put one commit per PR on `main`.
+Keep one current commit per PR so GitHub's default squash message describes
+the complete change. Reviewers use the PR discussion for the revision history.
 
-1. Before opening a PR, prepare one clean implementation commit containing only
-   the intended task changes relative to the fetched base. Remove unrelated or
-   older task commits before publication.
-2. After the PR opens, append one focused commit for each revision round that
-   changes files. This applies to manual authors and pipeline fixers. Preserve
-   published commits so the owner and reviewer can inspect each revision.
-   Do not amend, squash, or rebase published commits to fold in review fixes.
-3. A revision that needs no changes creates no commit and makes no push. Report
-   the assessment and verification instead.
-4. The owner uses **Squash and merge** after review and required checks. The
-   resulting commit on `main` represents the whole PR, including its revisions.
-   The pipeline does not merge the PR or squash its published history.
+1. Fetch the actual target branch. Reapply the full PR change on its tip,
+   preserve upstream work and resolve the findings. Check the entire diff
+   and run the required verification. Stop for owner input on conflicts.
+2. For the implementation and each changed revision, prepare one commit whose
+   only parent is that base tip. Refresh the subject and both body sections
+   to describe the final behavior and rationale. Remove obsolete approaches.
+   If only the message is wrong, correct it with the same staged PR tree.
+   A change to whitespace or commit metadata alone does not count as a fix.
+   Record the findings, alternatives and verification for each round on the PR.
+3. For an existing branch, verify ownership and rewrite permission before
+   replacing history. Use the original remote head in an explicit lease under
+   the [PR guidelines](pr-guidelines.md#revising-and-merging). Respect target
+   policy and branch protection. Never switch to appending commits on failure.
+4. A no-change response creates no commit and makes no push. Explain the
+   decision and verification on the PR. Only the owner can merge.
 
-An explicit owner request can select a different history shape. A dispatched
-fixer still follows its pinned push authority; a different history requirement
-does not grant it permission to rewrite the remote branch.
+A dispatched writer follows its original dispatch contract. For new work the
+[controller publishes the commit](../../skills/tick/README.md#revision-commits-and-review-scope).
 
 ## Commit Subject Format
 
@@ -74,12 +77,10 @@ Before publishing an implementation or revision commit, or asking the owner to m
    ```bash
    git log --format=fuller origin/main..HEAD
    ```
-4. Confirm each task commit includes a `What:` and `Why:` body.
+4. Confirm one commit, its sole parent and its complete `What:` and `Why:` body.
+   Check `git log -1 --format=%P HEAD` against `git rev-parse origin/main`.
 
-Correct an unpublished commit before pushing it. Do not amend published
-commits to repair their messages; identify the discrepancy for the owner. The
-owner should check the final squash commit's subject and body against these
-same rules and describe the complete PR, not only the last fixer change.
+Before merging, the owner checks the squash preview against the final PR.
 
 ## Examples
 

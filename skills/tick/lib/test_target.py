@@ -259,6 +259,7 @@ def test_pr_title_cannot_change_github_routing(monkeypatch, title):
 @pytest.mark.parametrize("stage", ["implement", "fix"])
 def test_dispatch_refuses_a_different_worktree_destination(repository, monkeypatch, capsys, stage):
     """The real dispatcher must not spend on an engine pointed at another repo."""
+    import publication
     import tick
     from conftest import fixer_gh_json
 
@@ -274,7 +275,18 @@ def test_dispatch_refuses_a_different_worktree_destination(repository, monkeypat
         "baseRefName": "main", "headRefOid": head, "headRefName": "feature",
     }[args[args.index("--json") + 1]])
     if stage == "fix":
-        monkeypatch.setattr(tick, "gh_json", fixer_gh_json())
+        publication.write(publication.owner_path(tick.WT_ROOT, 44),
+                          publication.ownership(target, 44, "feature", "main", head))
+        history = fixer_gh_json()
+
+        def github(*args):
+            if args[:2] == ("repo", "view"):
+                return {"defaultBranchRef": {"name": "main"}}
+            if args[:2] == ("api", "repos/selected/project/branches/feature"):
+                return {"name": "feature", "protected": False, "commit": {"sha": head}}
+            return history(*args)
+
+        monkeypatch.setattr(tick, "gh_json", github)
     launches = []
     real_popen = subprocess.Popen
 
@@ -360,7 +372,6 @@ def test_launch_validates_the_child_git_environment(repository, monkeypatch, pus
         proc = tick._launch_claude_engine(
             engine_bin="claude", prompt="Target", wt_dir=str(repository),
             result_path=str(repository / "result.json"), env=child_env,
-            push_permission=tick._implementer_push_permission(),
         )
     assert (proc is not None) is allowed
     assert bool(launches) is allowed
@@ -431,8 +442,162 @@ else:
     assert set(transport_log.read_text().splitlines()) == {"https://github.com/selected/project"}
 
 
-def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, monkeypatch):
-    """Real worktrees, fetches, grants, prompts and pushes; no remote network."""
+@pytest.mark.parametrize("fault", [
+    "missing", "foreign", "branch", "protected", "default", "hold", "lease-race",
+    "stale-pr", "bad-receipt", "wrong-parent", "message", "push-denied", "interrupted",
+    "changed-target", "stale-base", "unrelated-head", "managed", "unexpected-field",
+    "missing-owner-on-retry", "bad-record", "missing-confirmation", "numeric-owner", "duplicate-owner",
+    "empty-what", "empty-why", "revoked", "unprepared", "malformed", "restored-head",
+    "interrupted-rollback", "revoked-before-push", "different-owner",
+    "label-removed", "already-revised", "other-review", "pickup",
+])
+def test_publication_requires_dispatch_authority_and_exact_receipt(repository, monkeypatch, fault):
+    import publication
+    import tick
+
+    conditional_remote_repository(repository, monkeypatch)
+    monkeypatch.chdir(repository)
+    root = repository / "state"
+    bare = repository / "selected.git"
+    base = git(repository, "rev-parse", "HEAD")
+    git(repository, "commit", "--allow-empty", "-m", "competitor")
+    other = git(repository, "rev-parse", "HEAD")
+    git(repository, "push", str(bare), "HEAD:refs/heads/side")
+    work = root / "pr-7"
+    git(repository, "worktree", "add", "--detach", str(work), other if fault == "wrong-parent" else base)
+    (work / "output").write_text("intended revision")
+    git(work, "add", "output")
+    message = "fix: output\n\nWhat:\nOutput\n\nWhy:\nNeeded"
+    if fault == "empty-what":
+        message = message.replace("Output", " ")
+    if fault == "empty-why":
+        message = message.replace("Needed", "")
+    git(work, "commit", "-m", "fix" if fault == "message" else message)
+    candidate = git(work, "rev-parse", "HEAD")
+    target = pipeline.resolve_target(repository)
+    monkeypatch.setattr(tick, "TRUSTED_HEAD_REPO", target.repo)
+    monkeypatch.setattr(tick, "TARGET_REMOTE", target.remote)
+    monkeypatch.setenv("PR_PIPELINE_CONFIG", str(repository / "operator.toml"))
+    marker = {"stage": "fix", "pr_number": 7, "dispatch_id": "fix-7-publish-run",
+              "head_sha": base, "base_ref": "main", "base_sha": base,
+              "publication": {"repo": target.repo, "remote": target.remote,
+                              "branch": "feature", "tree": git(work, "rev-parse", base + "^{tree}")}}
+    ownership = publication.owner_path(str(root), 7)
+    expected = publication.ownership(target, 7, "feature", "main", base)
+    if fault != "missing":
+        publication.write(ownership, expected)
+    if fault == "numeric-owner":
+        ownership.write_text(ownership.read_text().replace("true", "1"))
+    if fault == "duplicate-owner":
+        ownership.write_text(ownership.read_text().replace('"managed": true', '"managed": false, "managed": true'))
+    publication.pin(str(root), marker)
+    path = publication.dispatch_path(str(root), marker)
+    if fault in {"revoked", "missing-owner-on-retry"}:
+        ownership.unlink()
+    if fault == "malformed":
+        path.write_text("{}")
+    if fault == "unexpected-field":
+        publication.write(path, {**publication.read(path), "unexpected": True})
+    if fault == "missing-owner-on-retry":
+        publication.write(path, {**publication.read(path), "status": "prepared", "candidate": candidate})
+    if fault == "bad-record":
+        path.write_text("null")
+    if fault == "missing-confirmation":
+        publication.write(path, {**publication.read(path), "status": "published", "candidate": candidate})
+    if fault in {"unprepared", "missing-owner-on-retry"}:
+        git(repository, "push", str(bare), candidate + ":refs/heads/feature")
+    if fault == "changed-target":
+        monkeypatch.setattr(tick, "TARGET_REMOTE", "other")
+    if fault == "bad-receipt":
+        publication.write(path, {**publication.read(path), "status": "published", "candidate": other})
+    if fault == "stale-base":
+        git(bare, "update-ref", "refs/heads/main", other)
+    if fault == "unrelated-head":
+        git(bare, "update-ref", "refs/heads/feature", other)
+    if fault == "push-denied":
+        hook = bare / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    pushes = []
+    real_git = tick.git
+
+    def transport(*args):
+        if "push" in args:
+            pushes.append(args)
+            if fault == "lease-race":
+                git(bare, "update-ref", "refs/heads/feature", other)
+            result = real_git(*args)
+            if fault in {"interrupted", "interrupted-rollback"} and len(pushes) == 1:
+                raise KeyboardInterrupt
+            return result
+        return real_git(*args)
+
+    def github(*args):
+        head = git(bare, "rev-parse", "feature")
+        if fault == "stale-pr" and pushes:
+            head = other  # Git accepted the commit, but the live PR disagrees.
+        if args[:2] == ("repo", "view"):
+            return {"defaultBranchRef": {"name": "feature" if fault == "default" else "main"}}
+        if args[0] == "api":
+            return {"name": "feature", "commit": {"sha": head}, "protected": fault == "protected"}
+        if fault == "revoked-before-push" and ownership.exists():
+            ownership.unlink()
+        if fault == "different-owner":
+            publication.write(ownership, {**expected, "head": other})
+        labels = {"hold": ["ai:needs-human-decision"], "label-removed": [], "already-revised": ["ai:revised"],
+                  "other-review": ["ai:fixing", "ai:reviewing"], "pickup": ["ai:changes-requested"]}
+        return {"number": 7, "headRefOid": head, "headRefName": "side" if fault == "branch" else "feature",
+                "state": "OPEN", "labels": [{"name": name} for name in labels.get(fault, ["ai:fixing"])],
+                "baseRefName": "main", "isCrossRepository": fault == "foreign",
+                "headRepositoryOwner": {"login": "selected"}, "headRepository": {"name": "project"}}
+
+    monkeypatch.setattr(tick, "git", transport)
+    monkeypatch.setattr(tick, "gh_json", github)
+
+    def publish():
+        publisher = tick.writer_publication(str(root), str(work), marker)
+        publisher.publish(candidate)
+        publisher.confirm_pr(7, candidate)
+
+    if fault in {"interrupted", "managed", "restored-head", "interrupted-rollback", "pickup", "stale-base"}:
+        if fault in {"interrupted", "interrupted-rollback"}:
+            with pytest.raises(KeyboardInterrupt):
+                publish()
+        if fault == "interrupted-rollback":
+            git(bare, "update-ref", "refs/heads/feature", base, candidate)
+            with pytest.raises(publication.Refused):
+                publish()
+            assert git(bare, "rev-parse", "feature") == base and len(pushes) == 1
+            return
+        publish()
+        publish()
+        assert len(pushes) == 1
+        assert git(bare, "rev-parse", "feature") == candidate
+        assert publication.read(ownership) == {**expected, "head": candidate}
+        if fault == "restored-head":
+            # A rollback to a previously managed head requires fresh adoption.
+            git(bare, "update-ref", "refs/heads/feature", base, candidate)
+            marker["dispatch_id"] += "-second"
+            publication.pin(str(root), marker)
+            with pytest.raises(publication.Refused):
+                publish()
+            assert git(bare, "rev-parse", "feature") == base and len(pushes) == 1
+    else:
+        with pytest.raises(publication.Refused):
+            publish()
+        if fault == "different-owner":
+            assert publication.read(ownership) == {**expected, "head": other}
+        if fault == "missing-owner-on-retry":
+            assert not ownership.exists()
+        assert len(pushes) == int(fault in {"lease-race", "push-denied", "stale-pr"})
+        previous = other if fault in {"lease-race", "unrelated-head"} else base
+        assert git(bare, "rev-parse", "feature") == (
+            candidate if fault in {"unprepared", "missing-owner-on-retry", "stale-pr"} else previous)
+
+
+@pytest.mark.parametrize("advance_during", [0, 1], ids=["implement", "fix"])
+def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, monkeypatch, advance_during):
+    """Exercise worktrees, fetches, ownership, prompts and pushes with real local Git."""
     import tick
     from conftest import fixer_gh_json
 
@@ -478,17 +643,31 @@ def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, m
             proc = real_launch(**kwargs)
         assert proc is not None
         argv = popen.call_args.args[0]
-        grant = kwargs["push_permission"]
-        assert grant in argv[argv.index("--allowedTools") + 1]
-        command = grant.removeprefix("Bash(").removesuffix(")")
-        assert command in kwargs["prompt"]
-        assert command.startswith("git push upstream HEAD")
+        assert "git push" not in argv[argv.index("--allowedTools") + 1]
+        assert "Do not push" in kwargs["prompt"]
         worktree = Path(kwargs["wt_dir"])
-        (worktree / "README").write_text(f"revision {len(launches)}\n")
+        iteration = len(launches)
+        if iteration:
+            marker = json.loads((worktree / "dispatch.json").read_text())
+            tree = marker["publication"]["tree"]
+            assert f"git diff --cached --quiet {tree} --" in kwargs["prompt"]
+            git(worktree, "diff", "--cached", "--quiet", tree, "--")
+            git(worktree, "diff", "--quiet", "--")
+            assert git(worktree, "diff", "--cached", "--name-status", "HEAD") == git(
+                worktree, "diff", "--name-status", marker["base_sha"], tree)
+        if not iteration:
+            (worktree / "feature").write_text("temporary")
+        elif iteration == 2:
+            (worktree / "feature").unlink()
+            git(worktree, "add", "-u")
+        else:
+            assert (worktree / "feature").read_text() == "temporary"
+        (worktree / "README").write_text(f"revision {iteration}\n")
         git(worktree, "add", "README")
-        git(worktree, "commit", "-m", "Revision")
-        subprocess.run(shlex.split(command), cwd=worktree, env=transport_env,
-                       check=True, capture_output=True)
+        if not iteration:
+            git(worktree, "add", "feature")
+        name = ["feature", "improved feature", "simpler output"][iteration]
+        git(worktree, "commit", "-m", f"feat: provide {name}\n\nWhat:\n- Supply {name}.\n\nWhy:\n- Users need {name}.")
         launches.append(git(worktree, "rev-parse", "HEAD"))
         return proc
 
@@ -498,15 +677,76 @@ def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, m
     monkeypatch.setattr(tick, "relabel", lambda *args, **kwargs: None)
     tick._dispatch_one_implementer(issue_number=11, issue_title="Target", tick_log=None)
     assert len(launches) == 1
+    branch = "agent/issue-11"
+    history = fixer_gh_json()
+
+    def github(*args):
+        if args[:2] == ("pr", "view") and "headRepositoryOwner" in args[-1]:
+            return {"number": 44, "state": "OPEN", "headRefName": branch, "headRefOid": head(),
+                    "isCrossRepository": False, "baseRefName": "main",
+                    "labels": [{"name": "ai:fixing"}] if iteration else [],
+                    "headRepositoryOwner": {"login": "elsewhere"}, "headRepository": {"name": "project"}}
+        if args[:2] == ("repo", "view"):
+            return {"defaultBranchRef": {"name": "main"}}
+        if args[0] == "api" and "/branches/" in args[1]:
+            return {"protected": False, "commit": {"sha": head()}, "name": branch}
+        if args[:2] == ("issue", "view"):
+            return {"state": "OPEN", "labels": []}
+        return history(*args)
+
+    def head():
+        return git(bare, "rev-parse", branch)
+
     monkeypatch.setattr(tick, "gh_text", lambda *args: {
-        "baseRefName": "main", "headRefOid": launches[0], "headRefName": "agent/issue-11",
+        "baseRefName": "main", "headRefOid": head(), "headRefName": branch,
     }[args[args.index("--json") + 1]])
-    monkeypatch.setattr(tick, "gh_json", fixer_gh_json())
-    tick._dispatch_one_fixer(pr_number=44, tick_log=None)
-    assert len(launches) == 2
-    assert launches[0] != launches[1]
-    assert git(repository, "--git-dir", str(bare), "rev-parse", "agent/issue-11") == launches[1]
+    monkeypatch.setattr(tick, "gh_json", github)
+    for iteration in range(3):
+        if iteration:
+            tick._dispatch_one_fixer(pr_number=44, tick_log=None)
+        work = wt_root / ("pr-44" if iteration else "issue-11")
+        marker = json.loads((work / "dispatch.json").read_text())
+        assert marker["base_sha"] == git(bare, "rev-parse", "main")
+        if iteration == advance_during:
+            (repository / "base").write_text("new upstream")
+            git(repository, "add", "base")
+            git(repository, "commit", "-m", "advance base")
+            git(repository, "push", str(bare), "main")
+        publisher = tick.writer_publication(str(wt_root), str(work), marker)
+        publisher.publish(launches[iteration])
+        publisher.confirm_pr(44, launches[iteration])
+        assert head() == launches[iteration]
+        assert git(bare, "log", "-1", "--format=%P", branch) == marker["base_sha"]
+        assert git(bare, "rev-list", "--count", "main.." + branch) == "1"
+        expected = {"README": f"revision {iteration}\n"}
+        if iteration < 2:
+            expected["feature"] = "temporary"
+        if iteration > advance_during:
+            expected["base"] = "new upstream"
+        files = git(bare, "ls-tree", "-r", "--name-only", branch).splitlines()
+        assert {path: subprocess.check_output(["git", "show", f"{branch}:{path}"], cwd=bare,
+                                              text=True) for path in files} == expected
+        message = git(bare, "log", "-1", "--format=%B", branch)
+        name = ["feature", "improved feature", "simpler output"][iteration]
+        assert message == f"feat: provide {name}\n\nWhat:\n- Supply {name}.\n\nWhy:\n- Users need {name}."
+        if iteration == 2:
+            assert "feature" not in message
+        tick.cleanup_scratch(str(work))
+    pushes = [args for args in calls if "push" in args]
+    assert len(pushes) == 3
+    for args, old, new in zip(pushes, ["", *launches], launches):
+        assert f"--force-with-lease=refs/heads/{branch}:{old}" in args
+        assert args[-2:] == ("upstream", f"{new}:refs/heads/{branch}")
     assert all("origin" not in args for args in calls)
+
+    # Overlap the last PR edit on the base. No new writer or branch update.
+    (repository / "README").write_text("competing base edit")
+    git(repository, "commit", "-am", "base changes again")
+    git(repository, "push", str(bare), "main")
+    with mock.patch("tick._escalate_dispatch_setup_failure") as escalate:
+        tick._dispatch_one_fixer(pr_number=44, tick_log=None)
+    assert "conflict" in escalate.call_args.kwargs["reason"]
+    assert head() == launches[-1] and len(launches) == 3
 
 
 # --- Helpers ---

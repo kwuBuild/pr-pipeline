@@ -51,8 +51,8 @@ The contract is "the CLI's own resolution", not "the user settings file"
 specifically — Claude Code's settings precedence puts a checked-in
 `.claude/settings.json` above `~/.claude/settings.json`, and the CLI flag above
 both. Neither project settings file in this repo sets `model`, so today the
-resolved model is the user default; if one ever does, it wins, and for the fixer
-(whose worktree is the PR head) that file is branch content. Pass `--impl-model` when
+resolved model is the user default. The fixer's staged PR can supply that
+file and override the default. Pass `--impl-model` when
 a run must be pinned independent of the branch.
 
 When `--impl-engine claude-ds` is active, the model resolves to
@@ -162,7 +162,7 @@ must hold independently of optional host hooks.
 Each engine runs with `cwd` set to an isolated git worktree:
 - Implementer: worktree at the configured implementation base on the selected remote
   ([`tick._dispatch_one_implementer`][tick])
-- Fixer: worktree detached at the PR's pinned head SHA
+- Fixer: worktree detached at the fetched base with the pinned PR staged
   ([`tick._dispatch_one_fixer`][tick])
 - Reviewer: worktree at the PR's head SHA (detached)
   ([`tick._dispatch_one_reviewer`][tick])
@@ -212,9 +212,9 @@ owns the source, ordering, pagination, file, authority and retry rules.
 The same dispatch read also pins the marker's `pr_body` provenance block — the
 body's digest, the closure contract it declares, and whether its inline excerpt
 was truncated — which is what lets the fixer hand a **replacement PR body** back. It
-is instructed to leave `gh` writes to the controller: after its final push it writes `.pr-body-revision.md` in its
+is instructed to leave `gh` writes to the controller: after its final local commit it writes `.pr-body-revision.md` in its
 worktree root under a two-line envelope (`pr-body-revision: <dispatch_id>`, then
-`pr-body-revision-head: <pushed OID>`), and the harvest checks the envelope, the
+`pr-body-revision-head: <candidate OID>`), and the harvest checks the envelope, the
 shared [PR report contract](../../skills/tick/lib/prompts/pr-body-contract.md)
 and the live body against the pinned digest. A missing or fenced primary
 reference receives a marked controller header using the pinned issue, while
@@ -310,7 +310,7 @@ reviewer from auto-approving a PR that modifies the very rules used to evaluate 
 
 The following grants describe Claude routes. Codex uses the separate
 [writer policy](../../skills/tick/README.md#optional-codex-write-stages), with the
-same controller-supplied push destination and completion obligations.
+same local commit and completion obligations.
 
 Claude permission model: `--permission-mode auto` + `--allowedTools` by default;
 operator configuration or the CLI can select `dontAsk`
@@ -322,12 +322,12 @@ The `--allowedTools` list supplies narrow pre-approved grants
 Read Edit Write
 Bash(git add *) Bash(git commit *) Bash(git status) Bash(git diff *)
 Bash(git status *) Bash(git rev-parse *) Bash(git merge-base *)
-Bash(git log *) Bash(git push <remote> HEAD)
+Bash(git log *)
 <one Bash(...) entry per resolved verify_tools value>
 ```
 
-`<remote>` is the validated remote selected at startup; the fixer uses the
-exact `HEAD:refs/heads/<head-ref>` refspec on that same remote.
+The controller uses the [publication gate](../architecture/control-plane.md#publication-before-review)
+for new implementations and fixes.
 
 The verification entries are the operator's, not the pipeline's. The packaged
 floor is empty. Dispatch validates and resolves the grants, wraps each in
@@ -361,7 +361,7 @@ failed writes cannot advance that run without the warning. This is a waiver of
 missing grants, not proof of test execution or permission to skip the target's
 required checks.
 
-These grants cover commit + the stage's exact push. Under `dontAsk`, calls that
+These grants cover local commits. Under `dontAsk`, calls that
 would prompt are denied; under `auto`, calls beyond these grants can reach the
 classifier. The list therefore does not forbid force-push, remote-branch
 deletion, or arbitrary refspec push under auto. Operator-owned deny rules are
@@ -468,8 +468,8 @@ The [operator contract](../../skills/tick/README.md#comment-trust-and-incomplete
 owns recovery and historical-round behavior.
 
 Receipt custody: the "comment landed" receipts live under `WT_ROOT/.receipts/`,
-deliberately outside the item's scratch. A fixer scratch is a checked-out worktree
-of the PR branch, so a receipt stored there would be author-controlled and a
+deliberately outside the item's scratch. The fixer's worktree includes the
+staged PR, so a receipt stored there would be author-controlled and a
 tracked file at that path could forge the proof — suppressing the comment while
 the label still moved. Receipts are keyed to the run's `dispatch_id` *and* to the
 decision they published (target label plus rendered body), and record the posted
@@ -753,8 +753,7 @@ reads no TOML. `[target] repo` is no longer read.
 
 The controller binds this identity for the tick: `gh` adds
 `--repo github.com/owner/name` (including the host), all fetches
-use the resolved remote, and implementer/fixer prompts and push grants carry the
-same remote. Qualified issue reads may use `gh_json(..., repo="owner/other")`;
+use the resolved remote, and controller publication verifies that remote again. Qualified issue reads may use `gh_json(..., repo="owner/other")`;
 the explicit read repository is separate from the target used for mutations.
 Repository comparisons in configuration, scan scope, and reviewer admission
 ignore case. `--loop` exits on startup rejection or a `tick_crash` (exit 4) before observing

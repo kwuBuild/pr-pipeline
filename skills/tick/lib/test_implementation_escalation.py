@@ -6,6 +6,8 @@ from unittest import mock
 
 import pytest
 
+from conftest import implementer_harvest_decision, writer_harvest_decision
+
 import pipeline
 import tick
 
@@ -63,7 +65,7 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
     root = tmp_path / "worktrees"
     wt = root / "issue-7"
     wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(json.dumps({"dispatch_id": "impl-7", "stage": "implement"}))
+    decision = implementer_harvest_decision(wt, dispatch_id="impl-7")
     (wt / "result.json").write_text('{"result": "NEEDS_HUMAN_DECISION"}')
     attempts = tick.Attempts(str(root), "issue-")
     attempts.incr(7)
@@ -86,7 +88,7 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
     monkeypatch.setattr(tick, "_converge_pipeline_labels", converge)
     boundary = {"intent": "_record_terminal_intent", "archive": "_archive_harvest_evidence", "finalize": "_finalize_terminal_archive"}[failure]
     with mock.patch.object(tick, boundary, return_value=False):
-        tick._harvest_one_implementer({"pr_number": 7}, str(root), attempts=attempts)
+        tick._harvest_one_implementer(decision, str(root), attempts=attempts)
     assert (wt / "dispatch.json").exists()
     assert (wt / "result.json").exists()
     if failure != "finalize":
@@ -94,7 +96,7 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
         assert attempts.read(7) == 1
     else:
         assert len(comments) == len(labels) == 1
-    tick._harvest_one_implementer({"pr_number": 7}, str(root), attempts=attempts)
+    tick._harvest_one_implementer(decision, str(root), attempts=attempts)
     assert len(comments) == len(labels) == 1
     assert not wt.exists()
     assert attempts.read(7) == 0
@@ -121,16 +123,17 @@ def test_fixer_escalation_keeps_published_archive_until_relabel_recovers(tmp_pat
     monkeypatch.setattr(tick, "gh", post)
     monkeypatch.setattr(tick, "gh_json", lambda *args: {"labels": [{"name": "ai:fixing"}]})
     archive = root / ".harvest-evidence" / "pr-7-fix-7"
+    decision = writer_harvest_decision(wt)
     with mock.patch.object(tick, "_converge_pipeline_labels", return_value=False):
         for _ in range(2):
-            tick._harvest_one_fixer({"pr_number": 7}, str(root), attempts=attempts)
+            tick._harvest_one_fixer(decision, str(root), attempts=attempts)
             assert len(comments) == 1
             assert (archive / "result.json").read_text() == (wt / "result.json").read_text()
             assert list(archive.parent.iterdir()) == [archive]
             assert (wt / "dispatch.json").is_file()
             assert attempts.read(7) == 1
     with mock.patch.object(tick, "_converge_pipeline_labels", return_value=True):
-        tick._harvest_one_fixer({"pr_number": 7}, str(root), attempts=attempts)
+        tick._harvest_one_fixer(decision, str(root), attempts=attempts)
     assert len(comments) == 1
     assert (archive / "scratch" / "result.json").is_file()
     assert not wt.exists()

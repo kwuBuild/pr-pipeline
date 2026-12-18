@@ -567,6 +567,33 @@ def isolate_label_vocabulary(monkeypatch):
 # --- Helpers ---
 
 
+def legacy_writer_marker(worktree: Path, *, pre_upgrade: bool = True) -> None:
+    """Only a genuine pre-upgrade dispatch lacks a controller record."""
+    import publication
+
+    path = worktree / "dispatch.json"
+    marker = json.loads(path.read_text())
+    if pre_upgrade:
+        publication.dispatch_path(str(worktree.parent), marker).unlink()
+    del marker["publication"]
+    marker["dispatch_id"] = f'{marker["stage"]}-{marker["pr_number"]}-legacy'
+    if marker["stage"] == "implement":
+        marker["verification_unconfigured"] = False
+    path.write_text(json.dumps(marker))
+
+
+def publication_remote(root: Path, env: dict[str, str], *, fix: bool) -> None:
+    """Seed the disposable server used by both writer CLI fixtures."""
+    bare = root.parent / "remote.git"
+    real_git = env["LOOP_TEST_GIT"]
+    subprocess.run([real_git, "init", "--bare", str(bare)], check=True, capture_output=True)
+    branches = ["HEAD:refs/heads/main"]
+    if fix:
+        branches.append("HEAD:refs/heads/fix")
+    subprocess.run([real_git, "push", str(bare), *branches], cwd=root, check=True, capture_output=True)
+    env["LOOP_TEST_REMOTE"] = str(bare)
+
+
 def allow_escalation_comment(
     recorder: list[tuple[str, ...]] | None = None,
 ) -> Callable[..., subprocess.CompletedProcess[str]]:
@@ -614,6 +641,20 @@ def allow_escalation_comment(
         return subprocess.CompletedProcess(args=argv, returncode=0, stdout=stdout)
 
     return side_effect
+
+
+@pytest.fixture
+def managed_fixer_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Synthetic launch tests have no remote. CLI and real-target tests verify ownership."""
+    monkeypatch.setattr("tick._check_fixer_target", lambda *args: None)
+
+
+def seed_managed_pr(root: Path, repo: str, number: int, head: str) -> None:
+    """Prepare a managed fix branch in a CLI consumer checkout."""
+    owner = root / f".claude/worktrees/.tick-state/publication/pr-{number}.json"
+    owner.parent.mkdir(parents=True, exist_ok=True)
+    owner.write_text(json.dumps({"repo": repo, "remote": "origin", "pr": number, "branch": "fix",
+                                 "base": "main", "head": head, "managed": True}))
 
 
 def fixer_git(repo_root: Path) -> Callable[..., str]:
@@ -751,6 +792,34 @@ def fixer_harvest_scratch(tmp_path: Path) -> tuple[Path, Path]:
     )
     (wt_dir / "completion.json").write_text(fixer_harvest_completion())
     return wt_root, wt_dir
+
+
+def implementer_harvest_decision(work: Path, **overrides: object) -> dict[str, object]:
+    """Write a valid legacy marker and supply its reconciliation snapshot."""
+    import pipeline
+
+    number = int(work.name.removeprefix("issue-"))
+    marker = {
+        "engine": "claude", "stage": "implement", "pr_number": number,
+        "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b" * 40,
+        "head_sha": "b" * 40, "pre_label": "ai:available",
+        "dispatch_id": f"impl-{number}-1", "pid": 4242, "start_time": 1234567.0,
+        "pgid": 4242, **overrides,
+    }
+    assert pipeline.valid_marker(marker, expected_pr=number, expected_stage="implement")
+    (work / "dispatch.json").write_text(json.dumps(marker))
+    return writer_harvest_decision(work)
+
+
+def writer_harvest_decision(work: Path) -> dict[str, object]:
+    """Snapshot the fixture's writer marker as reconciliation does."""
+    import pipeline
+
+    number = int(work.name.split("-")[-1])
+    marker = json.loads((work / "dispatch.json").read_text())
+    snapshot = pipeline.review_reports.canonical(marker)
+    return {"action": "harvest", "label": "", "kill": False, "identity": "dead",
+            "pr_number": number, "reconciled_marker": snapshot}
 
 
 def fixer_harvest_marker(**overrides: object) -> str:

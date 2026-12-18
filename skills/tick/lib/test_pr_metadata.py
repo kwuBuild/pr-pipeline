@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import implementer_harvest_decision
+
 import tick
 from test_review_reports import wait_for_engine_result
 from test_verification_cli import offline_tick, run_tick
@@ -129,7 +131,7 @@ def test_io_failure_retains_custody_and_never_falls_back(tmp_path, monkeypatch, 
     root = tmp_path / "worktrees"
     wt = root / "issue-7"
     wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(json.dumps({"base_ref": "main", "dispatch_id": "impl-7"}))
+    decision = implementer_harvest_decision(wt, dispatch_id="impl-7")
     (wt / "result.json").write_text('{"result":"IMPLEMENTATION_COMPLETE"}')
     source = "fix: title\n\n## Summary\nCloses #7\nExact evidence.\n"
     (wt / ".pr-body.md").write_text(source)
@@ -147,7 +149,7 @@ def test_io_failure_retains_custody_and_never_falls_back(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(builtins, "open", fail_open)
     attempts = tick.Attempts(str(root), "issue-")
-    tick._harvest_one_implementer({"pr_number": 7}, str(root), attempts=attempts)
+    tick._harvest_one_implementer(decision, str(root), attempts=attempts)
     assert calls == []
     assert (wt / "dispatch.json").exists()
     assert (wt / ".pr-body.md").read_text() == source
@@ -327,7 +329,7 @@ def test_metadata_notice_guard_preserves_newer_state(tmp_path, monkeypatch, drif
     monkeypatch.setattr(tick, "gh_json", lambda *args: live)
     monkeypatch.setattr(tick, "gh", lambda *args: writes.append(args))
     verdict = tick._ensure_implementation_warning(
-        number=12, snapshot=old, wt_root=str(tmp_path), dispatch_id="impl-7",
+        issue_number=7, number=12, snapshot=old, wt_root=str(tmp_path), dispatch_id="impl-7",
         tick_log=None, verification_unconfigured=False,
         metadata_notice="> **Metadata/layout notice:** missing sections.")
     assert verdict == ("held" if drift == "hold" else "drifted")
@@ -512,10 +514,9 @@ def test_cli_retry_refreshes_notice_after_human_repairs_sections(
     offline_tick, authored_report, newline, repair, warning,
 ):
     root, state, cfg, env = offline_tick
+    if not warning:
+        cfg.write_text(cfg.read_text().replace("verify_tools=[]", 'verify_tools=["sh ./check.sh"]'))
     wt = completed_implementer(root, env)
-    marker = json.loads((wt / "dispatch.json").read_text())
-    marker["verification_unconfigured"] = warning
-    (wt / "dispatch.json").write_text(json.dumps(marker))
     (wt / ".pr-body.md").write_text("fix: initial\n\n## Summary\nCloses #7\n")
     data = json.loads(state.read_text())
     data["fail_pr_label"] = True
