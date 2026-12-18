@@ -28,12 +28,29 @@ If an older copied launcher rejects `events`, refresh it using the
 | `pr:N` | Show events owned by PR N. |
 | `--follow` | Replay retained history, then inspect logs every second until interrupted. |
 | `--mark` | Record the current end of the retained logs in a new milestone cursor file in the system temporary directory, print the file's path, and exit `0`. It takes no other option. |
-| `--milestones --cursor PATH` | Emit only `launch`, `terminal`, `attention`, `stalled`, `stopped`, `startup_failure`, and `crash` events written after the cursor position, and save the advanced position after printing. The reader reads all retained logs from their start, so linkage, reviewer model records, escalation reasons, and attention episodes from records before the cursor still apply. A record that the filter did not select stays unreported in the cursor; issue linkage written later can still select it. With `--follow`, keep following; otherwise exit after the new records. Exit `0` after emitting a `stopped`, `startup_failure`, or `crash` event. A missing, malformed, or other-repository cursor exits `2`; there is no history-skipping fallback. A reader stopped between printing and saving prints those events again on its next run. The tick skill's [milestone watch](../tick/README.md#milestone-watch) uses it. Either option alone exits `2`. |
+| `--milestones --cursor PATH` | Emit new `launch`, `terminal`, `attention`, `stalled`, `stopped`, `startup_failure` and `crash` events and save the position after printing. By default, read once. Add `--follow` to stream or `--wait EXIT_FILE` for one batch. Either cursor option alone exits `2`. |
+| `--wait EXIT_FILE` | With `--milestones --cursor PATH`, wait locally for the next selected batch or for the loop to exit. Incompatible with `--follow` and `--mark`. See [Wait for a milestone in chat](../tick/README.md#wait-for-a-milestone-in-chat). |
 | `--json` | Emit version 1 events on stdout and [reader health](#reader-health-version-1) on stderr. |
 
 Repository-wide startup failures, crashes, and loop stops remain visible under
 both filters. A filter never performs a remote lookup. Missing issue-to-PR
 linkage can therefore omit PR history from an issue-filtered view.
+
+All milestone modes read retained logs from the start to recover issue
+linkage, reviewer models, escalation reasons and attention episodes.
+Unselected records remain eligible if linkage appears later. A missing,
+malformed or other-repository cursor exits `2`. If interrupted after printing
+and before saving, the reader can repeat events. It stops at the first
+`stopped`, `startup_failure` or `crash` and preserves later records.
+
+With `--wait`, the caller supplies a fresh path in an existing directory.
+The caller publishes a regular file there after loop exit. The reader checks
+only for its presence before each scan. A missing parent, a non-regular
+file, a symlink or an alias of the cursor exits `2`. While waiting, the
+reader checks local logs every second and keeps both streams quiet. It
+returns the first available batch. If it sees the exit file, it performs
+one final scan and can return an empty batch. Reader exit `0` says nothing
+about the loop's exit status or the outcome of an item.
 
 The reader resolves state through the target's Git common directory, like
 `status`. Installed code and consumer state can live in different directories.
@@ -89,7 +106,8 @@ It cannot appear as a repository-wide event under an unrelated target.
 With `--json`, drain stdout and stderr concurrently. Only stdout carries
 [domain events](#json-lines-version-1) with an `event` and an `id`. Once the
 reader starts polling, it writes one JSON line to stderr per poll, including
-idle polls and failures. Select `record_type == "reader_health"` and
+idle polls and failures. With `--wait`, only the returning scan emits health,
+including on a read failure. Select `record_type == "reader_health"` and
 `schema_version == 1`. Never append these records to task history or use them
 for event deduplication. Launcher, argument and cursor errors can still produce
 text diagnostics. Check the exit status too.
@@ -144,7 +162,7 @@ log from replaying a stop that a milestone watch already consumed.
 | `retry` | Transient failure was requeued and its cooldown recorded. | `domain`, `failure_class`, `cooldown_until` |
 | `cooldown` | Dispatch was skipped for an active provider cooldown. | `domain`, `failure_class`, `cooldown_until` |
 | `stalled` | The existing stall reporter detected a live engine with no recent output. | `progress_age_seconds`, `seconds_to_deadline` |
-| `terminal` | A terminal workflow label landed. For `ai:needs-human-decision`, `reason` is the escalation reason that the same tick log recorded before the label landed, or `null`. An `escalate` or `kill_escalate` decision is never emitted on its own: it is logged before its action runs and can be cancelled. | `label`, `reason`; for `ai:max-iterations`: also `rounds`, `max_iterations` |
+| `terminal` | A terminal workflow label landed. For `ai:needs-human-decision`, `reason` is the escalation reason that the same tick log recorded before the label landed, or `null`. An `escalate` or `kill_escalate` decision can be cancelled and is never emitted on its own. For `ai:max-iterations`, the text view includes the round count and limit when both are known. | `label`, `reason`; for `ai:max-iterations`: also `rounds`, `max_iterations` |
 | `attention` | An action failed, its outcome is unconfirmed, or custody was retained: engine termination failed (`kill_failed`), an escalation comment is held for retry (`escalation_comment_retry`), a marker cannot prove engine death (`corrupt_marker_escalate`), or a terminal label could not be read or edited, or its verification found a mismatched label set (`terminal_label_failed`). A successful edit followed by an unreadable confirmation is `label_convergence_unverified`; only targets `ai:ready-for-human`, `ai:needs-human-decision`, and `ai:max-iterations` are emitted. Its reason includes the target label and its message says "terminal label not confirmed": the remote label may already have changed. An unchanged episode (item, stage, dispatch, source action, reason) is emitted once. A `launch`, a confirmed handoff, or a `terminal` event for the item ends its episodes, so a later failure is emitted again. Episodes are derived from retained history, so a restarted or newly marked reader reaches the same result. | `reason`, `source_action` |
 | `stopped` | The native loop stopped: full-queue quiescence (`loop_quiescent_stop`), a terminal target (`loop_target_stop`), or a settled or exhausted `--only` list (`loop_only_stop`). | `reason`, `source_action` |
 | `startup_failure` | Startup could not proceed with the target, configuration, labels, or required tools. | `reason`, `source_action` |

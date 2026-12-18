@@ -2421,33 +2421,83 @@ could not select yet stays unreported in the cursor until its linkage
 appears. A log pruned from retention takes its context with it, as for any
 `events` read.
 
-Normal flow:
+Choose one watch for the host. Both use the same local reader and report
+to the chat that launched the loop. The operator does not need a push tool.
 
-1. Before it starts the loop, the session runs `events.sh --mark` from the
-   target repository root. The reader records the current end of the retained
-   tick logs in a new cursor file in the system temporary directory and
-   prints the file's path.
-2. The session starts `tick.sh --loop` in the background.
-3. The session starts the Claude Code `Monitor` tool on
-   `events.sh --follow --milestones --cursor <path>`, run from the target
-   repository root.
-4. For each milestone after the cursor, the reader prints one line and then
-   saves the cursor. Each line wakes the session once. The session sends the
-   operator one short `PushNotification`.
-5. When the `Monitor` watch expires while the loop runs, the session starts
-   the same command again. The new reader continues from the saved cursor.
-6. After it prints a loop stop, startup failure, or crash, the reader exits.
-   The watch ends with it.
-7. When the loop's exit notification arrives, the session stops a watch that
-   still runs with `TaskStop`. It then runs
-   `events.sh --milestones --cursor <path>` once, without `--follow`, to
-   report milestones that the stopped watch had not printed. It does not
-   re-arm the watch.
+#### Wait for a milestone in chat
 
-| Event | Tick-log action | Notification content |
+Use this path in Codex and other hosts where a command can return control
+to a waiting assistant. Run from the target root. The example uses the
+installed launcher and one PR. Keep the requested target and flags.
+
+1. Mark the current end **before** launching. Save the absolute run directory
+   and cursor path in the session so a new tool call can reuse them.
+
+   ```bash
+   cli="$HOME/.claude/pr-pipeline/bin/pr-pipeline"
+   run=$(mktemp -d) || exit 1
+   "$cli" events --mark >"$run/cursor" || exit 1
+   printf '%s\n' "$run"
+   ```
+
+2. Start the following block as one background command in a persistent
+   shell. In a separate shell, set `cli` and `run` to the same paths.
+   Keep the wrapper alive until the loop exits. Only the wrapper writes
+   the exit file. Use a fresh directory for each run.
+
+   ```bash
+   rc=0
+   "$cli" tick --loop pr:57 >"$run/loop.log" 2>&1 || rc=$?
+   printf '%s\n' "$rc" >"$run/exit.tmp" && mv "$run/exit.tmp" "$run/exit"
+   exit "$rc"
+   ```
+
+3. In the launching session, use one blocking tool call for the next batch.
+   A host that yields a shell handle should wait for its completion inside
+   the tool. A timer that asks the model to check progress wastes turns.
+
+   ```bash
+   "$cli" events --milestones --cursor "$(cat "$run/cursor")" --wait "$run/exit" pr:57
+   ```
+
+   The example filters item events to PR 57. Use the same filter when
+   re-arming and draining. Omit it for a list, a full queue or an issue
+   whose PR linkage may be missing from the retained logs. Pipeline-wide
+   stops and failures pass through either way.
+
+4. Report each batch in the current chat. For example, a confirmed
+   `ai:max-iterations` at 5/5 means the PR still needs attention. Link
+   the review, explain the remaining issue and say that no fixer will start.
+   Wait again with the same paths after a launch or an item outcome.
+   If a tool expires, check the original command before starting another
+   reader. Never run two readers against the same cursor.
+5. On a loop-ending event or an exit file, collect the wrapper result and
+   check `loop.log`. If no ending event was seen, drain the same cursor once
+   without `--wait` after exit. Do not read past a stop into the next run.
+   Run the [Outcome Check](SKILL.md#outcome-check). Reader success means
+   the read completed. The loop can exit 0 with a blocked PR.
+
+The assistant must keep this turn available for the tool result. A detached
+shell can keep the loop running, but it cannot reopen a finished chat.
+If the wrapper itself disappears, the exit file may never arrive. On a
+host interruption or expiry, verify the background job and retained logs.
+Report any gap. Never start a second loop to recover a watch.
+
+#### Stream milestones in Claude Code
+
+Mark the cursor before launch as above. Start the loop as a background
+task and attach `Monitor` to `events.sh --follow --milestones --cursor <path>`.
+Each line wakes the session. Relay it in chat and use `PushNotification` if
+requested and available. Re-arm an expired watch with the same cursor.
+On task exit, stop a remaining watch with `TaskStop` and drain unreported
+milestones once without `--follow` if no ending event was seen.
+
+#### What to report
+
+| Event | Tick-log action | What the assistant reports |
 |---|---|---|
 | `launch` | `launch` | Engine started for the item, with stage and model |
-| `terminal` | `notify_terminal_label` | Item reached a terminal label. For `ai:needs-human-decision`, the escalation reason from the same tick, when that tick logged one. The session adds the summed reported cost and duration of the item's `result` events from `events --json`, or says they are unknown |
+| `terminal` | `notify_terminal_label` | Item and confirmed label. Include the logged reason for `ai:needs-human-decision` or the round count and limit for `ai:max-iterations`, when available. Give the next action and latest review link. Sum reported cost and duration from the item's `result` events in `events --json` or say they are unknown. |
 | `attention` | `kill_failed`, `escalation_comment_retry`, `corrupt_marker_escalate`, `terminal_label_failed`, terminal-target `label_convergence_unverified` | An action failed, its outcome is unconfirmed, or custody was retained. The [event feed contract](../status/EVENTS.md#events-and-confirmation) defines terminal targets and episode rules. An unreadable confirmation says "terminal label not confirmed"; the remote label may already have changed |
 | `stalled` | `engine_stalled` | Item stalled, with `progress_age_seconds` and `seconds_to_deadline` |
 | `startup_failure`, `crash` | `startup_*` failures, `tick_crash` | Loop needs attention |
@@ -2473,24 +2523,21 @@ emitting a terminal record; the earlier attention event still tells the operator
 to inspect it. Repeated unconfirmed observations with the same target and reason
 remain one episode across cursor restarts.
 
-**Token cost.** The reader is a local process, so quiet periods cost no model
-tokens. Each milestone costs one model turn; a single issue run is about 4 to
-6 turns (launches, terminal label, stop). The `Monitor` tool caps one watch at
-30 minutes. Each expiry while the loop still runs costs one short re-arm turn.
+**Token cost.** The local reader waits through quiet ticks without model
+calls. The assistant handles a milestone or a batch when the tool returns.
+Host limits can require a re-arm. Claude Code's `Monitor` expires after
+30 minutes.
 
 **Failure outcomes.**
 
-- `Monitor` or `PushNotification` is not available. The session tells the
-  operator that the run falls back to the loop's exit notification alone.
-- `--mark` fails, or the reader cannot read the cursor. The reader exits
-  non-zero and reports nothing. A missing, malformed, or other-repository
-  cursor exits `2`; the reader never falls back to skipping history. The
-  session tells the operator that the run falls back to the exit
-  notification alone.
-- The loop exits without a stop, startup failure, or crash record, for
-  example after a signal or a held tick lock. The session stops the watch
-  with `TaskStop`, reports any remaining milestones from the cursor, and does
-  not re-arm the watch. No orphan watch remains.
+- If neither a streaming monitor nor a blocking command is available, tell
+  the operator which exit callback the host actually provides. Do not
+  promise a later message without a callback.
+- If the mark or reader fails, report it and check the loop's output. A
+  missing, malformed or other-repository cursor exits `2`. Preserve the
+  original cursor for retry. A fresh mark would skip the missing interval.
+- If the loop exits without a stop, startup failure or crash record, inspect
+  the actual exit status. A held tick lock or a signal can cause this.
 - A watch stops after it prints a line but before it saves the cursor. The
   next reader prints that milestone again. A milestone can repeat, but it is
   not lost.
