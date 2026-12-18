@@ -42,7 +42,7 @@ def engine_worktree(tmp_path, monkeypatch):
     proc = tick._launch_claude_engine(
         engine_bin=str(engine), prompt="fixture", wt_dir=str(wt_dir),
         result_path=str(wt_dir / "result.json"), env=os.environ.copy(),
-        push_permission="Bash(git push:*)", verify_tools=(),
+        verify_tools=(),
     )
     assert proc is not None
     # The suite blocks foreign PID probes by default. Allow only this fixture's

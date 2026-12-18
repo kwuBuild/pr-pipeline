@@ -138,7 +138,7 @@ not work around it.
    classifier. The rules go into the operator's Claude user settings, so they
    also bind the operator's own sessions, including their own
    `--force-with-lease` pushes. Deletion written as `git push <remote> :branch`
-   is not covered: its rule would also deny the stages' own pushes. Install
+   is not covered: its rule would also deny ordinary user pushes. Install
    the rules only on an explicit yes: `setup.sh deny-rules --install`.
 6. **Launcher.** Run `bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/install-launcher.sh`.
    It installs `~/.claude/pr-pipeline/bin/pr-pipeline` for shell use.

@@ -50,6 +50,12 @@ Before editing, {revision_hygiene_skill_invocation}
 {skill_loading_contract} If required guidance or supporting files are missing or denied,
 report NEEDS_HUMAN_DECISION in the outcome field below.
 
+Before editing, verify the controller's staged PR input with
+`git diff --cached --quiet {staged_tree} --` and `git diff --quiet --`.
+Both must exit zero. Otherwise report NEEDS_HUMAN_DECISION. For Phase A
+record this tree, the source head {head_sha} and the full baseline status.
+Use the staged tree as the before-change version for this round.
+
 Assess every finding against the current code and governing requirements.
 Distinguish a repair of the accepted contract from a replacement that changes
 invariants, ownership, durable authority or externally observable behavior.
@@ -67,26 +73,28 @@ the repository's own verification commands: its tests, linter and type checker
 in the order and exact invocations prescribed by `CLAUDE.md`/`AGENTS.md` and
 the documents they reference, until every required command passes. Green commands are
 necessary but not sufficient: verify the story surface and sibling paths too.
-For a changed outcome, append one focused commit for this revision round after
-verification. Follow the target repository's commit-message conventions. Keep
-the dispatched head and all published PR commits as ancestors of your revision.
-Do not amend, squash, rebase, or otherwise rewrite published PR commits. Final
-merge and any squash of published history belong to the owner. If the target's
-history requirements cannot be satisfied by appending a revision, report
-NEEDS_HUMAN_DECISION and explain the conflict.
+The controller staged the full PR from {head_ref} at {head_sha} on detached
+HEAD at freshly fetched {base_ref} ({base_sha}). Preserve unrelated PR changes.
+Inspect the entire staged diff against that base, including removals. Check the
+prior message with `git log -1 --format=%B {head_sha}`. Verify the resulting tree
+and run the applicable Phase B before committing. For a changed outcome, create
+one local commit with {base_sha} as its only parent. Refresh the subject and
+complete What: and Why: sections for the whole final PR. Put each heading
+on its own line with the explanation below it. Remove superseded
+approaches from the message. Keep round details in the revision report.
+If only the commit message needs correction, commit the staged PR with
+the corrected message. A whitespace-only edit does not count as a fix.
+Respect target policy. Report conflicts as NEEDS_HUMAN_DECISION.
 
-Commit, then push using only:
-`git push {target_remote} HEAD:refs/heads/{head_ref}`
-The worktree has a detached HEAD. Do not force-push or overwrite an advanced
-remote head. If the normal push is rejected, report NEEDS_HUMAN_DECISION with
-the failure and any work already published. If every finding needs no change,
-verify the existing behavior without fabricating a commit or pushing.
+Do not push. Only the controller can publish the verified revision to
+{target_remote}. If every finding needs no change, verify the existing behavior
+without fabricating a commit or pushing. Leave the staged PR unchanged.
 
 The controller can publish an optional PR body replacement. When the current
-body no longer describes the pushed head, write the full replacement to
-`{pr_body_revision_file}` in the worktree root **after your final push**.
+body no longer describes the local candidate, write the full replacement to
+`{pr_body_revision_file}` in the worktree root **after your final commit**.
 Its first line must be exactly `{pr_body_revision_stamp}`. Its second line must
-be `{pr_body_revision_head_stamp} <OID>`, using the full 40-character pushed
+be `{pr_body_revision_head_stamp} <OID>`, using the full 40-character local
 commit from `git rev-parse HEAD`. The remaining lines follow the shared PR body
 contract below. Preserve the primary closure and complete closing-directive set
 exactly. Do not commit this file. Leave it absent when no change is needed, on
@@ -105,8 +113,9 @@ agents. A fixer requests independent re-review; it never grants approval.
 {report_binding}
 
 Add these required fields:
-- `published_head`: full 40-character head actually published by this run, or
-  the unchanged pinned head when nothing was pushed. Record partial pushes too.
+- `published_head`: full 40-character local commit ID for a changed outcome. For
+  other outcomes use the unchanged pinned PR head. This field and the historical
+  FIXES_PUSHED_RECHECK_NEEDED token request controller publication.
 - `outcome`: exactly FIXES_PUSHED_RECHECK_NEEDED, NO_CHANGES_RECHECK_NEEDED, or
   NEEDS_HUMAN_DECISION. This dedicated field alone selects the outcome; prose
   may quote these tokens freely.
@@ -140,13 +149,13 @@ split into comments, or sent to another implementation run to repair prose.
 
 Choose FIXES_PUSHED_RECHECK_NEEDED only after all findings have repair,
 replacement or no-change dispositions, at least one repair/replacement exists,
-every required verification command passes, and the push succeeds. Choose
+every required verification command passes, and the local commit is ready. Choose
 NO_CHANGES_RECHECK_NEEDED only when every finding has an evidence-backed
 no-change disposition, verification passes, and the pinned head is unchanged.
 Both outcomes request re-review at ai:revised. If any finding remains unresolved,
 verification fails or cannot run, required authority is unavailable, or work is
 blocked, choose NEEDS_HUMAN_DECISION and include the complete explanation,
-including any partial pushed work. Field presence does not certify correctness.
+including any partial local work. Field presence does not certify correctness.
 
 {pr_body_contract}
 

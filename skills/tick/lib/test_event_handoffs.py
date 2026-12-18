@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import tick
-from conftest import comment_pages
+from conftest import comment_pages, implementer_harvest_decision
 
 
 @pytest.mark.parametrize("stage, action", [
@@ -34,7 +34,7 @@ def test_handoff_confirmation_follows_publication(tmp_path, monkeypatch, stage, 
 ])
 def test_failed_handoff_never_emits_success(tmp_path, monkeypatch, stage, failure):
     events, order = harvest(tmp_path, monkeypatch, stage, failure=failure)
-    if stage == "review":
+    if stage in ("implement", "review"):
         assert failure in order
     assert not any(e["action"] in {"pr_handoff", "review_handoff", "revision_handoff"} for e in events)
     entity = "issue" if stage == "implement" else "pr"
@@ -56,12 +56,16 @@ def harvest(tmp_path: Path, monkeypatch, stage, *, failure=None, existing=False)
     entity = "issue" if stage == "implement" else "pr"
     scratch = root / f"{entity}-27"
     scratch.mkdir(parents=True)
-    (scratch / "dispatch.json").write_text(json.dumps({
-        "engine": "codex" if stage == "review" else "claude", "stage": stage,
-        "pr_number": 27, "base_ref": "main", "base_sha": "a" * 40,
-        "head_sha": "b" * 40, "pre_label": "ai:implemented" if stage == "review" else "ai:available",
-        "dispatch_id": "attempt-27",
-    }))
+    if stage == "implement":
+        decision = implementer_harvest_decision(scratch, dispatch_id="attempt-27")
+    else:
+        decision = {"pr_number": 27, "action": "harvest"}
+        (scratch / "dispatch.json").write_text(json.dumps({
+            "engine": "codex" if stage == "review" else "claude", "stage": stage,
+            "pr_number": 27, "base_ref": "main", "base_sha": "a" * 40,
+            "head_sha": "b" * 40, "pre_label": "ai:implemented" if stage == "review" else "ai:changes-requested",
+            "dispatch_id": "attempt-27",
+        }))
     (scratch / "result.json").write_text(json.dumps({"result": "IMPLEMENTATION_COMPLETE"}))
     (scratch / "review.json").write_text(json.dumps({"verdict": "changes_requested", "findings": []}))
     order = []
@@ -83,6 +87,8 @@ def harvest(tmp_path: Path, monkeypatch, stage, *, failure=None, existing=False)
         order.append("label")
         return failure != "label"
     def read(*args):
+        if args[:2] == ("issue", "view"):
+            return {"state": "OPEN", "labels": [{"name": "ai:implementing"}]}
         if args[:2] == ("api", "graphql"):
             return comment_pages([])
         if "baseRefName,headRefOid" in args:
@@ -116,5 +122,5 @@ def harvest(tmp_path: Path, monkeypatch, stage, *, failure=None, existing=False)
         "post_comment": True, "comment_body": "Revision ready"})
     runner = {"implement": tick._harvest_one_implementer, "review": tick._harvest_one_reviewer,
               "fix": tick._harvest_one_fixer}[stage]
-    runner({"pr_number": 27, "action": "harvest"}, str(root), tick_log=log)
+    runner(decision, str(root), tick_log=log)
     return log.tail(), order

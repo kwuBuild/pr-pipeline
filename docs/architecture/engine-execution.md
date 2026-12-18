@@ -30,11 +30,10 @@ own route selection, credentials, and overrides. The
 [internals launch summary](../reference/pr-pipeline-internals.md#1-engine-launch-summary)
 and [model resolution](../reference/pr-pipeline-internals.md#2-model-and-reasoning-effort)
 own the current launch behavior and source references. Follow those owners
-rather than copying a subprocess command here: wrapper capture, exact push
+rather than copying a subprocess command here: wrapper capture, tool
 grants, and environment construction are part of the runtime contract.
 
-The [Git and permission boundary](security.md#git-access) explains which
-push each writer can request.
+The [Git and permission boundary](security.md#git-access) explains writer access.
 
 ## Reviewer (Codex)
 
@@ -46,7 +45,7 @@ wrong tool for an unattended loop, verified live against the tested CLI
 and the review subcommand renders prose into every output channel and ignores
 `--output-schema`, so its result can never validate against
 `review-schema.json` — the harvest gate would reject every review. The
-implementer/fixer **commit and push** before review, so the diff is committed —
+controller publishes the writer's commit before review, so the diff is committed —
 scoping it forces `--base`, which then forbids the prompt, which leaves the
 verdict recoverable only from prose or an undocumented exit code. A promote-to-
 human decision cannot rest on prose-scraping.
@@ -134,10 +133,10 @@ round or dispatching a fixer. See the [state machine](control-plane.md#state-mac
 
 For a valid report, the controller renders the review comment from the report
 and embeds the reviewed (diff base, base tip, head, base ref,
-optional no-change fixer token) identity as an idempotency key, so a tick that
+optional fixer round) identity as an idempotency key, so a tick that
 crashes between posting the comment
 and flipping the label can recognize the posted review on replay — while a re-dispatch that changes any
-component (a legitimately different diff, base state, or base branch) is recognised
+component (diff, base state, base branch or fixer round) is recognised
 as a fresh round and still posts. The base branch *name* is in the key because a
 retarget can land on a branch whose tip is the same commit: every SHA matches, yet
 the pre-retarget comment must not suppress the fresh round's post — the posted
@@ -193,7 +192,7 @@ pinned tip the review is discarded and the PR re-dispatched rather than promoted
 it is what the reviewer's diff actually runs from — diffing from the tip itself
 would flag commits that landed on the base after the branch was cut. The posted
 review comment and its hidden idempotency token record the full
-(diff base, base tip, head, base ref, optional no-change fixer token) identity
+(diff base, base tip, head, base ref, optional fixer round) identity
 so the audit trail states honestly
 which range was reviewed and against which base. If the `baseRefName` read fails, the
 PR is retained for the next tick — the base is never guessed as `<remote>/main`,
@@ -247,10 +246,10 @@ for the scope of a full launch probe.
 
 ## Fixer (Claude)
 
-The fixer receives the [selected review context](#prompt-assembly) and a
-detached checkout of the PR branch's remote tip. An implementer worktree
-holding the branch cannot block dispatch. The fixer has the push grant `git push <remote> HEAD:refs/heads/<head-ref>`
-instead of the implementer's bare `git push <remote> HEAD`.
+Claude and Codex receive the [selected review context](#prompt-assembly)
+and the pinned PR changes staged on a detached checkout of the fetched
+target base. The [controller](control-plane.md#publication-before-review)
+owns branch updates on both routes.
 
 ## Prompt assembly
 
@@ -269,8 +268,9 @@ control field and the evidence required by that stage before publication.
 - The target repo's governing instructions (inherited by the worktree), which
   also supply its verification commands. This repo's `CLAUDE.md` imports the
   shared `AGENTS.md`; see [instruction inheritance](../reference/pr-pipeline-internals.md#4-claudemd--agentsmd-inheritance)
-- **Sentinel instruction:** end with `IMPLEMENTATION_COMPLETE` once code is
-  committed and pushed, or `NEEDS_HUMAN_DECISION` if blocked on scope/design
+- On success, return the verified SHA and `IMPLEMENTATION_COMPLETE` in the
+  [implementer completion](../../skills/tick/README.md#implementer-completion).
+  Return `NEEDS_HUMAN_DECISION` if blocked.
 
 **Review prompt:**
 - Complete launch context under the [governing-context contract](../../skills/tick/README.md#governing-context-the-fixer-is-handed),
@@ -301,8 +301,8 @@ control field and the evidence required by that stage before publication.
   closures and whether its inline excerpt was truncated
 - The filename, the dispatch-bound stamp line, and the head-stamp prefix for an
   optional replacement PR body (see the PR-body revision contract below)
-- The current diff (the worktree is the PR head; `git diff`/`git log` are allowed)
-- Instructions to address each finding, commit, and push
+- The full staged diff, base SHA and original PR head for comparison
+- Instructions to assess each finding and prepare the final local commit if needed
 - Native namespaced invocation and the installed source of each bound discipline
   skill (`tick.FIXER_SKILLS`), resolved
   against the *install* at dispatch — the guidance ships with the pipeline, so
@@ -314,7 +314,7 @@ control field and the evidence required by that stage before publication.
   replacements against the final diff; unresolved findings remain explicit.
   Markdown prose is preserved under the [complete report contract](../../skills/tick/README.md#complete-fixer-reports).
 - A dedicated outcome field requesting independent re-review or a human decision;
-  tokens quoted in prose do not control the outcome. Pushed, no-change, and
+  tokens quoted in prose do not control the outcome. Changed, no-change, and
   unresolved reports retain dispatch/head binding and required verification.
 
 The fixer never runs `gh pr edit` itself — that would place an unretractable
@@ -323,18 +323,17 @@ candidate body instead, and the controller decides, the same engine-writes-file
 shape as the implementer's `.pr-body.md`:
 
 - The engine writes `tick._PR_BODY_REVISION_FILE` (`.pr-body-revision.md`) in
-  its worktree root **after its final push**, and only when the body it was
-  handed no longer describes the head it pushed. Absent is the normal case. The
+  its worktree root **after its final commit**, and only when the body it was
+  handed no longer describes the candidate commit. Absent is the normal case. The
   file is not committed.
 - Its first two lines are an envelope. `pr-body-revision: <dispatch_id>` is the
-  literal dispatch substitutes into the prompt: the fixer worktree is a detached
-  checkout of the PR head, so an unstamped file is one the branch carried in — a
+  literal dispatch substitutes into the prompt: the staged tree includes PR files, so an unstamped file is one the branch carried in — a
   stray `git add -A` on an earlier run — and publishing it could overwrite a body
   a human has since edited. `pr-body-revision-head: <OID>` is the commit the
-  engine pushed, and the harvest requires it to equal the PR's live head; a
+  engine created, and the harvest requires it to equal the PR's live head; a
   dispatch id alone cannot distinguish a file written for the final commit from
   one written for an intermediate one, which is why the prompt orders the write
-  after the push.
+  after the commit.
 - The read is bounded at the `read` call (`_PR_BODY_REVISION_READ_LIMIT`), not
   after it. A size check that consumes the file first can be exhausted by the
   runaway file it exists to reject. `_PR_BODY_MAX_CHARS` (65,536) is then
@@ -390,8 +389,8 @@ shape as the implementer's `.pr-body.md`:
   through `_bound_failed_harvest`.
 
 The implementer needs no envelope, and the reviewer needs no path at all. The
-implementer also writes `.pr-body.md` after its final push, so its body describes
-the commits it published — but the harvest uses that file to *open* a PR that does
+implementer also writes `.pr-body.md` after its final commit, so its body describes
+the candidate — but the harvest uses that file to *open* a PR that does
 not exist yet, so there is no live body to clobber and no undo to be missing. The
 reviewer runs read-only and pushes nothing.
 

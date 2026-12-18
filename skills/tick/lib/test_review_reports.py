@@ -666,8 +666,6 @@ def pid_running(pid):
 
 def install_reviewer_shim(root, env, report):
     bin_dir = Path(env["PATH"].split(os.pathsep)[0])
-    git_shim = bin_dir / "git"
-    git_shim.write_text(git_shim.read_text().replace('("main", "fix")', '("main", "fix", "pull/7/head")'))
     codex = bin_dir / "codex"
     codex.write_text(f"#!{sys.executable}\n" + inspect.getsource(assert_strict_output_schema) + f'''\nimport json, sys
 from pathlib import Path

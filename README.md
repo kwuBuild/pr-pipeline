@@ -107,8 +107,8 @@ loop. Then do something else.
 1. The pipeline starts three Claude Code agents at once, its default limit
    for each repository, each in its own git worktree. The other two issues
    queue.
-2. When an agent pushes its branch, the pipeline opens the pull request and
-   starts a Codex review.
+2. The pipeline publishes the agent's verified commit, opens the pull request
+   and starts a Codex review.
 3. The pipeline posts Codex's findings on the pull request. A new Claude Code
    agent fixes them, and Codex reviews the fix.
 4. This continues until each pull request passes review or needs you.

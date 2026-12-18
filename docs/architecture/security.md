@@ -61,7 +61,7 @@ the operator's intent. The remaining per-tick snapshot work is tracked with the
 [current resolver contract](../reference/pr-pipeline-internals.md#7-operator-configuration-resolution).
 
 **Target identity is shared by controller and dashboard.** Resolving one
-repository and matching remote prevents reads, mutations, and engine push grants
+repository and matching remote prevents reads, mutations and publication
 from disagreeing about their target. Worktree-context validation checks the
 actual Git destination before launch/fetch; it does not freeze Git settings for
 an already running engine.
@@ -75,10 +75,11 @@ defines the intended configuration model.
 
 ## Git access
 
-**Git surface and remote blast radius.** The explicit grants include commit
-and one exact stage-specific push: `git push <remote> HEAD` for the implementer,
-`git push <remote> HEAD:refs/heads/<head-ref>` for the detached fixer. The remote
-and head ref are validated before launch. No wildcard push grant is added.
+The writer allowlist grants local Git operations. The controller alone receives
+the [publication contract](control-plane.md#publication-before-review).
+The branch name, PR author and a matching commit SHA cannot grant rewrite
+authority. The controller checks its own ownership record or the operator's
+exact grant. It revalidates the remote in its own Git context before pushing.
 
 Claude engines default to `auto`, resolved through the packaged floor, operator
 `[defaults]`, per-repository settings, and finally the CLI. `dontAsk` remains an

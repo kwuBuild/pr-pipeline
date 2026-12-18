@@ -83,7 +83,7 @@ def test_real_claude_native_binding_reads_support(native_fixture, mode, skill):
     proc = tick._launch_claude_engine(
         engine_bin="claude", prompt=f"Invoke pr-pipeline:{skill} now.",
         wt_dir=str(native_fixture), result_path=str(result), env=dict(os.environ),
-        push_permission="", verify_tools=(), permission_mode=mode, skills=(skill,),
+        verify_tools=(), permission_mode=mode, skills=(skill,),
     )
     assert proc is not None
     exit_code = finish(proc)

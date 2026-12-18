@@ -14,6 +14,7 @@ from typing import Any
 
 import engine_usage
 import fixer_reports
+import review_reports
 
 # Name of the progress-heartbeat file, written next to the engine's
 # ``result.json`` inside its worktree. Its *mtime* is the whole payload: the
@@ -81,6 +82,8 @@ def collect_stream(
     ``result`` event per segment, each covering only that segment's usage,
     turns and duration. All of them are returned in stream order so
     :func:`aggregate_results` can publish one whole-session result.
+    A malformed event occupies its segment with an explicit failure so
+    aggregation cannot promote an earlier success.
 
     Args:
         stream: The engine's JSONL stdout, one event per line.
@@ -100,10 +103,18 @@ def collect_stream(
         if heartbeat is not None:
             heartbeat.beat()
         try:
-            event = json.loads(line)
+            event = review_reports.loads(line)
         except (ValueError, RecursionError):
-            continue
-        if not isinstance(event, dict):
+            event = None
+        if (not isinstance(event, dict) or not isinstance(event.get("type"), str)
+                or not event["type"].strip()):
+            # Ignore preamble noise. A damaged event can be the final segment,
+            # so never leave an earlier success as the terminal result.
+            if line.strip() and (results or line.lstrip().startswith("{")):
+                results.append({
+                    "type": "result", "is_error": True,
+                    "result": "Malformed Claude stream event or duplicate JSON field.",
+                })
             continue
         message = event.get("message")
         blocks = message.get("content") if isinstance(message, dict) else None

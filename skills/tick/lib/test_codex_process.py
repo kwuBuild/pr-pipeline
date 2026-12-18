@@ -17,6 +17,7 @@ from test_review_reports import (  # noqa: F401
     report, report_repo, install_reviewer_shim, run_report_tick, wait_for_artifact,
 )
 from test_fixer_reports import original, prepare_fixer  # noqa: F401
+from test_verification_cli import offline_tick, run_tick  # noqa: F401
 
 
 @pytest.mark.parametrize("route,setting,key", [
@@ -69,7 +70,33 @@ def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, s
     assert "Verification grants at dispatch" not in posted
 
 
-@pytest.mark.parametrize("case", ["mixed", "no-change", "unresolved", "missing", "quota", "nonzero"])
+@pytest.mark.parametrize("fresh_turn", [False, True])
+def test_codex_implementation_after_completed_decision(offline_tick, fresh_turn):
+    root, state, cfg, env = offline_tick
+    with cfg.open("a") as config:
+        config.write('impl_engine="codex"\n')
+    directory = Path(env["PATH"].split(os.pathsep)[0])
+    writer = (directory / "claude").read_text().replace("import subprocess", """
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.171.0")
+    sys.exit(0)
+import subprocess""")
+    (directory / "codex").write_text(writer.replace("print(json.dumps(event))",
+                                                    decision_then_success(fresh_turn)))
+    run_tick(root, env)
+    work = root / ".claude/worktrees/issue-7"
+    wait_for_artifact(work / "result.json")
+    result = json.loads((work / "result.json").read_text())
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert (root / "published-head").exists() == fresh_turn
+    assert result["turn_completed"] == fresh_turn
+    assert result["is_error"] != fresh_turn
+    assert data["pr_labels"] == (["ai:implemented"] if fresh_turn else [])
+    assert data["labels"] == ([] if fresh_turn else ["ai:needs-human-decision"])
+
+
+@pytest.mark.parametrize("case", ["mixed", "no-change", "unresolved", "missing", "quota", "nonzero", "late-message"])
 def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, original, report, case, monkeypatch):
     root, env = report_repo
     prepare_fixer(root, env, original, engine="codex", case=case)
@@ -101,6 +128,10 @@ def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, ori
         assert (root / "label").read_text() == pipeline.LABEL_READY_FOR_HUMAN
     else:
         assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+    if case == "late-message":
+        assert result["is_error"] and not result["turn_completed"]
+        assert not (root / "published-head").exists()
+        assert not (root / "reviewer-argv.json").exists()
     assert (root / "fixer-launches").read_text() == "1"
     assert list((root / ".claude/worktrees/.harvest-evidence").glob("pr-7-*/fix-manifest.json"))
     # A known provider limit outlives this PR's escalation: queued Codex
@@ -250,6 +281,19 @@ def test_codex_interruption_retains_live_custody_and_archives_after_death(loop_r
 # --- Helpers ---
 
 
+def decision_then_success(fresh_turn):
+    return f'''
+print(json.dumps({{"type": "turn.started"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "NEEDS_HUMAN_DECISION"}}}}))
+print(json.dumps({{"type": "turn.completed"}}))
+if {fresh_turn}:
+    print(json.dumps({{"type": "turn.started"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": event["result"]}}}}))
+if {fresh_turn}:
+    print(json.dumps({{"type": "turn.completed"}}))
+'''
+
+
 def install_writer(env, case):
     directory = Path(env["PATH"].split(os.pathsep)[0])
     codex = directory / "codex"
@@ -257,7 +301,7 @@ def install_writer(env, case):
     reviewer.write_text(codex.read_text())
     reviewer.chmod(0o755)
     writer = (directory / "claude").read_text().split("\n", 1)[1]
-    writer = writer.replace("print(json.dumps(event))", '''
+    writer = writer.replace("print(json.dumps(event))", decision_then_success(False) if case == "late-message" else '''
 if event.get("is_error"):
     print(json.dumps({"type": "turn.failed", "error": {"message": event["result"]}}))
 else:

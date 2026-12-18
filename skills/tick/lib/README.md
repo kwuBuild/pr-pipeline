@@ -42,6 +42,15 @@ PIPELINE=$PR_PIPELINE_HOME/skills/tick/lib/pipeline.py
 # needs 3.11+ for `tomllib`, and a bare `python3` is a 3.9 on a stock macOS box.
 PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 
+# For both writer decisions, copy --engine from dispatch.json (claude,
+# claude-ds or codex). Omitting it selects claude.
+# Check an implementation completion using dispatch.json's dispatch_id.
+# Pass --verification-unconfigured only when the marker requires the waiver.
+# Controlled completions return the candidate SHA with create_pr. Only the
+# tick can publish it. Omitting the dispatch ID models legacy completion.
+"$PY" "$PIPELINE" harvest-implementation --result result.json \
+  --engine <engine> --dispatch-id <implementer-dispatch-id> [--verification-unconfigured]
+
 # Decide a finished review's outcome (prints a decision JSON object).
 # --comments requires complete history with body and author.login for every entry,
 # as a bare array or {"comments": [...]}. Operator comments must also carry explicit
@@ -60,9 +69,8 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 # review and the decision is a discard, even when every SHA is unchanged. The
 # pinned name is also part of the comment's idempotency token, so a post-retarget
 # round with an identical SHA triple still posts its own comment.
-# --fix-round carries dispatch.json's optional fix_round token after an accepted
-# no-change fixer; omit it for other reviews. Distinct no-change dispatches count
-# as new rounds at the same head, while replaying one dispatch counts once.
+# Copy --fix-round from dispatch.json's fix_round when present. A controlled
+# rewrite uses changed:<digest> and a no-change round uses the bare digest.
 # For a replay with local approved-input receipts, repeat
 # --approved-input-reservation with the SHA-256 fingerprint of each receipt key.
 # The tick supplies these directly to the Python API. Omitting them models only
@@ -73,27 +81,20 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
   --diff-base-sha <sha> \
   --pinned-head <sha> --current-head <sha> \
   [--pinned-base-ref <ref> --current-base-ref <ref>] \
-  [--fix-round <sha256-token>] \
+  [--fix-round <fix_round>] \
   [--approved-input-reservation <sha256-source>] \
   [--pre-label ai:implemented|ai:revised] [--threshold 5]
 
-# Decide a finished fixer's outcome (prints a decision JSON object). The
-# FIXES_PUSHED sentinel is the engine's claim, not proof: when --pinned-head
-# (dispatch.json head_sha) and --current-head (the PR's live head, point-read at
-# harvest) are both given and EQUAL, the claim is contradictory — a fast-forward
-# push always advances the head and force-push is not permitted — so the decision
-# escalates to ai:needs-human-decision with head_advanced=false instead of
-# relabeling to ai:revised. Trusting the claim would re-enter a review round with
-# an identity identical to the last one; its replay-suppressed comment freezes
-# the comment-derived iteration count below the cap, looping reviewer+fixer spend
-# without a terminal state. Empty head values disable the check (markers that
-# predate push verification).
+# Validate a fixer report. For a controller-owned dispatch the CLI returns
+# recheck with a candidate, no comment and no label. Only tick can advance it
+# after verifying the candidate. A legacy FIXES_PUSHED claim requires an
+# advanced live head when both pinned and current head are available.
 # NO_CHANGES_RECHECK_NEEDED instead requires equal, non-empty head SHAs,
 # --dispatch-id and --review-sha256 from the fixer marker. New dispatches also
 # require --report-protocol-version 2 and --review-handoff <snapshot.json>, where
 # snapshot.json contains the marker's exact review_handoff object. Legacy markers
 # omit those options and retain the old bounded no-change block grammar.
-# Accepted no-change results also carry head_advanced=false, but request re-review.
+# A controlled no-change result returns the pinned head as its candidate.
 # The review fingerprint pins the original finding set for the coverage check.
 #
 # --body-revision reproduces the comment's PR-body line for a run in which the
@@ -103,7 +104,7 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 # returns — and `harvest-fix --help` prints the current set rather than this
 # comment restating it.
 "$PY" "$PIPELINE" harvest-fix \
-  --result result.json [--pre-label ai:changes-requested] \
+  --result result.json --engine <engine> [--pre-label ai:changes-requested] \
   [--pinned-head <sha> --current-head <sha>] \
   [--dispatch-id <fixer-dispatch-id> --review-sha256 <original-review-sha256>] \
   [--report-protocol-version 2 --review-handoff <snapshot.json>] \
@@ -240,12 +241,12 @@ historical queries can read them.
 | `head_drift` | `true` if the PR head moved under the review (→ `discard`) |
 | `rounds` | prior recorded review rounds, combining authenticated PR comments and unmatched controller-owned local reservations |
 | `post_comment` | whether to post `comment_body` (`false` on an idempotent replay) |
-| `comment_body` | rendered review comment (marker + per-round diff-base:base-tip:head:base-ref token, extended by `:no-change:<fix_round>` when supplied; empty when not posting) |
+| `comment_body` | rendered review comment with the diff-base:base-tip:head:base-ref token and optional `:changed:<digest>` or `:no-change:<digest>` suffix |
 
 Promotion is gated on the verdict **and** the findings: a `ready_for_human` verdict
 that still carries a blocker/major finding is routed to `request_changes`, never
 promoted. `post_comment` is `false` when a comment for this exact
-(diff base, base tip, head, base ref, optional no-change fixer token) round was already posted (replay safety), so a
+(diff base, base tip, head, base ref, optional fixer round) round was already posted (replay safety), so a
 comment lands at most once per reviewed round — while a re-review of the same head
 against a *new* base still posts. The base branch *name* is part of the identity for
 the same reason it is part of the retarget check: a PR retargeted to a branch whose
@@ -254,26 +255,28 @@ not suppress the fresh round's post (the posted comment is the next fixer's
 handoff). Comments whose marker predates the `base_ref` key carry the legacy
 three-part token; the formats never match each other, so a crash-window replay
 across the upgrade re-posts at most one comment.
-The optional `--fix-round` extends the identity for unchanged-head no-change
-cycles: a new fixer dispatch earns a new review round, but duplicate publication
-or replay of that fixer result keeps the same token. Reviewer dispatch pins it;
-review harvest does not derive it from newer comments.
+The optional `--fix-round` distinguishes new fixes even when a rewrite returns
+to a previous head or a no-change response leaves the head unchanged. Reviewer
+dispatch pins the token. Duplicate publication and harvest retries reuse it.
 
 ### `harvest-fix` decision keys
 
 | key | meaning |
 |---|---|
 | `action` | `recheck` \| `escalate` \| `retry` |
-| `label` | GitHub label to set for `action` |
+| `candidate` | Commit for tick to verify before a controlled `recheck`. For no-change this is the original head. |
+| `label` | GitHub label to set, empty while the candidate awaits confirmation. |
 | `sentinel` | Validated new report outcome or extracted legacy sentinel; `null` when unavailable. |
-| `head_advanced` | New reports: whether the live head differs from the pinned head. Legacy reports: present and `false` for accepted no-change or contradictory pushed-without-a-push outcomes. |
-| `failure_class` | present only on legacy `retry` (`quota_or_limit`); malformed new reports hold instead |
-| `post_comment` | `true` on both terminal outcomes, absent on `retry` |
-| `comment_body` | Complete new fixer report or a concise human-decision notice. Legacy results keep a bounded excerpt and visible legacy note. Includes head identities, outcome and any body-update status. |
+| `head_advanced` | Absent for a candidate. Terminal versioned reports compare the live and pinned heads. Legacy results set `false` for an accepted no-change claim or a pushed claim with an unchanged head. |
+| `failure_class` | A provider limit can trigger a legacy `retry` or a versioned escalation with a writer cooldown. |
+| `post_comment` | `false` for an unconfirmed candidate, `true` on terminal outcomes, absent on `retry`. |
+| `comment_body` | Present only when `post_comment` is true. Holds the full report or a concise decision notice. Legacy results keep a bounded excerpt and visible legacy note. |
 | `rendered_report` | Complete attempted new-report rendering, retained even when oversized. |
-| `validation_reason` | Mechanical failure reason; empty for valid reporting, including unresolved-work reports. |
+| `validation_reason` | Terminal versioned reports include the validation failure reason or an empty string for a valid report. |
 
-The tick posts `comment_body` **before** flipping the label and treats a failed
+For a candidate, tick uses the validated `rendered_report` as `comment_body`
+only after the Git and PR checks pass. The tick posts `comment_body`
+**before** flipping the label and treats a failed
 post as a failed harvest: the label stays put and the marker + scratch survive for
 the next tick, matching reviewer semantics. Without it the PR would show new
 commits and a changed label — including the terminal `ai:needs-human-decision` —
@@ -295,8 +298,8 @@ surface without a `gh` read whose failure would stall the harvest. `retry` posts
 nothing — the label reverts to `pre_label` for re-dispatch, so there is no outcome
 to record yet.
 
-Receipts live under `WT_ROOT` and **not** in the item's scratch. A fixer scratch is
-a checked-out worktree of the PR branch, so a receipt kept there would be
+Receipts live under `WT_ROOT` and **not** in the item's scratch. A fixer worktree
+contains the staged PR, so a receipt kept there would be
 author-controlled: a tracked file at the receipt path would forge the "comment
 landed" proof and let the label move with nothing published. `WT_ROOT` is
 controller-owned (alongside `.iter` and `.harvest-evidence`) and is scanned only
@@ -313,13 +316,12 @@ closed. Result-driven escalation retention follows the
 an unreceipted post may already reference the prepared archive, so a failed
 repost must preserve that path.
 
-Engine-authored text is embedded on **both** terminal outcomes. An escalation asks
-a human to decide and they need the engine's words. A `recheck` needs it for a
-different reason: only the `escalate` branch calls `_archive_harvest_evidence`, so
-a successful fixer run archives nothing and `cleanup_scratch` deletes the worktree
-holding `result.json`. Omitting the excerpt there would leave the run recorded
-nowhere but a truncated tick-log line — and the recheck comment has to name
-what was fixed, not just that a head moved. The excerpt is neutralised for
+Engine-authored text is embedded on **both** terminal outcomes. An escalation
+explains the decision for the owner. A recheck preserves the revision rationale
+in the PR discussion after the prior commit is replaced. Versioned fixers also
+retain the [complete report](../README.md#revision-commits-and-review-scope)
+outside the worktree. Legacy successful fixers have no archive, so their
+comment is the only full account after cleanup. The excerpt is neutralised for
 `<!--`, `-->`, ` ``` `, and `</details>` before rendering. The delimiters protect
 the published report layout. Marker consumers separately
 require operator authorship and an exact first-line header; quoted markers do not
