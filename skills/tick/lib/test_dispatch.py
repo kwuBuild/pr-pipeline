@@ -43,7 +43,7 @@ def existing_dispatch_sources(monkeypatch):
     import tick
     import discussion_context
 
-    def read_context(number, *, stage, engine, tick_log):
+    def read_context(number, *, stage, engine, tick_log, policy):
         try:
             fields = "title,body" if stage == "review" else "body,closingIssuesReferences"
             data = tick.gh_json("pr", "view", str(number), "--json", fields)
@@ -131,6 +131,7 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
         "review_model": "",
         "review_effort": "",
         "trusted_author": "",
+        "approved_reviewers": (),
         "max_in_flight": 3,
         "timeout_seconds": 3600,
         "stall_seconds": 1800,
@@ -4861,10 +4862,7 @@ def test_dispatch_pins_a_closure_contract_github_reports_no_linked_issue_for() -
 
     stacked_body = "## Summary\nCloses #7\n\n## What changed\n- Structure: x\n"
 
-    with mock.patch("tick.gh_json", side_effect=fixer_gh_json(
-        pr_body=stacked_body, issues=(),
-    )):
-        context = _fixer_pr_context(42)
+    context = _fixer_pr_context({"pr": {"body": stacked_body}, "issues": []})
 
     assert context is not None
     assert context.body_provenance is not None, (

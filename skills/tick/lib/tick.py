@@ -10363,6 +10363,7 @@ def dispatch_reviewers(
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
     *,
     only: Sequence[tuple[str, int]] | None = None,
+    approved_reviewers: Sequence[str] = (),
 ) -> None:
     """Dispatch reviewer engines for PRs at ai:implemented / ai:revised.
 
@@ -10385,6 +10386,7 @@ def dispatch_reviewers(
             "resolve from the operator's codex config".
         review_effort: Reasoning-effort override for the reviewer engine.
             Empty means "resolve from the operator's codex config".
+        approved_reviewers: Additional eligible discussion authors for this target.
         trusted_author: The operator login this tick resolved and validated.
             The tick always passes it, so admission uses the identity startup
             checked. Empty falls back to :data:`TRUSTED_REVIEW_AUTHOR`, bound
@@ -10546,6 +10548,7 @@ def dispatch_reviewers(
             review_model=review_model,
             review_effort=review_effort,
             trusted_author=trusted_author,
+            approved_reviewers=approved_reviewers,
             timeout_seconds=timeout_seconds,
             stall_seconds=stall_seconds,
             stall_startup_grace_seconds=stall_startup_grace_seconds,
@@ -10561,12 +10564,14 @@ def dispatch_reviewers(
 
 def _read_pr_discussion(
     pr_number: int, *, stage: str, engine: str, tick_log: TickLog | None,
+    policy: pipeline.DiscussionPolicy,
 ) -> dict | None:
-    """Acquire launch evidence separately from the selected control records."""
+    """Keep the complete controller history out of every prompt and scratch file."""
     try:
-        return discussion_context.acquire(
+        history = discussion_context.acquire(
             gh_json, TRUSTED_HEAD_REPO, pr_number, _summary_closure,
         )
+        discussion, omitted = discussion_context.worker_view(history, policy)
     except discussion_context.ContextError as exc:
         if tick_log:
             tick_log.log(
@@ -10575,13 +10580,23 @@ def _read_pr_discussion(
                 engine=engine,
             )
         return None
+    except ValueError as exc:
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage=stage,
+                         action="comment_history_refused", reason=str(exc), engine=engine)
+        return None
+    if omitted and tick_log:
+        tick_log.log(pr=pr_number, phase="dispatch", stage=stage, engine=engine,
+                     action="discussion_filtered", reason="ineligible discussion omitted",
+                     details=omitted)
+    return discussion
 
 
 def _write_pr_discussion(
     wt_dir: str, discussion: dict, values: dict[str, str], *,
     pr_number: int, stage: str, engine: str, tick_log: TickLog | None,
 ) -> dict[str, str] | None:
-    """Supply complete evidence inside disposable scratch, outside git's index.
+    """Supply complete eligible evidence inside disposable scratch, outside git's index.
 
     A fresh directory avoids paths/symlinks supplied by the PR. Its internal
     ignore file excludes itself and every payload from ordinary git add -A.
@@ -10631,6 +10646,7 @@ def _dispatch_one_reviewer(
     review_model: str = "",
     review_effort: str = "",
     trusted_author: str = "",
+    approved_reviewers: Sequence[str] = (),
     timeout_seconds: int = REVIEW_TIMEOUT,
     stall_seconds: int = ENGINE_STALL_SECONDS,
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
@@ -10653,6 +10669,7 @@ def _dispatch_one_reviewer(
             operator config" (see :func:`resolve_reviewer_model_settings`).
         review_effort: Resolved reviewer reasoning effort. Empty means
             "resolve from the operator config".
+        approved_reviewers: Additional eligible discussion authors for this target.
         trusted_author: The operator login this tick resolved. Empty falls
             back to the active tick's :data:`TRUSTED_REVIEW_AUTHOR`, for the
             direct callers that are not running a tick.
@@ -10741,6 +10758,7 @@ def _dispatch_one_reviewer(
 
     discussion = _read_pr_discussion(
         pr_number, stage="review", engine="codex", tick_log=tick_log,
+        policy=pipeline.DiscussionPolicy(trusted_author, approved_reviewers),
     )
     if discussion is None:
         return
@@ -10753,6 +10771,7 @@ def _dispatch_one_reviewer(
     fix_comments = _read_comment_history(
         pr_number, phase="dispatch", stage="review", tick_log=tick_log,
         trusted_author=trusted_author, include_reviews=pre_label == pipeline.LABEL_REVISED,
+        approved_reviewers=approved_reviewers,
     )
     if fix_comments is None:
         return
@@ -10762,6 +10781,7 @@ def _dispatch_one_reviewer(
         )
         original_review = pipeline.fixer_original_review(
             fix_comments, fixer_summary, trusted_author=trusted_author,
+            approved_reviewers=approved_reviewers,
         )
         if original_review:
             try:
@@ -10776,7 +10796,7 @@ def _dispatch_one_reviewer(
             if tick_log:
                 tick_log.log(
                     pr=pr_number, phase="dispatch", stage="review", action="skip",
-                    reason="original revision review missing or edited — retained for retry",
+                    reason="original revision review missing, edited or ineligible — retained for retry",
                     engine="codex",
                 )
             return
@@ -12418,82 +12438,13 @@ class FixerPRContext(NamedTuple):
     body_provenance: PRBodyProvenance | None
 
 
-def _fixer_pr_context(
-    pr_number: int, *, discussion: dict | None = None,
-) -> FixerPRContext | None:
-    """Read the PR body and the contract of every issue the PR closes.
-
-    Both are governing inputs for a revision — `review-response-hygiene` rule 2
-    asks whether the story surface still matches the head, and rule 5 asks
-    whether the head satisfies the contract the review cited — and the engine
-    has no GitHub access of its own to fetch either. Reading them here also
-    keeps a failed authoritative read from silently becoming "no contract": a
-    failure returns ``None`` and the caller retains custody for the next tick.
-
-    Validate every linked repository and positive issue number before fetching
-    any issue. Reads use that explicit repository, never the PR's target as a
-    fallback. Explicit null bodies are empty; missing fields remain unknown.
-
-    Dispatch supplies the complete acquired discussion, which uses GitHub
-    closing references or the primary issue when GitHub reports no links. The
-    standalone helper retains its reported-reference read for existing callers.
-    Both paths share qualified identity validation. Replacement provenance uses
-    :func:`_declared_closures` and the existing bounded-excerpt flag.
-
-    Args:
-        pr_number: The PR under repair.
-        discussion: Complete validated launch acquisition, when called by dispatch.
-
-    Returns:
-        The :class:`FixerPRContext` for this dispatch, or ``None`` when a read
-        failed or returned a payload to distrust.
-    """
-    if discussion is not None:
-        body = discussion["pr"]["body"]
-        contracts = [
-            (issue["repository"], issue["number"], issue["title"], issue["body"].strip())
-            for issue in discussion["issues"]
-        ]
-    else:
-        try:
-            pr_data = gh_json(
-                "pr", "view", str(pr_number),
-                "--json", "body,closingIssuesReferences",
-            )
-        except (subprocess.CalledProcessError, ValueError):
-            return None
-        if not isinstance(pr_data, dict):
-            return None
-        body = pr_data.get("body")
-        if body is None and "body" in pr_data:
-            body = ""
-        refs = pr_data.get("closingIssuesReferences")
-        if not isinstance(body, str) or not isinstance(refs, list):
-            return None
-
-        try:
-            issue_refs = discussion_context.qualified_references(refs)
-        except discussion_context.ContextError:
-            return None
-
-        contracts: list[tuple[str, int, str, str]] = []
-        for repository, number in issue_refs:
-            try:
-                issue = gh_json(
-                    "issue", "view", str(number), "--json", "title,body",
-                    repo=repository,
-                )
-            except (subprocess.CalledProcessError, ValueError):
-                return None
-            if not isinstance(issue, dict):
-                return None
-            title = issue.get("title")
-            issue_body = issue.get("body")
-            if issue_body is None and "body" in issue:
-                issue_body = ""
-            if not isinstance(title, str) or not isinstance(issue_body, str):
-                return None
-            contracts.append((repository, number, title, issue_body.strip()))
+def _fixer_pr_context(discussion: dict) -> FixerPRContext:
+    """Render bounded excerpts and pin the full body from the same eligible view."""
+    body = discussion["pr"]["body"]
+    contracts = [
+        (issue["repository"], issue["number"], issue["title"], issue["body"].strip())
+        for issue in discussion["issues"]
+    ]
 
     # Every linked issue keeps its heading and an allowance of its own. The
     # heading sits outside the allowance because it is what tells the engine the
@@ -12675,11 +12626,11 @@ def _dispatch_one_fixer(
     # skipped dispatch instead of a fixer working from a contract it never saw.
     discussion = _read_pr_discussion(
         pr_number, stage="fix", engine=impl_engine, tick_log=tick_log,
+        policy=pipeline.DiscussionPolicy(TRUSTED_REVIEW_AUTHOR, approved_reviewers),
     )
     if discussion is None:
         return
-    pr_context = _fixer_pr_context(pr_number, discussion=discussion)
-    assert pr_context is not None  # The acquisition validated each source.
+    pr_context = _fixer_pr_context(discussion)
 
     # Authenticate history before creating scratch or acquiring a launch lease.
     comments = _read_comment_history(
@@ -16175,6 +16126,7 @@ def _run_tick_body(
                 review_model=review_model,
                 review_effort=review_effort,
                 trusted_author=trusted_author,
+                approved_reviewers=tuning.approved_reviewers,
                 max_in_flight=max_in_flight,
                 timeout_seconds=tuning.review_timeout_seconds,
                 stall_seconds=tuning.engine_stall_seconds,

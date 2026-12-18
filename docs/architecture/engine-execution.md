@@ -146,7 +146,7 @@ comment is what the next fixer dispatch reads as its findings handoff.
 The reviewer gets:
 - Read-only sandbox (`-s read-only`) for commands without escalation
 - The committed diff, self-scoped against the pinned base SHA
-- Fresh PR and governing issue bodies plus complete attributed discussion,
+- Fresh PR and governing issue bodies plus complete eligible discussion,
   fetched by the trusted tick. The prompt points to ignored worktree files under
   the [governing-context contract](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
   The reviewer has no GitHub credentials; failed acquisition retains the PR for retry
@@ -294,7 +294,7 @@ control field and the evidence required by that stage before publication.
 **Fix prompt:**
 - The complete originating report from [authenticated comment history](../../skills/tick/README.md#comment-trust-and-incomplete-history),
   with pinned finding references and report/comment digests
-- Fresh PR and governing issue bodies and complete discussion under the
+- Fresh PR and governing issue bodies and complete eligible discussion under the
   [governing-context contract](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
   Full text lives in ignored worktree files; inline excerpts retain the existing
   budget. The PR-body provenance block still pins the raw body's digest, declared

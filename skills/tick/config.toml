@@ -33,7 +33,7 @@
 #
 #   [defaults]
 #   allow_touching  = true
-#   approved_reviewers = []          # logins whose PR comments direct the fixer
+#   approved_reviewers = []          # additional authors for discussion and fixer input
 #   checklist_paths = []
 #   verify_tools    = ["uv run pytest *"]
 #   base_ref        = ""
@@ -83,9 +83,10 @@ allow_touching = true
 # per-repository override must not quietly unprotect a valid [defaults] list.
 checklist_paths = []
 
-# GitHub logins whose PR comments and submitted change-request/comment reviews
-# direct the fixer, beside the implicit operator login. New input after the last
-# pipeline action can resume ai:needs-human-decision within max_iterations.
+# Both roles receive eligible discussion from these logins and the operator.
+# PR comments and submitted change-request/comment reviews can also direct
+# the fixer. New input after the last pipeline action can resume
+# ai:needs-human-decision within max_iterations.
 # A single leading review marker is allowed; other control markers are not.
 # See README.md, "Comment trust and incomplete history", for trust and replay rules.
 # Comments from any other login are never fixer instructions. Each entry must be
