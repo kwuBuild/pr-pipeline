@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -24,6 +25,7 @@ from status_evidence import decode_tick_record, entry_present, summary_fields
 MAX_LINE_BYTES = 1024 * 1024
 POLL_SECONDS = 1
 HISTORY_NOTICE = "Retained local history only; earlier or other-host events and issue/PR linkage may be unavailable."
+EMPTY_NOTICE = "no retained tick logs found; history is unavailable"
 STARTUP_FAILURES = {
     "startup_failed", "startup_probe_failed", "startup_config_invalid",
     "startup_labels_invalid", "startup_repo_unconfigured", "startup_target_invalid",
@@ -461,7 +463,11 @@ class EventReader:
         self.warnings = {text: name for text, name in self.warnings.items()
                          if name is None or name in retained}
         if not paths:
-            self.warn("no retained tick logs found; history is unavailable")
+            self.warn(EMPTY_NOTICE)
+        elif self.notices and EMPTY_NOTICE in self.notices:
+            # A quiet wait can start before the very first tick creates a log.
+            self.notices.remove(EMPTY_NOTICE)
+            self.warnings.pop(EMPTY_NOTICE, None)
         scanned = {}
         delivered: set[str] = set()
         for path in paths:
@@ -613,6 +619,9 @@ def render(event: dict[str, Any]) -> str:
     data = event["details"]
     if data.get("model"):
         extras.append(data["model"])
+    if (event["event"] == "terminal" and data.get("rounds") is not None
+            and data.get("max_iterations") is not None):
+        extras.append(f"round {data['rounds']}/{data['max_iterations']}")
     if event["event"] == "result":
         cost, duration = data["reported_cost"], data["duration_ms"]
         extras.append(f"reported cost {cost['amount']:g} USD" if cost is not None else "cost unknown")
@@ -631,12 +640,28 @@ def parse_target(raw: str) -> tuple[str, int]:
     raise argparse.ArgumentTypeError("target must be '#N' or pr:N with a positive number")
 
 
+def loop_exited(path: Path, cursor: Path) -> bool:
+    """The caller publishes a separate regular file after its loop exits."""
+    try:
+        marker = path.lstat()
+    except FileNotFoundError:
+        if path.parent.is_dir():
+            return False
+        raise
+    if not stat.S_ISREG(marker.st_mode) or os.path.samestat(marker, cursor.stat()):
+        raise ValueError("expected a regular file distinct from the cursor")
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help=argparse.SUPPRESS)
     parser.add_argument("--log-dir", type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="emit versioned JSON lines")
-    parser.add_argument("--follow", action="store_true", help="replay retained history, then follow new records")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--follow", action="store_true", help="replay retained history, then follow new records")
+    mode.add_argument("--wait", type=Path, metavar="EXIT_FILE",
+                      help="with --milestones, return the next batch or finish when EXIT_FILE appears")
     parser.add_argument("--mark", action="store_true",
                         help="record the current end of the retained logs in a new milestone "
                              "cursor file, print its path, and exit")
@@ -646,8 +671,10 @@ def main() -> int:
     parser.add_argument("--cursor", type=Path, help="milestone cursor file printed by --mark")
     parser.add_argument("target", nargs="?", type=parse_target, help="'#N' (issue and known linked PRs) or pr:N")
     args = parser.parse_args()
-    if args.mark and (args.milestones or args.follow or args.cursor or args.json or args.target):
+    if args.mark and (args.milestones or args.follow or args.wait or args.cursor or args.json or args.target):
         parser.error("--mark takes no other option")
+    if args.wait and not args.milestones:
+        parser.error("--wait requires --milestones")
     if args.milestones and args.cursor is None:
         parser.error("--milestones requires --cursor (create one with --mark)")
     if args.cursor is not None and not args.milestones:
@@ -672,12 +699,18 @@ def main() -> int:
         except ValueError as exc:
             print(f"events: {exc}", file=sys.stderr)
             return 2
-    if args.json:
+    if args.json or args.wait:
         reader.notices = [HISTORY_NOTICE]
     else:
         print(HISTORY_NOTICE, file=sys.stderr, flush=True)
     try:
         while True:
+            # Observe completion before scanning so the last write cannot land
+            # between an empty poll and a decision to return.
+            try:
+                waiting = args.wait is not None and not loop_exited(args.wait, args.cursor)
+            except (OSError, ValueError) as exc:
+                parser.error(f"cannot check exit file {args.wait}: {exc}")
             try:
                 batch = reader.poll()
             except OSError as exc:
@@ -688,10 +721,17 @@ def main() -> int:
                     return 1
                 time.sleep(POLL_SECONDS)
                 continue
+            if waiting and not any(event["event"] in MILESTONES for event in batch):
+                reader.last_successful_poll_at = time.time()
+                time.sleep(POLL_SECONDS)
+                continue
             if args.json:
                 if not args.follow and any(c.partial or c.dropping for c in reader.files.values()):
                     reader.warn("partial final record omitted; use --follow to wait for completion")
                 reader.report_health()
+            elif args.wait:
+                for notice in reader.notices:
+                    print(notice, file=sys.stderr, flush=True)
             for index, event in enumerate(batch):
                 if args.milestones and event["event"] not in MILESTONES:
                     continue

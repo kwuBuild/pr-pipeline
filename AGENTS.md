@@ -46,7 +46,7 @@ contract into adjacent owners when needed; a wording fix needs no runtime tour.
 
 | Task | Reference |
 |---|---|
-| Run the pipeline | [Tick operator SOP](skills/tick/SKILL.md) |
+| Run the pipeline and report loop milestones in the current chat | [Tick operator SOP](skills/tick/SKILL.md) |
 | Operator commands, configuration, observability | [Tick README](skills/tick/README.md) |
 | Diagnose a failed run or recovery | [Tick diagnostics](skills/tick/DEBUG.md) |
 | Change dispatch, harvest, custody, or cadence | [Control plane](docs/architecture/control-plane.md) and [internals](docs/reference/pr-pipeline-internals.md) |

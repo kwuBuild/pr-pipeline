@@ -219,6 +219,11 @@ records each event.
    command with the same target and flags, and keeps the session free. Keep
    the session open while the loop runs.
 
+When launching from Codex, pair the loop with an
+[in-chat milestone watch](skills/tick/README.md#wait-for-a-milestone-in-chat).
+The local reader waits through quiet ticks. Keep the turn open so the
+assistant can report progress and decisions such as a review limit.
+
 When the pull request reaches `ai:ready-for-human`, read it and merge it.
 
 Always name a target, such as `#42` or `pr:57`. Without one, the pipeline picks

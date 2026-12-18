@@ -303,6 +303,154 @@ def test_events_milestones_report_records_written_after_the_mark(consumer):
     assert again.stdout == ""
 
 
+def test_wait_returns_one_milestone_batch_before_loop_exit(consumer, tmp_path):
+    repo, env = consumer
+    cursor = mark(consumer)
+    completion = tmp_path / "loop.exit"
+    append(repo, "tick-001.jsonl", row("tick_complete"),
+           row("launch", stage="review", number=226, ts=2),
+           row("launch", stage="review", number=227, ts=3))
+    result = run_events(consumer, "--milestones", "--cursor", cursor, "--wait", completion, "--json")
+    assert result.returncode == 0, result.stderr
+    assert [(e["event"], e["number"]) for e in map(json.loads, result.stdout.splitlines())] == [
+        ("launch", 226), ("launch", 227)]
+    assert not completion.exists() and not Path(env["EVENT_TEST_CALLS"]).exists()
+    assert run_events(consumer, "--milestones", "--cursor", cursor).stdout == ""
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_wait_stays_quiet_until_a_selected_milestone(consumer, tmp_path, monkeypatch, capsys, fresh):
+    repo, _ = consumer
+    log = repo / ".claude/worktrees/.tick-log/tick-001.jsonl"
+    if not fresh:
+        append(repo, log.name, row("launch", stage="review", number=226))
+    cursor = mark(consumer)
+    completion = tmp_path / "loop.exit"
+    monkeypatch.setattr(sys, "argv", ["events", "--repo", "example/consumer", "--log-dir", str(log.parent),
+                        "--milestones", "--cursor", cursor, "--wait", str(completion), "--json", "pr:226"])
+    quiet = [
+        row("tick_complete", ts=2),
+        row("launch", stage="review", number=99, ts=3),
+        row("engine_result_summary", stage="review", number=226, ts=4),
+        row("notify_terminal_label", stage="review", number=226, ts=5,
+            details={"entity": "pr", "label": "ai:max-iterations", "rounds": 5, "max_iterations": 5}),
+    ]
+
+    def next_scan(seconds):
+        assert seconds == events.POLL_SECONDS
+        assert capsys.readouterr() == ("", "")
+        append(repo, log.name, quiet.pop(0))
+
+    monkeypatch.setattr(events.time, "sleep", next_scan)
+    assert events.main() == 0
+    output = capsys.readouterr()
+    event = json.loads(output.out)
+    assert event["number"] == 226 and event["details"]["label"] == "ai:max-iterations"
+    assert event["details"]["rounds"] == event["details"]["max_iterations"] == 5
+    health = json.loads(output.err)
+    assert health["record_type"] == "reader_health" and health["status"] == "ok"
+    assert "no retained tick logs" not in output.err
+    assert not quiet
+
+
+def test_wait_read_failure_keeps_last_quiet_scan_and_cursor_for_retry(consumer, tmp_path, monkeypatch, capsys):
+    repo, _ = consumer
+    log = append(repo, "tick-001.jsonl", row("tick_complete"))
+    cursor = mark(consumer)
+    before = Path(cursor).read_bytes()
+    completion = tmp_path / "loop.exit"
+    monkeypatch.setattr(sys, "argv", ["events", "--repo", "example/consumer", "--log-dir", str(log.parent),
+                        "--milestones", "--cursor", cursor, "--wait", str(completion), "--json"])
+    broken = log.parent / "tick-002.jsonl"
+
+    def fail_next_scan(seconds):
+        assert capsys.readouterr() == ("", "")
+        append(repo, log.name, row("launch", stage="review", number=226, ts=2))
+        broken.symlink_to(tmp_path / "missing")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(events.time, "sleep", fail_next_scan)
+        assert events.main() == 1
+    output = capsys.readouterr()
+    health = json.loads(output.err)
+    assert not output.out and health["status"] == "unreadable"
+    assert health["last_successful_poll_at"] is not None
+    assert Path(cursor).read_bytes() == before
+    broken.unlink()
+    result = run_events(consumer, "--milestones", "--cursor", cursor, "--wait", completion, "--json")
+    assert json.loads(result.stdout)["number"] == 226
+
+
+@pytest.mark.parametrize("final_event", [False, True])
+def test_wait_scans_after_exit_even_without_a_stop_record(consumer, tmp_path, monkeypatch, capsys, final_event):
+    repo, _ = consumer
+    log = append(repo, "tick-001.jsonl", row("tick_complete"))
+    cursor = mark(consumer)
+    completion = tmp_path / "loop.exit"
+    monkeypatch.setattr(sys, "argv", ["events", "--repo", "example/consumer", "--log-dir", str(log.parent),
+                        "--milestones", "--cursor", cursor, "--wait", str(completion)])
+    original = events.EventReader.poll
+
+    def exit_during_scan(reader):
+        batch = original(reader)
+        if not completion.exists():
+            if final_event:
+                append(repo, log.name, row("launch", stage="review", number=226, ts=2))
+            completion.write_text("5\n")
+        return batch
+
+    def next_scan(seconds):
+        assert capsys.readouterr() == ("", "")
+        assert reader_sleeps.pop() == seconds
+
+    reader_sleeps = [events.POLL_SECONDS]
+    monkeypatch.setattr(events.EventReader, "poll", exit_during_scan)
+    monkeypatch.setattr(events.time, "sleep", next_scan)
+    assert events.main() == 0
+    output = capsys.readouterr()
+    assert ("pr #226" in output.out) == final_event
+    assert "Retained local history" in output.err
+    assert completion.read_text() == "5\n"
+    assert not reader_sleeps
+
+
+def test_wait_reports_the_review_limit_and_keeps_later_runs_separate(consumer, tmp_path):
+    repo, _ = consumer
+    cursor = mark(consumer)
+    completion = tmp_path / "loop.exit"
+    append(repo, "tick-001.jsonl",
+           row("notify_terminal_label", stage="review", number=226, ts=1,
+               details={"entity": "pr", "label": "ai:max-iterations", "rounds": 5, "max_iterations": 5}),
+           row("loop_target_stop", ts=2),
+           row("launch", stage="review", number=228, ts=3))
+    completion.write_text("0\n")
+    result = run_events(consumer, "--milestones", "--cursor", cursor, "--wait", completion)
+    assert result.returncode == 0, result.stderr
+    terminal, stop = result.stdout.splitlines()
+    assert "pr #226" in terminal and "ai:max-iterations" in terminal and "5/5" in terminal
+    assert "loop stopped" in stop
+    remaining = run_events(consumer, "--milestones", "--cursor", cursor, "--json")
+    assert json.loads(remaining.stdout)["number"] == 228
+
+
+@pytest.mark.parametrize("invalid", ["cursor", "directory", "missing parent", "symlink", "hard link"])
+def test_wait_refuses_an_unusable_exit_path_without_losing_milestones(consumer, tmp_path, invalid):
+    repo, _ = consumer
+    cursor = shutil.copyfile(mark(consumer), tmp_path / "cursor")
+    completion = {"cursor": cursor, "directory": tmp_path, "missing parent": tmp_path / "gone/exit"}.get(
+        invalid, tmp_path / "exit")
+    if invalid == "symlink":
+        completion.symlink_to(tmp_path / "absent")
+    if invalid == "hard link":
+        completion.hardlink_to(cursor)
+    append(repo, "tick-001.jsonl", row("tick_crash"))
+    result = run_events(consumer, "--milestones", "--cursor", cursor, "--wait", completion)
+    assert result.returncode != 0 and not result.stdout
+    assert "exit file" in result.stderr
+    remaining = run_events(consumer, "--milestones", "--cursor", cursor, "--json")
+    assert json.loads(remaining.stdout)["event"] == "crash"
+
+
 def test_events_milestones_rearm_reports_records_written_while_unwatched(consumer):
     repo, env = consumer
     cursor = mark(consumer)
@@ -376,6 +524,9 @@ def test_events_mark_prints_a_new_cursor_without_touching_the_repo(consumer):
 
 
 @pytest.mark.parametrize("args, message", [
+    (["--wait", "exit"], "--wait requires --milestones"),
+    (["--mark", "--wait", "exit"], "--mark takes no other option"),
+    (["--milestones", "--cursor", "mark", "--wait", "exit", "--follow"], "--wait"),
     (["--follow", "--milestones"], "--milestones requires --cursor"),
     (["--cursor", "x.json"], "--cursor requires --milestones"),
     (["--mark", "--follow"], "--mark takes no other option"),
