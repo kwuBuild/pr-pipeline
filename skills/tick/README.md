@@ -1138,8 +1138,8 @@ described above. When the resolved value is blank, the
 through its own settings precedence — upgrade your default and the pipeline
 follows. Precedence is worth knowing, because it is not simply "your user
 settings": a checked-in `.claude/settings.json` outranks `~/.claude/settings.json`,
-and the fixer runs in a worktree of the PR head, so branch content can select its
-model. Neither is set in this repo today, and the flag above outranks both — pass
+and the fixer's worktree includes the staged PR, so branch content can select
+its model. Neither is set in this repo today, and the flag above outranks both — pass
 it when a run must be pinned regardless of branch content. `claude-ds` still
 defaults to `deepseek-v4-pro[1m]`, because the DeepSeek endpoint cannot resolve
 Anthropic model aliases and so has no operator default to inherit.
@@ -1342,9 +1342,8 @@ applies to CLI overrides, including a fixer-only override. `verify_tools` grants
 commands to Claude. Codex uses its approval reviewer for protected commands.
 The target's required verification still applies.
 
-The push destination in a Codex writer prompt is advisory. The controller
-enforces no refspec, force-push, branch-deletion or `gh` mutation limit on that
-writer. Target branch protections backstop protected refs. The inherited
+Codex writers prepare local commits. The controller owns publication.
+The prompt cannot restrict the writer's ambient Git or GitHub credentials. Target branch protections backstop protected refs. The inherited
 credential's repository permissions bound GitHub API access.
 
 The writer inherits authentication and native configuration; the
@@ -1369,7 +1368,7 @@ cannot be prepared, records `inconclusive` for that stage, which blocks the
 Codex route like any other non-passing stage. A passing local probe does **not** prove authenticated network
 push, target-specific rules, or the complete controller lifecycle. Before
 adoption, run a disposable issue through implementation, repository checks,
-commit/push, controller PR creation, rejection, Codex fixing, and separate
+local commit, controller publication and PR creation, rejection, Codex fixing, and separate
 re-review. Record unavailable or denied steps rather than calling them passed.
 The [2026-11-22 validation record](../../docs/research/2026/11/codex-write-stage-validation.md)
 captures the measured CLI, policy, pushed heads, and complete native trial.
@@ -1384,9 +1383,12 @@ so a same-named target skill cannot silently substitute its contents. Native
 skill discovery grants no permissions; loading telemetry does not prove
 compliance. Codex write telemetry currently reports skill use as unavailable.
 
-The Codex wrapper requires final agent text, a completed turn, and successful
-child exit. It emits the existing stage report plus Codex transport metadata;
-fixer reports retain their dispatch/head/review bindings. Harvest still waits
+The Codex wrapper requires a successful child exit and a `turn.completed`
+event after the final agent message. Once a turn completes, another agent
+message requires a new `turn.started` and its own completion. An out-of-order
+message invalidates the stream. The wrapper adds Codex transport metadata
+to the stage report. Fixer reports retain their dispatch, head and review
+bindings. Harvest still waits
 for the whole process group to die and rejects a missing Codex transport on a
 Codex marker. A successful terminal turn supersedes earlier reconnect diagnostics.
 A failed turn, incomplete stream, malformed JSONL or nonzero exit fails the run.
@@ -1424,8 +1426,8 @@ particular provider/model supports auto or can finish unattended. Tick passes
 the selected mode without automatically changing it; setup's route probe
 measures it. Changing the provider or model requires running setup again.
 
-The narrow `--allowedTools` grants, including the stage's exact push command,
-remain in both modes. Under `dontAsk`, calls that would prompt are denied.
+The narrow `--allowedTools` grants cover local work in both modes.
+Dispatch adds no push grant. Under `dontAsk`, calls that would prompt are denied.
 Under `auto`, commands outside those grants, including force-push, remote-branch
 deletion, and arbitrary refspec pushes, can reach the classifier. Use
 operator-owned Claude deny rules for forbidden operations; omission from the
@@ -1434,8 +1436,8 @@ force-push, `--delete`/`-d` and `:refs/...` deletion, `+` forced refspecs,
 `--mirror`, and `--prune`. It installs them in the operator's Claude user
 settings only on an explicit yes, where they also bind the operator's own
 sessions. Short-form deletion (`git push <remote> :branch`) has no rule: a rule
-ending in `:*` is Claude Code's legacy prefix form and would deny every stage's
-own push. Implementers/fixers still inherit the operator's environment and
+ending in `:*` is Claude Code's legacy prefix form and would deny ordinary
+user pushes. Implementers/fixers still inherit the operator's environment and
 Claude settings; see [Engine settings](#engine-settings).
 
 #### Engine settings
@@ -1485,7 +1487,7 @@ records routing defaults and separate probe evidence in the repository's
 section (see [the route metadata contract](#deadlines-stall-limits-routing-and-cadence)):
 
 1. Compose the allowlist an implementer launches with: the engine base grants,
-   the repository's confirmed `verify_tools`, and the exact push grant. Refuse
+   and the repository's confirmed `verify_tools`. Refuse
    to measure (`inconclusive`) if any entry grants the probe command.
 2. **Negative control.** Launch `claude -p --permission-mode dontAsk` with
    dispatch's own argv: the same `--allowedTools`, the proposed
@@ -1536,18 +1538,149 @@ for configuration checks, push authority and setup evidence.
 
 ### Revision commits and review scope
 
-The [fixer prompt](lib/prompts/fixer.txt) requests one focused appended commit
-for a changed revision round and preserves published history. A no-change
-response needs no commit or push. The owner controls the final merge and any
-squash, according to the target repository's policy; target history requirements
-do not widen the fixer's normal-push authority.
+New implementations and changed fixes publish one current commit. GitHub's
+default squash preview then uses its subject and body. Reviewers assess the
+entire current diff, including the complete PR after a base advance. The owner
+alone merges. There is no append-only setting.
 
-The [reviewer prompt](lib/prompts/reviewer.txt) requires the complete current PR
-diff on every round, including re-review. The original findings and fixer report
-guide follow-up without restricting new findings. Dispatch supplies the pinned
-diff base, current head, and complete discussion context. These are engine
-instructions: report validation does not prove review depth or enforce the
-number of commits a fixer creates.
+1. Dispatch fetches the target base. For a fix it stages the entire pinned
+   PR on that base with a squash merge in a detached worktree. A conflict
+   stops dispatch for owner resolution.
+2. The [implementer](lib/prompts/implementer.txt) or
+   [fixer](lib/prompts/fixer.txt) verifies the full change and makes one local
+   commit. Refresh the subject and complete `What:` and `Why:` sections every
+   time. Explain superseded work and individual findings in the PR discussion.
+   For a message-only correction, commit the staged PR with the corrected
+   message. Harvest compares the full message with the pinned original,
+   ignoring whitespace differences. The PR must still differ from the base.
+   A no-change response leaves the staged tree alone and creates no commit.
+3. Harvest validates the completion and checks the named commit against
+   local HEAD, the worktree, the expected sole parent and the required
+   message sections. The [implementer completion](#implementer-completion)
+   supplies the verified SHA.
+   A fixer's `published_head` names the proposed commit, or the pinned PR head
+   for no change. The historical `FIXES_PUSHED_RECHECK_NEEDED` token requests
+   publication. The controller verifies the GitHub target and performs the
+   update. A no-change report requires the unchanged PR head and skips Git
+   publication.
+4. The [reviewer](lib/prompts/reviewer.txt) receives the current diff scope,
+   complete prior findings and revision report. It checks every finding and
+   looks for new ones. The [review counter](../../docs/architecture/control-plane.md#iteration-counter)
+   counts each new review after a fix, even if the PR stays at the same
+   commit or returns to an earlier one. A retry counts once. Reviewers
+   judge the message and the final change.
+
+#### Implementer completion
+
+For a new implementation, the writer returns only these lines on success.
+Replace `<SHA>` with the full lowercase 40-character result of
+`git rev-parse HEAD`. If dispatch pinned `verification_unconfigured=true`,
+insert `VERIFICATION_UNCONFIGURED_WAIVER` between the two lines.
+
+```text
+Implementation head: <SHA>
+IMPLEMENTATION_COMPLETE
+```
+
+Harvest requires a successful writer exit and this exact completion even
+when the change qualifies for an evidence exemption. For these dispatches,
+duplicate fields in the terminal stream event or `result.json` invalidate
+the completion, even if the last `result` names a valid commit. A malformed
+final event cannot restore an earlier segment's success. Harvest compares the SHA
+with local HEAD and any prepared or published receipt on every attempt.
+Missing or conflicting evidence of the candidate requires an owner decision.
+The PR body's `Proved at:` line describes the checks for reviewers. It
+cannot select a commit for publication.
+
+The dispatch marker selects the exit proof for both controlled implementations
+and versioned fixer reports. Claude and Claude-DS require a zero
+`claude_exit_status`. Their results can omit `engine`. An explicit engine must
+match the dispatch. Codex requires `engine="codex"`, a completed turn and a
+zero `engine_exit_status`. All three routes require `is_error=false`.
+
+Under a hold, the controller reports implementation success only if the
+marker still matches and the exit, SHA declaration and any required waiver
+pass the same checks. Otherwise it reports an invalid success claim as
+`unrecognized`. The hold prevents publication.
+
+#### Rewrite authority and recovery
+
+The controller creates `agent/issue-N` only if absent. After it confirms the
+same-repository PR and head, it records ownership in
+`.claude/worktrees/.tick-state/publication/pr-N.json` using the **PR number**.
+Automatic replacement requires that record to match the repository, remote,
+PR number, base branch, head branch and original PR head. A different checkout,
+a manual update or an older PR can lack that proof.
+
+For another branch, the repository owner must explicitly authorize the exact
+replacement before dispatch. After obtaining permission and checking target
+policy, the operator can place a JSON file in
+`rewrite/OWNER/REPO/N.json` beside the active operator config file. For example,
+for PR 42 in `example/project`, use `rewrite/example/project/42.json` and replace
+the example SHA with the approved head.
+
+```json
+{"repo":"example/project","remote":"origin","pr":42,"branch":"topic",
+ "base":"main","head":"0123456789abcdef0123456789abcdef01234567","rewrite":true}
+```
+
+This grant only covers that head. It does not transfer ongoing ownership.
+Remove it to revoke a pending update. A grant added after launch cannot
+authorize that dispatch. The controller checks protection and refuses a
+rewrite of a protected branch, the default branch, main or the PR base.
+If policy conflicts, resolve it with the owner before redispatch. Never
+change the expected SHA just to accept an intervening push.
+
+The controller saves a per-dispatch JSON record under the same publication
+directory outside writer scratch. The filename is the SHA-256 digest of the
+dispatch ID. `pending` pins launch inputs. `prepared` pins the validated
+candidate before the push. The controller uses an explicit
+`--force-with-lease=refs/heads/<branch>:<original-head>` and the candidate
+SHA as source. Creation uses an empty expected head. `published` records a
+verified remote ref. Harvest also confirms the exact open PR before review.
+
+On each implementation handoff, harvest checks that `dispatch.json` still
+matches the marker validated during reconciliation. If the marker is missing,
+unreadable, invalid or changed, harvest retains the evidence for inspection.
+A valid older marker keeps its original contract. A failed read cannot
+select that contract.
+
+Before creating the PR, editing its notices or applying `ai:implemented`,
+harvest checks that the issue is still open and free of holds. These checks
+also apply on recovery. If a check fails, the tick stops the handoff and
+retains the worktree and publication record. A push or PR creation that
+already succeeded stays in place. The next tick reconciles the issue again.
+
+The published implementation receipt tracks PR creation in `handoff_pr`.
+The controller changes `null` to `"creating"` before sending the request.
+It saves the returned PR number before editing notices or labels. On first
+creation and on recovery the controller checks that exact open PR, even if
+another PR now uses the branch. Before either writer edits a description,
+the controller verifies the PR number, repository, branch, base and head
+on the same read as the body and workflow labels.
+
+If creation was interrupted before the controller saved the number, it
+checks the branch across all PR states. An older published receipt without
+`handoff_pr` takes the same path. Recovery can continue only with a single
+match that passes the open PR, repository, branch, base and head checks.
+No match or multiple matches require an owner decision. This can stop a
+request that never reached GitHub, but avoids creating a replacement PR.
+
+For a controlled handoff, the final PR confirmation must show the expected
+workflow labels. A new PR starts with none. On recovery, harvest compares the
+labels with those observed when it found the PR and checked its notices.
+If they change, harvest retains the issue and result for reconciliation.
+A stable retry preserves any existing workflow label. Only a PR without
+workflow labels receives `ai:implemented`.
+
+After interruption, retry the same tick with the marker, worktree and
+publication record intact. A prepared update can resume on the original
+lease or recognize its exact candidate. A published update cannot push
+again. A different head, malformed receipt or rejected update cannot
+authorize review. Inspect the owner-decision comment and retained evidence
+before redispatching. Dispatches already in flight at upgrade keep their
+original engine permissions and completion checks. They cannot acquire
+controller rewrite authority retroactively.
 
 ### Prompt-bound skills (`skill_unresolved`)
 
@@ -1564,11 +1697,11 @@ Phase A (claim, production entry point and authoritative mode, invariant owner,
 shared boundary, exclusions) before its first edit and Phase B before its commit.
 If the skill exempts the change, the engine records that decision before editing
 instead of running either phase. After a relevant edit, rebase, or revision, it
-re-runs the affected Phase B steps and updates the evidence before commit or push.
+re-runs the affected Phase B steps and updates the evidence before committing.
 It puts the Phase B evidence block, or the skill's `Definition of done: n/a` line
 for a change with no runtime claim, under `## Test coverage` in `.pr-body.md`.
 `IMPLEMENTATION_COMPLETE` requires that block in addition to green verification
-and a successful push. The target's own guides still name the verification
+and a verified local commit. The target's own guides still name the verification
 commands. If the engine cannot read required guidance or complete a required
 Phase A or Phase B step, the prompt requires `NEEDS_HUMAN_DECISION`. Denied
 commands must be recorded as `not run — <command> denied`; missing evidence
@@ -1728,7 +1861,8 @@ The worktree also holds `.pr-metadata-decision.json`; terminal escalation copies
 it and the source into `.harvest-evidence/` before cleanup. These records survive
 handoff; general retention policy remains separate work in #69.
 
-If creation succeeds but a later label step fails, harvest rediscovers the PR.
+If creation succeeds but a later label step fails, harvest
+[resumes the original PR](#rewrite-authority-and-recovery).
 It never replays the archived title or body over that PR. It adds a required
 notice to the freshly read live body through the guarded update path, which
 rechecks head, body, and labels before writing and preserves later human edits.
@@ -1755,11 +1889,11 @@ writes a full replacement to `.pr-body-revision.md` in its worktree root and
 lets the harvest publish it — the same engine-writes-file, controller-applies-it
 shape as the implementer's `.pr-body.md`. Leaving the file absent is the normal
 case and the prompt says so; it is written only when the body no longer describes
-the head the fixer pushed.
+the candidate commit.
 
 For a present candidate, harvest retains the original `.pr-body-revision.md`
 and its classification in `.pr-publications/pr-<N>-<dispatch-id>/` before any
-publication or scratch cleanup. A retention failure keeps custody for bounded
+body publication or scratch cleanup. A retention failure keeps custody for bounded
 retry. An absent candidate remains normal and never selects an implementation
 placeholder.
 
@@ -1768,8 +1902,7 @@ the **dispatch** (`pr-body-revision: <dispatch id>`), the second to the **commit
 (`pr-body-revision-head: <40-char OID>`). Two different lies need catching: a file
 that rode in on the branch from an earlier run, and a file this engine really did
 write but wrote before its last commit. The prompt therefore has the fixer write
-the file *after* its final push, since only the push settles which OID the body
-describes.
+the file *after* its final commit, using that commit's OID.
 
 Every gate below stands between that file and the live body, because `gh pr edit`
 replaces the whole body and GitHub gives the pipeline no undo. They run in the
@@ -1779,7 +1912,7 @@ that happens to match:
 | Gate | What it rejects |
 |---|---|
 | Size | A file past `_PR_BODY_MAX_CHARS` (65,536), measured in characters *and* in UTF-8 bytes — GitHub does not document which it counts, so the stricter reading wins. The bound is applied to the `read` call, not to the string it returns, so a runaway engine file cannot exhaust the tick before being classified. A file present but unreadable is its own verdict again: neither is reported as a malformed body. |
-| Stamp | A file whose first two lines are not this run's dispatch stamp and a head stamp. The fixer worktree is a detached checkout of the PR head, so an unstamped file rode in on the branch — a stray `git add -A` from an earlier run — and is not this run's work. |
+| Stamp | A file missing this run's dispatch stamp or head stamp on the first two lines. The staged PR can already contain a file from an earlier run. |
 | Provenance | A marker with no `pr_body` block (written before this path existed, or a PR whose body pinned no closure), or a live body the harvest could not read. Judging such a candidate on its content would report a perfectly good body as malformed. |
 | Truncation | Any revision when the PR-body excerpt was cut short by the context bound. This conservative guard remains in place even though the full body is available in the discussion file. |
 | Head | A head stamp that is not the PR's live head at harvest. A body written for an intermediate commit describes work that is no longer the tip. |
@@ -1818,7 +1951,7 @@ difference. The tick log records the same verdict as `pr_body_revision`, and an
 abandoned write as `pr_body_revision_withheld`.
 
 The implementer needs no envelope of its own. It also writes `.pr-body.md` after
-its final push, so the body describes the commits it published — but the harvest
+its final commit, so the body describes the candidate — but the harvest
 uses that file to *open* a PR that does not exist yet, so there is no live body to
 clobber and no undo to be missing. The reviewer runs read-only and pushes nothing
 at all.
@@ -1946,7 +2079,7 @@ it does not judge the correctness of a rationale or grant independent approval.
 
 | Complete report state | Harvest disposition |
 |---|---|
-| All expected findings resolved, at least one repair/replacement, verification passed, and claimed pushed head matches an advanced live head | Publish the complete report and request independent re-review at `ai:revised`. |
+| All expected findings resolved, at least one repair/replacement, verification passed, and controller confirms the intended published commit | Publish the complete report and request independent re-review at `ai:revised`. |
 | All expected findings have evidence-backed no-change dispositions, verification passed, and pinned head is unchanged | Publish the complete report and request independent re-review without a commit. |
 | Human-decision outcome, including unresolved findings, unavailable verification or partial pushes | Publish the complete explanation and take `ai:needs-human-decision`. |
 | Missing, duplicate or unknown references; malformed/incomplete report; contradictory outcome/head; oversized comment | Archive complete source and validation reason, publish a concise human-decision notice and hold. Never rerun implementation to repair prose. |
@@ -1964,8 +2097,8 @@ Every new run archives `fix-rendered.md`, `fix-manifest.json`, dispatch/prompt
 evidence and complete scratch before cleanup. It preserves `result.json` when
 present and records its absence otherwise. The manifest records
 source/rendered fingerprints, originating review references, published head and
-validation reason. A report-less dead fixer can already have pushed; it takes a
-report-failure hold instead of replaying code work. Process-tree death and the
+validation reason. A dead fixer without a report takes a human hold.
+The controller preserves its work and avoids a second code run. Process-tree death and the
 existing result authority still gate harvest; fixers do not use reviewer envelopes.
 
 Comment receipts retain the existing at-least-once publication contract: retries
@@ -1974,10 +2107,11 @@ but before its receipt is saved can publish one duplicate. Head/hold checks run
 again before new-report publication and re-review transition. PR body replacement
 keeps its existing provenance, closure, concurrent-edit and pushed-head guards.
 
-An accepted no-change comment carries a stable dispatch-derived
-`pr-pipeline:no-change` token. Each new no-change round counts toward
-`max_iterations`, even on the same commit. Retries preserve that token. Both
-pushed and no-change reports carry the pinned `pr-pipeline:fix-review` fingerprint.
+The controller marks each successful controlled revision with a stable
+digest of its dispatch ID. The header uses `pr-pipeline:changed` after
+publication and `pr-pipeline:no-change` for an unchanged PR. A duplicate
+post retains the digest. Both reports carry the pinned `pr-pipeline:fix-review`
+fingerprint. See [review accounting](../../docs/architecture/control-plane.md#publication-before-review).
 Re-review receives the complete published report and exact original review. A
 missing or edited original for any new report retains the PR for retry. Restore
 the exact comment or explicitly requeue a fresh review at `ai:implemented`.

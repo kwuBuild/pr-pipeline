@@ -95,6 +95,18 @@ def test_collect_stream_ignores_malformed_and_non_skill_events() -> None:
     assert skills == []
 
 
+@pytest.mark.parametrize("event", [
+    '{"type":"result","result":"first","result":"second","is_error":false}',
+    '{"type":"result","structured_output":{"outcome":"a","outcome":"b"},"is_error":false}',
+    '{"type":"result","type":"assistant","result":"second"}',
+])
+def test_duplicate_terminal_fields_produce_an_explicit_failure(event):
+    results, _ = collect_stream([event])
+    terminal = aggregate_results(results)
+    assert terminal and terminal["is_error"] is True
+    assert "structured_output" not in terminal and "duplicate" in terminal["result"].lower()
+
+
 def test_collect_stream_counts_only_correlated_successful_native_calls():
     events = [{"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": identity, "name": "Skill", "input": {"skill": name}}

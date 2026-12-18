@@ -120,6 +120,13 @@ exists to catch. The baseline is what keeps that order checkable rather than
 asserted, so record it truthfully. A dirty baseline is not a failure and needs
 no cleanup: record what the working tree already held and continue.
 
+For a pipeline fixer with controller-staged input, the checked-out HEAD is
+the base. The controller supplies the complete PR in the index. Before editing,
+verify that HEAD equals the dispatched base, `git diff --cached --quiet <tree> --`
+matches the tree from the launch prompt, and `git diff --quiet --` finds no
+unstaged changes. Record the source head, tree, checks and full status in Phase A.
+Use this verified input for the before-change run. Stop if a check fails.
+
 A missing Phase A fails the definition of done, and disclosure is not an exit
 from it. Two exits keep the contract, and both are visible in the Phase B
 output:
@@ -201,8 +208,11 @@ because each one leaks alone.
    `Excluded` lines. Then check the order: run `git status --porcelain` and
    `git rev-parse HEAD` again, confirm that each path you touched is absent from
    the recorded `Baseline status`, and confirm that the recorded `Baseline HEAD`
-   is an ancestor of the current one. A path in both was already modified when
-   you wrote the declaration, so the declaration came from it. If the work found
+   is an ancestor of the current one. For controller-staged fixer input only,
+   compare the recorded staged entries with `git diff --name-status <base> <tree>`
+   using the verified Phase A tree. Only those matching staged changes belong
+   to the original PR. Exclude them from the overlap check. Any other overlap
+   means the path was already modified before the declaration. If the work found
    a second invariant, move it to its own change or defer it with an owner. To
    absorb it silently turns a reviewable change into an unreviewable one. Delete
    the file after you write the block.

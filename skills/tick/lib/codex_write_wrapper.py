@@ -15,6 +15,7 @@ from collections.abc import Iterable
 
 from claude_stream_wrapper import ProgressHeartbeat
 import fixer_reports
+import review_reports
 
 
 def engine_argv(*, model: str = "", effort: str = "") -> list[str]:
@@ -44,7 +45,7 @@ def collect_stream(stream: Iterable[str], heartbeat: ProgressHeartbeat) -> dict:
     for line in stream:
         heartbeat.beat()
         try:
-            event = json.loads(line)
+            event = review_reports.loads(line)
         except (ValueError, RecursionError):
             malformed = True
             continue
@@ -58,6 +59,11 @@ def collect_stream(stream: Iterable[str], heartbeat: ProgressHeartbeat) -> dict:
         elif kind == "item.completed":
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
+                # After completion, only turn.started permits another message.
+                # Reconnect diagnostics cannot start a turn.
+                if completed:
+                    malformed = True
+                    continue
                 text = item.get("text")
                 if isinstance(text, str):
                     final = text
@@ -75,9 +81,9 @@ def collect_stream(stream: Iterable[str], heartbeat: ProgressHeartbeat) -> dict:
             diagnostic = message if isinstance(message, str) and message else "Codex turn failed"
             if kind == "turn.failed":
                 terminal_error = diagnostic
-            completed = False
     error = terminal_error or diagnostic
-    failed = bool(error or malformed or not completed or not final.strip())
+    completed = completed and not error and not malformed
+    failed = not completed or not final.strip()
     result = {
         "type": "result", "engine": "codex", "is_error": failed,
         "result": error if error else final,

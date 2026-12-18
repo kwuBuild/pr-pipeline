@@ -6,6 +6,8 @@ from unittest import mock
 
 import pytest
 
+from conftest import implementer_harvest_decision
+
 import pipeline
 import tick
 
@@ -63,7 +65,7 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
     root = tmp_path / "worktrees"
     wt = root / "issue-7"
     wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(json.dumps({"dispatch_id": "impl-7", "stage": "implement"}))
+    decision = implementer_harvest_decision(wt, dispatch_id="impl-7")
     (wt / "result.json").write_text('{"result": "NEEDS_HUMAN_DECISION"}')
     attempts = tick.Attempts(str(root), "issue-")
     attempts.incr(7)
@@ -86,7 +88,7 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
     monkeypatch.setattr(tick, "_converge_pipeline_labels", converge)
     boundary = {"intent": "_record_terminal_intent", "archive": "_archive_harvest_evidence", "finalize": "_finalize_terminal_archive"}[failure]
     with mock.patch.object(tick, boundary, return_value=False):
-        tick._harvest_one_implementer({"pr_number": 7}, str(root), attempts=attempts)
+        tick._harvest_one_implementer(decision, str(root), attempts=attempts)
     assert (wt / "dispatch.json").exists()
     assert (wt / "result.json").exists()
     if failure != "finalize":
@@ -94,7 +96,7 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
         assert attempts.read(7) == 1
     else:
         assert len(comments) == len(labels) == 1
-    tick._harvest_one_implementer({"pr_number": 7}, str(root), attempts=attempts)
+    tick._harvest_one_implementer(decision, str(root), attempts=attempts)
     assert len(comments) == len(labels) == 1
     assert not wt.exists()
     assert attempts.read(7) == 0

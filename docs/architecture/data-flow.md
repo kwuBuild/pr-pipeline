@@ -26,10 +26,10 @@ branch and SHA in its marker; harvest uses that branch when creating the PR.
 After a successful handoff, harvest cleans up the issue scratch directory.
 PR dispatch uses a separate path keyed by the PR number.
 
-**PR worktrees (fix stage):** `.claude/worktrees/pr-<N>/` persists across
-fix cycles. The fixer's worktree is (re)created as a detached checkout of
-`<remote>/<head-ref>` — never a named-branch checkout, so a stale implementer
-worktree still holding the branch cannot collide with fixer dispatch.
+**PR worktrees (fix stage)** use `.claude/worktrees/pr-<N>/` detached at the
+fetched target base. Dispatch stages the complete PR before launch. Controller
+[publication records](../../skills/tick/README.md#revision-commits-and-review-scope)
+survive scratch cleanup under `.claude/worktrees/.tick-state/publication/`.
 
 **PR worktrees (review stage):** `codex exec` runs with its cwd set to
 `.claude/worktrees/pr-<N>`, checked out detached at the pinned PR head SHA.
@@ -54,7 +54,8 @@ Each worktree contains pipeline state files:
 │                      #  pr_number, base_ref, base_sha, head_sha, pre_label,
 │                      #  base_tip_sha (review only: base tip freshness anchor;
 │                      #  base_sha is then the merge-base diff anchor),
-│                      #  fix_round (review only, after a no-change fixer),
+│                      #  fix_round (review only, after a controlled fix or no-change),
+│                      #  publication (new writers only, target, branch, tree and authority),
 │                      #  review_sha256 (fix only: originating review fingerprint)}
 ├── completion.json    # Reviewer-only wrapper exit proof and HARVEST gate
 │                      # Protocol 2 records capture and validity separately
@@ -110,8 +111,15 @@ stages: implementer/fixer engine stderr remains captured in their per-worktree
 
 **Implementer and fixer completion.** The Claude stream adapter
 (`claude_stream_wrapper.py`) reads `--output-format stream-json` events.
-Codex writers use `codex_write_wrapper.py`. Both adapters produce
-`result.json`. Neither writes the reviewer’s `completion.json`. Once the
+Codex writers use `codex_write_wrapper.py`. Both adapters reject duplicate
+JSON fields before normalizing writer events into `result.json`. A malformed
+final Claude event yields a failure instead of the previous segment's result.
+For both [Codex writer stages](../../skills/tick/README.md#optional-codex-write-stages),
+the completion must cover the selected message. An agent message after
+`turn.completed` without a new `turn.started` invalidates the stream.
+The [writer completion rules](../../skills/tick/README.md#implementer-completion)
+specify which adapter exit fields the dispatch requires.
+Neither adapter writes the reviewer’s `completion.json`. Once the
 recorded process is proven dead, a non-empty `result.json` is ready for harvest in
 memory. The tick does not persist a synthetic envelope or claim a verified zero exit
 status. A zero-byte result remains stale. Harvest checks the [stage outcome](#sentinel-tokens).
@@ -132,8 +140,10 @@ ownership signal (a usable `pid` XOR a `launching` state). The optional
 `base_tip_sha` (review markers only; the two-SHA freshness anchor) is likewise
 validated as provenance when present — it must be a canonical 40-hex commit OID,
 since a malformed value would silently degrade the drift guard to the merge-base
-fallback. The optional `fix_round` is also review-only and must be a lowercase
-64-hex token. The optional `review_sha256` is fix-only and must also be a
+fallback. The optional review-only `fix_round` holds the lowercase 64-hex
+SHA-256 digest of the fixer dispatch ID. Controlled rewrites prefix it with
+`changed:`. No-change rounds retain the bare digest to preserve replay keys.
+The optional `review_sha256` is fix-only and must also be a
 lowercase 64-hex fingerprint; it pins the review handed to that fixer.
 `approved_input_sha256`, when present, is fix-only, lowercase 64-hex, and requires
 an approved-comment handoff (version 3). It pins the GraphQL source identity
@@ -257,7 +267,9 @@ machine's dispatch markers. See
 
 ## Sentinel tokens
 
-The implementer emits a literal token in `result.json`. A versioned fixer
+The implementer emits a literal token in `result.json`. New successful
+[implementer completions](../../skills/tick/README.md#implementer-completion)
+also identify the verified local commit. A versioned fixer
 report carries an `outcome` field. For Claude structured output, harvest reads
 the report from `structured_output`. For Codex, it parses the whole final
 message in `result` as JSON. The [report transport table](../../skills/tick/README.md#report-transport)
@@ -275,10 +287,10 @@ compatibility, publication bounds, and stable finding handoff.
 
 | Verdict | Source | Meaning |
 |---|---|---|
-| `IMPLEMENTATION_COMPLETE` | Implementer (literal in `result.json`) | Code committed and pushed |
+| `IMPLEMENTATION_COMPLETE` | Implementer (literal in `result.json`) | Local commit ready for controller publication |
 | `NO_BLOCKERS_READY_FOR_HUMAN` | Reviewer (`review.json` verdict `ready_for_human`) | No blocker or major finding |
 | `BLOCKERS_FOUND` | Reviewer (`review.json` verdict `changes_requested`) | Review found a blocker or major issue |
-| `FIXES_PUSHED_RECHECK_NEEDED` | Fixer (report `outcome`) | Revisions committed and pushed (claim — cross-checked against the live head at harvest) |
+| `FIXES_PUSHED_RECHECK_NEEDED` | Fixer (report `outcome`) | Changed local commit ready for controller publication and independent review |
 | `NO_CHANGES_RECHECK_NEEDED` | Fixer (report `outcome`) | Every finding explicitly needs no change, with a reason; unchanged pinned head required; re-review requested |
 | `NEEDS_HUMAN_DECISION` | Any | Scope/design question for the developer |
 

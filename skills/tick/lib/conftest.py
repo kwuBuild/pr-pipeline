@@ -567,6 +567,18 @@ def isolate_label_vocabulary(monkeypatch):
 # --- Helpers ---
 
 
+def publication_remote(root: Path, env: dict[str, str], *, fix: bool) -> None:
+    """Seed the disposable server used by both writer CLI fixtures."""
+    bare = root.parent / "remote.git"
+    real_git = env["LOOP_TEST_GIT"]
+    subprocess.run([real_git, "init", "--bare", str(bare)], check=True, capture_output=True)
+    branches = ["HEAD:refs/heads/main"]
+    if fix:
+        branches.append("HEAD:refs/heads/fix")
+    subprocess.run([real_git, "push", str(bare), *branches], cwd=root, check=True, capture_output=True)
+    env["LOOP_TEST_REMOTE"] = str(bare)
+
+
 def allow_escalation_comment(
     recorder: list[tuple[str, ...]] | None = None,
 ) -> Callable[..., subprocess.CompletedProcess[str]]:
@@ -751,6 +763,25 @@ def fixer_harvest_scratch(tmp_path: Path) -> tuple[Path, Path]:
     )
     (wt_dir / "completion.json").write_text(fixer_harvest_completion())
     return wt_root, wt_dir
+
+
+def implementer_harvest_decision(work: Path, **overrides: object) -> dict[str, object]:
+    """Write a valid legacy marker and supply its reconciliation snapshot."""
+    import pipeline
+
+    number = int(work.name.removeprefix("issue-"))
+    marker = {
+        "engine": "claude", "stage": "implement", "pr_number": number,
+        "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b" * 40,
+        "head_sha": "b" * 40, "pre_label": "ai:available",
+        "dispatch_id": f"impl-{number}-1", "pid": 4242, "start_time": 1234567.0,
+        "pgid": 4242, **overrides,
+    }
+    assert pipeline.valid_marker(marker, expected_pr=number, expected_stage="implement")
+    snapshot = pipeline.review_reports.canonical(marker)
+    (work / "dispatch.json").write_text(snapshot)
+    return {"action": "harvest", "label": "", "kill": False, "identity": "dead",
+            "pr_number": number, "reconciled_marker": snapshot}
 
 
 def fixer_harvest_marker(**overrides: object) -> str:

@@ -182,10 +182,9 @@ def test_hidden_exemption_reason_is_missing(ending):
 @pytest.mark.parametrize("verification", [False, True])
 def test_cli_retry_refreshes_live_evidence_without_duplicates(offline_tick, evidence, repair, verification):
     root, state, cfg, env = offline_tick
+    if not verification:
+        cfg.write_text(cfg.read_text().replace("verify_tools=[]", 'verify_tools=["sh ./check.sh"]'))
     wt = completed_implementer(root, env)
-    marker = json.loads((wt / "dispatch.json").read_text())
-    marker["verification_unconfigured"] = verification
-    (wt / "dispatch.json").write_text(json.dumps(marker))
     (wt / ".pr-body.md").write_text("fix: initial\n\n## Summary\nCloses #7\n")
     data = json.loads(state.read_text())
     data["fail_pr_label"] = True
@@ -212,7 +211,9 @@ def test_cli_legacy_existing_pr_gets_notice_without_stale_report(offline_tick):
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
     marker = json.loads((wt / "dispatch.json").read_text())
-    marker["verification_unconfigured"] = False
+    # Simulate the handoff of a pre-upgrade writer with no controller record.
+    del marker["publication"]
+    marker.update(verification_unconfigured=False, dispatch_id="impl-7-legacy")
     (wt / "dispatch.json").write_text(json.dumps(marker))
     (wt / ".pr-body.md").write_text("fix: stale\n\nStale engine report.")
     body = "Human report with hard break.  \n    Indented continuation.\n<!--"
@@ -234,7 +235,9 @@ def test_cli_existing_notice_failure_retains_custody(offline_tick, failure):
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
     marker = json.loads((wt / "dispatch.json").read_text())
-    marker["verification_unconfigured"] = False
+    # Simulate the handoff of a pre-upgrade writer with no controller record.
+    del marker["publication"]
+    marker.update(verification_unconfigured=False, dispatch_id="impl-7-legacy")
     (wt / "dispatch.json").write_text(json.dumps(marker))
     data = json.loads(state.read_text())
     data.update(existing_pr=True, body="Current human report.", fault=failure)

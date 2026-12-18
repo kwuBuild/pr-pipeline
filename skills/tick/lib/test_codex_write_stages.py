@@ -68,7 +68,7 @@ def test_codex_harvest_cannot_downgrade_to_legacy_transport(payload):
 @pytest.mark.parametrize("scenario,exit_code,complete", [
     ("success", 0, True), ("blocked", 0, False), ("partial", 0, False),
     ("reconnected", 0, True), ("late-error", 0, False), ("failed-then-completed", 0, False),
-    ("malformed", 0, False), ("success", 1, False), ("quota", 1, False),
+    ("malformed", 0, False), ("duplicate", 0, False), ("success", 1, False), ("quota", 1, False),
 ])
 def test_codex_wrapper_requires_terminal_event_and_successful_exit(tmp_path, scenario, exit_code, complete):
     events = [
@@ -88,8 +88,12 @@ def test_codex_wrapper_requires_terminal_event_and_successful_exit(tmp_path, sce
     if scenario == "late-error":
         events.append({"type": "error", "message": "stream lost"})
     script = tmp_path / "engine.py"
-    script.write_text("import sys\nprint(" + repr("\n".join(json.dumps(x) for x in events)
-        + ("\nmalformed" if scenario == "malformed" else "")) + ")\nsys.exit(" + str(exit_code) + ")\n")
+    stream = "\n".join(json.dumps(x) for x in events)
+    if scenario == "duplicate":
+        stream = stream.replace('"text":', '"text": "NEEDS_HUMAN_DECISION", "text":')
+    if scenario == "malformed":
+        stream += "\nmalformed"
+    script.write_text("import sys\nprint(" + repr(stream) + ")\nsys.exit(" + str(exit_code) + ")\n")
     wrapper = Path(tick.__file__).with_name("codex_write_wrapper.py")
     run = subprocess.run([sys.executable, str(wrapper), "--heartbeat", str(tmp_path / "heartbeat"),
         "--", sys.executable, str(script)], capture_output=True, text=True)

@@ -408,7 +408,10 @@ The hold forbids advancing the stage, so an engine that *finished* under one is
 not harvested. Its validated outcome is nevertheless published before the
 in-flight label is released. `held_result_published` records the outcome after
 the archive lands; `held_result_comment_failed` means the post failed and all
-source custody was retained for retry.
+source custody was retained for retry. For an `unrecognized` implementation
+under a hold, check the retained marker, the dispatched adapter's exit status
+and the [completion lines](README.md#implementer-completion), including any
+required waiver. A success token alone cannot prove completion.
 
 Admission identities are `(kind, number, stage label)`, so same-number issues and
 PRs—and accidentally overlapping reviewer/fixer dispatches—remain separate paid
@@ -739,6 +742,26 @@ jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-l
   oversized report takes a human hold; do not rerun code merely to repair prose.
   See [complete fixer reports](README.md#complete-fixer-reports) for limits,
   outcomes, legacy compatibility and explicit operator recovery.
+- If implementation harvest logs `corrupt_marker_escalate`, preserve the issue
+  worktree and compare `dispatch.json` with the controller's
+  [publication record](README.md#rewrite-authority-and-recovery). Check the
+  dispatch ID, branch and base before retrying. Do not remove the marker to
+  resume a PR. If a hold interrupted handoff, inspect both the issue and the
+  PR. The branch or PR can already exist without a review label. If the
+  PR's workflow labels changed during confirmation, leave them in place
+  and let the next tick reconcile the handoff.
+- If an implementation PR is missing on retry, check `handoff_pr` in the
+  [publication record](README.md#rewrite-authority-and-recovery). Inspect
+  the recorded PR by number. If the value is `"creating"` or absent on a
+  published record, run `gh pr list --head agent/issue-7 --state all`
+  in the target repository with the actual issue number in place of `7`.
+  Preserve the receipt and archived result for
+  the owner if creation is ambiguous or the original PR has closed.
+- For a refused implementation publication, compare the
+  [completion](README.md#implementer-completion) in `result.json` with
+  `git rev-parse HEAD` in the issue worktree and the candidate in any
+  [prepared or published receipt](README.md#rewrite-authority-and-recovery).
+  Preserve the evidence if they differ. An owner must resolve the mismatch.
 - Initial PR metadata: inspect `.pr-publications/issue-<N>-<dispatch-id>/`
   for the original `.pr-body.md` and `decision.json`. `pr_metadata_retry` means
   a source, staging, or retention I/O operation failed; scratch remains under
@@ -749,8 +772,8 @@ jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-l
   successful-create retry uses the existing PR, preserving human
   content and applying any required notice through the guarded body update.
 - Fixer PR-body revision: engine writes `<fixer worktree>/.pr-body-revision.md`
-  after its final push, first line `pr-body-revision: <dispatch_id>`, second line
-  `pr-body-revision-head: <pushed OID>`; the harvest validates it against the
+  after its final commit, first line `pr-body-revision: <dispatch_id>`, second line
+  `pr-body-revision-head: <candidate OID>`; the harvest validates it against the
   marker's `pr_body` provenance block (`digest`, `summary_closes`, `closes`,
   `truncated` — all four or the block is corrupt), re-reads labels/head/body
   immediately before the write, and applies it with `gh pr edit --body-file`

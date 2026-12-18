@@ -6,7 +6,7 @@ Use this document when preparing a manual pull request in this repository.
 
 - `git fetch origin main` to get the latest base before any branch surgery
 - Confirm the branch diff against the base branch contains only the intended task changes
-- Confirm the branch history against the base branch contains only the intended task commit(s)
+- Confirm the branch history against the base branch contains only the single intended task commit
 - Prepare the initial commit under the [history policy](commit-guidelines.md#default-history-shape).
   Use `git rebase -i origin/main` when consolidation is needed (do not use
   `git reset --soft origin/main` — soft-reset moves HEAD without applying
@@ -26,7 +26,21 @@ Use this document when preparing a manual pull request in this repository.
 ## Revising and merging
 
 Follow the [history policy](commit-guidelines.md#default-history-shape) for
-revision commits and the owner's final squash merge. Each review round assesses
+each changed revision and the owner's final squash merge. Before manual work,
+record the PR repository, base, head branch and remote head SHA. Fetch the
+base and reapply the complete change. Check the resulting tree and refresh
+the whole merge message. Only replace a branch you own and have permission
+to rewrite, or one the owner explicitly authorized. Use
+`git push --force-with-lease=refs/heads/<branch>:<original-sha> <remote> HEAD:refs/heads/<branch>`.
+Stop if the head moved, policy forbids the update or Git rejects the lease.
+Never reset the expectation to a newer SHA. Confirm the published commit and
+sole parent. Retain the revision explanation in the discussion.
+
+Dispatched writers follow their original publication contract. For new
+dispatches, the writer identifies the verified commit in its completion
+and the [controller](../../skills/tick/README.md#revision-commits-and-review-scope)
+publishes it. A message-only fix also requires a full review.
+Each review round assesses
 the complete current PR under the [review scope](../reference/reviewer-report-contract.md#review-scope),
 with the previous findings and fixer report as supporting context.
 
@@ -180,8 +194,8 @@ PR states:
 - `ai:implemented` — PR raised, awaiting review
 - `ai:reviewing` — reviewer claimed (transient until verdict posts)
 - `ai:changes-requested` — review found issues requiring fixes
-- `ai:fixing` — fixer claimed (transient until fixes push)
-- `ai:revised` — fixes pushed, re-review needed
+- `ai:fixing` — fixer claimed (transient until harvest)
+- `ai:revised` — revision reported, re-review needed
 - `ai:ready-for-human` — passed AI review; ready for owner merge
 
 Escalation and hold states:
@@ -346,7 +360,7 @@ the item. Removing the label channel from engines is what makes the remaining
 holds genuinely human.
 
 This is a contract, not a sandbox. The implementer and fixer run under the
-operator's full environment by design (they need it to push), so nothing stops
+operator's full environment, so nothing stops
 them from reaching `gh pr edit` — the prompt instruction is the control. The
 reviewer is the exception: it launches under a scrubbed environment with no
 GitHub token and a read-only sandbox, so it is structurally incapable of
@@ -376,7 +390,7 @@ An issue being actively implemented MUST carry `ai:implementing`. The label tran
 |---|---|---|
 | `ai:implemented` | PR opened, awaiting review | Reviewer looks at it |
 | `ai:changes-requested` | Review found issues | Author pushes fixes |
-| `ai:revised` | Fixes pushed, awaiting re-review | Reviewer looks again |
+| `ai:revised` | Revision reported, awaiting re-review | Reviewer looks again |
 | `ai:ready-for-human` | Passed AI review | Owner follows the [squash-merge policy](commit-guidelines.md#default-history-shape) |
 
 ### Pipeline automation states (pr-pipeline:tick)
@@ -435,7 +449,7 @@ pr:ai:reviewing ──[verdict ready_for_human]──▶ pr:ai:ready-for-human
 pr:ai:reviewing ──[verdict changes_requested]──▶ pr:ai:changes-requested
 pr:ai:reviewing ──[changes_requested at iteration cap]──▶ pr:ai:max-iterations
 pr:ai:changes-requested ──[dispatch fixer]──▶ pr:ai:fixing
-pr:ai:fixing ──[fixes pushed]──▶ pr:ai:revised
+pr:ai:fixing ──[revision reported]──▶ pr:ai:revised
 any ──[scope/design question]──▶ ai:needs-human-decision
 ```
 
