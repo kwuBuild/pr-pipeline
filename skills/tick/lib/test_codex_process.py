@@ -40,6 +40,7 @@ def test_codex_cli_refuses_incompatible_writer_policy(loop_repo, route, setting,
 def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, selection):
     root, env = loop_repo
     env.update(LOOP_TEST_STAGE="implement", LOOP_TEST_ENGINE="codex", PR_PIPELINE_PYTHON=sys.executable)
+    env.update(ORCA_PANE_KEY="interactive", CMUX_SURFACE_ID="interactive")
     codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
     codex.write_text(f"#!{sys.executable}\n" + ENGINE_SHIM)
     (root / "label").write_text("ai:available")
@@ -51,6 +52,9 @@ def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, s
     worktree = root / ".claude/worktrees/issue-7"
     wait_for_artifact(worktree / "result.json")
     marker = json.loads((worktree / "dispatch.json").read_text())
+    route = json.loads((root / "engine-route.json").read_text())
+    assert route["terminal_routes"] == []
+    assert route["background_writer"] == "1"
     assert marker["permission_policy"] == "workspace-write with --approve-for-me"
     assert "permission_mode" not in marker and "verify_tools" not in marker
     assert (worktree / ".git").is_file()
@@ -74,6 +78,7 @@ def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, ori
     root, env = report_repo
     prepare_fixer(root, env, original, engine="codex", case=case)
     install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    env["WEZTERM_PANE"] = "interactive"
     install_writer(env, case)
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
@@ -87,6 +92,8 @@ def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, ori
     assert "structured_output" not in result
     observation = json.loads((root / "writer-launch.json").read_text())
     assert observation["cwd"] == str(worktree)
+    assert observation["pane"] is None
+    assert observation["background_writer"] == "1"
     assert observation["detached"] is True
     assert "--approve-for-me" in observation["argv"]
     assert not {"--permission-mode", "--settings", "--allowedTools", "--json-schema"} & set(observation["argv"])
@@ -267,6 +274,8 @@ else:
     writer = writer.replace("prompt = sys.stdin.read()", '''prompt = sys.stdin.read()
 (root / "writer-launch.json").write_text(json.dumps({
     "argv": sys.argv[1:], "cwd": str(Path.cwd()), "stdin": bool(prompt),
+    "pane": os.getenv("WEZTERM_PANE"),
+    "background_writer": os.getenv("PR_PIPELINE_BACKGROUND_WRITER"),
     "detached": subprocess.run([os.environ["LOOP_TEST_GIT"], "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode != 0,
     "installed_skill": Path(".agents/skills/pr-pipeline-definition-of-done/definition-of-done/SKILL.md").is_file(),
 }))''')

@@ -3146,8 +3146,8 @@ def test_resolve_engine_claude_ds_raises_without_token() -> None:
 # --- _engine_env ---
 
 
-def test_engine_env_preserves_parent_environment_exactly() -> None:
-    """_engine_env gives a trusted local engine the operator's full env."""
+def test_engine_env_detaches_terminal_routes_but_preserves_authentication() -> None:
+    """A worker must not report its permissions against the interactive pane."""
     from tick import _engine_env  # type: ignore[import-untyped]
 
     parent = {
@@ -3158,10 +3158,19 @@ def test_engine_env_preserves_parent_environment_exactly() -> None:
         "HOME": "/u",
         "PATH": "/usr/bin",
     }
-    with mock.patch.dict("os.environ", parent, clear=True):
+    routes = {
+        "ORCA_PANE_KEY", "ORCA_TAB_ID", "ORCA_TERMINAL_HANDLE",
+        "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_PANEL_ID",
+        "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "ZELLIJ_PANE_ID",
+        "ITERM_SESSION_ID", "TERM_SESSION_ID", "WT_SESSION",
+    }
+    inherited = {**parent, **dict.fromkeys(routes, "interactive")}
+    with mock.patch.dict("os.environ", inherited, clear=True):
         env = _engine_env()
+        assert dict(os.environ) == inherited
 
-    assert env == parent
+    assert not routes.intersection(env)
+    assert env == {**parent, "PR_PIPELINE_BACKGROUND_WRITER": "1"}
 
 
 # --- _launch_claude_engine model parameter ---

@@ -617,18 +617,25 @@ def _guidance_blocked_stages(
     return frozenset(key for _stage, key in blocked)
 
 
+# Terminal integrations can attach child hook events to the operator's pane.
+# Match only routing identifiers. Prefix filters would also drop auth sockets
+# and terminal settings that trusted writers need.
+_TERMINAL_ROUTE_KEYS = frozenset({
+    "ORCA_PANE_KEY", "ORCA_TAB_ID", "ORCA_TERMINAL_HANDLE",
+    "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_PANEL_ID",
+    "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "ZELLIJ_PANE_ID",
+    "ITERM_SESSION_ID", "TERM_SESSION_ID", "WT_SESSION",
+})
+
+
 def _engine_env() -> dict[str, str]:
-    """Build the env dict for implementer/fixer engine subprocesses.
-
-    Implementers and fixers are trusted local engines running with the
-    operator's ambient credentials and capabilities. Preserve the full parent
-    environment so authentication works in cmux and other terminals without
-    enumerating terminal-specific mechanisms.
-
-    Returns:
-        A dict suitable as the ``env`` kwarg to ``subprocess.Popen``.
-    """
-    return dict(os.environ)
+    """Detach background writers and probes from the interactive terminal."""
+    env = dict(os.environ)
+    for key in _TERMINAL_ROUTE_KEYS:
+        env.pop(key, None)
+    # Custom notification hooks can recognize writers across terminal hosts.
+    env["PR_PIPELINE_BACKGROUND_WRITER"] = "1"
+    return env
 
 
 def _resolve_engine(
@@ -4529,8 +4536,8 @@ def _reconcile_one(
     # treated as human-set — it outranks a completed marker, and the hold gate
     # below returns before any convergence or harvest can run.
     #
-    # "Treated as" rather than "is": a dispatched implementer or fixer runs
-    # under the operator's full environment and can reach `gh pr edit`, so it
+    # "Treated as" rather than "is": a dispatched implementer or fixer inherits
+    # the operator's credentials and can reach `gh pr edit`, so it
     # can label its own item mid-run. Nothing here can tell that apart from a
     # human hold — engines share the tick's token, so even the timeline actor
     # matches. Prompts and pr-guidelines.md ("Pipeline label authority") forbid

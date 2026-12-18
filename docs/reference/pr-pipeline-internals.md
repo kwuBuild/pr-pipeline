@@ -372,12 +372,9 @@ operator's chosen mode per repository; tick uses the selected value without an
 automatic fallback.
 See [engine permission modes](../../skills/tick/README.md#engine-permission-modes).
 
-Environment contract: `_engine_env()` ([`tick._engine_env`][tick]) preserves
-the operator's complete parent environment. Implementers and fixers are trusted
-local engines running with the same ambient credentials and capabilities as the
-terminal that launched the tick. This keeps dispatch terminal-agnostic: cmux
-variables are present when launched from cmux and absent elsewhere. The reviewer
-retains a separate scrubbed environment because it has a different trust posture.
+[`tick._engine_env`][tick] prepares the [background writer environment](../../skills/tick/README.md#background-writer-environment)
+for dispatch and setup probes. Writers retain the operator's credentials.
+The reviewer uses a separate scrubbed environment.
 
 Publication surface: implementer result escalations publish
 `pipeline.render_implementation_escalation_comment`; its fields and limits are

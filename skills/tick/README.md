@@ -1299,14 +1299,28 @@ are derived from the constants the runtime actually reads rather than restated,
 so a skill bound by a future stage, or a prompt added for one, is inside the gate
 from the moment it lands.
 
-### Prerequisites for `claude-ds`
+### Background writer environment
 
-Implementer and fixer engines are trusted local subprocesses and inherit the
-operator's complete environment. This is the current MIP trust boundary: the
-engines receive the same ambient credentials and capabilities as the terminal
-that launches the tick. In cmux that includes `CMUX_SOCKET_PATH`; in another
-terminal the engines inherit that terminal's authentication instead. The
-reviewer remains separately isolated with its scrubbed environment.
+The tick and setup probes run implementers and fixers as trusted local
+processes. They inherit credentials, settings and sockets such as
+`SSH_AUTH_SOCK` and `CMUX_SOCKET_PATH`. The reviewer keeps its separate
+scrubbed environment.
+
+A background worker can request automatic approval while the interactive
+session is idle. If both share a pane identifier, a terminal hook can
+report the worker's request as a prompt for the operator. Before launch,
+`_engine_env()` drops known pane, surface, tab, window and session identifiers
+from the child environment. The controller and interactive shell keep theirs.
+The list lives in [tick.py](lib/tick.py) under `_TERMINAL_ROUTE_KEYS`.
+
+For custom notification hooks, skip forwarding pane events when
+`PR_PIPELINE_BACKGROUND_WRITER=1`. Child commands may inherit this marker.
+Never use it to grant permissions. Hooks that send notifications independently
+of these identifiers can still send alerts. Approval policies,
+pipeline events and terminal-label notifications remain active. Existing
+processes retain their launch environment until they exit.
+
+### Prerequisites for `claude-ds`
 
 When dispatching with `--impl-engine claude-ds`, set
 `DEEPSEEK_API_KEY` in the shell that runs the tick, or set
