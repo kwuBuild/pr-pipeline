@@ -38,7 +38,7 @@ def test_claude_launch_loads_existing_installed_plugin(tmp_path, installed_skill
         tick._launch_claude_engine(
             engine_bin="claude", prompt="fixture", wt_dir=str(target),
             result_path=str(target / "result.json"), env={"PATH": "/usr/bin"},
-            push_permission="Bash(git push origin HEAD)", permission_mode=mode,
+            permission_mode=mode,
             skills=("definition-of-done",),
         )
     argv = launch.call_args.args[0]
@@ -60,7 +60,7 @@ def test_missing_native_source_refuses_launch(tmp_path, installed_skill):
         result = tick._launch_claude_engine(
             engine_bin="claude", prompt="fixture", wt_dir=str(tmp_path),
             result_path=str(tmp_path / "result.json"), env={},
-            push_permission="", skills=("missing",),
+            skills=("missing",),
         )
     assert result is None
     launch.assert_not_called()

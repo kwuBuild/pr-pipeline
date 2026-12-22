@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import legacy_review
+from conftest import legacy_review, seed_managed_pr
 
 import pipeline
 import tick
@@ -26,6 +26,7 @@ def comment_cli(offline_tick):
     state.write_text(json.dumps(data))
     subprocess.run(["git", "update-ref", "refs/remotes/origin/fix", data["head"]],
                    cwd=root, check=True)
+    seed_managed_pr(root, "example/project", 12, data["head"])
     peer = Path(env["PATH"].split(":")[0]) / "gh"
     source = peer.read_text().replace(
         '"state": "OPEN", "body": s["body"], "headRefOid": s["head"]}',
@@ -44,6 +45,8 @@ def comment_cli(offline_tick):
     payload = [entries[i:i+100] for i in range(0, len(entries), 100)] or [[]]
     if s.get("delete_between_pages"):
         payload = [entries[:100], entries[101:]]
+elif args[:2] == ["api", "repos/example/project/branches/fix"]:
+    payload = {"name": "fix", "protected": False, "commit": {"sha": s["head"]}}
 elif args[:2] == ["api", "graphql"] and "--slurp" not in args:
     values = dict(arg.split("=", 1) for arg in args if "=" in arg)
     query = values["query"]
@@ -1004,6 +1007,22 @@ def test_cli_pipeline_review_dispatch_counts_local_approved_reservations(comment
     assert data["pr_labels"] == [expected]
     assert (root / ".claude/worktrees/pr-12/dispatch.json").exists() is (not receipts)
     assert json.loads(receipt.read_text()) == receipts
+
+
+def test_unmanaged_pr_preserves_the_approved_fix_budget_and_explains_retry(comment_cli):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    data["history"] = [{**comment("Please fix the helper.", "operator"), "id": "request"}]
+    state.write_text(json.dumps(data))
+    worktrees = root / ".claude/worktrees"
+    (worktrees / ".tick-state/publication/pr-12.json").unlink()
+    run_comment_tick(root, env)
+    held = json.loads(state.read_text())
+    assert held["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+    assert not (worktrees / ".receipts/pr-12-approved-inputs.json").exists()
+    assert not (worktrees / "pr-12").exists()
+    [notice] = held["posted"]
+    assert "pr-pipeline adopt pr:12" in notice and "post the request again" in notice
 
 
 @pytest.mark.parametrize("source", ["operator_marked", "operator_unmarked", "alice_marked", "operator_submitted"])

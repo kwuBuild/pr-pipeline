@@ -327,8 +327,8 @@ def test_probe_command_is_absent_from_the_allowlist_the_probe_launches_with(
     )
     allowed = argv[argv.index("--allowedTools") + 1]
 
+    assert "Bash(git push" not in allowed
     assert allowed == tick._engine_allowed_tools(
-        tick._implementer_push_permission(setup_flow.PROBE_REMOTE),
         tuple(f"Bash({tool})" for tool in verify_tools),
     )
     assert setup_flow.allowlist_grants(setup_flow.PROBE_COMMAND, allowed) is None
@@ -1107,8 +1107,8 @@ def test_prereqs_names_every_missing_host_tool(doubles, monkeypatch, tmp_path) -
 # --- Deny rules ---
 
 
-def test_deny_rules_never_deny_the_engine_push_grants() -> None:
-    """Deny outranks allow, so a rule matching a stage's push strands it."""
+def test_deny_rules_preserve_legacy_push_grants() -> None:
+    """Old dispatches keep their original, limited push authority."""
     grants = [
         "git push origin HEAD",
         "git push upstream HEAD:refs/heads/feat/setup-skill",
@@ -1146,7 +1146,7 @@ def test_a_trailing_colon_star_rule_would_deny_the_implementer_push() -> None:
     """Why short-form ``:branch`` deletion has no rule.
 
     ``:*`` at the end of a rule is Claude Code's legacy prefix form, so the
-    obvious rule reads as "git push, then anything" and denies every stage's
+    obvious rule reads as "git push, then anything" and denies every legacy stage's
     own push. The gap is documented rather than closed with that rule.
     """
     assert setup_flow.allowlist_grants(

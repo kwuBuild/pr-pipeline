@@ -61,6 +61,9 @@ Review exactly the checked-out PR head:
 - Head SHA: {head_sha}
 
 Review the full PR on every round, including re-review after a fixer run.
+For a single-commit PR, inspect `git log -1 --format=%B {head_sha}` and
+check whether the subject and body describe the complete current change and
+its rationale. Flag stale claims about work that the revision removed.
 Use `git diff {base_sha} {head_sha}` to inspect the complete current change
 against the pinned diff base. Assess the original implementation, all accumulated
 revisions, and affected callers and contracts. The originating findings and

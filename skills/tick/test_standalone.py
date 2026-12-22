@@ -154,14 +154,15 @@ def test_shell_routes_preserve_cwd_arguments_and_exit_status(installed, args, sc
     assert result.stdout.split("\0")[:-1] == [str(target), *args[1:]]
 
 
-def test_labels_uses_shared_python_resolver_and_preserves_exit(installed):
+@pytest.mark.parametrize("command, argument", [("labels", "provision"), ("adopt", "pr:42")])
+def test_python_routes_use_shared_resolver_and_preserve_exit(installed, command, argument):
     home, target, install, listing, env = installed
     launcher = install_launcher(installed)
-    (install / "skills/tick/lib/labels.py").write_text(
+    (install / f"skills/tick/lib/{command}.py").write_text(
         'import os, sys, json\nprint(json.dumps([os.getcwd(), sys.argv[1:]]))\nsys.exit(24)\n')
-    result = run(launcher, "labels", "provision", cwd=target, env=env)
+    result = run(launcher, command, argument, cwd=target, env=env)
     assert result.returncode == 24
-    assert json.loads(result.stdout) == [str(target), ["provision"]]
+    assert json.loads(result.stdout) == [str(target), [argument]]
 
 
 def test_documented_commands_reach_their_targets_without_root_variables(installed):
@@ -169,17 +170,18 @@ def test_documented_commands_reach_their_targets_without_root_variables(installe
     launcher = install_launcher(installed)
     for script in ("tick/tick.sh", "status/status.sh", "tick/preflight.sh"):
         write_executable(install / "skills" / script, '#!/bin/bash\nprintf "reached\\n"\n')
-    (install / "skills/tick/lib/labels.py").write_text('print("reached")\n')
+    for command in ("labels", "adopt"):
+        (install / f"skills/tick/lib/{command}.py").write_text('print("reached")\n')
     seen = set()
     for doc in (SKILL / "README.md", SKILL / "DEBUG.md"):
-        for match in re.finditer(r"~/.claude/pr-pipeline/bin/pr-pipeline (tick[^\n`]*|status|preflight|labels provision)", doc.read_text().replace("\\\n", " ")):
+        for match in re.finditer(r"~/.claude/pr-pipeline/bin/pr-pipeline (tick[^\n`]*|status|preflight|labels provision|adopt pr:\d+)", doc.read_text().replace("\\\n", " ")):
             args = shlex.split(match[1], comments=True)
             seen.add(args[0])
             result = subprocess.run(["bash", "-c", match[0]], cwd=target, env=env,
                                     text=True, capture_output=True, timeout=20)
             assert result.returncode == 0, (match[0], result.stderr)
             assert result.stdout == "reached\n"
-    assert seen == {"tick", "status", "preflight", "labels"}
+    assert seen == {"tick", "status", "preflight", "labels", "adopt"}
 
 
 def test_help_and_unknown_command_need_no_install(installed):

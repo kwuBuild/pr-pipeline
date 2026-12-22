@@ -13,6 +13,8 @@ from unittest import mock
 
 import pytest
 
+from conftest import implementer_harvest_decision
+
 
 @pytest.fixture
 def claude_result() -> dict[str, object]:
@@ -501,23 +503,8 @@ def test_claude_wrapper_to_harvest_keeps_completion_authority(
     wt_dir = wt_root / "issue-7"
     wt_dir.mkdir(parents=True)
     (wt_dir / "result.json").write_text(result.stdout)
-    (wt_dir / "dispatch.json").write_text(
-        json.dumps(
-            {
-                "dispatch_id": "impl-7-usage",
-                "engine": "claude-ds",
-                "pre_label": "ai:available",
-            }
-        )
-    )
+    decision = implementer_harvest_decision(wt_dir, dispatch_id="impl-7-usage", engine="claude-ds")
     log = tick.TickLog.open(str(wt_root / ".tick-log"))
-    decision = {
-        "action": "harvest",
-        "label": "",
-        "kill": False,
-        "identity": "matched",
-        "pr_number": 7,
-    }
     with mock.patch(
         "tick._complete_escalate_transition", return_value=False
     ) as complete:

@@ -68,7 +68,10 @@ def test_codex_harvest_cannot_downgrade_to_legacy_transport(payload):
 @pytest.mark.parametrize("scenario,exit_code,complete", [
     ("success", 0, True), ("blocked", 0, False), ("partial", 0, False),
     ("reconnected", 0, True), ("late-error", 0, False), ("failed-then-completed", 0, False),
-    ("malformed", 0, False), ("success", 1, False), ("quota", 1, False),
+    ("malformed", 0, False), ("duplicate", 0, False), ("success", 1, False), ("quota", 1, False),
+    ("missing-item", 0, False), ("null-item", 0, False), ("invalid-type", 0, False),
+    ("blank-type", 0, False), ("padded-type", 0, False), ("untyped-event", 0, False),
+    ("other-item", 0, True),
 ])
 def test_codex_wrapper_requires_terminal_event_and_successful_exit(tmp_path, scenario, exit_code, complete):
     events = [
@@ -80,6 +83,15 @@ def test_codex_wrapper_requires_terminal_event_and_successful_exit(tmp_path, sce
         events.insert(1, {"type": "error", "message": "Reconnecting... 1/5"})
     if scenario == "failed-then-completed":
         events.insert(1, {"type": "turn.failed", "error": {"message": "fatal"}})
+    if scenario == "missing-item":
+        events.append({"type": "item.completed"})
+    if scenario == "untyped-event":
+        events.append({"item": {"type": "agent_message", "text": "NEEDS_HUMAN_DECISION"}})
+    items = {"null-item": None, "invalid-type": {"type": 42}, "blank-type": {"type": " "},
+             "padded-type": {"type": " agent_message ", "text": "NEEDS_HUMAN_DECISION"},
+             "other-item": {"type": "command_execution", "exit_code": 0}}
+    if scenario in items:
+        events.append({"type": "item.completed", "item": items[scenario]})
     if scenario == "quota":
         events += [{"type": "turn.failed", "error": {"message": "You've hit your usage limit"}}]
     elif scenario != "partial":
@@ -88,8 +100,12 @@ def test_codex_wrapper_requires_terminal_event_and_successful_exit(tmp_path, sce
     if scenario == "late-error":
         events.append({"type": "error", "message": "stream lost"})
     script = tmp_path / "engine.py"
-    script.write_text("import sys\nprint(" + repr("\n".join(json.dumps(x) for x in events)
-        + ("\nmalformed" if scenario == "malformed" else "")) + ")\nsys.exit(" + str(exit_code) + ")\n")
+    stream = "\n".join(json.dumps(x) for x in events)
+    if scenario == "duplicate":
+        stream = stream.replace('"text":', '"text": "NEEDS_HUMAN_DECISION", "text":')
+    if scenario == "malformed":
+        stream += "\nmalformed"
+    script.write_text("import sys\nprint(" + repr(stream) + ")\nsys.exit(" + str(exit_code) + ")\n")
     wrapper = Path(tick.__file__).with_name("codex_write_wrapper.py")
     run = subprocess.run([sys.executable, str(wrapper), "--heartbeat", str(tmp_path / "heartbeat"),
         "--", sys.executable, str(script)], capture_output=True, text=True)

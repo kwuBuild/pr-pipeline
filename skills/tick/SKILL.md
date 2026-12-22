@@ -15,7 +15,7 @@ Labels are the source of truth; each tick runs HARVEST before DISPATCH. Usage an
    ```bash
    bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/preflight.sh
    ```
-2. For `--loop`, follow step 3 before launch. In Claude Code, run the tick with Bash `dangerouslyDisableSandbox: true` (see DEBUG.md "Why dangerouslyDisableSandbox").
+2. Before a fix, check [rewrite permission](README.md#rewrite-authority-and-recovery). For `--loop`, follow step 3 before launch. In Claude Code, run the tick with Bash `dangerouslyDisableSandbox: true` (see DEBUG.md "Why dangerouslyDisableSandbox").
    ```bash
    bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/tick.sh [--loop] [pr:N | '#N' | --only '#N,pr:M'] [--impl-engine claude|claude-ds|codex] [--impl-model <model>] [--fix-engine claude|claude-ds|codex] [--fix-model <model>] [--impl-effort <level>] [--fix-effort <level>] [--review-model <model>] [--review-effort <effort>] [--permission-mode dontAsk|auto]
    ```

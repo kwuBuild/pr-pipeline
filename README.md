@@ -107,8 +107,8 @@ loop. Then do something else.
 1. The pipeline starts three Claude Code agents at once, its default limit
    for each repository, each in its own git worktree. The other two issues
    queue.
-2. When an agent pushes its branch, the pipeline opens the pull request and
-   starts a Codex review.
+2. The pipeline publishes the agent's verified commit, opens the pull request
+   and starts a Codex review.
 3. The pipeline posts Codex's findings on the pull request. A new Claude Code
    agent fixes them, and Codex reviews the fix.
 4. This continues until each pull request passes review or needs you.
@@ -258,6 +258,10 @@ to those issues only. A run can also focus on one item:
 | `/pr-pipeline:tick #42` | Issue 42, then its pull request through review and fixes |
 | `/pr-pipeline:tick pr:57` | Pull request 57 only |
 | `/pr-pipeline:tick --only '#42,pr:57'` | Start new work only for the listed items, in list order; finished work elsewhere is still collected |
+
+For a PR you opened yourself, the owner can [adopt it once](skills/tick/README.md#rewrite-authority-and-recovery)
+before the first automated fix. Review alone needs no adoption. A later push
+from outside the pipeline requires a new owner decision.
 
 The launcher accepts the same targets, for example
 `pr-pipeline tick --loop '#42'`. A targeted loop goes quiet when that item

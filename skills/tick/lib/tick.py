@@ -74,6 +74,7 @@ import native_skills
 import codex_write_wrapper
 import pipeline
 import process_control
+import publication
 import reviewer_observability
 import reviewer_sandbox
 from pipeline import resolve_target
@@ -275,8 +276,8 @@ _PR_CREATE_BODY_FILE = ".pr-create-body.md"
 # The fixer's optional replacement PR body, and the two-line envelope that binds
 # it to the run it describes.
 #
-# The first line binds the file to the *dispatch*. The fixer worktree is a
-# detached checkout of the PR head, so a file left behind by an earlier run —
+# The first line binds the file to the *dispatch*. The fixer worktree
+# includes the full PR, so a file left behind by an earlier run —
 # committed by a stray `git add -A`, or riding in the branch already — would
 # otherwise read as this run's revision and could overwrite a body a human
 # edited in between. The stamp is the same dispatch-binding `completion.json`
@@ -284,10 +285,9 @@ _PR_CREATE_BODY_FILE = ".pr-create-body.md"
 # copies it rather than derives it.
 #
 # The second line binds it to the *commit*. A dispatch id alone cannot tell an
-# engine's final head from an intermediate one: the prompt has the engine write
-# the file after its last push, and nothing but the OID it pushed proves it
-# actually did. The harvest requires that OID to equal the head it point-reads,
-# so a body describing a commit the PR no longer sits on is never published.
+# engine's final head from an intermediate one. The writer stamps its local
+# commit after verification. Harvest checks that OID against the published
+# head before it replaces the PR body.
 _PR_BODY_REVISION_FILE = ".pr-body-revision.md"
 _PR_BODY_REVISION_STAMP = "pr-body-revision:"
 _PR_BODY_REVISION_HEAD_STAMP = "pr-body-revision-head:"
@@ -508,9 +508,8 @@ def unresolved_skill_docs(names: Sequence[str]) -> list[str]:
     """Return the skills whose installed doc is missing or unreadable.
 
     The docs ship with the pipeline, so the probe reads the install rather than
-    the engine's worktree: an engine's cwd is a checkout (a PR head for the
-    fixer, the base tip for the implementer) of a repository the pipeline does
-    not own, which has no reason to carry a copy of the operator's guidance.
+    the engine's worktree. The target checkout, including any staged PR
+    changes, has no reason to carry a copy of the operator's guidance.
     What this catches is therefore a packaging defect — a doc bound by a prompt
     and absent from the install — rather than anything about the item being
     dispatched.
@@ -912,8 +911,7 @@ def _reviewer_safe_value(key: str, value: object, source: str) -> str:
 # this list is not a ceiling. dontAsk denies calls that would otherwise prompt.
 # Neither mode bypasses operator settings: deny rules are needed to forbid
 # force-push, remote-branch deletion, or arbitrary refspec push under auto.
-# Keep exactly ONE stage-specific push grant (appended by _engine_allowed_tools)
-# exact, never a glob. The prompt is guidance, not enforcement.
+# Writer dispatch supplies no push grant. Only the controller publishes.
 _ENGINE_ALLOWED_TOOLS_BASE = (
     "Read Edit Write "
     "Bash(git add *) Bash(git commit *) Bash(git status) Bash(git diff *) "
@@ -961,42 +959,12 @@ def _engine_verify_tools(repo: str = "") -> tuple[str, ...]:
     )
 
 
-# The implementer worktree checks out its own branch, so the exact permission
-# `git push <remote> HEAD` (fast-forward push of the checked-out branch) is its
-# pre-approved remote-mutation surface; auto may approve other commands.
-def _implementer_push_permission(remote: str = "") -> str:
-    """Grant the implementer one push to the validated target remote.
-
-    Args:
-        remote: The remote to name. Empty uses this tick's validated
-            ``TARGET_REMOTE``; setup's route probe, which runs outside any
-            target checkout, names a representative remote instead.
-    """
-    return f"Bash(git push {remote or TARGET_REMOTE} HEAD)"
-
-
-# Conservative shape for a head ref that may be templated into the fixer's
-# exact push permission and prompt: git ref-name characters only, no leading
-# dash/slash (option or refspec ambiguity). Stricter checks (`..`, `//`,
-# trailing `/`/`.`/`.lock`) are applied in _valid_push_head_ref.
+# Restrict branch names used in prompts, fetches and controller refspecs.
 _PUSH_HEAD_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}")
 
 
 def _valid_push_head_ref(head_ref: str) -> bool:
-    """Return whether ``head_ref`` is safe to template into a push permission.
-
-    The fixer's head ref is substituted into both the exact ``--allowedTools``
-    push entry and the prompt's push command. A ref containing whitespace,
-    glob, or option-like characters could widen the exact permission or
-    smuggle arguments, so anything outside the conservative git ref-name
-    shape fails closed (the dispatch escalates instead of launching).
-
-    Args:
-        head_ref: The PR head ref name reported by ``gh pr view``.
-
-    Returns:
-        ``True`` only for a conservatively shaped, unambiguous branch name.
-    """
+    """Reject ambiguous Git arguments, refspecs and revision expressions."""
     if not _PUSH_HEAD_REF_RE.fullmatch(head_ref):
         return False
     if ".." in head_ref or "//" in head_ref or "@{" in head_ref:
@@ -1004,23 +972,6 @@ def _valid_push_head_ref(head_ref: str) -> bool:
     if head_ref.endswith((".", "/", ".lock")):
         return False
     return True
-
-
-def _fixer_push_permission(head_ref: str) -> str:
-    """Return the fixer's exact, stage-specific push permission.
-
-    The fixer worktree is detached (no local branch custody), so its only
-    pre-approved push is the fully-qualified refspec to this PR's validated head
-    ref. The caller must have validated ``head_ref`` via
-    :func:`_valid_push_head_ref` first.
-
-    Args:
-        head_ref: The validated PR head ref name.
-
-    Returns:
-        The exact ``Bash(...)`` permission string for ``--allowedTools``.
-    """
-    return f"Bash(git push {TARGET_REMOTE} HEAD:refs/heads/{head_ref})"
 
 
 def _verification_prompt(unconfigured: bool, engine: str = "claude") -> str:
@@ -1042,15 +993,10 @@ def _verification_prompt(unconfigured: bool, engine: str = "claude") -> str:
     )
 
 
-def _engine_allowed_tools(
-    push_permission: str, verify_tools: tuple[str, ...] | None = None,
-) -> str:
-    """Compose the engine allowlist from the base set plus one push permission.
+def _engine_allowed_tools(verify_tools: tuple[str, ...] | None = None) -> str:
+    """Compose writer grants for local work and verification.
 
     Args:
-        push_permission: The stage-specific exact push permission
-            (:func:`_implementer_push_permission` or
-            :func:`_fixer_push_permission`).
         verify_tools: Dispatch-pinned grants, already wrapped in Bash(...).
             None resolves config for callers outside dispatch; () grants nothing.
 
@@ -1066,13 +1012,7 @@ def _engine_allowed_tools(
     # test of the resolved list would catch.
     if verify_tools is None:
         verify_tools = _engine_verify_tools(TRUSTED_HEAD_REPO)
-    return " ".join(
-        part for part in (
-            _ENGINE_ALLOWED_TOOLS_BASE,
-            *verify_tools,
-            push_permission,
-        ) if part
-    )
+    return " ".join((_ENGINE_ALLOWED_TOOLS_BASE, *verify_tools))
 
 
 _CLAUDE_STREAM_WRAPPER = os.path.join(
@@ -1171,7 +1111,7 @@ def _launch_write_engine(*, engine_bin: str, effort: str = "", **kwargs) -> subp
 
 def _launch_codex_engine(
     *, prompt: str, wt_dir: str, result_path: str, env: dict[str, str],
-    push_permission: str, model: str = "", effort: str = "",
+    model: str = "", effort: str = "",
     permission_mode: str = "auto", verify_tools: tuple[str, ...] | None = None,
     engine_settings: str = "", skills: Sequence[str] = (),
     fix_report_protocol_version: int | None = None,
@@ -1179,7 +1119,7 @@ def _launch_codex_engine(
     """Launch a writer with inherited auth and Codex's automatic approval review.
 
     Strict Claude policies are refused. Verification grants have no Codex flag.
-    The shared prompt carries the exact push destination and required checks.
+    The shared prompt requires local commits and reserves publication for harvest.
     Codex policy decides whether each command
     may execute. Denial must be reported, never retried with broader policy.
     """
@@ -1231,7 +1171,6 @@ def _launch_claude_engine(
     wt_dir: str,
     result_path: str,
     env: dict[str, str],
-    push_permission: str,
     model: str = "",
     permission_mode: str = "auto",
     verify_tools: tuple[str, ...] | None = None,
@@ -1259,10 +1198,6 @@ def _launch_claude_engine(
         wt_dir: The engine's worktree directory (also the Popen cwd).
         result_path: Path stdout is redirected to (``result.json``).
         env: The environment for the engine process.
-        push_permission: The stage-specific exact ``git push`` permission
-            appended to the base allowlist
-            (:func:`_implementer_push_permission` or
-            :func:`_fixer_push_permission`).
         model: The model to pass to ``--model``. Empty (the default) omits
             the flag entirely so the CLI resolves the operator's own
             configured model — passing a value here overrides it.
@@ -1315,7 +1250,7 @@ def _launch_claude_engine(
     engine_cmd = claude_engine_argv(
         engine_bin,
         permission_mode=permission_mode,
-        allowed_tools=_engine_allowed_tools(push_permission, verify_tools) + skill_grants,
+        allowed_tools=_engine_allowed_tools(verify_tools) + skill_grants,
         model=model,
         settings=engine_settings,
         skill_plugin=skill_plugin,
@@ -2027,6 +1962,9 @@ def _converge_pipeline_labels(
                     "hold_labels": sorted(holds_present),
                 },
             )
+        return False
+
+    if stage == "fix" and not publication.fixer_custody(labels):
         return False
 
     mutation_args: list[str] = []
@@ -4093,12 +4031,14 @@ def _observed_hold_label(labels: Sequence[str]) -> str:
 def _held_result_outcome(
     wt_dir: str,
     config: pipeline.StageConfig,
+    reconciled_marker: dict | None = None,
 ) -> str:
     """Read one completed held result through its stage protocol.
 
     Args:
         wt_dir: Worktree containing the stage result file.
         config: Stage configuration naming the result file and parser protocol.
+        reconciled_marker: Validated snapshot that selected this completion.
 
     Returns:
         The validated engine outcome, or
@@ -4106,23 +4046,22 @@ def _held_result_outcome(
         parsed.
     """
     try:
-        with open(os.path.join(wt_dir, config.result_file)) as fh:
-            result_obj: object = json.load(fh)
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        result_obj = None
-    version = None
-    marker = None
-    if config.stage in {"review", "fix", "implement"}:
-        try:
-            marker = json.loads(Path(wt_dir, "dispatch.json").read_text())
-            version = marker.get("report_protocol_version")
-            if version is not None:
-                result_obj = pipeline.review_reports.loads(Path(wt_dir, config.result_file).read_text())
-        except (OSError, UnicodeError, ValueError, AttributeError):
+        marker = pipeline.review_reports.loads(Path(wt_dir, "dispatch.json").read_text())
+        if not isinstance(marker, dict):
             return pipeline.OUTCOME_UNRECOGNIZED
+        if reconciled_marker is not None:
+            if (pipeline.review_reports.canonical(marker) != pipeline.review_reports.canonical(reconciled_marker)
+                    or publication.conflicts_with_legacy(os.path.dirname(wt_dir), marker)):
+                return pipeline.OUTCOME_UNRECOGNIZED
+        version = marker.get("report_protocol_version")
+        raw = Path(wt_dir, config.result_file).read_text()
+        controlled = config.stage == "implement" and "-publish-" in str(marker.get("dispatch_id"))
+        result_obj = pipeline.review_reports.loads(raw) if version is not None or controlled else json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return pipeline.OUTCOME_UNRECOGNIZED
     return pipeline.held_completion_outcome(
         config.stage, result_obj, report_protocol_version=version, fix_marker=marker,
-        engine=marker.get("engine", "") if isinstance(marker, dict) else "",
+        engine=marker.get("engine", ""),
     )
 
 
@@ -4142,6 +4081,8 @@ def _reconcile_one(
     Does NOT perform stage-specific side effects (those are the caller's
     responsibility).
 
+    Writer harvest also receives the validated marker as canonical
+    JSON in ``reconciled_marker`` for comparison before parsing the result.
     The returned decision includes the ``identity`` key so callers can gate
     ``os.kill()`` on proven identity without re-deriving it. A ``cleanup``
     decision may also carry ``release_label``: the pipeline's own in-flight
@@ -4250,7 +4191,7 @@ def _reconcile_one(
                 # archival, propagates either failure, and emits result
                 # telemetry only after the archive lands.
                 held_result_outcome = (
-                    _held_result_outcome(wt_dir, config)
+                    _held_result_outcome(wt_dir, config, held_marker)
                     if held_state == "complete" else ""
                 )
                 return {
@@ -4497,8 +4438,8 @@ def _reconcile_one(
     if os.path.isfile(marker_path):
         try:
             with open(marker_path) as fh:
-                marker = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+                marker = pipeline.review_reports.loads(fh.read())
+        except (OSError, ValueError, RecursionError):
             marker = None
 
         marker_valid = pipeline.validate_marker(
@@ -4584,7 +4525,7 @@ def _reconcile_one(
                 # the receipt is dropped so the item does not sit at a
                 # pipeline label no tick will ever clear.
                 held_result_outcome = (
-                    _held_result_outcome(wt_dir, config)
+                    _held_result_outcome(wt_dir, config, marker)
                     if classify_state == "complete" else ""
                 )
                 return {
@@ -4699,11 +4640,17 @@ def _reconcile_one(
             and marker.get("report_protocol_version") == pipeline.fixer_reports.VERSION
             and classify_state == "stale"
             and current_label in (config.in_flight_label, dispatch_pre_label)):
-        # A dead new fixer with no report may already have pushed. Preserve
-        # the existing dead-tree authority, but publish a report failure instead
-        # of replaying code work. This is not a successful completion envelope.
+        # A dead fixer may have local work or a legacy push. Preserve the
+        # evidence and report the failure once the process tree is dead.
         decision = {"action": "report_missing" if identity == "dead" else "leave",
                     "kill": False, "label": ""}
+
+    reason = classify_state
+    if (decision["action"] in ("harvest", "report_missing") and marker_valid
+            and isinstance(marker, dict)
+            and publication.conflicts_with_legacy(os.path.dirname(wt_dir), marker)):
+        reason = "legacy marker conflicts with controller publication record"
+        decision = {"action": "escalate", "kill": False, "label": pipeline.LABEL_NEEDS_HUMAN}
 
     # A dead wrapper can leave a paid child alive in its recorded process
     # group. That retains custody but cannot prove process identity strongly
@@ -4738,7 +4685,7 @@ def _reconcile_one(
         tick_log.log(
             pr=n, phase="harvest", stage=config.stage,
             action=str(decision.get("action", "")),
-            reason=classify_state,
+            reason=reason,
             dispatch_id=_marker_dispatch_id,
             details={
                 "classify_state": classify_state,
@@ -4769,6 +4716,10 @@ def _reconcile_one(
     result: dict[str, object] = dict(decision)
     result["identity"] = identity
     result["pr_number"] = n
+    if (marker_valid and config.stage in ("implement", "fix")
+            and result["action"] in ("harvest", "report_missing")):
+        # The completion and liveness checks apply only to this dispatch.
+        result["reconciled_marker"] = pipeline.review_reports.canonical(marker)
     return result
 
 
@@ -5511,7 +5462,7 @@ def _read_dispatch_id(wt_dir: str) -> str:
 # comment — two contradictory terminal claims for one dispatch.
 #
 # It lives beside `.receipts` under WT_ROOT for the same reason: the item's
-# scratch is a checked-out worktree of the PR branch and therefore
+# scratch can contain tracked PR files and is therefore
 # author-controlled, and a forged intent could pin an item at
 # `ai:needs-human-decision`.
 _TERMINAL_INTENT_DIR = ".terminal"
@@ -7557,8 +7508,8 @@ def _fixer_body_revision(
         dispatch_id: This run's dispatch id; the candidate must be stamped with
             it to prove the file was written by this engine rather than carried
             in by the branch checkout.
-        current_head: The PR's live head OID at harvest. The candidate declares
-            the commit it describes, and it has to be this one.
+        current_head: The commit the body must describe. Controlled writers
+            prepare it locally. Legacy writers already pushed it.
         provenance: What dispatch pinned about the body it handed the engine, or
             ``None`` on a marker that pinned nothing.
         live_body: The PR's body point-read at harvest, or ``None`` when it
@@ -8024,6 +7975,80 @@ def _handle_transient_engine_result(
     return True
 
 
+def _implementation_issue_clear(number: int, tick_log: TickLog | None) -> bool:
+    """Check the originating issue immediately before each handoff write."""
+    try:
+        issue = gh_json("issue", "view", str(number), "--json", "state,labels")
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        issue = None
+    labels = _pipeline_labels(issue)
+    if labels is None or issue.get("state") not in ("OPEN", "CLOSED"):
+        action, reason = "gh_failed", "cannot verify issue state and labels for PR handoff"
+    elif pipeline.HOLD_LABELS.intersection(labels):
+        action, reason = "workflow_hold_retained", "issue hold blocks PR handoff"
+    elif issue["state"] == "CLOSED":
+        action, reason = "cleanup_skipped", "issue closed during PR handoff"
+    else:
+        return True
+    if tick_log:
+        tick_log.log(pr=number, phase="harvest", stage="implement", action=action, reason=reason)
+    return False
+
+
+def _implementation_handoff_pr(
+    branch: str, publisher: publication.Publisher | None,
+) -> int | None:
+    """Return the PR to verify, or None only when creation is still permitted."""
+    pinned = publisher.state.get("handoff_pr") if publisher else None
+    if type(pinned) is int:
+        return pinned
+
+    # After an interrupted create, an open-only search can hide the original
+    # behind a replacement. Two results already prove the lookup is ambiguous.
+    recovering = pinned == "creating"
+    listed = gh_json(
+        "pr", "list", "--head", branch,
+        *(("--state", "all", "--limit", "2") if recovering else ("--state", "open")),
+        "--json", "number,isCrossRepository",
+    )
+    if not isinstance(listed, list):
+        raise ValueError("Unreadable PR handoff lookup.")
+    if recovering and len(listed) != 1:
+        raise publication.Refused(
+            f"Cannot identify a unique PR after attempting creation on {branch}. "
+            "Check open, closed and merged PRs before retrying."
+        )
+    for item in listed:
+        if (not isinstance(item, dict) or type(item.get("isCrossRepository")) is not bool
+                or type(item.get("number")) is not int or item["number"] <= 0):
+            raise ValueError("Invalid PR identity in handoff lookup.")
+        if not item["isCrossRepository"]:
+            return item["number"]
+    if recovering:
+        raise publication.Refused(f"Cannot recover a same-repository PR on {branch}.")
+    return None
+
+
+def _reconciled_writer_marker(
+    wt_dir: str, decision: dict[str, object], stage: str, tick_log: TickLog | None,
+) -> dict | None:
+    """Require the exact marker that passed validation and completion checks."""
+    try:
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
+        if (isinstance(marker, dict)
+                and pipeline.review_reports.canonical(marker) == decision.get("reconciled_marker")
+                and (stage != "implement" or marker["base_ref"] == marker["base_ref"].strip())):
+            return marker
+    except (OSError, ValueError, RecursionError):
+        pass
+    if tick_log:
+        tick_log.log(
+            pr=decision["pr_number"], phase="harvest", stage=stage, action="corrupt_marker_escalate",
+            reason="dispatch marker unavailable, invalid or changed since reconciliation",
+        )
+    return None
+
+
 def _harvest_one_implementer(
     decision: dict[str, object],
     wt_root: str,
@@ -8060,43 +8085,23 @@ def _harvest_one_implementer(
     except OSError:
         return  # result missing — leave marker, retry next tick
 
-    # Read pre_label from dispatch marker; fall back to config default
-    dispatch_path = os.path.join(wt_dir, "dispatch.json")
-    pre_label: str = _IMPLEMENTER_CONFIG.pre_label
-    base_ref = ""
-    dispatch_id = ""
-    engine = "claude"
-    verification_unconfigured = False
-    permission_policy: object = None
-    permission_mode: object = None
-    verify_tools: object = None
-    if os.path.isfile(dispatch_path):
-        try:
-            with open(dispatch_path) as fh:
-                marker = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            marker = None
-        if isinstance(marker, dict):
-            permission_policy = marker.get("permission_policy")
-            permission_mode = marker.get("permission_mode")
-            verify_tools = marker.get("verify_tools")
-            verification_unconfigured = marker.get("verification_unconfigured") is True
-            mp = marker.get("pre_label")
-            if isinstance(mp, str):
-                pre_label = mp
-            br = marker.get("base_ref")
-            if isinstance(br, str) and br.strip() and br == br.strip():
-                base_ref = br
-            did = marker.get("dispatch_id")
-            if isinstance(did, str):
-                dispatch_id = did
-            marker_engine = marker.get("engine")
-            if isinstance(marker_engine, str):
-                engine = marker_engine
+    marker = _reconciled_writer_marker(wt_dir, decision, "implement", tick_log)
+    if marker is None:
+        return
+
+    pre_label = marker["pre_label"]
+    base_ref = marker["base_ref"]
+    dispatch_id = marker["dispatch_id"]
+    engine = marker["engine"]
+    verification_unconfigured = marker.get("verification_unconfigured") is True
+    permission_policy = marker.get("permission_policy")
+    permission_mode = marker.get("permission_mode")
+    verify_tools = marker.get("verify_tools")
 
     try:
         harvest_result = pipeline.harvest_implementation(
             engine=engine,
+            dispatch_id=dispatch_id,
             verification_unconfigured=verification_unconfigured,
             result=result_raw,
             pre_label=pre_label,
@@ -8137,193 +8142,130 @@ def _harvest_one_implementer(
     if harvest_action == "create_pr":
         head_branch = f"agent/issue-{n}"
 
-        # Resume before create: a previous handoff may have created the PR
-        # and failed on a later label step. Re-running `gh pr create` against
-        # a branch with an open PR fails every retry and would eventually
-        # escalate a SUCCESSFUL implementation at the attempt cap — rediscover
-        # the PR and retry only the unfinished transitions instead.
-        listed_prs: object = None
+        publisher = None
+        candidate = harvest_result.get("candidate", "")
+        handoff = None
+        handoff_labels: set[str] = set()
+        operation = "gh pr list (handoff resume)"
         try:
-            listed_prs = gh_json(
-                "pr", "list",
-                "--head", head_branch,
-                "--state", "open",
-                "--json", "number,isCrossRepository",
-            )
-        except subprocess.CalledProcessError as exc:
-            # Fail closed: the PR may already exist, and a create against an
-            # unproven branch would fail every retry and burn the bounded
-            # harvest attempts toward escalating a successful implementation.
-            _log_side_effect_failure(
-                tick_log=tick_log,
-                number=n,
-                stage="implement",
-                dispatch_id=dispatch_id,
-                operation="gh pr list (handoff resume)",
-                exc=exc,
-            )
-            skip_cleanup = True
-        except ValueError:
-            skip_cleanup = True
-        existing_pr = ""
-        if not skip_cleanup:
-            if isinstance(listed_prs, list):
-                # Only a same-repository head proves this is the pipeline's
-                # own PR — a fork can reuse the agent branch name, and
-                # adopting its PR would label untrusted content and destroy
-                # the genuine implementation scratch.
-                for item in listed_prs:
-                    number_value = (
-                        item.get("number") if isinstance(item, dict) else None
-                    )
-                    if (
-                        isinstance(item, dict)
-                        and item.get("isCrossRepository") is False
-                        and isinstance(number_value, int)
-                        and not isinstance(number_value, bool)
-                    ):
-                        existing_pr = str(number_value)
-                        break
-            else:
-                # Unreadable payload shape: fail closed like a failed lookup.
-                skip_cleanup = True
-
-        pr_url = ""
-        if not skip_cleanup and not existing_pr.isdigit() and not base_ref:
-            # Only dispatch knows which base the engine actually used. A
-            # fresh lookup or config read here could silently retarget its PR.
-            if tick_log:
-                tick_log.log(
-                    pr=n, phase="harvest", stage="implement",
-                    action="side_effect_failed",
-                    reason=(
-                        f"cannot create PR for {TRUSTED_HEAD_REPO}: "
-                        "dispatch marker has no usable base_ref"
-                    ),
-                    dispatch_id=dispatch_id,
-                )
-            skip_cleanup = True
-        if not skip_cleanup and not existing_pr.isdigit():
-            try:
+            if "publication" in marker:
+                publisher = writer_publication(wt_root, wt_dir, marker)
+            existing_pr = _implementation_handoff_pr(head_branch, publisher)
+            if not existing_pr:
                 pr_metadata_args = _implementation_pr_create_args(
                     wt_dir, n, verification_unconfigured=verification_unconfigured,
                 )
+            if publisher:
+                operation = "publish implementation"
+                if existing_pr and publisher.state["status"] == "pending":
+                    raise publication.Refused("An open PR already uses the implementation branch.")
+                if existing_pr:
+                    # Verify the exact PR before touching its notices or labels.
+                    handoff, handoff_labels = _pr_body_snapshot(existing_pr, candidate, publisher)
+                publisher.publish(candidate)
+            if existing_pr:
+                pr_number = existing_pr
+            else:
+                if not _implementation_issue_clear(n, tick_log):
+                    return
+                if publisher:
+                    publisher.begin_pr()
+                operation = "gh pr create"
                 pr_url = gh_text(
                     "pr", "create",
                     "--head", head_branch,
                     "--base", base_ref,
                     *pr_metadata_args,
                 )
-            except PRMetadataInvalid as exc:
-                harvest_action = "escalate"
-                harvest_label = pipeline.LABEL_NEEDS_HUMAN
-                harvest_result["reason"] = f"PR metadata: {exc}"
-                skip_cleanup = True
-            except OSError as exc:
-                if tick_log:
-                    tick_log.log(pr=n, phase="harvest", stage="implement",
-                                 action="pr_metadata_retry", reason=str(exc),
-                                 dispatch_id=dispatch_id)
-                skip_cleanup = True
-            except subprocess.CalledProcessError as exc:
-                _log_side_effect_failure(
-                    tick_log=tick_log,
-                    number=n,
-                    stage="implement",
-                    dispatch_id=dispatch_id,
-                    operation="gh pr create",
-                    exc=exc,
+                pr_number = int(os.path.basename(pr_url.rstrip("/")))
+            if publisher:
+                publisher.bind_pr(pr_number)
+            operation = "gh pr view (implementation handoff)"
+            metadata_notice = _implementation_metadata_notice(wt_dir, n)
+            if verification_unconfigured or existing_pr:
+                # Recovery already read the PR before adoption. A new PR
+                # starts with no workflow labels. Reconcile any change.
+                if handoff is None:
+                    handoff, handoff_labels = _pr_body_snapshot(pr_number, candidate, publisher)
+                    if publisher and handoff_labels:
+                        return
+                warning_state = _ensure_implementation_warning(
+                    issue_number=n, number=pr_number, snapshot=handoff,
+                    wt_root=wt_root, dispatch_id=dispatch_id, tick_log=tick_log,
+                    verification_unconfigured=verification_unconfigured,
+                    metadata_notice=metadata_notice, publisher=publisher,
                 )
-                skip_cleanup = True
+                if warning_state in ("held", "issue-blocked"):
+                    return  # A hold cannot consume the retry budget.
+                skip_cleanup = warning_state != "clear"
+            if not skip_cleanup and publisher and publisher.confirm_pr(pr_number, candidate) != handoff_labels:
+                return  # Reconcile a changed workflow on the next tick.
+        except publication.Held:
+            return
+        except publication.Refused as exc:
+            harvest_action = "escalate"
+            harvest_label = pipeline.LABEL_NEEDS_HUMAN
+            harvest_result["reason"] = str(exc)
+            skip_cleanup = True
+        except PRMetadataInvalid as exc:
+            harvest_action = "escalate"
+            harvest_label = pipeline.LABEL_NEEDS_HUMAN
+            harvest_result["reason"] = f"PR metadata: {exc}"
+            skip_cleanup = True
+        except (OSError, ValueError) as exc:
+            if tick_log:
+                tick_log.log(pr=n, phase="harvest", stage="implement",
+                             action="pr_metadata_retry", reason=str(exc),
+                             dispatch_id=dispatch_id)
+            skip_cleanup = True
+        except subprocess.CalledProcessError as exc:
+            _log_side_effect_failure(
+                tick_log=tick_log,
+                number=n,
+                stage="implement",
+                dispatch_id=dispatch_id,
+                operation=operation,
+                exc=exc,
+            )
+            skip_cleanup = True
 
         if not skip_cleanup:
-            pr_number_str = (
-                existing_pr if existing_pr.isdigit()
-                else os.path.basename(pr_url.rstrip("/"))
-            )
-            try:
-                pr_number = int(pr_number_str)
-            except ValueError:
-                skip_cleanup = True
-            else:
-                # A rediscovered PR may already carry a pipeline label — the
-                # initial relabel landed, or the PR progressed through review
-                # while this retry was pending. Re-adding ai:implemented would
-                # corrupt that state, so only a label-less PR gets the initial
-                # handoff label; an unreadable label set retries next tick.
-                needs_handoff_label = True
+            # Preserve the workflow of a PR that has already progressed.
+            if not handoff_labels:
+                if not _implementation_issue_clear(n, tick_log):
+                    return
                 try:
-                    metadata_notice = _implementation_metadata_notice(wt_dir, n)
-                except (OSError, ValueError) as exc:
-                    metadata_notice = ""
+                    relabel("pr", pr_number, "", pipeline.LABEL_IMPLEMENTED)
+                except subprocess.CalledProcessError:
                     skip_cleanup = True
+            if not skip_cleanup:
+                # Converge the issue to NO pipeline label. Removing only
+                # ai:implementing would leave a dual-label ai:available
+                # behind (partial dispatch transition) and let the next
+                # tick launch a second implementer over the created PR.
+                # A failed convergence must retain the marker and attempt
+                # state: with the issue possibly still ai:available, only
+                # the marker's dispatch dedup blocks a duplicate engine,
+                # so the bounded-harvest path retries the whole handoff.
+                if not _converge_pipeline_labels(
+                    "issue", n, "",
+                    tick_log=tick_log, phase="harvest",
+                    stage=_IMPLEMENTER_CONFIG.stage,
+                ):
                     if tick_log:
-                        tick_log.log(pr=n, phase="harvest", stage="implement",
-                                     action="pr_metadata_retry", reason=str(exc),
-                                     dispatch_id=dispatch_id)
-                # Rediscovery always checks current evidence, including legacy
-                # handoffs without a retained layout decision or verify warning.
-                ensure_notices = verification_unconfigured or bool(existing_pr)
-                if not skip_cleanup and (existing_pr.isdigit() or ensure_notices):
-                    try:
-                        handoff = gh_json(
-                            "pr", "view", str(pr_number), "--json",
-                            "labels,headRefOid,body" if ensure_notices
-                            else "labels",
+                        tick_log.log(
+                            pr=n,
+                            phase="harvest",
+                            stage=_IMPLEMENTER_CONFIG.stage,
+                            action="side_effect_failed",
+                            reason=(
+                                "converge issue labels after PR creation"
+                            ),
+                            dispatch_id=dispatch_id,
                         )
-                    except (subprocess.CalledProcessError, ValueError):
-                        handoff = None
-                    resumed_labels = _pipeline_labels(handoff)
-                    if resumed_labels is None:
-                        skip_cleanup = True
-                    else:
-                        needs_handoff_label = not resumed_labels
-                        if ensure_notices:
-                            warning_state = _ensure_implementation_warning(
-                                number=pr_number, snapshot=handoff,
-                                wt_root=wt_root, dispatch_id=dispatch_id,
-                                tick_log=tick_log,
-                                verification_unconfigured=verification_unconfigured,
-                                metadata_notice=metadata_notice,
-                            )
-                            if warning_state == "held":
-                                # A PR hold cannot spend the issue's retry
-                                # budget toward an escalation that releases it.
-                                return
-                            skip_cleanup = warning_state != "clear"
-                if not skip_cleanup and needs_handoff_label:
-                    try:
-                        relabel("pr", pr_number, "", pipeline.LABEL_IMPLEMENTED)
-                    except subprocess.CalledProcessError:
-                        skip_cleanup = True
-                if not skip_cleanup:
-                    # Converge the issue to NO pipeline label. Removing only
-                    # ai:implementing would leave a dual-label ai:available
-                    # behind (partial dispatch transition) and let the next
-                    # tick launch a second implementer over the created PR.
-                    # A failed convergence must retain the marker and attempt
-                    # state: with the issue possibly still ai:available, only
-                    # the marker's dispatch dedup blocks a duplicate engine,
-                    # so the bounded-harvest path retries the whole handoff.
-                    if not _converge_pipeline_labels(
-                        "issue", n, "",
-                        tick_log=tick_log, phase="harvest",
-                        stage=_IMPLEMENTER_CONFIG.stage,
-                    ):
-                        if tick_log:
-                            tick_log.log(
-                                pr=n,
-                                phase="harvest",
-                                stage=_IMPLEMENTER_CONFIG.stage,
-                                action="side_effect_failed",
-                                reason=(
-                                    "converge issue labels after PR creation"
-                                ),
-                                dispatch_id=dispatch_id,
-                            )
-                        skip_cleanup = True
-                    elif attempts is not None:
-                        attempts.clear(n)
+                    skip_cleanup = True
+                elif attempts is not None:
+                    attempts.clear(n)
 
     if harvest_action == "escalate":
         comment_body = pipeline.render_implementation_escalation_comment(
@@ -8406,7 +8348,7 @@ def _harvest_one_implementer(
             reason="PR handoff confirmed after issue custody convergence",
             engine=engine, dispatch_id=dispatch_id,
             details={"issue_number": n, "pr_number": pr_number,
-                     "created": not existing_pr.isdigit()},
+                     "created": existing_pr is None},
         )
     if archive_dir and not _finalize_harvest_archive(
         wt_dir,
@@ -8497,7 +8439,7 @@ def harvest_implementers(
 # whose failure would stall the harvest.
 #
 # The receipts live under WT_ROOT and *not* inside the item's scratch: a fixer
-# scratch is a checked-out worktree of the PR branch, so anything stored there
+# worktree includes the staged PR, so anything stored there
 # is author-controlled — a tracked file at the receipt path would forge the
 # "comment landed" proof and let the label move with nothing published. WT_ROOT
 # is controller-owned (the same place `.iter` and `.harvest-evidence` live) and
@@ -8608,6 +8550,19 @@ def _comment_already_posted(
     )
 
 
+def _pr_body_snapshot(
+    number: int, head: str, publisher: publication.Publisher | None,
+) -> tuple[dict, set[str]]:
+    """Read the description and workflow together under the dispatch's original contract."""
+    if publisher:
+        return publisher.check_pr(number, head, with_body=True)
+    item = gh_json("pr", "view", str(number), "--json", "labels,headRefOid,body")
+    labels = _pipeline_labels(item)
+    if labels is None:
+        raise ValueError("Unreadable PR workflow labels.")
+    return item, set(labels)
+
+
 def _pr_body_write_authority(
     *,
     number: int,
@@ -8619,6 +8574,7 @@ def _pr_body_write_authority(
     expected_body: str | None = None,
     stage: str = "fix",
     expected_labels: set[str] | None = None,
+    publisher: publication.Publisher | None = None,
 ) -> str:
     """Re-check, at the write itself, everything the replacement assumed.
 
@@ -8652,6 +8608,7 @@ def _pr_body_write_authority(
         stage: Harvest stage owning the write and its diagnostic record.
         expected_labels: Implementation handoff's workflow snapshot. A changed
             set requires a retry so a progressed PR keeps its current label.
+        publisher: Verify the full dispatch identity on the same read as the body.
 
     Returns:
         ``"clear"`` to proceed, or the reason not to: ``"held"`` (a human hold
@@ -8659,21 +8616,20 @@ def _pr_body_write_authority(
         or ``"unreadable"`` (the authority could not be established).
     """
     try:
-        live = gh_json(
-            "pr", "view", str(number), "--json", "labels,headRefOid,body",
-        )
-    except (subprocess.CalledProcessError, ValueError):
-        live = None
-    labels = _pipeline_labels(live)
+        live, labels = _pr_body_snapshot(number, expected_head, publisher)
+    except publication.Held:
+        return "held"
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        live, labels = {}, set()
     expected_digest = (
         _pr_body_digest(_normalized_pr_body(expected_body))
         if expected_body is not None else provenance.digest if provenance else None
     )
-    if not isinstance(live, dict) or labels is None or expected_digest is None:
+    if not live or expected_digest is None:
         verdict = "unreadable"
-    elif pipeline.HOLD_LABELS & set(labels):
+    elif pipeline.HOLD_LABELS & labels:
         verdict = "held"
-    elif expected_labels is not None and set(labels) != expected_labels:
+    elif expected_labels is not None and labels != expected_labels:
         verdict = "drifted"
     else:
         head = live.get("headRefOid")
@@ -8709,6 +8665,7 @@ def _pr_body_write_authority(
 
 def _ensure_implementation_warning(
     *,
+    issue_number: int,
     number: int,
     snapshot: object,
     wt_root: str,
@@ -8716,6 +8673,7 @@ def _ensure_implementation_warning(
     tick_log: TickLog | None,
     verification_unconfigured: bool = True,
     metadata_notice: str = "",
+    publisher: publication.Publisher | None = None,
 ) -> str:
     """Require visible evidence on created and rediscovered PRs before handoff."""
     labels = _pipeline_labels(snapshot)
@@ -8741,12 +8699,14 @@ def _ensure_implementation_warning(
     authority = _pr_body_write_authority(
         number=number, expected_head=head, provenance=None, candidate=candidate,
         expected_body=body, dispatch_id=dispatch_id, tick_log=tick_log,
-        stage="implement", expected_labels=set(labels),
+        stage="implement", expected_labels=set(labels), publisher=publisher,
     )
     if authority != "clear":
         return authority
     if candidate == _normalized_pr_body(body):
         return "clear"
+    if not _implementation_issue_clear(issue_number, tick_log):
+        return "issue-blocked"
     return "clear" if _apply_pr_body_revision(
         number=number, wt_root=wt_root, body=candidate,
         dispatch_id=dispatch_id, tick_log=tick_log, stage="implement",
@@ -9095,8 +9055,25 @@ def _end_dispatch_escalation(
         pass
 
 
-def _fixer_publication_authority(number: int, expected_head: str) -> str:
-    """Point-read the head and hold immediately before a new-report mutation."""
+def writer_publication(root: str, work: str, marker: dict) -> publication.Publisher:
+    return publication.Publisher(
+        root, work, marker, target=pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE),
+        git=git, github=gh_json, labels=_pipeline_labels,
+    )
+
+
+def _fixer_publication_authority(
+    number: int, expected_head: str, publisher: publication.Publisher | None = None,
+) -> str:
+    """Point-read the head and workflow custody before a new-report mutation."""
+    if publisher:
+        try:
+            publisher.check_pr(number, expected_head)
+        except publication.Held:
+            return "held"
+        except (ValueError, subprocess.CalledProcessError, OSError):
+            return "unreadable"
+        return "clear"
     try:
         snapshot = gh_json("pr", "view", str(number), "--json", "headRefOid,labels,state")
     except (subprocess.CalledProcessError, ValueError):
@@ -9104,7 +9081,7 @@ def _fixer_publication_authority(number: int, expected_head: str) -> str:
     labels = _pipeline_labels(snapshot)
     if not isinstance(snapshot, dict) or labels is None:
         return "unreadable"
-    if pipeline.HOLD_LABELS & set(labels):
+    if not publication.fixer_custody(labels):
         return "held"
     if snapshot.get("state") != "OPEN" or snapshot.get("headRefOid") != expected_head:
         return "drifted"
@@ -9158,59 +9135,19 @@ def _harvest_one_fixer(
         # Parsing fails closed; archive copies the original bytes unchanged.
         result_raw = ""
 
-    # Read pre_label from dispatch marker; fall back to config default
-    dispatch_path = os.path.join(wt_dir, "dispatch.json")
-    pre_label: str = _FIXER_CONFIG.pre_label
-    dispatch_id = ""
-    engine = "claude"
-    verification_unconfigured = False
-    pinned_head = ""
-    review_sha256 = ""
-    provenance: PRBodyProvenance | None = None
-    marker = {}
-    if os.path.isfile(dispatch_path):
-        try:
-            with open(dispatch_path) as fh:
-                marker = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            marker = None
-        if isinstance(marker, dict):
-            verification_unconfigured = marker.get("verification_unconfigured") is True
-            mp = marker.get("pre_label")
-            if isinstance(mp, str):
-                pre_label = mp
-            did = marker.get("dispatch_id")
-            if isinstance(did, str):
-                dispatch_id = did
-            marker_engine = marker.get("engine")
-            if isinstance(marker_engine, str):
-                engine = marker_engine
-            mh = marker.get("head_sha")
-            if isinstance(mh, str):
-                pinned_head = mh
-            review_digest = marker.get("review_sha256")
-            if isinstance(review_digest, str):
-                review_sha256 = review_digest
-            # Body-revision provenance: the fingerprint and closure contract of
-            # the body dispatch handed the engine. Absent on markers written
-            # before the revision path, and on PRs whose body pinned nothing.
-            provenance = PRBodyProvenance.from_marker(marker.get("pr_body"))
+    marker = _reconciled_writer_marker(wt_dir, decision, "fix", tick_log)
+    if marker is None:
+        return
+    pre_label = marker.get("pre_label", _FIXER_CONFIG.pre_label)
+    dispatch_id = marker.get("dispatch_id", "")
+    engine = marker.get("engine", "claude")
+    verification_unconfigured = marker.get("verification_unconfigured") is True
+    pinned_head = marker.get("head_sha", "")
+    review_sha256 = marker.get("review_sha256", "")
+    provenance = PRBodyProvenance.from_marker(marker.get("pr_body"))
 
-    # Live-head point-read (push-verification authority). The FIXES_PUSHED
-    # sentinel is the engine's claim, not proof: a fast-forward push always
-    # advances the head, so decide_fix_harvest treats a success claim with an
-    # unchanged head as contradictory output and escalates. The separate
-    # NO_CHANGES completion requires reasoned no-change blocks and carries a
-    # stable fixer token into the next review identity, keeping it countable.
-    # Failed or malformed reads retain the marker for the next tick. Skipped
-    # when the marker carries no pinned head (pre-upgrade markers): without
-    # dispatch-time provenance no contradiction can be proven.
-    #
-    # The same read carries the live body, which is the other half of the
-    # PR-body revision decision: whether the body still matches the one dispatch
-    # handed the engine. It rides along rather than costing a second call, and
-    # an absent or mistyped ``body`` only withholds the replacement — it must
-    # not block a harvest that has no revision to publish.
+    # Legacy dispatches retain the original live-head check. Controlled
+    # writers must also prove the dispatch-bound Git and GitHub handoff.
     current_head = ""
     live_body: str | None = None
     if pinned_head:
@@ -9233,17 +9170,8 @@ def _harvest_one_fixer(
         if isinstance(_live_body, str):
             live_body = _live_body
 
-    revision_state, revision_body = _fixer_body_revision(
-        wt_dir=wt_dir,
-        dispatch_id=dispatch_id,
-        current_head=current_head,
-        provenance=provenance,
-        live_body=live_body,
-        verification_unconfigured=verification_unconfigured,
-    )
-
-    try:
-        harvest_result = pipeline.harvest_fix(
+    def decide(*, error: str = "") -> pipeline.HarvestResult:
+        return pipeline.harvest_fix(
             engine=engine,
             verification_unconfigured=verification_unconfigured,
             result=result_raw,
@@ -9257,20 +9185,46 @@ def _harvest_one_fixer(
             report_protocol_version=marker.get("report_protocol_version"),
             review_handoff=marker.get("review_handoff"),
             report_transport=marker.get("report_transport"),
+            publication_error=error,
         )
+
+    publisher = None
+    try:
+        # A controlled writer's replacement describes its local commit.
+        # Publication below verifies that exact commit before any edit.
+        body_head = current_head
+        if "publication" in marker and os.path.lexists(os.path.join(wt_dir, _PR_BODY_REVISION_FILE)):
+            body_head = git("-C", wt_dir, "rev-parse", "HEAD")
+        revision_state, revision_body = _fixer_body_revision(
+            wt_dir=wt_dir, dispatch_id=dispatch_id, current_head=body_head,
+            provenance=provenance, live_body=live_body,
+            verification_unconfigured=verification_unconfigured,
+        )
+        harvest_result = decide()
+        if "candidate" in harvest_result:
+            candidate = harvest_result["candidate"]
+            try:
+                if revision_state == "ready" and body_head != candidate:
+                    raise publication.Refused("The PR description and verified commit have different heads.")
+                publisher = writer_publication(wt_root, wt_dir, marker)
+                if harvest_result["sentinel"] == pipeline.SENTINEL_NO_CHANGES:
+                    publisher.unchanged()
+                else:
+                    publisher.publish(candidate)
+                    publisher.confirm_pr(n, candidate)
+            except publication.Held:
+                return
+            except publication.Refused as exc:
+                publisher = None
+                harvest_result = decide(error=str(exc))
+            else:
+                current_head = candidate
+                harvest_result.update(label=pipeline.LABEL_REVISED, post_comment=True,
+                                      comment_body=harvest_result["rendered_report"])
     except Exception:
-        # Cap persistent parse errors to avoid infinite retries.
-        if attempts is not None:
-            _bound_failed_harvest(
-                n,
-                "pr",
-                _FIXER_CONFIG.in_flight_label,
-                wt_dir,
-                attempts,
-                tick_log,
-                _FIXER_CONFIG.stage,
-            )
-        return  # helper crashed — leave marker, retry next tick
+        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
+                              attempts, tick_log, _FIXER_CONFIG.stage)
+        return
 
     harvest_action = str(harvest_result.get("action", ""))
     harvest_label = str(harvest_result.get("label", ""))
@@ -9381,7 +9335,7 @@ def _harvest_one_fixer(
         )
 
     if "report_protocol_version" in marker:
-        authority = _fixer_publication_authority(n, current_head)
+        authority = _fixer_publication_authority(n, current_head, publisher)
         if authority != "clear":
             if authority != "held":
                 _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
@@ -9454,6 +9408,7 @@ def _harvest_one_fixer(
         authority = _pr_body_write_authority(
             number=n,
             expected_head=current_head,
+            publisher=publisher,
             provenance=provenance,
             candidate=revision_body,
             expected_body=live_body if revision_state == "warning-only" else None,
@@ -9499,7 +9454,7 @@ def _harvest_one_fixer(
     # with no stated reason — precisely the audit gap this comment closes. A
     # failed post therefore blocks the relabel and retains custody, matching
     # reviewer harvest semantics.
-    if "report_protocol_version" in marker and _fixer_publication_authority(n, current_head) != "clear":
+    if "report_protocol_version" in marker and _fixer_publication_authority(n, current_head, publisher) != "clear":
         return
     if fixer_body:
         if not _post_harvest_comment(
@@ -9520,12 +9475,14 @@ def _harvest_one_fixer(
     skip_cleanup = False
 
     if harvest_action == "recheck":
-        if "report_protocol_version" in marker and _fixer_publication_authority(n, current_head) != "clear":
+        if "report_protocol_version" in marker and _fixer_publication_authority(n, current_head, publisher) != "clear":
             return
         if not _converge_pipeline_labels(
             "pr", n, harvest_label,
             tick_log=tick_log, phase="harvest", stage=_FIXER_CONFIG.stage,
         ):
+            if publisher and _fixer_publication_authority(n, current_head, publisher) == "held":
+                return  # Do not count a transfer of custody as a failed label edit.
             skip_cleanup = True
         else:
             if attempts is not None and not archive_dir:
@@ -10754,7 +10711,7 @@ def _dispatch_one_reviewer(
     pr_title, pr_body = discussion["pr"]["title"], discussion["pr"]["body"]
 
     # Pin the published reasoning and its round token from one snapshot. A
-    # failed read must not launch a reviewer that never saw why nothing moved.
+    # failed read must not launch a reviewer without the revision rationale.
     fix_round, fixer_summary, original_review = "", "", ""
     original_finding_references = "No originating finding snapshot."
     fix_comments = _read_comment_history(
@@ -10770,6 +10727,16 @@ def _dispatch_one_reviewer(
         original_review = pipeline.fixer_original_review(
             fix_comments, fixer_summary, trusted_author=trusted_author,
         )
+        needs_original = bool(fix_round) or pipeline.fixer_reports.is_current_comment(fixer_summary)
+        if ((needs_original and not original_review)
+                or not publication.matches_fixer_handoff(WT_ROOT, pr_number, head_sha, fix_round, original_review)):
+            if tick_log:
+                tick_log.log(
+                    pr=pr_number, phase="dispatch", stage="review", action="skip",
+                    reason="fixer report, original review or head missing or mismatched — retained for retry",
+                    engine="codex",
+                )
+            return
         if original_review:
             try:
                 original_finding_references = json.dumps(pipeline.fixer_input_handoff(
@@ -10779,14 +10746,6 @@ def _dispatch_one_reviewer(
                     tick_log.log(pr=pr_number, phase="dispatch", stage="review", action="skip",
                                  reason="original review finding identity is ambiguous — retained for retry")
                 return
-        if (fix_round or pipeline.fixer_reports.is_current_comment(fixer_summary)) and not original_review:
-            if tick_log:
-                tick_log.log(
-                    pr=pr_number, phase="dispatch", stage="review", action="skip",
-                    reason="original revision review missing or edited — retained for retry",
-                    engine="codex",
-                )
-            return
 
     # Fetch the PR head so head_sha is available in local objects. This is
     # required both for the policy gate diff and for creating the worktree.
@@ -10821,6 +10780,20 @@ def _dispatch_one_reviewer(
             reason="failed to compute merge-base for review diff",
             engine="codex",
             tick_log=tick_log,
+        )
+        return
+
+    # Harvest retries reuse the existing marker. A new launch with a posted
+    # token would suppress fresh findings and leave the old review in charge.
+    if pipeline.review_already_posted(
+        fix_comments, base_sha, head_sha, base_tip_sha=base_tip_sha,
+        base_ref=base_ref, fix_round=fix_round, trusted_author=trusted_author,
+    ):
+        _escalate_dispatch_setup_failure(
+            entity="pr", number=pr_number, pre_label=pre_label, stage="review",
+            reason="This range and round were already reviewed. Restore the matching fixer report "
+                   "for an unreviewed fix and use ai:revised, or resolve the review manually.",
+            engine="codex", tick_log=tick_log,
         )
         return
 
@@ -11589,7 +11562,7 @@ def _dispatch_one_implementer(
             output event, recorded beside ``stall_seconds``.
     """
     wt_dir = os.path.join(WT_ROOT, f"issue-{issue_number}")
-    dispatch_id = f"impl-{issue_number}-{int(time.time())}"
+    dispatch_id = f"impl-{issue_number}-{int(time.time())}-publish-{uuid.uuid4().hex}"
 
     # Custody guard: never dispatch over an existing marker whose engine
     # may still be alive (crash window between marker publish and relabel).
@@ -11717,10 +11690,6 @@ def _dispatch_one_implementer(
 
     deadline = time.time() + timeout_seconds
 
-    # For implementers, head_sha is set to base_sha: the engine branches
-    # from the selected base branch, so the initial "head" is the base tip. After the
-    # engine commits, head advances, but HARVEST does not check head drift
-    # for implementers (it harvests result.json, not review.json).
     lease_marker: dict[str, object] = {
         "engine": impl_engine,
         "stage": "implement",
@@ -11740,7 +11709,12 @@ def _dispatch_one_implementer(
         lease_marker["permission_policy"] = pipeline.CODEX_WRITE_POLICY
     else:
         lease_marker.update(permission_mode=permission_mode, verify_tools=list(config.verify_tools))
+    lease_marker["publication"] = {
+        "repo": TRUSTED_HEAD_REPO, "remote": TARGET_REMOTE,
+        "branch": branch_name, "tree": base_sha,
+    }
     try:
+        publication.pin(WT_ROOT, lease_marker)
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
             json.dumps(lease_marker),
@@ -11764,6 +11738,7 @@ def _dispatch_one_implementer(
             dispatch_id=dispatch_id, engine=impl_engine,
         )
     prompt = load_prompt_template("implementer", {
+        "base_ref": base_ref, "base_sha": base_sha,
         "target_remote": TARGET_REMOTE,
         "verification_context": _verification_prompt(verification_unconfigured, impl_engine),
         "issue_number": issue_number,
@@ -11812,7 +11787,6 @@ def _dispatch_one_implementer(
         wt_dir=wt_dir,
         result_path=result_path,
         env={**_engine_env(), **engine_extra_env},
-        push_permission=_implementer_push_permission(),
         model=model,
         permission_mode=permission_mode,
         verify_tools=verify_tools,
@@ -12536,6 +12510,13 @@ def _fixer_pr_context(
     )
 
 
+def _check_fixer_target(number: int, branch: str, base: str, head: str) -> None:
+    """Check local ownership and GitHub policy before spending a fix round."""
+    target = pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE)
+    publication.require_owner(WT_ROOT, publication.ownership(target, number, branch, base, head))
+    publication.check_branch(gh_json, target.repo, branch, head)
+
+
 def _dispatch_one_fixer(
     *,
     pr_number: int,
@@ -12577,7 +12558,7 @@ def _dispatch_one_fixer(
             beside the implicit operator login.
     """
     wt_dir = os.path.join(WT_ROOT, f"pr-{pr_number}")
-    dispatch_id = f"fix-{pr_number}-{int(time.time())}-{uuid.uuid4().hex}"
+    dispatch_id = f"fix-{pr_number}-{int(time.time())}-publish-{uuid.uuid4().hex}"
 
     # Custody guard: never dispatch over an existing marker whose engine
     # may still be alive (crash window between marker publish and relabel).
@@ -12661,9 +12642,7 @@ def _dispatch_one_fixer(
     if not head_ref:
         return
 
-    # The head ref is templated into the fixer's exact push permission and
-    # prompt; validate its shape before it reaches either surface (or any git
-    # argv). An unsafe ref fails closed to a human instead of launching.
+    # Never pass an ambiguous ref to Git or the writer.
     if not _valid_push_head_ref(head_ref):
         _escalate_dispatch_setup_failure(
             entity="pr",
@@ -12748,26 +12727,41 @@ def _dispatch_one_fixer(
     ):
         return
 
-    # Create an isolated git worktree at the remote tip of the PR branch in
-    # detached HEAD mode. Detached HEAD avoids the "branch already checked
-    # out in another worktree" error that occurs when a stale implementer
-    # worktree still holds a local reference to the same branch. The fixer
-    # prompt uses ``git push <remote> HEAD:refs/heads/<head_ref>`` (explicit
-    # fully-qualified refspec, mirrored exactly by the push permission in the
-    # tool allowlist) so the push lands on the correct remote branch without
-    # needing a local branch ref in the worktree.
+    # Do not consume a review or start a paid fixer that cannot publish.
+    # A branch or its protection can still change, so publish checks again.
+    try:
+        _check_fixer_target(pr_number, head_ref, base_ref, head_sha)
+    except publication.Refused as exc:
+        reason = str(exc)
+        if approved_input_sha256:
+            reason += " After resolving this, post the request again in a new approved comment."
+        _escalate_dispatch_setup_failure(
+            entity="pr", number=pr_number,
+            pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
+            reason=reason, engine=impl_engine, tick_log=tick_log,
+        )
+        return
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="skip",
+                         reason=f"Cannot verify rewrite permission. Retained for retry. {exc}")
+        return
+
+    # The staged tree includes base advances. A conflict is a decision for
+    # the owner, never permission to drop changes or append another commit.
     try:
         git("-C", checkout_root, "worktree", "prune")
         git("-C", checkout_root, "fetch", "--quiet", TARGET_REMOTE, head_ref)
-        git("-C", checkout_root, "worktree", "add",
-            "--detach", wt_dir, f"{TARGET_REMOTE}/{head_ref}")
+        git("-C", checkout_root, "worktree", "add", "--detach", wt_dir, base_sha)
+        git("-C", wt_dir, "merge", "--squash", "--no-commit", "--", head_sha)
+        staged_tree = git("-C", wt_dir, "write-tree")
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
             entity="pr",
             number=pr_number,
             pre_label=pipeline.LABEL_CHANGES_REQUESTED,
             stage="fix",
-            reason=f"failed to create fixer worktree {head_ref!r}",
+            reason=f"Cannot reapply {head_ref!r} at {head_sha} on {base_ref} ({base_sha}). Check fetch, worktree and merge conflicts.",
             engine=impl_engine,
             tick_log=tick_log,
             cleanup_dir=wt_dir,
@@ -12865,7 +12859,12 @@ def _dispatch_one_fixer(
     # the structured_output parse; Codex and older markers keep the text parse.
     if impl_engine != "codex":
         lease_marker["report_transport"] = pipeline.fixer_reports.STRUCTURED_TRANSPORT
+    lease_marker["publication"] = {
+        "repo": TRUSTED_HEAD_REPO, "remote": TARGET_REMOTE,
+        "branch": head_ref, "tree": staged_tree,
+    }
     try:
+        publication.pin(WT_ROOT, lease_marker)
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
             json.dumps(lease_marker),
@@ -12894,6 +12893,8 @@ def _dispatch_one_fixer(
             dispatch_id=dispatch_id, engine=impl_engine,
         )
     prompt = load_prompt_template("fixer", {
+        "base_ref": base_ref, "base_sha": base_sha,
+        "head_sha": head_sha, "staged_tree": staged_tree,
         "target_remote": TARGET_REMOTE,
         "verification_context": (
             "No operator-defined verification grants. Set verification_waiver to "
@@ -12967,7 +12968,6 @@ def _dispatch_one_fixer(
         wt_dir=wt_dir,
         result_path=result_path,
         env={**_engine_env(), **engine_extra_env},
-        push_permission=_fixer_push_permission(head_ref),
         model=model,
         permission_mode=permission_mode,
         verify_tools=verify_tools,

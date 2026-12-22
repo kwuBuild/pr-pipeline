@@ -6966,7 +6966,7 @@ def test_operator_config_path_is_never_inside_the_install(
 def test_skill_doc_path_resolves_inside_the_install() -> None:
     """A bound skill doc is the install's file, not the target repository's.
 
-    The fixer's worktree is a detached checkout of a PR head in a repository
+    The fixer's worktree contains the staged PR in a repository
     the pipeline does not own, so a repo-relative binding resolves to a file
     only this repository happens to ship. Resolving against the installed
     ``skills/`` root — derived from ``pipeline.py``'s own location, the same

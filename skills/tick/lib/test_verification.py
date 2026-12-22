@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +14,7 @@ import tick
 from conftest import (
     REVISED_PR_BODY, STALE_PR_BODY, fixer_body_provenance, fixer_gh_json,
     fixer_git, fixer_harvest_gh, fixer_harvest_marker, fixer_harvest_scratch,
-    fixer_revision_file, fixer_harvest_completion,
+    fixer_revision_file, fixer_harvest_completion, implementer_harvest_decision,
 )
 
 
@@ -23,11 +24,7 @@ def implementer_handoff(tmp_path, monkeypatch):
     root = tmp_path / "worktrees"
     wt = root / "issue-7"
     wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(fixer_harvest_marker(
-        stage="implement", pr_number=7, dispatch_id="implement-7",
-        pre_label="ai:available", verification_unconfigured=True,
-    ))
-    assert pipeline.valid_marker(json.loads((wt / "dispatch.json").read_text()))
+    implementer_harvest_decision(wt, dispatch_id="implement-7", verification_unconfigured=True)
     (wt / "completion.json").write_text(fixer_harvest_completion("implement-7"))
     (wt / "result.json").write_text(json.dumps({
         "result": "VERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE",
@@ -40,7 +37,14 @@ def implementer_handoff(tmp_path, monkeypatch):
         if args[:2] == ("pr", "list"):
             return [{"number": 12, "isCrossRepository": False}]
         if args[:2] == ("issue", "view"):
-            return {"labels": [{"name": "ai:implementing"}]}
+            if args[-1] == "state,labels":
+                if fault["kind"] == "issue-read":
+                    raise subprocess.CalledProcessError(1, "gh")
+                if fault["kind"] == "issue-hold":
+                    return {"state": "OPEN", "labels": [{"name": "ai:needs-human-decision"}]}
+                if fault["kind"] == "issue-malformed":
+                    return {"state": "OPEN"}
+            return {"state": "OPEN", "labels": [{"name": "ai:implementing"}]}
         assert args[:2] == ("pr", "view"), args
         fields = args[args.index("--json") + 1]
         if "body" in fields:
@@ -88,6 +92,7 @@ def implementer_handoff(tmp_path, monkeypatch):
 @pytest.mark.parametrize("stage", ["implement", "fix"])
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize("edit_after_lease", [False, True])
+@pytest.mark.usefixtures("managed_fixer_target")
 def test_dispatch_pins_grants_warning_and_completion_requirement(tmp_path, monkeypatch, stage, configured, edit_after_lease):
     cfg = tmp_path / "operator.toml"
     cfg.write_text('[defaults]\nverify_tools = ' + ('["custom-check *"]' if configured else '[]'))
@@ -148,14 +153,88 @@ def test_empty_grant_success_requires_explicit_waiver(stage, sentinel, waiver):
     assert decision["action"] == (("create_pr" if stage == "implement" else "recheck") if waiver else "escalate")
 
 
+@pytest.mark.parametrize("failure", [{}, {"is_error": True}, {"claude_exit_status": 1}])
+def test_controlled_candidate_requires_successful_writer_exit(failure):
+    head = "b" * 40
+    result = {"result": f"Implementation head: {head}\nIMPLEMENTATION_COMPLETE",
+              "is_error": False, "claude_exit_status": 0, **failure}
+    decision = pipeline.harvest_implementation(
+        result=json.dumps(result), dispatch_id="impl-7-publish-run", engine="claude")
+    if failure:
+        assert decision["action"] == "escalate" and "candidate" not in decision
+    else:
+        assert decision["action"] == "create_pr" and decision["candidate"] == head
+
+
+@pytest.mark.parametrize("engine", ["claude", "claude-ds"])
+def test_claude_transport_rejects_an_explicitly_different_engine(engine):
+    assert pipeline.valid_write_transport({"result": "legacy"}, engine)
+    assert pipeline.valid_write_transport({"engine": engine}, engine)
+    payload = {"engine": "codex", "is_error": False, "engine_exit_status": 0,
+               "turn_completed": True, "result": "NEEDS_HUMAN_DECISION"}
+    assert not pipeline.valid_write_transport(payload, engine)
+    marker = {"engine": engine, "dispatch_id": "implement-7-publish-run"}
+    assert pipeline.held_completion_outcome(
+        "implement", payload, fix_marker=marker,
+    ) == pipeline.OUTCOME_UNRECOGNIZED
+
+
+@pytest.mark.parametrize("engine", ["claude", "claude-ds", "codex"])
+def test_implementation_cli_pins_writer_adapter(tmp_path, engine):
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({
+        "result": f"Implementation head: {'a' * 40}\nIMPLEMENTATION_COMPLETE",
+        "engine": "codex", "is_error": False, "engine_exit_status": 0,
+        "turn_completed": True, "claude_exit_status": 1,
+    }))
+    proc = subprocess.run([sys.executable, pipeline.__file__, "harvest-implementation",
+                           "--result", str(result), "--dispatch-id", "implement-7-publish-run",
+                           "--engine", engine], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["action"] == ("create_pr" if engine == "codex" else "escalate")
+
+
+@pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
+def test_held_implementation_keeps_reconciled_contract(tmp_path, state):
+    work = tmp_path / "issue-7"
+    work.mkdir()
+    implementer_harvest_decision(work, dispatch_id="impl-7-publish-run", publication={
+        "repo": "example/project", "remote": "origin", "branch": "agent/issue-7",
+        "tree": "a" * 40,
+    })
+    (work / "result.json").write_text(json.dumps({"result": "IMPLEMENTATION_COMPLETE"}))
+
+    def classify(*args, **kwargs):
+        implementer_harvest_decision(work)  # Swap in a legacy marker after validation.
+        return "complete", "dead", False
+
+    labels = {"labels": [{"name": "ai:implementing"}, {"name": "ai:needs-human-decision"}]}
+    with mock.patch.object(tick, "gh_text", return_value=state), \
+         mock.patch.object(tick, "gh_json", return_value=labels), \
+         mock.patch.object(tick, "_classify_marker", side_effect=classify):
+        decision = tick._reconcile_one(7, str(work), tick._IMPLEMENTER_CONFIG, None)
+    assert decision["held_result_outcome"] == pipeline.OUTCOME_UNRECOGNIZED
+
+
+def test_controlled_implementation_rejects_duplicate_result_keys(tmp_path):
+    a, b = "a" * 40, "b" * 40
+    raw = (f'{{"result":"Implementation head: {a}\\nIMPLEMENTATION_COMPLETE",'
+           f'"result":"Implementation head: {b}\\nIMPLEMENTATION_COMPLETE",'
+           '"is_error":false,"claude_exit_status":0}')
+    assert pipeline.harvest_implementation(result=raw, dispatch_id="impl-7")["action"] == "create_pr"
+    marker = {"engine": "claude", "dispatch_id": "impl-7-publish-run"}
+    decision = pipeline.harvest_implementation(result=raw, **marker)
+    assert decision["action"] == "escalate" and "candidate" not in decision
+    (tmp_path / "dispatch.json").write_text(json.dumps(marker))
+    (tmp_path / "result.json").write_text(raw)
+    assert tick._held_result_outcome(str(tmp_path), tick._IMPLEMENTER_CONFIG) == pipeline.OUTCOME_UNRECOGNIZED
+
+
 @pytest.mark.parametrize("engine_body", [False, True])
 def test_implementer_harvest_composes_warning_from_marker(tmp_path, monkeypatch, engine_body):
     wt = tmp_path / "issue-7"
     wt.mkdir()
-    (wt / "dispatch.json").write_text(json.dumps({
-        "dispatch_id": "implement-7", "verification_unconfigured": True,
-        "base_ref": "main",
-    }))
+    decision = implementer_harvest_decision(wt, dispatch_id="implement-7", verification_unconfigured=True)
     (wt / "result.json").write_text(json.dumps({"result": "VERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE"}))
     if engine_body:
         (wt / ".pr-body.md").write_text("A useful change\n\n" + REVISED_PR_BODY)
@@ -166,17 +245,22 @@ def test_implementer_harvest_composes_warning_from_marker(tmp_path, monkeypatch,
             bodies.append(Path(args[args.index("--body-file") + 1]).read_text() if "--body-file" in args else args[args.index("--body") + 1])
         return "https://github.com/test/repo/pull/12"
 
+    def gh_json(*args):
+        if args[:2] == ("issue", "view"):
+            return {"state": "OPEN", "labels": [{"name": "ai:implementing"}]}
+        if args[1] == "list":
+            return []
+        return {"labels": [], "headRefOid": "e" * 40, "body": bodies[0]}
+
     with (
-        mock.patch.object(tick, "gh_json", side_effect=lambda *args: [] if args[1] == "list" else {
-            "labels": [], "headRefOid": "e" * 40, "body": bodies[0],
-        }),
+        mock.patch.object(tick, "gh_json", side_effect=gh_json),
         mock.patch.object(tick, "gh_text", side_effect=gh_text),
         mock.patch.object(tick, "relabel"),
         mock.patch.object(tick, "_converge_pipeline_labels", return_value=True),
         mock.patch.object(tick, "cleanup_scratch"),
         mock.patch.object(tick, "git"),
     ):
-        tick._harvest_one_implementer({"pr_number": 7}, str(tmp_path))
+        tick._harvest_one_implementer(decision, str(tmp_path))
     assert len(bodies) == 1
     assert "Verification unconfigured:" in bodies[0]
     if not engine_body:
@@ -262,6 +346,61 @@ def test_warning_append_does_not_require_engine_body_revision_provenance(tmp_pat
     assert staged[0][1].strip() == pipeline.with_verification_warning(live, required=True).strip()
 
 
+@pytest.mark.parametrize("fault", ["absent", "unreadable", "invalid", "legacy", "changed"])
+def test_implementation_resume_requires_reconciled_marker(implementer_handoff, fault):
+    root, wt, state, calls, _ = implementer_handoff
+    path = wt / "dispatch.json"
+    legacy = path.read_text()
+    marker = json.loads(legacy)
+    marker.update(dispatch_id="impl-7-publish-run", publication={
+        "repo": "example/project", "remote": "origin", "branch": "agent/issue-7",
+        "tree": "a" * 40,
+    })
+    path.write_text(json.dumps(marker))
+    result = json.dumps({
+        "result": f"Implementation head: {'b' * 40}\n{pipeline.VERIFICATION_WAIVER}\nIMPLEMENTATION_COMPLETE",
+        "is_error": False, "claude_exit_status": 0,
+    })
+    (wt / "result.json").write_text(result)
+    attempts = tick.Attempts(str(root), "issue-")
+    attempts.incr(7)
+    decision = tick._reconcile_one(7, str(wt), tick._IMPLEMENTER_CONFIG, None, attempts=attempts)
+    assert decision["action"] == "harvest"
+    assert state["headRefOid"] == "e" * 40  # existing PR at a competing head
+    if fault == "absent":
+        path.unlink()
+    elif fault == "unreadable":
+        path.rename(wt / "original")
+        path.mkdir()  # opening this path raises even when the test runs as root
+    elif fault == "invalid":
+        del marker["publication"]
+        path.write_text(json.dumps(marker))
+    elif fault == "legacy":
+        path.write_text(legacy)
+    else:
+        path.write_text(json.dumps({**marker, "base_ref": "other"}))
+
+    with mock.patch.object(tick, "writer_publication") as publisher:
+        tick._harvest_one_implementer(decision, str(root), attempts=attempts)
+    assert calls == []
+    publisher.assert_not_called()
+    assert attempts.read(7) == 1
+    assert (wt / "result.json").read_text() == result
+
+
+def test_fixer_harvest_rejects_marker_replaced_after_reconciliation(tmp_path):
+    root, wt = fixer_harvest_scratch(tmp_path)
+    path = wt / "dispatch.json"
+    path.write_text(fixer_harvest_marker())
+    calls = []
+    with fixer_harvest_gh(calls, [], live_body="Owner edit"):
+        decision = tick._reconcile_one(12, str(wt), tick._FIXER_CONFIG, None)
+        assert decision["action"] == "harvest"
+        path.write_text(fixer_harvest_marker(dispatch_id="fix-12-replacement"))
+        tick._harvest_one_fixer(decision, str(root))
+    assert calls == [] and (wt / "result.json").exists()
+
+
 @pytest.mark.parametrize("progressed", [False, True])
 def test_existing_pr_warning_precedes_handoff_and_preserves_progress(implementer_handoff, progressed):
     root, wt, state, calls, fault = implementer_handoff
@@ -274,7 +413,10 @@ def test_existing_pr_warning_precedes_handoff_and_preserves_progress(implementer
         assert state["labels"] == [{"name": "ai:changes-requested"}]
 
 
-@pytest.mark.parametrize("failure", ["read", "late-read", "malformed", "edit", "hold", "body", "head"])
+@pytest.mark.parametrize("failure", [
+    "read", "late-read", "malformed", "edit", "hold", "body", "head",
+    "issue-read", "issue-hold", "issue-malformed",
+])
 def test_existing_pr_warning_failure_retains_custody(implementer_handoff, failure):
     root, wt, state, calls, fault = implementer_handoff
     fault["kind"] = failure

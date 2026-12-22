@@ -4,7 +4,7 @@
 set -uo pipefail
 
 usage() {
-  echo 'Usage: pr-pipeline {tick|status|events|preflight|labels} [arguments...]'
+  echo 'Usage: pr-pipeline {tick|status|events|preflight|labels|adopt} [arguments...]'
 }
 
 setup_error() {
@@ -21,6 +21,7 @@ case "${1:-}" in
   events) target=skills/status/events.sh ;;
   preflight) target=skills/tick/preflight.sh ;;
   labels) target=skills/tick/lib/labels.py ;;
+  adopt) target=skills/tick/lib/adopt.py ;;
   *) usage >&2; exit 2 ;;
 esac
 command_name="$1"
@@ -51,7 +52,7 @@ fi
 
 # Keep the target checkout as cwd and replace this process so signals and exit
 # status reach the existing entry points without another supervising wrapper.
-if [[ "$command_name" == labels ]]; then
+if [[ "$command_name" == labels || "$command_name" == adopt ]]; then
   [[ -f "$install_root/skills/tick/resolve-python.sh" ]] \
     || setup_error 'The resolved install is missing resolve-python.sh.'
   # shellcheck source=resolve-python.sh

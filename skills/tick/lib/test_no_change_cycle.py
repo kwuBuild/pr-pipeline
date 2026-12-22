@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 
-from conftest import comment_pages
+from conftest import comment_pages, writer_harvest_decision
 
 import pipeline
 import tick
@@ -83,7 +83,8 @@ def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
                           "NO_CHANGES_RECHECK_NEEDED",
             }))
             allow_relabel = False
-            tick._harvest_one_fixer(decision, str(wt_root), None, None)
+            fix_decision = writer_harvest_decision(wt_dir)
+            tick._harvest_one_fixer(fix_decision, str(wt_root), None, None)
             assert transitions[-1] == pipeline.LABEL_REVISED
             published = comments[-1]["body"]
             if lose_receipt:
@@ -92,7 +93,7 @@ def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
                 )).unlink()
             count_before = len(comments)
             allow_relabel = True
-            tick._harvest_one_fixer(decision, str(wt_root), None, None)
+            tick._harvest_one_fixer(fix_decision, str(wt_root), None, None)
             assert transitions[-1] == pipeline.LABEL_REVISED
             assert len(comments) == count_before + int(lose_receipt)
             assert comments[-1]["body"] == published

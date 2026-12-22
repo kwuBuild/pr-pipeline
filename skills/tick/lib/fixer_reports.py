@@ -66,8 +66,31 @@ def schema() -> dict:
             "additionalProperties": False}
 
 
+def valid_write_transport(result: object, engine: str) -> bool:
+    """Match the dispatch route before reading an outcome, including on failure."""
+    if not isinstance(result, dict):
+        return False
+    if engine in ("claude", "claude-ds"):
+        # The Claude adapter normally omits engine on both routes.
+        return result.get("engine", engine) == engine
+    return (engine == "codex" and result.get("engine") == "codex"
+            and type(result.get("engine_exit_status")) is int
+            and type(result.get("is_error")) is bool
+            and type(result.get("turn_completed")) is bool)
+
+
+def writer_succeeded(result: dict, *, engine: str) -> bool:
+    """The dispatch selects the exit proof, even for contradictory results."""
+    if not valid_write_transport(result, engine):
+        return False
+    codex = engine == "codex"
+    status = result.get("engine_exit_status" if codex else "claude_exit_status")
+    return (result.get("is_error") is False and type(status) is int and status == 0
+            and (not codex or result.get("turn_completed") is True))
+
+
 def parse_result(result: object, version: object,
-                 transport: object = None) -> tuple[dict | None, str]:
+                 transport: object = None, *, engine: str = "claude") -> tuple[dict | None, str]:
     """Read only the dedicated JSON outcome, never tokens in authored prose.
 
     ``transport`` comes from the dispatch marker, never from the result. With
@@ -81,10 +104,7 @@ def parse_result(result: object, version: object,
             or type(result.get("report_protocol_version")) is not int
             or result.get("report_protocol_version") != version):
         return None, "Fixer result protocol does not match dispatch."
-    exit_key = "engine_exit_status" if result.get("engine") == "codex" else "claude_exit_status"
-    if (result.get("is_error") is not False
-            or type(result.get(exit_key)) is not int or result[exit_key] != 0
-            or (result.get("engine") == "codex" and result.get("turn_completed") is not True)):
+    if not writer_succeeded(result, engine=engine):
         return None, "Fixer engine did not complete successfully."
     if transport == STRUCTURED_TRANSPORT:
         report = result.get("structured_output")

@@ -121,6 +121,7 @@ _ENGINE_EXTRA_CLAUSES: dict[str, list[str]] = {
 # well-formed, not realistic.
 _PROMPT_RENDER_VARIABLES: dict[str, dict[str, object]] = {
     "implementer": {
+        "base_ref": "main", "base_sha": "b" * 40,
         "target_remote": "upstream",
         "verification_context": "Operator grants are configured.",
         "issue_number": 1,
@@ -132,6 +133,8 @@ _PROMPT_RENDER_VARIABLES: dict[str, dict[str, object]] = {
         "definition_of_done_skill_invocation": "pr-pipeline:definition-of-done",
     },
     "fixer": {
+        "base_ref": "main", "base_sha": "b" * 40,
+        "head_sha": "a" * 40, "staged_tree": "c" * 40,
         "target_remote": "upstream",
         "verification_context": "Operator grants are configured.",
         "pr_number": 2,
@@ -876,9 +879,7 @@ def test_no_dispatched_engine_can_reach_gh() -> None:
     """
     import tick  # type: ignore[import-untyped]
 
-    allowlist = tick._engine_allowed_tools(
-        tick._fixer_push_permission("agent/issue-1"),
-    )
+    allowlist = tick._engine_allowed_tools()
     assert "gh" not in allowlist.replace("(", " ").replace(")", " ").split(), (
         f"a dispatched engine can now run gh: {allowlist}"
     )
@@ -888,8 +889,7 @@ def test_engine_authored_pr_metadata_files_are_gitignored() -> None:
     """Both prompts say "do not commit"; the repo has to mean it.
 
     Engines run with ``Bash(git add *)``, so one ``git add -A`` puts the file in
-    the PR head. For the fixer that is not cosmetic: its worktree is a detached
-    checkout of that head, so a committed revision file arrives before the
+    the PR head. Dispatch stages the PR, so a committed revision file arrives before the
     engine writes anything and would read as a candidate replacement body. The
     dispatch stamp catches it, but the ignore rule is what stops it happening.
     Pinned against the constants so a rename cannot silently drop the rule.

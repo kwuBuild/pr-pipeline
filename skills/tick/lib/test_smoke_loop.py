@@ -21,10 +21,48 @@ import pipeline
 import process_control
 import pytest
 
+from conftest import seed_managed_pr
+
 
 @pytest.fixture
 def loop_repo(tmp_path):
     return make_loop_repo(tmp_path)
+
+
+@pytest.mark.parametrize("stage", ["implement", "fix"])
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_writer_leaves_publication_to_controller(loop_repo, stage, engine):
+    repo, env = loop_repo
+    env.update(LOOP_TEST_STAGE=stage, LOOP_TEST_ENGINE=engine)
+    if engine == "codex":
+        codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+        codex.write_text(f"#!{sys.executable}\n" + ENGINE_SHIM)
+    issue = stage == "implement"
+    (repo / "label").write_text("ai:available" if issue else "ai:changes-requested")
+    (repo / "engine-exit").touch()
+    run = subprocess.run(
+        ["bash", str(Path(__file__).parents[1] / "tick.sh"), "#7" if issue else "pr:7",
+         "--impl-engine", engine], cwd=repo, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert run.returncode == 0, run.stderr
+    work = repo / ".claude/worktrees" / ("issue-7" if issue else "pr-7")
+    deadline = time.monotonic() + 15
+    while not (work / "result.json").exists() or not (work / "result.json").stat().st_size:
+        assert time.monotonic() < deadline, run.stderr
+        time.sleep(0.05)
+    marker = json.loads((work / "dispatch.json").read_text())
+    prompt = (work / "prompt.txt").read_text()
+    if issue:
+        assert "Implementation head:" in prompt
+    argv = json.loads((repo / "engine-route.json").read_text())["argv"]
+    print(stage, marker["engine"], "push instruction", "git push " in prompt,
+          "push grant", any("Bash(git push" in arg for arg in argv))
+    assert "git push " not in prompt
+    assert "Do not push" in prompt and "What:" in prompt and "Why:" in prompt
+    assert marker["base_sha"] in prompt and marker["engine"] == engine
+    assert not any("Bash(git push" in arg for arg in argv)
+    assert marker["publication"]["remote"] == "origin"
+    assert marker["publication"]["branch"] == ("agent/issue-7" if issue else "fix")
 
 
 @pytest.mark.parametrize("stage, mode, legacy, explicit, override, cross_engine", [
@@ -525,6 +563,7 @@ def make_loop_repo(tmp_path):
     ):
         subprocess.run([git, *args], cwd=repo, check=True, capture_output=True)
     sha = subprocess.check_output([git, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    seed_managed_pr(repo, "example/loop", 7, sha)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, source in (("gh", GH_SHIM), ("git", GIT_SHIM), ("claude", ENGINE_SHIM),
@@ -545,6 +584,7 @@ def make_loop_repo(tmp_path):
         "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(home),
         "PR_PIPELINE_CONFIG": str(config), "PIPELINE_REPO": "example/loop",
         "LOOP_TEST_ROOT": str(repo), "LOOP_TEST_GIT": git, "LOOP_TEST_SHA": sha,
+        "LOOP_TEST_PR_HEAD": "pull/7/head",
         "LOOP_TEST_LABELS": json.dumps(sorted(pipeline.WORKFLOW_LABELS)),
         "LOOP_TEST_REVIEW_MARKER": pipeline.REVIEW_MARKER,
         "LOOP_TEST_REVIEW_BODY": pipeline.render_review_comment(
@@ -607,13 +647,30 @@ GIT_SHIM = '''
 import os, sys
 from pathlib import Path
 args = sys.argv[1:]
+git = os.environ["LOOP_TEST_GIT"]
 if "fetch" in args:
     # Remote refs were seeded in the real local git repository.
-    assert args[-2] == "origin" and args[-1] in ("main", "fix"), args
+    assert args[-2] == "origin" and args[-1] in ("main", "fix", os.environ.get("LOOP_TEST_PR_HEAD")), args
     sys.exit(0)
-if "push" in args:
-    raise AssertionError("unexpected push")
-os.execv(os.environ["LOOP_TEST_GIT"], [os.environ["LOOP_TEST_GIT"], *args])
+if "push" in args or "ls-remote" in args:
+    import subprocess
+    args[args.index("origin")] = os.environ["LOOP_TEST_REMOTE"]
+    if "push" in args and "LOOP_TEST_CREATE_RACE" in os.environ:
+        # A concurrent creator wins between ls-remote and the leased push.
+        subprocess.run([git, "push", *args[-2:]], check=True)
+        if os.environ["LOOP_TEST_CREATE_RACE"] == "rejected":
+            sys.exit(1)
+    subprocess.run([git, *args], check=True)
+    if "push" in args:
+        root = Path(os.environ["LOOP_TEST_ROOT"])
+        head, ref = args[-1].split(":")
+        (root / "published-head").write_text(head)
+        if ref == "refs/heads/fix":
+            subprocess.run([git, "update-ref", "refs/remotes/origin/fix", head], check=True)
+        if (root / "interrupt-push").exists():
+            os.kill(os.getppid(), 9)
+    sys.exit(0)
+os.execv(git, [git, *args])
 '''
 
 VERSION_SHIM = '''
@@ -686,14 +743,23 @@ item = {"number": 7, "title": "Loop fixture", "body": "Fixture contract",
         "headRepository": {"name": "loop", "nameWithOwner": "example/loop"},
         "closingIssuesReferences": [], "closedByPullRequestsReferences": [], "statusCheckRollup": [],
         "comments": [{"body": os.environ["LOOP_TEST_REVIEW_BODY"]}]}
+if (root / "published-head").exists():
+    item["headRefOid"] = (root / "published-head").read_text()
+if (root / "live-body").exists():
+    item["body"] = (root / "live-body").read_text()
 result = None
 if a == ["--version"]:
     print("gh version 2.75.0"); sys.exit(0)
+elif a[:2] == ["repo", "view"] and "defaultBranchRef" in a:
+    result = {"defaultBranchRef": {"name": "main"}}
+elif a[:2] == ["api", "repos/example/loop/branches/fix"]:
+    result = {"name": "fix", "protected": (root / "protected").exists(), "commit": {"sha": item["headRefOid"]}}
 elif a[:2] == ["api", "graphql"]:
     assert a[2:4] == ["--hostname", "github.com"]
     values = dict(value.split("=", 1) for value in a if "=" in value)
     query = values["query"]
-    payload = json.loads((root / "context.json").read_text()) if (root / "context.json").exists() else {"pr": item, "issues": {}}
+    payload = json.loads((root / "context.json").read_text()) if (root / "context.json").exists() else {
+        "pr": item, "issues": {"example/loop#7": {"body": "Original issue"}}}
     def attributed(record, identity):
         if record == "read-failure":
             sys.exit(1)
@@ -745,7 +811,20 @@ elif a[:2] in (["issue", "view"], ["pr", "view"]) and a[2] != "7":
     result = item
     label = "\\n".join(x["name"] for x in item["labels"])
 elif a[:2] == [kind, "view"]:
+    fields = a[a.index("--json") + 1].split(",") if "--json" in a else []
+    if fields == ["headRefOid", "body"]:
+        if (root / "late-head").exists():
+            (root / "published-head").write_text("c" * 40)
+        if (root / "late-hold").exists():
+            (root / "label").write_text("ai:needs-human-decision")
+    if "body" in fields and (root / "published-head").exists() and (root / "fail-retarget").exists():
+        item["baseRefName"] = "other"
     result = item
+elif a[:2] == ["pr", "edit"] and "--body-file" in a:
+    if (root / "fail-body").exists():
+        sys.exit(1)
+    (root / "live-body").write_text(Path(a[a.index("--body-file") + 1]).read_text())
+    sys.exit(0)
 elif a[:2] == [kind, "edit"]:
     assert "--add-label" in a, a
     (root / "label").write_text(a[a.index("--add-label") + 1])

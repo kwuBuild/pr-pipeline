@@ -21,7 +21,7 @@ def discussion_repo(context_repo):
     repo, env = context_repo
     bin_dir = Path(env['PATH'].split(os.pathsep)[0])
     git_shim = bin_dir / 'git'
-    git_shim.write_text(git_shim.read_text().replace('("main", "fix")', '("main", "fix", "pull/7/head")').replace('os.environ["LOOP_TEST_GIT"]', repr(env['LOOP_TEST_GIT'])))
+    git_shim.write_text(git_shim.read_text().replace('os.environ["LOOP_TEST_GIT"]', repr(env['LOOP_TEST_GIT'])))
     for name in ('codex', 'claude'):
         executable = bin_dir / name
         executable.write_text(f'#!{sys.executable}\n' + CONSUMING_ENGINE)

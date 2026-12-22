@@ -666,8 +666,6 @@ def pid_running(pid):
 
 def install_reviewer_shim(root, env, report):
     bin_dir = Path(env["PATH"].split(os.pathsep)[0])
-    git_shim = bin_dir / "git"
-    git_shim.write_text(git_shim.read_text().replace('("main", "fix")', '("main", "fix", "pull/7/head")'))
     codex = bin_dir / "codex"
     codex.write_text(f"#!{sys.executable}\n" + inspect.getsource(assert_strict_output_schema) + f'''\nimport json, sys
 from pathlib import Path
@@ -737,6 +735,14 @@ from pathlib import Path
 root = Path(os.environ["LOOP_TEST_ROOT"])
 a = sys.argv[1:]
 reports = json.loads((root / "reports.json").read_text())
+takeover = root / "review-takeover"
+if a[:2] == ["pr", "view"] and takeover.exists():
+    when = takeover.read_text()
+    if ((when == "before-push" and "headRefOid,body" in a)
+            or (when == "after-push" and (root / "published-head").exists())
+            or (when == "after-comment" and len(reports) > 1 and "labels" in a)):
+        takeover.unlink()
+        (root / "label").write_text("ai:reviewing")
 if a[:2] == ["pr", "comment"]:
     if (root / "fail-comment").exists():
         sys.exit(1)

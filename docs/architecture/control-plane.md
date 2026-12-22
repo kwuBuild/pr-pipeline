@@ -192,7 +192,7 @@ labels distinguish a queued request from a worker already in flight.
 | `ai:reviewing` | Reviewer dispatched | Wait for result |
 | `ai:changes-requested` | Review found blockers | Dispatch fixer |
 | `ai:fixing` | Fixer dispatched | Wait for result |
-| `ai:revised` | Fixes pushed, awaiting re-review | Dispatch reviewer |
+| `ai:revised` | Revision reported, awaiting re-review | Dispatch reviewer |
 | `ai:ready-for-human` | Passed AI review | Skip (developer reviews) |
 
 **Escalation states:**
@@ -207,7 +207,7 @@ labels distinguish a queued request from a worker already in flight.
 ```
 issue:ai:available
     ──[tick dispatches implementer]──▶ issue:ai:implementing
-    ──[harvest: IMPLEMENTATION_COMPLETE]──▶ creates PR with ai:implemented
+    ──[harvest: IMPLEMENTATION_COMPLETE, publication verified]──▶ creates PR with ai:implemented
 
 pr:ai:implemented
     ──[tick dispatches reviewer]──▶ pr:ai:reviewing
@@ -228,8 +228,8 @@ pr:ai:needs-human-decision   (no other ai: label except ai:changes-requested, no
     ──[unused approved input newer than the last pipeline action, below round cap]──▶ pr:ai:changes-requested   (resume)
 
 pr:ai:fixing
-    ──[harvest: FIXES_PUSHED, head advanced]──▶ pr:ai:revised
-    ──[harvest: FIXES_PUSHED, head unchanged]──▶ pr:ai:needs-human-decision  (contradictory claim)
+    ──[harvest: FIXES_PUSHED, publication verified]──▶ pr:ai:revised
+    ──[harvest: FIXES_PUSHED, publication refused]──▶ pr:ai:needs-human-decision  (owner decision)
     ──[harvest: NO_CHANGES, all findings reasoned, head unchanged]──▶ pr:ai:revised
     ──[harvest: NEEDS_HUMAN]──▶ pr:ai:needs-human-decision
     ──[dead PID, no result]──▶ pr:ai:changes-requested   (revert + re-dispatch)
@@ -474,7 +474,7 @@ Replay safety is receipt-based, not comment-derived:
 nothing counts fixer comments, so a `gh` read to detect a prior post would only
 add a failure mode that stalls the harvest. Receipts live under `WT_ROOT`
 alongside `.iter` and `.harvest-evidence`, never inside the item's scratch — a
-fixer scratch is a checked-out worktree of the PR branch, so a tracked file at
+fixer worktree contains the staged PR, so a tracked file at
 the receipt path would forge the "comment landed" proof and let the label move
 with nothing published. A receipt is keyed to the run's `dispatch_id` **and** to
 the decision it published (target label plus rendered body), because the harvest
@@ -583,19 +583,67 @@ can be retried under the attempt limit. A published source stays counted.
 The [local iteration cache](data-flow.md#file-based-handoff) cannot authorize
 another round.
 
-A replayed review cannot consume another round. If a fixer
-claimed `FIXES_PUSHED` without actually advancing the head, the next review
-round would carry an identity identical to the last one — the idempotency token
-suppresses its comment, the count freezes below the threshold, and the
-review/fix loop would spend forever without reaching `ai:max-iterations`. The
-fixer harvest therefore verifies the claim before relabeling: it point-reads
-the PR's live head and compares it against the marker's dispatch-pinned
-`head_sha`. A fast-forward push always advances the head and force-push is not
-permitted, so `FIXES_PUSHED` with an unchanged head is contradictory output and
-escalates to `ai:needs-human-decision` (evidence archived); a failed or
-malformed point-read retains the marker for the next tick. Markers without a
-pinned head (pre-upgrade) skip the check — no contradiction can be proven
-without dispatch-time provenance.
+### Publication before review
+
+The controller owns Git publication. It creates an implementation branch
+only if absent. After Git confirms creation, the open PR must match the
+published head and destination. This confirmation and
+[owner adoption](../../skills/tick/README.md#rewrite-authority-and-recovery)
+write the same local ownership record.
+
+Before launching a fixer, dispatch checks ownership and branch policy.
+It checks out the fetched base in a detached worktree and stages the pinned
+PR with `git merge --squash`. A conflict requires owner intervention.
+The writer verifies the entire change and makes one local commit.
+The controller checks the parent, tree and message structure. The base
+fetched at dispatch remains the required parent if its branch advances
+during the run. A replacement with the same staged PR tree must change
+the message beyond whitespace. Reviewers judge the content.
+
+For both writers, `_reconcile_one` checks for the controller's
+[publication record](../../skills/tick/README.md#rewrite-authority-and-recovery)
+before accepting a pre-upgrade marker. It passes the validated marker to
+harvest. `_reconciled_writer_marker` requires the same marker on disk before
+harvest selects the [writer completion](../../skills/tick/README.md#implementer-completion)
+contract. `pipeline.harvest_implementation` rejects duplicate JSON fields
+for controlled dispatches. `Publisher.publish` checks the declared candidate
+against HEAD and any existing receipt before creating the branch or resuming
+a handoff. A different local commit cannot replace the verified candidate.
+
+After the Git update, `Publisher.begin_pr` records the creation attempt
+in the dispatch receipt. `Publisher.bind_pr` pins the PR number before
+notice edits, ownership records or labels. On retry,
+`_implementation_handoff_pr` uses that number. If the response was lost,
+it checks the branch across all PR states and refuses an ambiguous match.
+`Publisher.check_pr` verifies the open PR against the dispatch on creation
+and recovery. Both writers use the same check when reading the live body
+immediately before an edit.
+The [recovery rules](../../skills/tick/README.md#rewrite-authority-and-recovery)
+also cover earlier receipts.
+
+`_implementation_issue_clear` checks
+the originating issue again before PR creation, a notice edit or the initial
+review label, including on retries. `Publisher.confirm_pr` returns the
+workflow labels from the same read that verified the PR identity and head.
+If the labels differ from the expected set, harvest retains issue custody
+for reconciliation. A stable, nonempty set prevents the initial review label.
+GitHub reads and writes are separate requests. A change after the last read
+can still race the write.
+
+For new writers, `publication.pin` records the dispatch inputs outside
+scratch. The implementer's `create_pr` and the fixer's `recheck` each carry a
+candidate commit. Both use `Publisher.publish` to check the target, branch
+policy and original lease, record the candidate and verify the remote
+update. A rewrite also requires matching ownership and
+[fixer custody](../../skills/tick/README.md#rewrite-authority-and-recovery).
+A confirmed fix advances ownership to its new head. Recovery cannot repeat
+a prepared rewrite if the remote no longer has the candidate. A restored
+head can mean another actor reversed an accepted update.
+
+A no-change fix verifies the original head and skips the push. Only after
+confirming the PR does tick post the validated report and request another
+review. The [operator guide](../../skills/tick/README.md#revision-commits-and-review-scope)
+covers adoption, retries and pre-upgrade dispatches.
 
 New fixer dispatches use versioned complete revision reports. Dispatch pins the
 qualified finding set and original review digest; harvest checks exact coverage,
@@ -615,21 +663,27 @@ Reviewer dispatch reads the latest published recheck summary on revised PRs,
 resolves the originating review by that fingerprint from the same comment
 snapshot, and puts both complete bodies in the prompt as context for independent
 evaluation. The reviewer explicitly checks every original finding, including
-those omitted by the fixer, against the current code. For new reports and legacy no-change rounds,
-a missing fingerprint or a deleted/edited original retains the PR for retry
-without launching or relabelling; it never substitutes a newer review.
-Operators must restore the exact original comment or requeue a fresh review
-at `ai:implemented`. Legacy fixer markers without this fingerprint cannot
-complete the no-change path; pushed-fix behavior remains compatible.
-The fingerprint binds content, not comment authorship (tracked separately).
-Reviewer dispatch pins the summary's no-change token as `fix_round` in the
-dispatch marker. The wrapper preserves
-that field. Review identity includes this pinned token alongside the existing
-base/head identity: a new no-change fixer run earns a new review comment even
-when the SHAs are unchanged. A replay of the same result, including duplicate
-fixer-comment publication after receipt loss, retains the same token. Repeated
-rejected no-change cycles therefore terminate at `ai:max-iterations` without charging a retried harvest
-twice. Existing markers without `fix_round` retain their previous identity.
+those omitted by the fixer, against the current code. For new reports and
+legacy no-change rounds, a missing fingerprint or a deleted or edited
+original retains the PR for retry without launching or relabelling.
+Legacy fixer markers without this fingerprint cannot complete the no-change
+path. Pushed fixes remain compatible.
+The fingerprint binds the content. The controller checks authorship separately.
+On `ai:revised`, `publication.matches_fixer_handoff` checks the trusted
+report against the surviving dispatch record before launch. A deleted
+report cannot silently select an older local round. See the
+[re-review rules](../../skills/tick/README.md#complete-fixer-reports)
+for the scope of this check and manual recovery.
+Reviewer dispatch pins the accepted fixer's dispatch digest in
+[`fix_round`](data-flow.md#file-based-handoff). The wrapper preserves it.
+Review dispatch and harvest both use `review_already_posted` with this
+identity, the base ref, merge base, base tip and head. A new launch that
+would duplicate a posted review requires an owner decision. A retry of
+the saved result can finish its label edit without another comment.
+If a rewrite restores an earlier commit, the new review still posts its
+findings and counts toward `max_iterations`. The same rule covers successive
+no-change responses. A retry or duplicate fixer comment keeps the same
+identity. Existing markers without `fix_round` retain their previous key.
 
 ## Why custody is not inferred, and not yet proven
 
