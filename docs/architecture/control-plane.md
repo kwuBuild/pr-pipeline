@@ -275,7 +275,7 @@ dispatch marker}` and folds the current label into a single tested decision
   `ai:needs-human-decision`, outranks the marker: the pipeline only pairs it
   with an in-flight label when its own harvest target is that label, so seeing
   it next to pipeline custody means the hold is *treated as human-set*. It cannot be proven human-set: a dispatched implementer
-  or fixer runs under the operator's full environment and shares the tick's
+  or fixer shares the tick's
   GitHub token, so an engine-set label is indistinguishable from a human's down
   to the timeline actor. The engine prompts and `docs/guides/pr-guidelines.md`
   ("Pipeline label authority") close the engine-set route by contract; the

@@ -806,7 +806,7 @@ def test_credentialed_engine_prompts_forbid_pipeline_label_mutation(
     """Engines that inherit the operator's `gh` credentials must be told the
     pipeline owns every ``ai:`` label transition, on every work item.
 
-    The implementer and fixer run under the full parent environment, so they can
+    The implementer and fixer inherit GitHub credentials, so they can
     reach ``gh pr edit`` and set a pipeline label on *any* work item, not only
     their own. A label set mid-run is an un-retractable opinion published into a
     channel with final-state semantics: reconcile reads it as a hold and

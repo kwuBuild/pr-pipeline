@@ -345,9 +345,8 @@ the human, and the successful run is archived locally rather than published on
 the item. Removing the label channel from engines is what makes the remaining
 holds genuinely human.
 
-This is a contract, not a sandbox. The implementer and fixer run under the
-operator's full environment by design (they need it to push), so nothing stops
-them from reaching `gh pr edit` — the prompt instruction is the control. The
+The implementer and fixer inherit the operator's GitHub credentials for
+publication. They can run `gh pr edit`, so their prompts forbid label edits. The
 reviewer is the exception: it launches under a scrubbed environment with no
 GitHub token and a read-only sandbox, so it is structurally incapable of
 labelling and its prompt simply tells it not to attempt `gh` at all.

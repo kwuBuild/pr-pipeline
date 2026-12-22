@@ -3119,9 +3119,9 @@ def test_dispatch_one_fixer_skips_cleanup_when_kill_fails(
 def test_dispatch_one_implementer_passes_parent_env_to_popen(
     tmp_path: Path,
 ) -> None:
-    """_dispatch_one_implementer passes the operator's full env to Popen.
+    """_dispatch_one_implementer passes the background writer environment to Popen.
 
-    Implementers are trusted local engines. Preserving the full environment
+    Implementers are trusted local engines. Preserving credentials
     allows the same dispatch path to use cmux, keychain, API-key, and other
     terminal-specific authentication without a hardcoded variable list.
     """
@@ -3149,6 +3149,7 @@ def test_dispatch_one_implementer_passes_parent_env_to_popen(
                             popen.return_value = proc_mock
                             parent_env = {
                                 "CMUX_SOCKET_PATH": "/tmp/cmux.sock",
+                                "ORCA_PANE_KEY": "interactive",
                                 "CLAUDE_CODE_SESSION_ID": "sess-abc",
                                 "HOME": "/u",
                                 "PATH": "/usr/bin",
@@ -3165,13 +3166,15 @@ def test_dispatch_one_implementer_passes_parent_env_to_popen(
     popen.assert_called_once()
     popen_kwargs = popen.call_args[1]
     env = popen_kwargs.get("env")
-    assert env == parent_env
+    assert "ORCA_PANE_KEY" not in env
+    assert env["CMUX_SOCKET_PATH"] == "/tmp/cmux.sock"
+    assert env["PR_PIPELINE_BACKGROUND_WRITER"] == "1"
 
 
 def test_dispatch_one_fixer_passes_parent_env_to_popen(
     tmp_path: Path,
 ) -> None:
-    """_dispatch_one_fixer passes the operator's full env to Popen."""
+    """_dispatch_one_fixer passes the background writer environment to Popen."""
     from tick import _dispatch_one_fixer  # type: ignore[import-untyped]
 
     wt_root = tmp_path / "worktrees"
@@ -3207,6 +3210,7 @@ def test_dispatch_one_fixer_passes_parent_env_to_popen(
                                     popen.return_value = proc_mock
                                     parent_env = {
                                         "CMUX_SOCKET_PATH": "/tmp/cmux.sock",
+                                        "ORCA_PANE_KEY": "interactive",
                                         "CLAUDECODE": "1",
                                         "HOME": "/u",
                                         "PATH": "/usr/bin",
@@ -3222,7 +3226,9 @@ def test_dispatch_one_fixer_passes_parent_env_to_popen(
     popen.assert_called_once()
     popen_kwargs = popen.call_args[1]
     env = popen_kwargs.get("env")
-    assert env == parent_env
+    assert "ORCA_PANE_KEY" not in env
+    assert env["CMUX_SOCKET_PATH"] == "/tmp/cmux.sock"
+    assert env["PR_PIPELINE_BACKGROUND_WRITER"] == "1"
 
 
 # --- Review checklists in the policy-touch gate ---

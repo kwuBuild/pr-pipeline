@@ -96,8 +96,8 @@ provider capability. See [engine permission modes](../../skills/tick/README.md#e
 including why Codex's `--approve-for-me` is not applied to the read-only reviewer.
 
 **Permission mode for headless Claude:** implementers and fixers request `auto`
-by default and inherit the operator's complete environment and settings. Tick
-does not provision a scoped GitHub token or an OS sandbox for them. The explicit
+by default and inherit the operator’s [credentials and settings](../../skills/tick/README.md#background-writer-environment).
+Tick does not provision a scoped GitHub token or an OS sandbox for them. The explicit
 allowlist pre-approves narrow commands but does not cap classifier approvals.
 Use operator-owned deny rules for forbidden actions and scoped credentials to
 bound remote access. Worktree isolation keeps edits separate; it does not prevent
