@@ -85,7 +85,8 @@ def test_impl_settings_public_launcher_emits_inherited_or_explicit_route(
             proc = subprocess.Popen(["bash", str(launcher), "tick", *flags], cwd=repo, env=env,
                                     stdout=err, stderr=err, start_new_session=True)
             deadline = time.monotonic() + 60
-            while not ((repo / "engine-route.json").exists() and marker.exists()):
+            # The shim signals startup only after it closes engine-route.json.
+            while not ((repo / "engine-started").exists() and marker.exists()):
                 assert proc.poll() in (None, 0), stderr.read_text()
                 assert time.monotonic() < deadline, stderr.read_text()
                 time.sleep(0.05)
