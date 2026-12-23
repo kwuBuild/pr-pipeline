@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from conftest import implementer_harvest_decision
-
+import pipeline
 import tick
+from conftest import fixer_revision_file, implementer_harvest_decision
 from test_review_reports import wait_for_engine_result
 from test_verification_cli import offline_tick, run_tick
 
@@ -243,7 +243,6 @@ def test_shared_prompt_example_uses_the_publication_contract():
 
 
 def test_metadata_notice_composes_with_existing_verification_warning(tmp_path):
-    import pipeline
     body = "## Summary\nCloses #7\nAuthored content.\n"
     warned = pipeline.with_verification_warning(body, required=True)
     (tmp_path / ".pr-body.md").write_text("fix: title\n\n" + warned)
@@ -256,7 +255,7 @@ def test_metadata_notice_composes_with_existing_verification_warning(tmp_path):
 
 @pytest.mark.parametrize("failure", ["read", "stage", "retention"])
 def test_cli_metadata_io_failure_retries_without_publication(offline_tick, tmp_path, failure):
-    from test_verification_cli import write_peer
+    from test_smoke_loop import write_peer
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
     source = b"fix: exact title\r\n\r\n## Summary\r\nCloses #7\r\nEvidence.\r\n"
@@ -378,55 +377,29 @@ def test_hash_prefixed_title_is_preserved_independently(tmp_path):
     "- Example:\n\n     ```md\n  Closes #999\n    ```\n",
 ], ids=["ordered", "nested-tilde", "marker-fence", "nested-sibling", "tabs", "shifted-sibling", "relative-indent"])
 @pytest.mark.parametrize("primary", [False, True], ids=["example-only", "real-primary"])
-def test_cli_list_fences_share_primary_authority(offline_tick, example, primary):
-    root, state, cfg, env = offline_tick
-    wt = completed_implementer(root, env)
+def test_list_fences_share_primary_authority(tmp_path, example, primary):
     body = "## Summary\n" + ("Closes #7\n" if primary else "Example only.\n") + "\n" + example
     if not primary:
         body = body.replace("#999", "#7")
-    source = "fix: preserve list examples\n\n" + body
-    (wt / ".pr-body.md").write_text(source)
-    run_tick(root, env)
-    live = json.loads(state.read_text())
+    published = stage_report(tmp_path, body, primary)
     if not primary:
-        assert live.get("existing_pr")
-        assert live["pr_labels"] == ["ai:implemented"]
-        assert body in live["body"]
-        assert "Controller issue reference:" in live["body"]
-        assert tick._pr_body_provenance(body, truncated=False) is None
-        assert tick._primary_closures(live["body"]) == {"7"}
         return
-    assert live.get("existing_pr")
-    assert body in live["body"]
-    assert live["pr_labels"] == ["ai:implemented"]
-    context = tick._fixer_pr_context({"pr": {"body": live["body"]}, "issues": []})
+    context = tick._fixer_pr_context({"pr": {"body": published}, "issues": []})
     provenance = context.body_provenance
     assert provenance.summary_closes == 7
     assert provenance.closes == ("#7", "#999")
-    replacement = live["body"] + "\nAuthored revision.\n"
-    (root / ".pr-body-revision.md").write_text(
-        "pr-body-revision: fix-7\npr-body-revision-head: " + "b" * 40 + "\n" + replacement)
-    verdict, published = tick._fixer_body_revision(
-        wt_dir=str(root), dispatch_id="fix-7", current_head="b" * 40,
-        provenance=provenance, live_body=live["body"])
-    assert verdict == "ready"
-    assert body in published
-    assert "Authored revision." in published
+    replacement = published + "\nAuthored revision.\n"
+    revised = revise_report(tmp_path, published, replacement)
+    assert body in revised
+    assert "Authored revision." in revised
     # Moving the real primary into an example needs explicit controller authority.
     moved = replacement.replace("Closes #7", "Authored scope", 1)
     moved = re.sub(
         r"(?m)^([ \t]*)Closes #999$",
         lambda match: match[1] + "Closes #7\n" + match[1] + "Closes #999", moved,
     )
-    (root / ".pr-body-revision.md").write_text(
-        "pr-body-revision: fix-7\npr-body-revision-head: " + "b" * 40 + "\n" + moved)
-    verdict, repaired = tick._fixer_body_revision(
-        wt_dir=str(root), dispatch_id="fix-7", current_head="b" * 40,
-        provenance=provenance, live_body=live["body"])
-    assert verdict == "ready"
+    repaired = revise_report(tmp_path, published, moved)
     assert "Controller issue reference:" in repaired
-    assert tick._primary_closures(repaired) == {"7"}
-    assert tick._declared_closures(repaired) == provenance.closes
 
 
 @pytest.mark.parametrize("example", [
@@ -445,8 +418,7 @@ def test_list_fence_boundaries_preserve_later_primary(example):
 @pytest.mark.parametrize("repair", ["partial", "complete"])
 @pytest.mark.parametrize("warning", [False, True])
 def test_cli_fixer_refreshes_current_layout_notice(offline_tick, repair, warning):
-    from conftest import fixer_harvest_marker, fixer_revision_file
-    import pipeline
+    from conftest import fixer_harvest_marker
     import subprocess
     root, state, cfg, env = offline_tick
     original = "## Summary\nCloses #7\nAuthored explanation.\n"
@@ -504,6 +476,27 @@ def test_layout_refresh_preserves_authored_notices(embedded):
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
 @pytest.mark.parametrize("repair", ["none", "partial", "complete"])
 @pytest.mark.parametrize("warning", [False, True])
+def test_refresh_layout_notice_after_section_edits(authored_report, newline, repair, warning):
+    live, repaired = edited_report(authored_report, newline, repair, warning)
+    current = tick._pr_layout_notice(live)
+    refreshed = tick._with_metadata_notice(live, current)
+    if repair == "complete":
+        assert not current
+        expected = repaired
+    else:
+        missing = "What changed, Test coverage, Test plan."
+        if repair == "none":
+            missing = "Why this approach, " + missing
+        assert "sections: " + missing in current
+        expected = current + "\n\n" + repaired
+    assert refreshed == pipeline.with_verification_warning(expected, required=warning)
+
+
+@pytest.mark.parametrize("newline,repair,warning", [
+    ("\n", "none", False),
+    ("\r\n", "partial", True),
+    ("\r\n", "complete", False),
+])
 def test_cli_retry_refreshes_notice_after_human_repairs_sections(
     offline_tick, authored_report, newline, repair, warning,
 ):
@@ -517,15 +510,9 @@ def test_cli_retry_refreshes_notice_after_human_repairs_sections(
     state.write_text(json.dumps(data))
     run_tick(root, env)
     data = json.loads(state.read_text())
-    notice = tick._pr_layout_notice("## Summary\nCloses #7\n")
-    import pipeline
-    repaired = "## Summary\nCloses #7\nHuman details with hard break.  \n    Indented continuation.\n"
-    if repair == "partial":
-        repaired += "\n## Why this approach\nPreserve authorship.\n"
-    elif repair == "complete":
-        repaired = authored_report
-    live_body = pipeline.with_verification_warning(notice + "\n\n" + repaired, required=warning)
-    data.update(body=live_body.replace("\n", newline), fail_pr_label=False, title="Human title")
+    assert (wt / "dispatch.json").exists()
+    live_body, repaired = edited_report(authored_report, newline, repair, warning)
+    data.update(body=live_body, fail_pr_label=False, title="Human title")
     state.write_text(json.dumps(data))
     run_tick(root, env)
     live = json.loads(state.read_text())
@@ -570,57 +557,16 @@ def test_real_numbered_list_fences_keep_later_primary(prefix, indent):
     "# Summary\nCloses #7\nDetails without template headings.\n",
     "## Summary\n\nExample paragraph\n2. ```md\n   sample text\n   ```\n\nCloses #7\n",
 ])
-def test_cli_supplies_target_without_discarding_formatted_report(offline_tick, body):
-    root, state, cfg, env = offline_tick
-    wt = completed_implementer(root, env)
-    source = "fix: detailed report\n\n" + body
-    (wt / ".pr-body.md").write_text(source)
-    run_tick(root, env)
-    live = json.loads(state.read_text())
-    assert live.get("existing_pr"), live
-    assert live["title"] == "fix: detailed report"
-    assert body in live["body"]
-    assert "Controller issue reference:" in live["body"]
-    assert tick._primary_closures(live["body"]) == {"7"}
-    assert live["pr_labels"] == ["ai:implemented"]
-    assert live["labels"] == []
-    assert [p.read_text() for p in (wt.parent / ".pr-publications").glob("*/.pr-body.md")] == [source]
-    records = list((wt.parent / ".pr-publications").glob("*/decision.json"))
-    assert json.loads(records[0].read_text())["controller_reference"] is True
+def test_formatted_report_uses_controller_target(tmp_path, body):
+    stage_report(tmp_path, body, primary=False)
 
 
 @pytest.mark.parametrize("replacement", [
     "## Summary\n\nExample paragraph\n2. ```md\n   sample text\n   ```\n\nCloses #7\n",
     "## Summary\n\n    Closes #7\n",
 ])
-def test_cli_fixer_supplies_pinned_primary_after_formatting_change(offline_tick, replacement):
-    import subprocess
-    from conftest import fixer_harvest_marker, fixer_revision_file
-    root, state, cfg, env = offline_tick
-    original = "## Summary\nCloses #7\nOriginal details.\n"
-    data = json.loads(state.read_text())
-    data.update(labels=[], pr_labels=["ai:fixing"], existing_pr=True, body=original)
-    state.write_text(json.dumps(data))
-    wt = root / ".claude" / "worktrees" / "pr-12"
-    wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(fixer_harvest_marker(
-        pid=99999999, pgid=99999999,
-        pr_body=tick._pr_body_provenance(original, truncated=False).as_marker_field()))
-    (wt / "completion.json").write_text(json.dumps({
-        "dispatch_id": "fix-12-1", "exit_status": 0, "wrapper_pid": 99999999,
-        "start_time": 1234567.0, "result_valid": True}))
-    (wt / "result.json").write_text('{"result":"FIXES_PUSHED_RECHECK_NEEDED"}')
-    (wt / ".pr-body-revision.md").write_text(fixer_revision_file(replacement, head=data["head"]))
-    cli = Path(tick.__file__).resolve().parent.parent / "tick.sh"
-    result = subprocess.run(["bash", str(cli), "pr:12"], cwd=root, env=env,
-                            capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
-    live = json.loads(state.read_text())
-    assert "Controller issue reference:" in live["body"], live
-    assert replacement.strip() in live["body"]
-    assert tick._primary_closures(live["body"]) == {"7"}
-    assert tick._declared_closures(live["body"]) == tick._declared_closures(original)
-    assert live["pr_labels"] == ["ai:revised"]
+def test_fixer_supplies_pinned_primary_after_formatting_change(tmp_path, replacement):
+    assert_pinned_revision(tmp_path, replacement, primary=False)
 
 
 @pytest.mark.parametrize("body", ["# Summary\nCloses #8\n", "Plain prose.\nCloses #7\nCloses #8\n"])
@@ -636,23 +582,39 @@ def test_misplaced_conflicting_primary_is_still_invalid(tmp_path, body):
     "``inline code``", "####### not a heading",
 ])
 @pytest.mark.parametrize("primary", [False, True], ids=["hidden-primary", "fenced-conflict"])
-def test_cli_inline_paragraph_fences_preserve_reference_authority(offline_tick, paragraph, primary):
-    from conftest import fixer_harvest_marker, fixer_revision_file
-    import subprocess
-    root, state, cfg, env = offline_tick
-    wt = completed_implementer(root, env)
+def test_inline_paragraph_fences_preserve_reference_authority(tmp_path, paragraph, primary):
     body = ("## Summary\n" + ("Closes #7\n" if primary else "") + "\n"
             + paragraph + "\n2. ```md\n   sample text\n   ```\n\n"
             + ("Closes #999\n" if primary else "Closes #7\n"))
-    expected = {"7"} if primary else set()
-    source = "fix: retain authored context\n\n" + body
+    stage_report(tmp_path, body, primary)
+    assert_pinned_revision(tmp_path, body, primary)
+
+
+@pytest.mark.parametrize("example", [
+    "- Outer\n  1.  Example:\n\n      ~~~md\n      Closes #999\n      ~~~~\n",
+    "1. Example\n2) ```md\n   Closes #999\n   ```\n",
+    "`Example paragraph`\n2. ```md\n   sample text\n   ```\n\nCloses #999\n",
+], ids=["list-fence", "list-transition", "inline-paragraph"])
+@pytest.mark.parametrize("primary", [False, True], ids=["hidden-primary", "fenced-conflict"])
+def test_cli_preserves_primary_through_creation_and_revision(offline_tick, example, primary):
+    from conftest import fixer_harvest_marker
+    import subprocess
+    root, state, cfg, env = offline_tick
+    wt = completed_implementer(root, env)
+    body = "## Summary\n" + ("Closes #7\n" if primary else "") + "\n" + example
+    if not primary:
+        body = body.replace("#999", "#7")
+    source = "fix: detailed report\n\n" + body
     (wt / ".pr-body.md").write_text(source)
     run_tick(root, env)
     live = json.loads(state.read_text())
     assert live.get("existing_pr"), live
+    assert live["title"] == "fix: detailed report"
+    assert live["labels"] == []
+    [decision] = (wt.parent / ".pr-publications").glob("*/decision.json")
+    assert json.loads(decision.read_text())["controller_reference"] is (not primary)
     assert body in live["body"]
     assert ("Controller issue reference:" in live["body"]) != primary
-    assert tick._primary_closures(body) == expected
     assert bool(tick._pr_body_provenance(body, truncated=False)) == primary
     assert tick._primary_closures(live["body"]) == {"7"}
     assert live["pr_labels"] == ["ai:implemented"]
@@ -683,6 +645,8 @@ def test_cli_inline_paragraph_fences_preserve_reference_authority(offline_tick, 
     assert tick._primary_closures(revised["body"]) == {"7"}
     assert tick._declared_closures(revised["body"]) == pinned.closes
     assert revised["pr_labels"] == ["ai:revised"]
+    records = list((wt.parent / ".pr-publications").glob("pr-*/.pr-body-revision.md"))
+    assert [p.read_text() for p in records] == [fixer_revision_file(body, head=live["head"])]
 
 
 @pytest.mark.parametrize("block", ["***", "___", "- - -", "Paragraph\n---", "Paragraph\n==="])
@@ -708,64 +672,69 @@ def test_indentation_cannot_interrupt_existing_paragraph(prefix):
 
 
 @pytest.mark.parametrize("primary", [False, True], ids=["hidden-primary", "fenced-conflict"])
-def test_cli_list_transitions_use_visible_primary_only(offline_tick, list_transition_example, primary):
-    root, state, cfg, env = offline_tick
-    wt = completed_implementer(root, env)
+def test_list_transitions_use_visible_primary_only(tmp_path, list_transition_example, primary):
     example = list_transition_example if primary else list_transition_example.replace("#999", "#7")
-    body = "## Summary\n" + ("Closes #7\n" if primary else "") + "\n" + example
-    (wt / ".pr-body.md").write_text("fix: review probe\n\n" + body)
-    run_tick(root, env)
-    live = json.loads(state.read_text())
-    assert live.get("existing_pr"), live
-    assert body in live["body"]
-    assert ("Controller issue reference:" in live["body"]) == (not primary), live["body"]
-    assert live["pr_labels"] == ["ai:implemented"]
-    assert tick._primary_closures(body) == ({"7"} if primary else set())
-    assert bool(tick._pr_body_provenance(body, truncated=False)) == primary
-    assert tick._primary_closures(live["body"]) == {"7"}
-    records = list((wt.parent / ".pr-publications").glob("*/.pr-body.md"))
-    assert [p.read_text() for p in records] == ["fix: review probe\n\n" + body]
-
-
-@pytest.mark.parametrize("primary", [False, True], ids=["hidden-primary", "fenced-conflict"])
-def test_cli_fixer_list_transitions_preserve_authority(offline_tick, list_transition_example, primary):
-    from conftest import fixer_harvest_marker, fixer_revision_file
-    import subprocess
-    root, state, cfg, env = offline_tick
-    original = "## Summary\nCloses #7\nOriginal report.\n"
-    if primary:
-        original += "\n```md\nCloses #999\n```\n"
-    example = list_transition_example if primary else list_transition_example.replace("#999", "#7")
-    replacement = "## Summary\n" + ("Closes #7\n" if primary else "") + "Revised report.\n\n" + example
-    data = json.loads(state.read_text())
-    data.update(labels=[], pr_labels=["ai:fixing"], existing_pr=True, body=original)
-    state.write_text(json.dumps(data))
-    wt = root / ".claude" / "worktrees" / "pr-12"
-    wt.mkdir(parents=True)
-    provenance = tick._pr_body_provenance(original, truncated=False)
-    assert tick._declared_closures(original) == tick._declared_closures(replacement)
-    (wt / "dispatch.json").write_text(fixer_harvest_marker(
-        pid=99999999, pgid=99999999, pr_body=provenance.as_marker_field()))
-    (wt / "completion.json").write_text(json.dumps({
-        "dispatch_id": "fix-12-1", "exit_status": 0, "wrapper_pid": 99999999,
-        "start_time": 1234567.0, "result_valid": True}))
-    (wt / "result.json").write_text('{"result":"FIXES_PUSHED_RECHECK_NEEDED"}')
-    (wt / ".pr-body-revision.md").write_text(fixer_revision_file(replacement, head=data["head"]))
-    cli = Path(tick.__file__).resolve().parent.parent / "tick.sh"
-    result = subprocess.run(["bash", str(cli), "pr:12"], cwd=root, env=env,
-                            capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
-    live = json.loads(state.read_text())
-    assert replacement.rstrip("\n") in live["body"], live
-    assert ("Controller issue reference:" in live["body"]) == (not primary)
-    assert tick._primary_closures(live["body"]) == {"7"}
-    assert tick._declared_closures(live["body"]) == provenance.closes
-    assert live["pr_labels"] == ["ai:revised"]
-    records = list((wt.parent / ".pr-publications").glob("pr-*/.pr-body-revision.md"))
-    assert [p.read_text() for p in records] == [fixer_revision_file(replacement, head=data["head"])]
+    summary = "## Summary\n" + ("Closes #7\n" if primary else "")
+    stage_report(tmp_path, summary + "\n" + example, primary)
+    assert_pinned_revision(tmp_path, summary + "Revised report.\n\n" + example, primary)
 
 
 # --- Helpers ---
+
+
+def stage_report(tmp_path, body, primary):
+    wt = tmp_path / "issue-7"
+    wt.mkdir()
+    source = "fix: detailed report\n\n" + body
+    (wt / ".pr-body.md").write_text(source)
+    args = tick._implementation_pr_create_args(str(wt), 7, verification_unconfigured=True)
+    assert args[args.index("--title") + 1] == "fix: detailed report"
+    [decision] = (tmp_path / ".pr-publications").glob("*/decision.json")
+    assert json.loads(decision.read_text())["controller_reference"] is (not primary)
+    published = Path(args[args.index("--body-file") + 1]).read_text()
+    assert body in published
+    assert ("Controller issue reference:" in published) == (not primary)
+    assert tick._primary_closures(body) == ({"7"} if primary else set())
+    assert bool(tick._pr_body_provenance(body, truncated=False)) == primary
+    assert tick._primary_closures(published) == {"7"}
+    records = list((tmp_path / ".pr-publications").glob("*/.pr-body.md"))
+    assert [p.read_text() for p in records] == [source]
+    return published
+
+
+def revise_report(tmp_path, original, replacement):
+    provenance = tick._pr_body_provenance(original, truncated=False)
+    head = "b" * 40
+    (tmp_path / ".pr-body-revision.md").write_text(
+        fixer_revision_file(replacement, dispatch_id="fix-7", head=head))
+    verdict, published = tick._fixer_body_revision(
+        wt_dir=str(tmp_path), dispatch_id="fix-7", current_head=head,
+        provenance=provenance, live_body=original)
+    assert verdict == "ready"
+    assert tick._declared_closures(published) == provenance.closes
+    assert tick._primary_closures(published) == {"7"}
+    return published
+
+
+def assert_pinned_revision(tmp_path, replacement, primary):
+    original = "## Summary\nCloses #7\nOriginal report.\n"
+    if primary:
+        original += "\n```md\nCloses #999\n```\n"
+    assert tick._declared_closures(original) == tick._declared_closures(replacement)
+    revised = revise_report(tmp_path, original, replacement)
+    assert replacement.rstrip("\n") in revised
+    assert ("Controller issue reference:" in revised) == (not primary)
+
+
+def edited_report(authored_report, newline, repair, warning):
+    notice = tick._pr_layout_notice("## Summary\nCloses #7\n")
+    repaired = "## Summary\nCloses #7\nHuman details with hard break.  \n    Indented continuation.\n"
+    if repair == "partial":
+        repaired += "\n## Why this approach\nPreserve authorship.\n"
+    elif repair == "complete":
+        repaired = authored_report
+    live = pipeline.with_verification_warning(notice + "\n\n" + repaired, required=warning)
+    return live.replace("\n", newline), repaired
 
 
 def completed_implementer(root, env):

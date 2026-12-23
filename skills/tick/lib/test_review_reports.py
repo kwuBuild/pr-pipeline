@@ -14,7 +14,7 @@ from pathlib import Path
 import pipeline
 import pytest
 
-from test_smoke_loop import GH_SHIM, loop_repo  # noqa: F401
+from test_smoke_loop import GH_SHIM, loop_repo, write_peer  # noqa: F401
 
 
 @pytest.fixture
@@ -44,7 +44,7 @@ def report_repo(loop_repo):
     (root / "label").write_text("ai:reviewing")
     (root / "reports.json").write_text("[]")
     gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
-    gh.write_text(f"#!{sys.executable}\n" + REPORT_GH_SHIM + GH_SHIM)
+    write_peer(gh, REPORT_GH_SHIM + GH_SHIM)
     engine = gh.with_name("claude")
     engine.write_text(f"#!{sys.executable}\n" + '''import json, sys
 from pathlib import Path

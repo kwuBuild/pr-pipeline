@@ -100,19 +100,33 @@ def test_invalid_reference_prevents_all_issue_reads(github, ref):
 @pytest.mark.parametrize("pr_body, issue_body", [
     (None, "Contract"), ("PR description", None), (None, None), ("", ""), (" \n", " \n"),
 ])
-def test_launcher_renders_empty_bodies_explicitly(context_repo, pr_body, issue_body):
+def test_fixer_context_renders_empty_bodies_explicitly(github, pr_body, issue_body):
+    import discussion_context
+    import tick
+
+    read, records, connections, _ = github
+    records[("owner/repo", "pullRequest", 42)]["body"] = pr_body
+    connections[("PR", "closingIssuesReferences")] = [[issue_ref("other/repo", 7)]]
+    records[("other/repo", "issue", 7)].update(title="Title-only issue", body=issue_body)
+    history = discussion_context.acquire(read, "owner/repo", 42, tick._summary_closure)
+    context = tick._fixer_pr_context(history)
+    assert context.body_block == ((pr_body or "").strip() or "(this PR has an empty body)")
+    expected = (issue_body or "").strip() or "(this issue has an empty body)"
+    assert context.contract_block == f"### Issue other/repo#7 — Title-only issue\n\n{expected}"
+    assert context.body_provenance is None
+
+
+def test_launcher_renders_empty_bodies_explicitly(context_repo):
     repo, env = context_repo
-    write_context(repo, pr_body, [issue_ref("other/.github", 7)], {
-        "other/.github#7": {"title": "Title-only issue", "body": issue_body},
+    write_context(repo, None, [issue_ref("other/.github", 7)], {
+        "other/.github#7": {"title": "Title-only issue", "body": None},
     })
     run_tick(repo, env)
     worktree = repo / ".claude/worktrees/pr-7"
     assert (worktree / "prompt.txt").exists(), (repo / "context-proof.stderr").read_text()
     prompt = (worktree / "prompt.txt").read_text()
-    expected_pr = (pr_body or "").strip() or "(this PR has an empty body)"
-    assert expected_pr in prompt
-    expected = (issue_body or "").strip() or "(this issue has an empty body)"
-    assert f"### Issue other/.github#7 — Title-only issue\n\n{expected}" in prompt
+    assert "(this PR has an empty body)" in prompt
+    assert "### Issue other/.github#7 — Title-only issue\n\n(this issue has an empty body)" in prompt
     assert (repo / "label").read_text() == "ai:fixing"
     assert "pr_body" not in json.loads((worktree / "dispatch.json").read_text())
 

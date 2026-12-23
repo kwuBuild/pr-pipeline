@@ -178,6 +178,32 @@ def test_structured_report_keeps_specific_semantic_and_binding_reasons(original,
     assert result["validation_reason"] == "Unknown revision outcome."
 
 
+def test_structured_report_rejects_unknown_finding_reference(original, revision):
+    revision["dispatch_id"] = "fix-7-publish-run"
+    revision["findings"][0]["reference"] += "unknown"
+    result = harvest_revision(
+        original, revision, structured=revision, dispatch_id=revision["dispatch_id"],
+        current_head=revision["pinned_head"], report_transport=pipeline.fixer_reports.STRUCTURED_TRANSPORT,
+    )
+    assert result["label"] == pipeline.LABEL_NEEDS_HUMAN
+    assert result["action"] == "escalate"
+    assert result["validation_reason"] == "Missing or unknown originating finding references."
+
+
+def test_unresolved_structured_report_can_explain_unavailable_verification(original, revision):
+    revision.update(dispatch_id="fix-7-publish-run", outcome=pipeline.SENTINEL_NEEDS_HUMAN_DECISION,
+                    verification_status="unavailable", published_head=revision["pinned_head"])
+    revision["findings"][0]["disposition"] = "unresolved"
+    result = harvest_revision(
+        original, revision, structured=revision, dispatch_id=revision["dispatch_id"],
+        current_head=revision["pinned_head"], report_transport=pipeline.fixer_reports.STRUCTURED_TRANSPORT,
+    )
+    assert result["label"] == pipeline.LABEL_NEEDS_HUMAN
+    assert not result["validation_reason"]
+    assert "**Status:** unavailable" in result["comment_body"]
+    assert revision["additional_context"] in result["comment_body"]
+
+
 def test_inflight_text_dispatch_ignores_structured_output(original, revision):
     # A dispatch launched before the schema transport keeps its text parse,
     # whatever the result carries: the marker, not the content, decides.
@@ -324,7 +350,7 @@ def test_resultless_new_fixer_with_unproved_tree_death_cannot_requeue_code(tmp_p
 
 
 @pytest.mark.parametrize("case", [
-    "no-change", "unresolved", "unavailable", "bare", "missing", "duplicate", "unknown", "oversize",
+    "no-change", "unresolved", "bare", "missing", "duplicate", "oversize",
     "head-mismatch", "legacy", "empty", "absent", "invalid-utf8", "quota", "prose", "structured-missing",
     "inflight", "padded-type", "replaced-marker",
 ])
@@ -410,7 +436,7 @@ def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report
         if case == "padded-type":
             assert json.loads(source)["is_error"]
             assert not (root / "published-head").exists()
-        if case in {"unresolved", "unavailable"}:
+        if case == "unresolved":
             assert not manifest["validation_reason"]
             assert "complete evidence " * 300 in published[-1]
         else:
@@ -1048,7 +1074,7 @@ if case == "repeat":
     report["review_sha256"] = marker["review_sha256"]
     for finding, ref in zip(report["findings"], marker["review_handoff"]["finding_refs"], strict=True):
         finding["reference"] = ref
-if case not in ("no-change", "unresolved", "unavailable"):
+if case not in ("no-change", "unresolved"):
     Path("feature").write_text("verified" + ((root / "fixer-launches").read_text() if case == "repeat" else ""))
     subprocess.run([git, "add", "feature"], check=True)
     subprocess.run([git, "commit", "-m", "fix: fixture repair\\n\\nWhat:\\nRepair\\n\\nWhy:\\nEvidence"], check=True, capture_output=True)
@@ -1059,17 +1085,13 @@ if case == "no-change":
     for finding in report["findings"]:
         finding["disposition"] = "no-change"
     report["additional_context"] += "\\n```text\\nNEEDS_HUMAN_DECISION\\nFIXES_PUSHED_RECHECK_NEEDED\\n```"
-elif case in ("unresolved", "unavailable"):
+elif case == "unresolved":
     report["outcome"] = "NEEDS_HUMAN_DECISION"
     report["findings"][0]["disposition"] = "unresolved"
-    if case == "unavailable":
-        report["verification_status"] = "unavailable"
 elif case == "missing":
     report["findings"].pop()
 elif case == "duplicate":
     report["findings"].append(report["findings"][0])
-elif case == "unknown":
-    report["findings"][0]["reference"] += "unknown"
 elif case == "head-mismatch":
     report["published_head"] = "c" * 40
 elif case == "oversize":

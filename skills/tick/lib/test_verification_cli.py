@@ -13,7 +13,7 @@ import pipeline
 import pytest
 
 from test_review_reports import wait_for_engine_result
-from test_smoke_loop import GIT_SHIM
+from test_smoke_loop import GIT_SHIM, write_peer
 from conftest import legacy_writer_marker, publication_remote
 
 
@@ -258,8 +258,22 @@ def test_cli_dispatch_and_harvest_empty_verification(offline_tick):
     assert owner["branch"] == "agent/issue-7" and owner["managed"] is True
 
 
+@pytest.mark.parametrize("head_lines", [
+    "Implementation head: aaaaaaaa\n",
+    ("Implementation head: " + "a" * 40 + "\n") * 2,
+], ids=["abbreviated", "duplicate"])
+def test_implementation_completion_requires_one_full_head(head_lines):
+    result = {"is_error": False, "claude_exit_status": 0,
+              "result": head_lines + "VERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE"}
+    decision = pipeline.harvest_implementation(
+        result=json.dumps(result), dispatch_id="impl-7-publish-run", verification_unconfigured=True)
+    assert decision["action"] == "escalate"
+    assert decision["label"] == pipeline.LABEL_NEEDS_HUMAN
+    assert "Implementation head:" in decision["reason"]
+    assert "candidate" not in decision
 
-@pytest.mark.parametrize("defect", ["replaced", "missing", "abbreviated", "duplicate", "duplicate-key"])
+
+@pytest.mark.parametrize("defect", ["replaced", "missing", "duplicate-key"])
 def test_cli_requires_verified_implementation_head(offline_tick, defect):
     root, state, _, env = offline_tick
     run_tick(root, env)
@@ -280,9 +294,7 @@ def test_cli_requires_verified_implementation_head(offline_tick, defect):
         other = result["result"].replace(verified, "a" * 40)
         (work / "result.json").write_text('{"result":' + json.dumps(other) + ',' + json.dumps(result)[1:])
     else:
-        replacement = {"missing": "", "abbreviated": line.replace(verified, verified[:8]),
-                       "duplicate": line * 2}[defect]
-        result["result"] = result["result"].replace(line, replacement)
+        result["result"] = result["result"].replace(line, "")
         (work / "result.json").write_text(json.dumps(result))
     run_tick(root, env)
     data = json.loads(state.read_text())
@@ -1043,11 +1055,6 @@ def wait_until(predicate):
             return
         time.sleep(0.02)
     raise AssertionError("condition not reached")
-
-
-def write_peer(path, code):
-    path.write_text(f"#!{sys.executable}\n" + code)
-    path.chmod(0o755)
 
 
 def run_tick(root, env):

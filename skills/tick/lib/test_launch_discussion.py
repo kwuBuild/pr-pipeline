@@ -13,15 +13,13 @@ import pytest
 
 from test_fixer_context import context_repo, issue_ref, write_context  # noqa: F401
 from test_smoke_loop import loop_repo  # noqa: F401
-from test_discussion_context import source
+from test_discussion_context import github, source
 
 
 @pytest.fixture
 def discussion_repo(context_repo):
     repo, env = context_repo
     bin_dir = Path(env['PATH'].split(os.pathsep)[0])
-    git_shim = bin_dir / 'git'
-    git_shim.write_text(git_shim.read_text().replace('os.environ["LOOP_TEST_GIT"]', repr(env['LOOP_TEST_GIT'])))
     for name in ('codex', 'claude'):
         executable = bin_dir / name
         executable.write_text(f'#!{sys.executable}\n' + CONSUMING_ENGINE)
@@ -128,7 +126,6 @@ def test_real_launcher_retries_failed_page_without_engine(discussion_repo, stage
     assert await_proof(repo / '.claude/worktrees/pr-7')['context']['pr']['comments'][-1]['body'] == 'Recovered page'
 
 
-@pytest.mark.parametrize('stage', ['review', 'fix'])
 @pytest.mark.parametrize('example', [
     '```md\nCloses #999\n```',
     '    Closes #999',
@@ -137,7 +134,27 @@ def test_real_launcher_retries_failed_page_without_engine(discussion_repo, stage
     'Example: ``Closes\n#999``.',
     '<!-- Closes #999 -->',
 ], ids=['fenced', 'indented', 'inline', 'list-fence', 'multiline-inline', 'html-comment'])
-def test_real_launcher_ignores_example_closures(discussion_repo, stage, example):
+def test_example_closures_do_not_select_governing_issues(github, example):
+    import discussion_context
+    import tick
+
+    read, records, connections, calls = github
+    body = '## Summary\nCloses #7\n\n' + example
+    records[('owner/repo', 'pullRequest', 42)]['body'] = body
+    connections[('PR', 'closingIssuesReferences')] = [[]]
+    context = discussion_context.acquire(read, 'owner/repo', 42, tick._summary_closure)
+    assert context['pr']['body'] == body
+    assert [(i['repository'], i['number']) for i in context['issues']] == [('owner/repo', 7)]
+    assert [c['number'] for c in calls if 'issue(number:' in c['query']] == ['7']
+    # Fixers also pin the raw directives, including examples, for replacement.
+    provenance = tick._pr_body_provenance(body, truncated=False)
+    assert provenance.summary_closes == 7
+    assert '#999' in provenance.closes
+
+
+@pytest.mark.parametrize('stage', ['review', 'fix'])
+def test_real_launcher_ignores_example_closures(discussion_repo, stage):
+    example = '- Example:\n  ~~~md\n  Closes #999\n  ~~~'
     repo, env = discussion_repo
     env['LOOP_TEST_STAGE'] = stage
     (repo / 'label').write_text('ai:implemented' if stage == 'review' else 'ai:changes-requested')
@@ -163,8 +180,7 @@ def test_real_launcher_ignores_example_closures(discussion_repo, stage, example)
         import tick
         marker = json.loads((wt / 'dispatch.json').read_text())
         assert marker['pr_body'] == tick._pr_body_provenance(body, truncated=False).as_marker_field()
-        if '#999' in example:
-            assert '#999' in tick._declared_closures(body)
+        assert '#999' in marker['pr_body']['closes']
 
 
 @pytest.mark.parametrize('stage', ['review', 'fix'])
