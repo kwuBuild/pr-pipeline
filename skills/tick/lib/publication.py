@@ -146,9 +146,10 @@ class Publisher:
     """Dispatch-bound writer publication. Only a verified ref can enter review."""
 
     def __init__(self, root: str, work: str, marker: dict, *, target: pipeline.ResolvedTarget,
-                 git: Callable[..., str], github: Callable, labels: Callable):
+                 git: Callable[..., str], remote_git: Callable[..., str], github: Callable, labels: Callable):
         self.root, self.work, self.marker = root, work, marker
-        self.git, self.github, self.labels = git, github, labels
+        self.git, self.remote_git = git, remote_git
+        self.github, self.labels = github, labels
         self.target = target
         self.number = marker["pr_number"]
         self.create = marker["stage"] == "implement"
@@ -209,7 +210,7 @@ class Publisher:
 
     def _remote(self, ref: str) -> str:
         # Exact ref only. A missing branch is usable only with a creation lease.
-        result = self.git("ls-remote", "--refs", self.target.remote, ref)
+        result = self.remote_git("ls-remote", "--refs", self.target.remote, ref)
         if not result:
             return ""
         sha, _, name = result.partition("\t")
@@ -320,10 +321,10 @@ class Publisher:
         self._verify_target()
         refspec = f"{candidate}:{self.ref}"
         try:
-            output = self.git("-c", f"remote.{self.target.remote}.mirror=false", "push",
-                              "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
-                              f"--force-with-lease={self.ref}:{self.original}",
-                              self.target.remote, refspec)
+            output = self.remote_git("-c", f"remote.{self.target.remote}.mirror=false", "push",
+                                     "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                                     f"--force-with-lease={self.ref}:{self.original}",
+                                     self.target.remote, refspec)
         except subprocess.CalledProcessError:
             if self.create or self._remote(self.ref) != candidate:
                 raise Refused(f"Git rejected publication of {candidate} to {self.ref}. "

@@ -411,6 +411,62 @@ that crashes (`tick_crash`, exit 4) also ends `--loop` before the next wait, so
 a persistent exception reaches the operator instead of retrying in the
 background.
 
+### Git access at startup
+
+Every tick invocation uses HTTPS with `gh auth git-credential` by default,
+including existing installations with SSH remotes. Run `pr-pipeline tick`
+or `pr-pipeline tick --loop` as usual. The tick leaves your saved remotes,
+Git configuration and active GitHub account unchanged.
+
+To use SSH, set `git_transport = "ssh"` once in `[defaults]` or in the
+repository's existing section of the [operator configuration](#configuration).
+For example, to use SSH for one repository only, set the following value
+in `~/.claude/pr-pipeline/config.toml`.
+
+```toml
+[repos."owner/name"]
+git_transport = "ssh"
+```
+
+The repository setting overrides `[defaults]`. The only accepted values are
+`"https"` and `"ssh"`. Both modes still need the GitHub CLI for API operations.
+SSH uses `ssh -o BatchMode=yes`. Make the key available without a prompt
+through your SSH agent or `~/.ssh/config`. To avoid overriding your choice of
+key, SSH mode stops if `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` is set.
+
+1. Before harvest or dispatch the controller validates the fetch and push
+   destinations and runs `git ls-remote --exit-code <remote> HEAD` with
+   terminal prompts disabled. Git can also list refs such as `refs/tags/HEAD`.
+   The check requires exactly one record named `HEAD`. A loop repeats this
+   check when the selected repository, remote name or transport changes.
+2. If the check fails, times out after 30 seconds or returns an invalid HEAD,
+   startup stops with exit 3 before label changes or engine launches. Check
+   the remote URLs and HEAD, then check `gh auth status --hostname github.com`
+   for HTTPS or the SSH key for SSH. Restart after correcting the problem.
+   The tick never retries with another transport or releases an existing hold.
+3. The controller uses the checked transport for fetches, remote branch
+   checks and pushes. The implementer and fixer commit locally. The controller
+   uses the original branch and lease when it publishes their work. It adds
+   no Git transport settings to any engine.
+
+A successful check proves read access at that time. Public repositories can
+allow anonymous reads. A later push can still fail because of permissions,
+branch rules or unavailable credentials. Setup tests pushes only against a
+disposable local server. The target repository needs a commit and a valid HEAD.
+
+The controller disables terminal and askpass prompts for these Git commands.
+Make the selected login or SSH key available to the process that runs the tick.
+
+If startup reports a rewrite conflict, compare `git remote get-url <remote>`
+and `git remote get-url --push <remote>` with the saved URL. For example, an
+`insteadOf` rule that converts `git@github.com:` to `ssh://git@github.com/`
+can prevent the HTTPS rule from taking effect. Git applies only one rewrite.
+Resolve conflicting `insteadOf` or `pushInsteadOf` rules before restarting.
+
+Use Git with `GIT_CONFIG_COUNT` support. The controller appends temporary
+settings after existing entries for each remote command.
+See [Git transport details](../../docs/reference/pr-pipeline-internals.md#7-operator-configuration-resolution).
+
 ### Deadlines, stall limits, routing and cadence
 
 These keys tune paid engine lifetimes, review effort, engine routes, and loop

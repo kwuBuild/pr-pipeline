@@ -791,6 +791,27 @@ conditional includes and worktree configuration while preserving startup's
 shared main-checkout identity. Configuration must stay stable during an engine
 run; the checks do not pin future Git transport.
 
+[`git_transport`](../../skills/tick/README.md#git-access-at-startup)
+defaults to HTTPS with the GitHub CLI credential helper. Operators can select
+SSH in their defaults or repository section. Before harvest or dispatch,
+`_run_single_tick_locked` checks remote HEAD and retains the successful
+`_GitTransport` only while `main` holds the mutex. A change of target, remote
+name or protocol on the next tick requires a new check.
+
+`_remote_git` applies that route to controller fetches, remote branch reads
+and leased pushes. Before each command, `_GitTransport.settings` gets the
+effective fetch and push URLs from `pipeline.validate_target_context` in the
+command's working directory. It checks the resulting destinations again
+after applying the URL rules. A conflicting rewrite stops the operation.
+
+Only these Git processes and the startup check receive the temporary
+numbered configuration, `GIT_TERMINAL_PROMPT=0` and an empty `GIT_ASKPASS`.
+The credential helper and SSH command check for account inputs that were
+present when the controller built the command. That check can detect a
+missing input. It cannot verify the account or guarantee push permission.
+The controller keeps the existing publication checks and branch lease.
+The engine environments and dashboard are unchanged.
+
 [`pipeline.resolve_config`][pipeline] owns parsing and layering; Python callers
 consume its `ResolvedConfig` rather than raw tables. `_run_single_tick_locked`
 passes the validated startup configuration as a single

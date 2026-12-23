@@ -1476,6 +1476,9 @@ def run_tick(checkout: Path) -> subprocess.CompletedProcess[str]:
 
 
 def target_checkout(tmp_path: Path) -> Path:
+    from test_smoke_loop import install_remote_head
+
+    install_remote_head(tmp_path / "doubles")
     checkout = tmp_path / "widget"
     checkout.mkdir()
     for args in (("init", "-q", "-b", "trunk"),

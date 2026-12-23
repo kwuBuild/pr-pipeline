@@ -64,6 +64,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypedDict, cast, overload
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import claude_stream_wrapper
@@ -83,11 +84,12 @@ from status_evidence import decode_artifact, entry_present, observe_envelope
 # --- Repo anchoring (must precede the constants that derive from it) ---
 
 
-def git(*args: str) -> str:
+def git(*args: str, env: Mapping[str, str] | None = None) -> str:
     """Run a ``git`` command and return stripped stdout.
 
     Args:
         *args: Arguments to pass to ``git``.
+        env: Optional process-only transport configuration for a remote command.
 
     Returns:
         The stripped stdout text.
@@ -97,12 +99,121 @@ def git(*args: str) -> str:
     """
     result = subprocess.run(
         ["git", *args],
+        env=env,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         check=True,
     )
     return result.stdout.strip()
+
+
+class _GitTransportConflict(ValueError):
+    """A fixed, operator-safe diagnosis. Never include URLs or command values."""
+
+
+class _GitTransport(NamedTuple):
+    """The controller's checked Git route for fetches and publication."""
+
+    target: pipeline.ResolvedTarget
+    protocol: str
+
+    def settings(self, cwd: str, env: Mapping[str, str]) -> dict[str, str]:
+        target = self.target
+        # Validate the original destinations first. A rewrite must never
+        # repair a mismatch or grant an unrelated repository credentials.
+        urls = pipeline.validate_target_context(target, cwd=cwd, env=env)
+
+        # Git can still invoke an askpass program with terminal prompts off.
+        settings = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
+        count = int(env.get("GIT_CONFIG_COUNT") or "0")
+
+        def append(key: str, value: str) -> None:
+            nonlocal count
+            settings[f"GIT_CONFIG_KEY_{count}"] = key
+            settings[f"GIT_CONFIG_VALUE_{count}"] = value
+            count += 1
+
+        def require_inputs(*names: str) -> str:
+            # Fail if the helper loses an account input. Keep credential
+            # values out of the generated command and diagnostics.
+            return "".join(f': "${{{name}:?}}" && ' for name in names if env.get(name))
+
+        if self.protocol == "ssh":
+            custom = subprocess.run(
+                ["git", "config", "--get", "core.sshCommand"], cwd=cwd, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if "GIT_SSH_COMMAND" in env or "GIT_SSH" in env or custom.returncode != 1:
+                raise _GitTransportConflict(
+                    "Cannot replace GIT_SSH_COMMAND, GIT_SSH or core.sshCommand. "
+                    "Configure the SSH identity in ~/.ssh/config or use HTTPS."
+                )
+            settings["GIT_SSH_COMMAND"] = require_inputs("SSH_AUTH_SOCK") + "ssh -o BatchMode=yes"
+
+        expected = set()
+        for url in sorted(urls):
+            # Keep spelling and the optional .git suffix. Only the scp form
+            # lacks a scheme. In ssh:// URLs :22 belongs to the authority.
+            path = (urlsplit(url).path.lstrip("/") if "://" in url
+                    else url.removeprefix("git@github.com:"))
+            if self.protocol == "https":
+                destination = f"https://github.com/{path}"
+                guard = require_inputs("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME")
+                append(f"credential.{destination}.helper", "")
+                append(f"credential.{destination}.helper", f"!{guard}gh auth git-credential")
+            else:
+                destination = (url if url.startswith(("git@", "ssh://"))
+                               else f"git@github.com:{path}")
+            expected.add(destination)
+            if url != destination:
+                append(f"url.{destination}.insteadOf", url)
+        # Git applies a single longest-prefix rewrite to the saved URL. A
+        # shorter host-wide rule may already have rewritten it to SSH. Pin
+        # both directions to the validated destination for this process.
+        for destination in sorted(expected):
+            append(f"url.{destination}.insteadOf", destination)
+            append(f"url.{destination}.pushInsteadOf", destination)
+        settings["GIT_CONFIG_COUNT"] = str(count)
+        context = {**env, **settings}
+        if pipeline.validate_target_context(target, cwd=cwd, env=context) != expected:
+            raise _GitTransportConflict("Check Git insteadOf and pushInsteadOf rules.")
+        return settings
+
+    def check(self) -> None:
+        """Read HEAD through the same transport that will fetch the base."""
+        env = {**os.environ, **self.settings(os.getcwd(), os.environ)}
+        output = subprocess.check_output(
+            ["git", "ls-remote", "--exit-code", self.target.remote, "HEAD"],
+            stderr=subprocess.DEVNULL, env=env, timeout=30,
+        )
+        # Git also matches the pattern HEAD at the end of refs such as refs/tags/HEAD.
+        head_count = 0
+        for line in output.splitlines(keepends=True):
+            record = re.fullmatch(rb"[0-9a-f]{40}\t((?:\S+/)?HEAD)\n", line)
+            if record is None:
+                raise ValueError("invalid remote HEAD")
+            if record.group(1) == b"HEAD":
+                head_count += 1
+        if head_count != 1:
+            raise ValueError("invalid remote HEAD")
+
+
+def _remote_git(*args: str, cwd: str | None = None) -> str:
+    """Apply the checked route only to Git processes that contact the remote."""
+    command = ("-C", cwd, *args) if cwd else args
+    if _checked_git is None:
+        return git(*command)
+    try:
+        settings = _checked_git.settings(cwd or os.getcwd(), os.environ)
+    except (ValueError, OSError) as exc:
+        # Keep the caller's existing Git failure and evidence retention policy.
+        raise subprocess.CalledProcessError(1, ["git", *command]) from exc
+    return git(*command, env={**os.environ, **settings}) if settings else git(*command)
+
+
+def _fetch(cwd: str, ref: str) -> None:
+    _remote_git("fetch", "--quiet", TARGET_REMOTE, ref, cwd=cwd)
 
 
 def repo_root() -> str:
@@ -270,6 +381,7 @@ _SHIPPED_CONFIG = pipeline.ResolvedConfig(
 )
 TRUSTED_HEAD_REPO = ""
 TARGET_REMOTE = ""
+_checked_git: _GitTransport | None = None
 TRUSTED_REVIEW_AUTHOR = _IMPORT_CONFIG.login if _IMPORT_CONFIG is not None else ""
 _PR_BODY_SOURCE_FILE = ".pr-body.md"
 _PR_CREATE_BODY_FILE = ".pr-create-body.md"
@@ -6848,7 +6960,7 @@ def _harvest_one_reviewer(
                 )
             return
         try:
-            git("-C", wt_dir, "fetch", "--quiet", TARGET_REMOTE, base_ref)
+            _fetch(wt_dir, base_ref)
             current_base = git("-C", wt_dir, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
         except subprocess.CalledProcessError:
             return
@@ -9105,7 +9217,7 @@ def _end_dispatch_escalation(
 def writer_publication(root: str, work: str, marker: dict) -> publication.Publisher:
     return publication.Publisher(
         root, work, marker, target=pipeline.ResolvedTarget(TRUSTED_HEAD_REPO, TARGET_REMOTE),
-        git=git, github=gh_json, labels=_pipeline_labels,
+        git=git, remote_git=_remote_git, github=gh_json, labels=_pipeline_labels,
     )
 
 
@@ -10749,7 +10861,7 @@ def _dispatch_one_reviewer(
         return
 
     try:
-        git("-C", checkout_root, "fetch", "--quiet", TARGET_REMOTE, base_ref)
+        _fetch(checkout_root, base_ref)
         base_tip_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
@@ -10819,8 +10931,7 @@ def _dispatch_one_reviewer(
     # Fetch the PR head so head_sha is available in local objects. This is
     # required both for the policy gate diff and for creating the worktree.
     try:
-        git("-C", checkout_root, "fetch", "--quiet", TARGET_REMOTE,
-            f"pull/{pr_number}/head")
+        _fetch(checkout_root, f"pull/{pr_number}/head")
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
             entity="pr",
@@ -11691,7 +11802,7 @@ def _dispatch_one_implementer(
             return
         base_ref = name
     try:
-        git("-C", checkout_root, "fetch", "--quiet", TARGET_REMOTE, base_ref)
+        _fetch(checkout_root, base_ref)
         base_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
@@ -12615,7 +12726,7 @@ def _dispatch_one_fixer(
         return
 
     try:
-        git("-C", checkout_root, "fetch", "--quiet", TARGET_REMOTE, base_ref)
+        _fetch(checkout_root, base_ref)
         base_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
@@ -12755,7 +12866,7 @@ def _dispatch_one_fixer(
     # the owner, never permission to drop changes or append another commit.
     try:
         git("-C", checkout_root, "worktree", "prune")
-        git("-C", checkout_root, "fetch", "--quiet", TARGET_REMOTE, head_ref)
+        _fetch(checkout_root, head_ref)
         git("-C", checkout_root, "worktree", "add", "--detach", wt_dir, base_sha)
         git("-C", wt_dir, "merge", "--squash", "--no-commit", "--", head_sha)
         staged_tree = git("-C", wt_dir, "write-tree")
@@ -13526,6 +13637,7 @@ def main(
         sys.stderr.flush()
         return LOCK_HELD_EXIT_CODE
 
+    global _checked_git
     try:
         if loop:
             return _run_loop_locked(
@@ -13540,6 +13652,7 @@ def main(
             only=parsed_only, effort=effort, fix_effort=fix_effort,
         ).exit_code
     finally:
+        _checked_git = None
         tick_lock.release()
 
 
@@ -13835,6 +13948,28 @@ def _run_single_tick_locked(
         print(tick_state.format_line(), file=sys.stderr)
         sys.stderr.flush()
         return TickOutcome(3)
+
+    global _checked_git
+    transport = _GitTransport(resolved_target, config.git_transport)
+    if transport != _checked_git:
+        try:
+            transport.check()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # Neither transport stderr nor configured URLs are safe to publish.
+            auth = "gh auth status" if config.git_transport == "https" else "SSH key access"
+            hint = (str(exc) if isinstance(exc, _GitTransportConflict)
+                    else f"Check the remote URLs, {auth} and remote HEAD.")
+            msg = (f"tick: {config.git_transport.upper()} Git access check failed for "
+                   f"{TRUSTED_HEAD_REPO}. {hint}")
+            print(msg, file=sys.stderr)
+            if tick_log is not None:
+                tick_log.log(pr=None, phase="startup", stage="",
+                             action="startup_probe_failed", reason=msg)
+            tick_state = pipeline.derive_tick_state(status="FAILED")
+            _log_tick_summary(tick_log, reconcile_ok=False, tick_state=tick_state)
+            print(tick_state.format_line(), file=sys.stderr)
+            return TickOutcome(3)
+        _checked_git = transport
 
     # Harvest can relabel too. Verify before either phase, on every loop tick,
     # without creating or modifying any repository labels here.

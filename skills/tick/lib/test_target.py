@@ -49,6 +49,19 @@ def test_supported_github_remote_urls(repository, url):
     assert pipeline.resolve_target(repository).repo == "elsewhere/project"
 
 
+def test_context_returns_only_the_urls_it_validated(repository):
+    fetch = "https://github.com/elsewhere/project"
+    push = "git@github.com:Elsewhere/Project.git"
+    git(repository, "remote", "add", "upstream", fetch)
+    git(repository, "remote", "set-url", "--push", "upstream", push)
+    target = pipeline.resolve_target(repository)
+    assert pipeline.validate_target_context(target, cwd=repository) == {fetch, push}
+    git(repository, "remote", "set-url", "--add", "--push", "upstream",
+        "git@github.com:other/project.git")
+    with pytest.raises(ValueError, match="push destination"):
+        pipeline.validate_target_context(target, cwd=repository)
+
+
 def test_dot_github_repository_is_a_valid_target(repository):
     git(repository, "remote", "add", "upstream", "https://github.com/elsewhere/.github.git")
     assert pipeline.resolve_target(repository).repo == "elsewhere/.github"
@@ -96,6 +109,16 @@ def test_remote_names_cannot_widen_a_push_grant(repository, remote):
     git(repository, "config", f"remote.{remote}.url", "https://github.com/one/repo")
     with pytest.raises(ValueError, match="remote name"):
         pipeline.resolve_target(repository)
+
+
+def test_validation_returns_fetch_and_all_checked_push_urls(repository):
+    fetch = "https://github.com/one/repo"
+    pushes = ["git@github.com:one/repo.git", "ssh://git@github.com/one/repo"]
+    git(repository, "remote", "add", "upstream", fetch)
+    for url in pushes:
+        git(repository, "config", "--add", "remote.upstream.pushurl", url)
+    target = pipeline.ResolvedTarget("one/repo", "upstream")
+    assert pipeline.validate_target_context(target, cwd=repository) == {fetch, *pushes}
 
 
 @pytest.mark.parametrize("push_urls", [
@@ -770,7 +793,7 @@ def conditional_remote_repository(repository, monkeypatch):
     git(repository, "branch", "feature")
     for name in ("selected", "original"):
         bare = repository / f"{name}.git"
-        git(repository, "init", "--bare", str(bare))
+        git(repository, "init", "--bare", "-b", "main", str(bare))
         git(repository, "push", str(bare), "main", "feature")
     git(repository, "remote", "add", "upstream", "https://github.com/original/project")
     include = repository / "main-config"

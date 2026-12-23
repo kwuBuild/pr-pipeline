@@ -127,6 +127,11 @@ base_ref = ""
 # Blank or malformed values are startup errors naming this key.
 permission_mode = "auto"
 
+# GitHub transport for controller fetches and pushes. HTTPS uses the
+# GitHub CLI login. Set "ssh" in operator config to use an unattended SSH key.
+# Both modes check remote HEAD before work starts and leave saved URLs alone.
+git_transport = "https"
+
 # Claude implementer/fixer `--settings`: a JSON object, or an absolute path to a
 # settings file. Engines otherwise load only the operator's Claude settings
 # hierarchy, which is written for interactive sessions. It outranks the user,

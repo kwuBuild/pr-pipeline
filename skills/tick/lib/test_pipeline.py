@@ -6088,6 +6088,15 @@ def test_resolve_config_defaults_permission_mode_to_auto(
     assert config.errors == ()
 
 
+def test_git_transport_defaults_and_repository_override(monkeypatch, tmp_path):
+    operator_config(monkeypatch, tmp_path, "")
+    assert pipeline.resolve_config("owner/name").git_transport == "https"
+    operator_config(monkeypatch, tmp_path,
+                    '[defaults]\ngit_transport="ssh"\n[repos."Owner/Name"]\ngit_transport="https"\n')
+    assert pipeline.resolve_config("owner/other").git_transport == "ssh"
+    assert pipeline.resolve_config("owner/name").git_transport == "https"
+
+
 def test_resolve_config_reads_the_packaged_floor(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
