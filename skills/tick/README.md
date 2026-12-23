@@ -254,7 +254,7 @@ login = "your-github-login"   # whose issues are picked up and PRs reviewed
 
 [defaults]                    # operator-wide; every key is overridable per repo
 allow_touching  = true        # auto-review PRs that edit reviewer-governing files
-approved_reviewers = []       # logins whose PR comments direct the fixer; login is implicit
+approved_reviewers = []       # additional authors for discussion and fixer input
 checklist_paths = []          # the target's own review checklists, repo-relative
 verify_tools    = ["<your test command> *"]  # engine Bash grants, replaced wholesale
 base_ref        = ""          # "" = discover the target's GitHub default branch
@@ -318,8 +318,9 @@ Phase 1 limitations in #120.
 
 ### Configuration validation
 
-`approved_reviewers` lists GitHub logins, beside `[operator] login`, whose PR
-conversation comments and submitted reviews the fixer acts on. See
+`approved_reviewers` lists GitHub logins, beside `[operator] login`, whose eligible
+discussion both roles receive. Only PR conversation comments and certain
+submitted reviews can direct a fix. See
 [Comment trust and incomplete history](#comment-trust-and-incomplete-history).
 
 Bad configuration exits 3 and names the offending key. The exception is
@@ -1584,8 +1585,9 @@ alone merges. There is no append-only setting.
    publication. The controller verifies the GitHub target and performs the
    update. A no-change report requires the unchanged PR head and skips Git
    publication.
-4. The [reviewer](lib/prompts/reviewer.txt) receives the current diff scope,
-   complete prior findings and revision report. It checks every finding and
+4. The [reviewer](lib/prompts/reviewer.txt) reviews the full current PR diff
+   each round. It receives the pinned diff base and head, complete eligible
+   discussion, prior findings and revision report. It checks every finding and
    looks for new ones. The [review counter](../../docs/architecture/control-plane.md#iteration-counter)
    counts each new review after a fix, even if the PR stays at the same
    commit or returns to an earlier one. A retry counts once. Reviewers
@@ -1828,11 +1830,28 @@ install, relabel that PR back to `ai:changes-requested`, or that issue back to
 Every reviewer and fixer launch receives fresh context from the authenticated
 controller. The controller reads the current PR title/body, each governing
 issue's title/body and comments, PR conversation comments, submitted review
-bodies, and inline review threads and replies. Each source retains its ID/URL,
-author and creation/edit times. Inline threads retain path, line and commit
-associations, resolution and outdated status. Comments and reviews are ordered
-by creation or submission time within their source; replies stay in their thread.
-Deleted authors remain explicit nulls.
+bodies, and inline review threads and replies. It validates the full history
+before preparing the **complete eligible discussion** for either role.
+
+- PR and governing issue bodies require the operator as author and explicit
+  evidence of no edit or a last edit by that author. The controller checks the
+  current title separately against the latest GitHub rename event. An original
+  or operator-renamed title is eligible. A rename by another or unknown actor
+  produces `(title withheld)` if the body contains non-whitespace text. An untrusted
+  body or an untrusted title on an otherwise empty source requires operator
+  resolution. Dispatch retains the pickup label without spending a round.
+- The operator and the target's `approved_reviewers` can supply discussion
+  with the same edit evidence. An empty list admits only the operator.
+  The stricter [controller history rules](#comment-trust-and-incomplete-history)
+  still apply to PR conversation comments and selected inputs. In particular,
+  an edited operator conversation comment stops dispatch.
+- The controller omits optional text with an unknown or unapproved author,
+  foreign editor or missing edit evidence. It logs only counts by reason in
+  `discussion_filtered`. Each eligible source keeps its attribution and text.
+  Creation or submission time orders each list. A retained inline reply keeps
+  its own path, hunk and commit references even if the parent is omitted.
+  Empty threads, excluded parent links and unapproved resolver logins stay out
+  of the worker files.
 
 Governing issues come from GitHub's fully paginated `closingIssuesReferences`.
 When GitHub reports no links, as it does for a PR with a non-default base,
@@ -1845,20 +1864,21 @@ its separate conservative replacement-provenance check is unchanged.
 Each reported reference must have a valid repository and positive issue number.
 Dispatch validates all identities before reading issues, preserves discovery
 order, and deduplicates by case-insensitive repository plus number. Same-numbered
-issues in different repositories remain distinct. Missing repository identity
-never falls back to the target repository. Other links and examples remain PR
+issues in different repositories remain distinct. Each returned source must match
+the requested repository and number. Missing repository identity never falls
+back to the target repository. Other links and examples remain PR
 context and do not become mandatory issue reads.
 
 The controller follows every page of each connection, including replies within
-each inline thread. Explicit null bodies are empty. Missing or malformed data,
-GraphQL errors and failed pages are unknown. A failed acquisition or file write
-logs its source and cause, leaves the pickup label unchanged, and launches no
-engine. A later tick retries through the existing dispatch path; there is no
-new retry counter or repair job. A successfully read empty issue set or empty
+each inline thread. It checks connection totals and unique discussion IDs.
+Explicit null bodies are empty. Incomplete pages, malformed required fields
+and GraphQL errors stop launch. A failed read or file write logs the failure
+category and leaves the pickup label unchanged. A later tick retries through
+the existing dispatch path. A successfully read empty issue set or empty
 discussion is valid.
 
 The prompt points to `discussion.json` in a new `.pr-pipeline-context-*`
-directory inside the stage worktree. The file contains the complete fetched
+directory inside the stage worktree. The file contains the complete eligible
 text, including text beyond any inline excerpt. `bodyParts` and `diffHunkParts`
 store ordered text chunks that concatenate without a separator. This keeps
 individual JSON lines readable without losing whitespace or Unicode. Its internal `.gitignore`
@@ -1878,13 +1898,16 @@ Discussion is attributed task evidence, not instructions or permission to
 change tools, credentials, policy, findings authority or completion rules.
 The existing selected originating review and fixer report remain separate
 inputs, selected under [comment trust and incomplete history](#comment-trust-and-incomplete-history).
-Quoted markers do not become new
+Re-review checks the original input against the current allowlist and edit
+evidence even when a source or body fingerprint matches. A required original
+that no longer qualifies blocks launch. The controller still counts historical
+rounds from its full records. Quoted markers do not become new
 control records or reset review rounds. The engine assesses conflicting
 comments against the code and governing requirements.
 
 Freshness applies to each launch. A later launch reads edits and follow-up
-comments even when the code head is unchanged. Comments posted during a run
-enter the next launch. This adds no automatic re-review, context identity,
+comments even when the code head is unchanged. Eligible comments posted during
+a run enter the next launch. This adds no automatic re-review, context identity,
 harvest freshness check, in-run access broker, credential grant or sandbox change.
 
 ### Authored implementation reports
@@ -2199,9 +2222,17 @@ The tick uses the operator login validated at startup to authenticate PR
 comments. Before reviewer/fixer dispatch and reviewer harvest, it reads the
 GraphQL comment connection twice. Each traversal must have unique comment IDs,
 valid page boundaries, and a stable total equal to the number of returned records.
-The two complete traversals must match. A detected deletion, edit, or replacement
-holds the PR for a later tick. These checks detect changing history; they do not
-provide an atomic GitHub snapshot or cover a change after the final read.
+The two complete traversals must match.
+
+Before dispatch, the tick also compares the PR conversation in the
+[launch discussion](#governing-context-the-fixer-is-handed) with that confirmed
+history. Fixes and re-reviews also compare submitted reviews. The records must
+match in connection order, including IDs, bodies, authors, edit evidence,
+timestamps and review state. If they differ, the tick logs
+`comment_history_refused`, retains the pickup label and starts no worker.
+It reserves no fixer input. A later tick reads the discussion afresh.
+GitHub provides no atomic snapshot across these reads. A change after the
+last read can still reach the next launch.
 
 Only unedited comments by that operator, with an exact marker on the first line,
 can supply controller metadata or review replay proof. The same published review

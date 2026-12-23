@@ -1453,6 +1453,26 @@ def approved_comment_provenance(comment: dict) -> bool:
     return login.casefold() == comment["author"]["login"].casefold()
 
 
+@dataclass(frozen=True)
+class DiscussionPolicy:
+    """Who can supply discussion text. Controller authority is checked separately."""
+
+    operator: str
+    approved_reviewers: Sequence[str] = ()
+
+    def allows_login(self, login: object) -> bool:
+        if not isinstance(login, str) or not _LOGIN_RE.fullmatch(login):
+            return False
+        return (login.casefold() == self.operator.casefold()
+                or any(login.casefold() == reviewer.casefold() for reviewer in self.approved_reviewers))
+
+    def allows_text(self, record: dict) -> bool:
+        """Unknown edit provenance raises so required inputs cannot silently disappear."""
+        author = record.get("author")
+        return (isinstance(author, dict) and self.allows_login(author.get("login"))
+                and approved_comment_provenance(record))
+
+
 def _approved_input_body(body: str) -> bool:
     """Allow only an optional leading review marker, never control metadata."""
     if body == REVIEW_MARKER:
@@ -1491,8 +1511,7 @@ def fixer_input_comment(
     """
     trusted_comment_history(comments, trusted_author=trusted_author)
     assert isinstance(comments, list)  # Validated above.
-    approved = {login.casefold() for login in approved_reviewers}
-    approved.add(trusted_author.casefold())
+    policy = DiscussionPolicy(trusted_author, tuple(approved_reviewers))
     review: dict[str, Any] | None = None
     latest_approved: dict[str, Any] | None = None
     for comment in comments:
@@ -1509,9 +1528,7 @@ def fixer_input_comment(
             ):
                 review = comment
             continue
-        if login.casefold() not in approved:
-            continue
-        if not approved_comment_provenance(comment) or not _approved_input_body(body):
+        if not policy.allows_text(comment) or not _approved_input_body(body):
             continue
         latest_approved = comment
     if latest_approved is not None:
@@ -2281,8 +2298,9 @@ class ResolvedConfig:
             refuses to run on.
         allow_touching: Whether PRs editing reviewer-governing files may be
             auto-reviewed. Fails closed to ``False``.
-        approved_reviewers: GitHub logins whose PR conversation comments and
-            submitted change-request/comment reviews are fixer input. :attr:`login` is always an implicit
+        approved_reviewers: Additional eligible discussion authors. Their PR
+            conversation comments and submitted change-request/comment reviews
+            can also direct a fix. :attr:`login` is always an implicit
             member and is not listed here. A malformed value lands in
             :attr:`errors` and resolves to the empty tuple.
         checklist_paths: Repo-relative paths naming the target's own review
@@ -4210,6 +4228,7 @@ def latest_fixer_context(
 
 def fixer_original_review(
     comments: list[object], fixer_summary: str, *, trusted_author: str,
+    approved_reviewers: Sequence[str] = (),
 ) -> str:
     """Resolve the exact review fingerprint pinned before the fixer launched.
 
@@ -4235,12 +4254,13 @@ def fixer_original_review(
         source_identity = approved_input_pin(fixer_summary)
     except ValueError:
         return ""
+    policy = DiscussionPolicy(trusted_author, approved_reviewers)
     if source_identity:
         for comment in comments:
             if (comment.get("id") and approved_input_identity(comment) == source_identity
                     and hashlib.sha256(comment["body"].encode()).hexdigest() == match[1]):
                 try:
-                    if approved_comment_provenance(comment):
+                    if policy.allows_text(comment):
                         return comment["body"]
                 except ValueError:
                     return ""
@@ -4251,14 +4271,17 @@ def fixer_original_review(
         body = comment["body"]
         if hashlib.sha256(body.encode()).hexdigest() == match[1]:
             return body
-    # An approved reviewer comment that started the fix. The operator's fix
-    # comment pinned its exact fingerprint at dispatch, so an identical unmarked
-    # body is that input whoever posted it; a marked body never is.
+    # A legacy body pin still needs an eligible source at this launch. A
+    # fingerprint proves the text matches, not who may supply it today.
     for comment in comments:
         body = comment["body"] if isinstance(comment, dict) else None
         if (isinstance(body, str) and not carries_pipeline_marker(body)
                 and hashlib.sha256(body.encode()).hexdigest() == match[1]):
-            return body
+            try:
+                if policy.allows_text(comment):
+                    return body
+            except ValueError:
+                continue
     return ""
 
 

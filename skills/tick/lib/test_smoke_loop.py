@@ -764,14 +764,32 @@ elif a[:2] == ["api", "graphql"]:
         if record == "read-failure":
             sys.exit(1)
         return {"id": identity, "url": "https://github.com/example/loop/" + identity,
-                "title": "Fixture title", "author": {"login": "owner"},
+                "title": "Fixture title", "author": {"login": "test-owner"},
+                "lastEditedAt": None, "editor": None, "includesCreatedEdit": False,
+                "repository": {"nameWithOwner": repository}, "number": int(values["number"]),
+                "timelineItems": {"nodes": [], "filteredCount": 0},
                 "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", **record}
+    discussion = payload.get("discussion", {})
+    pr_pages = discussion.get("PR", {})
+    if "comments" not in pr_pages:
+        bodies = [item["comments"][0]["body"]]
+        if (root / "reports.json").exists():
+            bodies = json.loads((root / "reports.json").read_text())
+        pr_pages["comments"] = [[{"id": str(i), "url": "https://example.invalid/" + str(i),
+            "body": body, "author": {"login": "test-owner"}, "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z", "lastEditedAt": None, "editor": None,
+            "includesCreatedEdit": False} for i, body in enumerate(bodies)]]
     if "--slurp" in a:
-        result = [{"data": {"repository": {"pullRequest": {"reviews": {"totalCount": 0, "nodes": [],
-            "pageInfo": {"hasNextPage": False, "endCursor": None}}, "comments": {
-            "totalCount": 1, "nodes": [{"id": "1", "author": {"login": "test-owner"},
-            "body": item["comments"][0]["body"], "lastEditedAt": None, "editor": None,
-            "includesCreatedEdit": False}], "pageInfo": {"hasNextPage": False, "endCursor": "one"}}}}}}]
+        field = "reviews" if "reviews(first:" in query else "comments"
+        # Both controller traversals see the same records, even after a concurrent change.
+        entries = [node for page in pr_pages.get(field, []) for node in page]
+        entries = payload.get("after_discussion", {}).get(field, entries)
+        result = []
+        for start in range(0, len(entries) or 1, 100):
+            nodes = entries[start:start + 100]
+            result.append({"data": {"repository": {"pullRequest": {field: {
+                "totalCount": len(entries), "nodes": nodes, "pageInfo": {
+                    "hasNextPage": start + 100 < len(entries), "endCursor": str(start) if nodes else None}}}}}})
     elif "query Source" in query:
         source_kind = "pullRequest" if "pullRequest(number:" in query else "issue"
         repository = values["owner"] + "/" + values["name"]
@@ -788,13 +806,14 @@ elif a[:2] == ["api", "graphql"]:
         if field == "closingIssuesReferences":
             pages = [payload["pr"].get(field)]
         else:
-            pages = payload.get("discussion", {}).get(identity, {}).get(field, [[]])
+            pages = (pr_pages if identity == "PR" else discussion.get(identity, {})).get(field, [[]])
         index = int(values.get("cursor", "0"))
         nodes = pages[index]
         if nodes == "read-failure":
-            print("requested discussion page unavailable", file=sys.stderr)
+            print("EXCLUDED-page-error", file=sys.stderr)
             sys.exit(1)
-        result = {"data": {"node": {field: {"nodes": nodes, "pageInfo": {
+        result = {"data": {"node": {field: {"nodes": nodes,
+            "totalCount": sum(len(p) for p in pages if isinstance(p, list)), "pageInfo": {
             "hasNextPage": index + 1 < len(pages), "endCursor": str(index + 1)}}}}}
 elif a[0] == "api" and "/labels?" in a[1]:
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]

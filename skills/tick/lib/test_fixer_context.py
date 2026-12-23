@@ -8,11 +8,11 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
-from test_smoke_loop import GH_SHIM, loop_repo  # noqa: F401
+from test_smoke_loop import loop_repo  # noqa: F401
+from test_discussion_context import github  # noqa: F401
 
 
 @pytest.fixture
@@ -21,8 +21,6 @@ def context_repo(loop_repo):
     env["LOOP_TEST_STAGE"] = "fix"
     env["PR_PIPELINE_PYTHON"] = sys.executable
     (repo / "label").write_text("ai:changes-requested")
-    executable = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
-    executable.write_text(f"#!{sys.executable}\n" + CONTEXT_GH_SHIM + GH_SHIM)
     try:
         yield repo, env
     finally:
@@ -89,14 +87,14 @@ def test_launcher_preserves_linked_repository_identity(context_repo):
     {"number": 7, "repository": {"name": 8, "owner": {"login": "other"}}},
     {"number": 7, "repository": {"name": "contracts", "owner": {"login": 8}}},
 ])
-def test_invalid_reference_prevents_all_issue_reads(ref):
+def test_invalid_reference_prevents_all_issue_reads(github, ref):
+    import discussion_context
     import tick
-    # Validate the entire list before the first issue read, even when a valid
-    # reference precedes an unknown one. Never fall back to the target repo.
-    payload = {"body": "text", "closingIssuesReferences": [issue_ref("example/loop", 7), ref]}
-    with mock.patch("tick.gh_json", return_value=payload) as read:
-        assert tick._fixer_pr_context(7) is None
-    read.assert_called_once_with("pr", "view", "7", "--json", "body,closingIssuesReferences")
+    read, _, connections, calls = github
+    connections[("PR", "closingIssuesReferences")] = [[issue_ref("owner/repo", 7), ref]]
+    with pytest.raises(discussion_context.ContextError):
+        discussion_context.acquire(read, "owner/repo", 42, tick._summary_closure)
+    assert not any("issue(number:" in call["query"] for call in calls)
 
 
 @pytest.mark.parametrize("pr_body, issue_body", [
@@ -166,11 +164,21 @@ def test_launcher_retains_unknown_context_then_retries(context_repo, failure):
     *[{"body": value, "closingIssuesReferences": []} for value in (False, 0, [], {})],
     *[{"body": "text", "closingIssuesReferences": value} for value in (None, False, {}, "")],
 ])
-def test_unknown_pr_payload_is_not_empty(payload):
+def test_unknown_pr_payload_is_not_empty(github, payload):
+    import discussion_context
     import tick
-    with mock.patch("tick.gh_json", return_value=payload) as read:
-        assert tick._fixer_pr_context(7) is None
-    assert read.call_count == 1
+    read, records, connections, calls = github
+    pr = records[("owner/repo", "pullRequest", 42)]
+    if isinstance(payload, dict):
+        pr.pop("body")
+        if "body" in payload:
+            pr["body"] = payload["body"]
+        connections[("PR", "closingIssuesReferences")] = [payload.get("closingIssuesReferences")]
+    else:
+        records[("owner/repo", "pullRequest", 42)] = payload
+    with pytest.raises(discussion_context.ContextError):
+        discussion_context.acquire(read, "owner/repo", 42, tick._summary_closure)
+    assert not any("issue(number:" in call["query"] for call in calls)
 
 
 @pytest.mark.parametrize("payload", [
@@ -178,13 +186,22 @@ def test_unknown_pr_payload_is_not_empty(payload):
     *[{"title": "Title", "body": value} for value in (False, 0, [], {})],
     *[{"title": value, "body": None} for value in (None, False, 0, [], {})],
 ])
-def test_unknown_issue_payload_is_not_empty(payload):
+def test_unknown_issue_payload_is_not_empty(github, payload):
+    import discussion_context
     import tick
-    pr = {"body": "text", "closingIssuesReferences": [issue_ref("other/contracts", 7)]}
-    with mock.patch("tick.gh_json", side_effect=[pr, payload]) as read:
-        assert tick._fixer_pr_context(7) is None
-    assert read.call_count == 2
-    assert read.call_args.kwargs == {"repo": "other/contracts"}
+    read, records, connections, calls = github
+    connections[("PR", "closingIssuesReferences")] = [[issue_ref("other/repo", 7)]]
+    key = ("other/repo", "issue", 7)
+    if isinstance(payload, dict):
+        records[key].pop("title")
+        records[key].pop("body")
+        records[key].update(payload)
+    else:
+        records[key] = payload
+    with pytest.raises(discussion_context.ContextError):
+        discussion_context.acquire(read, "owner/repo", 42, tick._summary_closure)
+    [issue] = [call for call in calls if "issue(number:" in call["query"]]
+    assert (issue["owner"], issue["name"], issue["number"]) == ("other", "repo", "7")
 
 
 # --- Helpers ---
@@ -226,28 +243,3 @@ def issue_reads(repo):
 
 def read_calls(repo):
     return [json.loads(line) for line in (repo / "calls.jsonl").read_text().splitlines()]
-
-
-CONTEXT_GH_SHIM = '''
-import json, os, sys
-from pathlib import Path
-root = Path(os.environ["LOOP_TEST_ROOT"])
-args = sys.argv[1:]
-context_read = args[:3] == ["pr", "view", "7"] and "body,closingIssuesReferences" in args
-issue_read = args[:2] == ["issue", "view"]
-if context_read or issue_read:
-    with (root / "calls.jsonl").open("a") as log:
-        log.write(json.dumps(["gh", *args]) + "\\n")
-    data = json.loads((root / "context.json").read_text())
-    repository = args[args.index("--repo") + 1]
-    assert repository.startswith("github.com/"), args
-    if context_read:
-        assert repository == "github.com/example/loop", args
-        result = data["pr"]
-    else:
-        result = data["issues"].get(repository.removeprefix("github.com/") + "#" + args[2])
-    if result == "read-failure":
-        sys.exit(1)
-    print(json.dumps(result))
-    sys.exit(0)
-'''

@@ -17354,7 +17354,7 @@ def test_a_body_whose_tail_the_engine_never_saw_is_never_replaced(
     perfectly well-formed replacement, over a live body whose digest still
     matches, that happens to delete a required section the engine never read. No
     structural gate can see the difference, so the fact has to travel in the
-    marker — and this drives both halves through production, dispatch's own read
+    marker — and this drives both halves through production, dispatch's excerpt builder
     (``_fixer_pr_context``) into ``harvest_fixers``, because a hand-set flag
     would prove only that the harvest honours a field nothing sets.
 
@@ -17377,11 +17377,10 @@ def test_a_body_whose_tail_the_engine_never_saw_is_never_replaced(
         "the fixture no longer puts required material past the context bound"
     )
 
-    with mock.patch("tick.gh_json", side_effect=fixer_gh_json(
-        pr_body=long_body,
-        issues=[{"number": 7, "title": "t", "body": "b"}],
-    )):
-        context = _fixer_pr_context(42)
+    context = _fixer_pr_context({
+        "pr": {"body": long_body},
+        "issues": [{"repository": "owner/repo", "number": 7, "title": "t", "body": "b"}],
+    })
     assert context is not None and context.body_provenance is not None
     assert context.body_provenance.truncated, (
         "dispatch did not record that the engine was shown a prefix"

@@ -661,11 +661,12 @@ review, never approval or a machine judgment that the reasoning is correct.
 
 Reviewer dispatch reads the latest published recheck summary on revised PRs,
 resolves the originating review by that fingerprint from the same comment
-snapshot, and puts both complete bodies in the prompt as context for independent
-evaluation. The reviewer explicitly checks every original finding, including
-those omitted by the fixer, against the current code. For new reports and
-legacy no-change rounds, a missing fingerprint or a deleted or edited
-original retains the PR for retry without launching or relabelling.
+snapshot, and checks its current [eligibility](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
+It supplies both complete bodies inline or by file for independent evaluation.
+The reviewer checks every original finding against the current code, including
+those omitted by the fixer. For new reports and legacy no-change rounds, a
+missing fingerprint or a deleted, edited or ineligible original retains the PR
+for retry. Dispatch skips launch and leaves the label unchanged.
 Legacy fixer markers without this fingerprint cannot complete the no-change
 path. Pushed fixes remain compatible.
 The fingerprint binds the content. The controller checks authorship separately.
