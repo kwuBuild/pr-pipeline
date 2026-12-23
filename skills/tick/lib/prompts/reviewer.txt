@@ -94,6 +94,32 @@ when permitted; otherwise explain the missing evidence and its consequence in
 verification and the verdict. Do not routinely regenerate tests or repeat
 successful CI. Author self-review is supplied evidence, not independent approval.
 
+When you find a material failure, trace it to the rule it violates and the code
+that owns that rule. Before you write the finding, check the other callers,
+operating modes, input combinations and failure outcomes that the rule governs.
+Also check at least one valid case the rule must still accept. Report every
+substantiated blocker and major in this review; do not hold one for a later round.
+Group examples that share one cause and one remedy in one finding. State the
+rule, each failing case and the valid exceptions. Give separate findings to
+failures that need separate repairs. Name in scope any governed cases that you
+could not check.
+
+Calibrate severity from evidence. A blocker or major shows the violated
+requirement, a credible trigger, the observed consequence and any uncertainty.
+You can simulate a relevant fault. Say whether the failure was reproduced,
+derived from the code, or observed in production. Give the inputs, state, and
+expected and actual results that another person needs to reproduce it; a command
+transcript is not necessary. Put speculative hardening and optional advice in
+risks or observations, not in findings.
+
+On re-review, state the origin of each blocker or major that the originating
+review did not report: present in an earlier reviewed head, introduced by a
+revision, left by an incomplete fix, or impossible to attribute. Compare the
+code at the earlier reviewed head when that commit is available. Cite the
+supporting revision when known, and the originating finding reference for an
+incomplete fix. Origin never lowers severity or makes a valid late finding
+optional.
+
 Give each finding a unique ID, severity, precise location where applicable,
 trigger and consequence, and supporting evidence or reproduction. Explanations
 and evidence may use paragraphs, lists and code fences. Suggested resolutions

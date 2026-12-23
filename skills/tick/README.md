@@ -1805,7 +1805,9 @@ controller rewrite authority retroactively.
 
 The fixer binds `review-response-hygiene` and `definition-of-done` through the
 native Claude `Skill` tool before editing. Each finding receives its own
-assessment, disposition, evidence and change or no-change reason. Re-check repair
+assessment, disposition, evidence and change or no-change reason. The fixer
+[investigates the rule behind each finding](../review-response-hygiene/SKILL.md#investigate-the-rule-behind-a-finding)
+and proves the repair on related failing cases and valid controls. Re-check repair
 versus replacement against the final diff. Replacements explain the new contract,
 tradeoff and audited surfaces; replacement alone is not an escalation reason.
 The [complete report contract](#complete-fixer-reports) owns the outcome fields,

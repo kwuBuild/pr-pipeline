@@ -867,6 +867,46 @@ def test_the_fixer_binds_a_skill_that_exists_and_a_tool_the_engine_carries() -> 
     )
 
 
+@pytest.mark.parametrize("contract", [
+    "trace it to the rule it violates and the code that owns that rule",
+    "one valid case the rule must still accept",
+    "Report every substantiated blocker and major in this review",
+    "Group examples that share one cause and one remedy",
+    "Give separate findings to failures that need separate repairs",
+    "the violated requirement, a credible trigger, the observed consequence",
+    "reproduced, derived from the code, or observed in production",
+    "present in an earlier reviewed head, introduced by a revision, left by an "
+    "incomplete fix, or impossible to attribute",
+    "Origin never lowers severity",
+])
+def test_reviewer_prompt_investigates_the_rule_behind_a_finding(contract: str) -> None:
+    """The review skills are optional for a reviewer, so its prompt must carry the rule."""
+    assert contract in " ".join((PROMPTS / "reviewer.txt").read_text().split())
+
+
+@pytest.mark.parametrize("contract", [
+    "Verify each finding independently",
+    "The cited example is one case of that rule",
+    "failing cases beyond the cited example",
+    "valid controls that must keep working",
+    "keep its exact reference and its own disposition",
+])
+def test_fixer_prompt_proves_the_repair_on_related_cases(contract: str) -> None:
+    """A repair of the cited example alone must not satisfy the dispatched prompt."""
+    import tick  # type: ignore[import-untyped]
+
+    text: str = tick.load_prompt_template("fixer", _PROMPT_RENDER_VARIABLES["fixer"])
+    assert contract in " ".join(text.split())
+
+
+def test_review_response_skill_owns_the_shared_investigation_method() -> None:
+    """The fixer prompt names this section; both roles read the same method."""
+    heading = "Investigate the Rule Behind a Finding"
+    text = (SKILLS_ROOT / "review-response-hygiene/SKILL.md").read_text()
+    assert f"## {heading}\n" in text
+    assert heading in " ".join((PROMPTS / "fixer.txt").read_text().split())
+
+
 def test_no_dispatched_engine_can_reach_gh() -> None:
     """GitHub mutation stays on the controller, for every engine and stage.
 

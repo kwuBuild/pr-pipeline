@@ -22,6 +22,13 @@ limits; full-PR review does not require rerunning every successful check.
 The controller supplies the full diff range and discussion context, but its
 structural report checks do not enforce review depth.
 
+A material failure is investigated as a rule, not as one example. The
+[investigation method](../../skills/review-response-hygiene/SKILL.md#investigate-the-rule-behind-a-finding)
+defines how reviewers and fixers find related cases and valid exceptions, and how
+a re-review states the origin of a new blocker or major. This guidance adds no
+report field: `scope`, `explanation` and `evidence` carry the result. The
+controller does not check it.
+
 ## Report content
 
 New dispatches use `report_protocol_version: 2` and the installed

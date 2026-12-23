@@ -11,6 +11,56 @@ The purpose is narrow: prevent the common pattern where the main blocker is
 fixed, but one adjacent source-of-truth, sibling path, or PR-body claim remains
 stale and causes another avoidable review round.
 
+## Investigate the Rule Behind a Finding
+
+A finding usually cites one example. The defect is a rule that the code does not
+enforce. Reviewers use this method before they report a material failure.
+Fixers use it before they edit.
+
+1. **Name the rule and its owner.** Write the violated requirement in one
+   sentence. Find the code that must enforce it, not only the line where the
+   failure appears.
+2. **List the cases that the rule governs.** Include the other callers, modes,
+   input combinations and failure outcomes. When code checks a decision that
+   other code makes, derive the possible and impossible cases from the code
+   that makes the decision.
+3. **Find the valid exceptions.** Include cases that look similar but that the
+   contract permits, such as older data or a special mode.
+4. **Exercise both sides.** Show the failing cases and the valid controls. A
+   simulated fault is acceptable when production can reach it. Say whether the
+   failure was reproduced, derived from the code, or observed in production.
+5. **Stop at the edge of the rule.** A failure with another cause or remedy is a
+   separate finding or repair. Speculative hardening is optional advice.
+
+A reviewer reports all substantiated blockers and majors in the same review.
+Group the cases that share one cause and one remedy.
+
+A fixer repairs the rule at its owner. The proof has three parts:
+
+- The cited example and other failing cases fail before the change and pass after it.
+- The valid controls pass before and after the change.
+- Each finding keeps its exact reference and its own disposition, even when one
+  repair closes several findings.
+
+A patch that handles only the cited example is incomplete when another governed
+case still fails. If the evidence does not support a finding, use the existing
+no-change or unresolved response.
+
+### Origin of a new finding on re-review
+
+Inspect the full PR on every round. When a re-review raises a new blocker or
+major, compare the earlier reviewed head and state one origin:
+
+| Origin | Evidence |
+|---|---|
+| Earlier omission | The earlier reviewed head already fails. |
+| Regression | The earlier reviewed head passes, and a revision fails. Cite the revision. |
+| Incomplete fix | The repair of an earlier finding misses a case of the same rule. Cite that finding's reference. |
+| Not attributable | The earlier head or the evidence is unavailable. Say what is missing. |
+
+The origin explains the history. It does not change the severity, and a late
+valid finding still needs a repair.
+
 ## Revision Rules
 
 1. **Re-check the blocker surface, not just the edited hunk**
@@ -39,8 +89,8 @@ stale and causes another avoidable review round.
 
 ## Revision Pass Checklist
 
-1. Restate each blocker in one sentence.
-2. Name the sibling surfaces implied by that blocker.
+1. Restate each blocker as the violated rule, in one sentence.
+2. Name the related cases and sibling surfaces that the rule governs.
 3. Verify the diff fixes each sibling or explicitly defer it.
 4. Verify the PR body/revision comment still describes the final live change.
 5. Re-run only the checks that actually prove the repaired surface, then report

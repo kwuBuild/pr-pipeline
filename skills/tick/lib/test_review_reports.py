@@ -535,6 +535,19 @@ print(json.dumps(event))
     assert (root / "label").read_text() == pipeline.LABEL_READY_FOR_HUMAN
 
 
+def test_grouped_cases_keep_one_reference_and_separate_repairs_keep_their_own(report):
+    grouped = report["findings"][0]
+    grouped["evidence"] = "- stop with unknown input: accepted\n- stop while running: accepted\n- named target done: valid, stays accepted"
+    grouped["explanation"] += "\n\nPresent in the earlier reviewed head."
+    report["findings"].append(dict(grouped, id="F2", explanation="Introduced by the revision.", evidence="Old entry: rejected."))
+    body = harvest(report)["comment_body"]
+    refs = pipeline.fixer_input_handoff(body, kind="review")["finding_refs"]
+    assert [ref.rsplit(":", 1)[1] for ref in refs] == ["F1", "F2"]
+    for finding in report["findings"]:
+        assert finding["explanation"] in body
+        assert finding["evidence"] in body
+
+
 def test_unknown_report_protocol_retains_custody_without_mutations(report_repo, report):
     root, env = report_repo
     worktree = seed_wrapper(root, env, report, 2)
