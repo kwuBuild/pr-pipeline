@@ -5265,6 +5265,57 @@ def test_execute_reconcile_actions_relabels_when_pr_number_present() -> None:
         relabel_mock.assert_called_once_with("pr", 42, "ai:reviewing", "ai:implemented")
 
 
+@pytest.mark.parametrize("result", [
+    "confirmed", "edit failed", "read failed", "gh unavailable", "malformed",
+    "source remains", "target missing", "already at pickup",
+])
+def test_revert_confirmation_requires_an_observed_label_transition(tmp_path, result):
+    import tick
+
+    scratch = tmp_path / "pr-42"
+    scratch.mkdir()
+    write_stale_review_marker(scratch, pr=42, dispatch_id="review-42")
+    log = tick.TickLog.open(str(tmp_path / "logs"))
+    attempts = tick.Attempts(str(tmp_path))
+    source = "ai:implemented" if result == "already at pickup" else "ai:reviewing"
+    before = {"labels": [{"name": source}]}
+    failure = subprocess.CalledProcessError(1, "gh")
+    after = {
+        "read failed": failure,
+        "gh unavailable": OSError("gh unavailable"),
+        "malformed": {"labels": ["ai:implemented"]},
+        "source remains": {"labels": [{"name": "ai:reviewing"}, {"name": "ai:implemented"}]},
+        "target missing": {"labels": []},
+    }.get(result, {"labels": [{"name": "ai:implemented"}]})
+    with (
+        mock.patch("tick.gh_text", return_value="OPEN"),
+        mock.patch("tick.gh_json", side_effect=[before, after]),
+        mock.patch("tick.gh", side_effect=failure if result == "edit failed" else None) as edit,
+    ):
+        decision = tick._reconcile_one(
+            42, str(scratch), tick._REVIEWER_CONFIG, log, attempts=attempts,
+        )
+        assert [e["action"] for e in log.tail()] == ["revert"]
+        ok = tick._execute_reconcile_actions(
+            [decision], tick._REVIEWER_CONFIG, str(tmp_path), log, attempts,
+        )
+    edit.assert_called_once_with("pr", "edit", "42", "--add-label", "ai:implemented",
+                                 "--remove-label", "ai:reviewing")
+    assert ok == (result != "edit failed")  # Observation never gates dispatch.
+    assert attempts.read(42) == (0 if result == "edit failed" else 1)
+    confirmations = [e for e in log.tail() if e["action"] == "revert_confirmed"]
+    if result != "confirmed":
+        assert not confirmations
+        return
+    [record] = confirmations
+    assert (record["pr"], record["stage"], record["dispatch_id"], record["reason"]) == (
+        42, "review", "review-42", "stale",
+    )
+    assert record["details"] == {
+        "entity": "pr", "from_label": "ai:reviewing", "to_label": "ai:implemented",
+    }
+
+
 def test_execute_reconcile_actions_skips_when_pr_number_missing() -> None:
     """_execute_reconcile_actions must skip items without pr_number.
 

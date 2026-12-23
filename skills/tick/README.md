@@ -2816,13 +2816,17 @@ milestones once without `--follow` if no ending event was seen.
 |---|---|---|
 | `launch` | `launch` | Engine started for the item, with stage and model |
 | `terminal` | `notify_terminal_label` | Item and confirmed label. Include the logged reason for `ai:needs-human-decision` or the round count and limit for `ai:max-iterations`, when available. Give the next action and latest review link. Sum reported cost and duration from the item's `result` events in `events --json` or say they are unknown. |
+| `held_result_published` | `held_result_published` | The tick published the held result and finalized its archive. Report the stage and outcome when available. The watch continues. |
 | `attention` | `kill_failed`, `escalation_comment_retry`, `corrupt_marker_escalate`, `terminal_label_failed`, terminal-target `label_convergence_unverified` | An action failed, its outcome is unconfirmed, or custody was retained. The [event feed contract](../status/EVENTS.md#events-and-confirmation) defines terminal targets and episode rules. An unreadable confirmation says "terminal label not confirmed"; the remote label may already have changed |
 | `stalled` | `engine_stalled` | Item stalled, with `progress_age_seconds` and `seconds_to_deadline` |
 | `startup_failure`, `crash` | `startup_*` failures, `tick_crash` | Loop needs attention |
 | `stopped` | `loop_only_stop`, `loop_target_stop`, `loop_quiescent_stop` | Run finished, with the stop reason |
 
-Tick summaries, heartbeats, cooldowns, retries, and engine results never wake
-the session.
+Tick summaries, heartbeats, cooldowns, retries, requeues and engine result
+observations never wake the session. A held publication can deliver the final
+outcome without a handoff, so it wakes the session. Both `held_result_published`
+and `requeued` end [attention episodes](../status/EVENTS.md#attention-recovery)
+even when the watch filters out the requeue.
 
 **Escalations.** The tick logs `escalate` or `kill_escalate` when it decides
 to escalate, before the action runs. The action can still fail: a failed
