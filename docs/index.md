@@ -46,6 +46,8 @@ for delivery status.
 - [Plugin distribution](designs/2026/09/plugin-distribution.md) defines trust boundaries and independence criteria.
 - [Planning and dependencies](designs/2026/11/planning-and-dependencies.md) proposes how Goals, blockers and operator approval interact.
 - [Interactive planning decision](decisions/2026/12/interactive-planning.md) explains why the operator controls starts.
+- [Local mode](designs/2026/12/local-mode.md) proposes keeping the `ai:` labels on the operator's computer for shared repositories.
+  Its [decision record](decisions/2026/12/local-labels.md) lists the exceptions to earlier rules.
 - [Mission Control](designs/2026/11/mission-control/design.md) describes the monitor and Goals views.
   Its [component inventory](designs/2026/11/mission-control/components.md) defines data sources and display rules.
 

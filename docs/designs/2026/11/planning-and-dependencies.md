@@ -30,6 +30,10 @@ every dependency check.
 
 See [§8](#8-trial-on-this-repository) for the trial behind the examples.
 
+These rules cover repositories that keep their labels on GitHub. The
+[local mode design](../12/local-mode.md) defines the exceptions for a repository
+that keeps them on the operator's computer.
+
 ## 1. Problem and scope
 
 Today `tick` treats every `ai:available` issue as independent. A goal that
