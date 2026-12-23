@@ -444,9 +444,14 @@ harvest may be counting into the same file, and clearing would reset that budget
 and delay its own cap-based cleanup of the scratch just retained.
 
 What publishes is bounded; what stays silent is its complement. Exactly two
-functions run `gh <entity> comment`: `_harvest_one_reviewer` (the reviewer
-verdict, posted directly and gating its relabel — retries use authenticated
-round identity to suppress a landed post) and
+functions run `gh <entity> comment`. `_post_review_comment` publishes verdicts
+and separate review-limit notices. Reviewer harvest checks the round token
+before posting the verdict. Both reviewer harvest and fixer admission check
+the exact notice in trusted history before relabeling. The notice identifies
+the reviewer dispatch or selected fixer source, plus the observed count and
+limit. A retry can recover a missing notice after the review already landed.
+The [operator guide](../../skills/tick/README.md#escalation-publication-coverage)
+describes both retry bounds. The second publisher is
 `_post_harvest_comment` (everything else, under `fix-comment`, `cap-escalation`,
 `transient-escalation`, or `dispatch-escalation`). **Every other terminal
 transition publishes nothing.** The silent set is stated this way round because

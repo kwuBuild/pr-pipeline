@@ -405,18 +405,17 @@ logged as `escalation_comment_failed`.
 **Silent escalations, stated by complement.** The publishing surface is small and
 closed. Exactly two functions in `tick.py` run `gh <entity> comment`:
 
-- `_harvest_one_reviewer` posts the reviewer's verdict directly and gates the
-  relabel on it. This one carries no receipt, unlike every other post: if the
-  post lands and the relabel then fails, the harvest retains the scratch and the
-  next tick reposts the same verdict. The cost is a duplicate comment rather than
-  a wrong label, which is why it has not been receipted — but it is the one
-  publishing path where at-least-once is unbounded rather than bounded to one
-  extra.
+- `_post_review_comment` publishes review verdicts and review-limit notices.
+  Reviewer harvest checks the round token before posting a verdict. Both
+  reviewer harvest and fixer admission check trusted PR history for the same
+  notice before posting. A separate notice keeps the verdict and its finding
+  references intact. A retry can post a missing notice without repeating
+  the verdict.
 - `_post_harvest_comment` posts everything else, under one of four receipted
   kinds: `fix-comment` (implementer `escalate`, fixer `recheck` and `escalate`),
   `cap-escalation` (the attempt cap), `transient-escalation` (exhaustion and the
-  counter-write failure), and `dispatch-escalation` (every pre-launch dispatch
-  escalation).
+  counter-write failure), and `dispatch-escalation` (setup, policy and ambiguous-marker
+  escalations).
 
 **Every other terminal transition publishes nothing.**
 
@@ -587,6 +586,11 @@ dispatch and hold release. A reservation for the current unpublished input
 can be retried under the attempt limit. A published source stays counted.
 The [local iteration cache](data-flow.md#file-based-handoff) cannot authorize
 another round.
+
+When a review still requests changes at the limit or a new fixer input
+would exceed it, the controller posts a [limit notice](../../skills/tick/README.md#comment-trust-and-incomplete-history)
+before relabeling the PR. Retry and failure behavior follows the
+[publication rules](../../skills/tick/README.md#escalation-publication-coverage).
 
 ### Publication before review
 
@@ -768,8 +772,9 @@ rules](data-flow.md#sentinel-tokens). A missing reviewer report needs
 completion evidence before the controller can classify the failure.
 
 **Runaway review/fix loops:** Reviewer and fixer disagree endlessly.
-Mitigation: iteration cap (default 5). At threshold, label transitions to
-`ai:max-iterations` and the developer intervenes.
+The [round budget](#iteration-counter) limits automatic repair. At the limit,
+the controller explains the stop and applies `ai:max-iterations` when changes
+are still needed.
 
 **Stale, failed and hung dispatches.** The controller checks the marker,
 process identity and completion evidence. An expired deadline alone cannot

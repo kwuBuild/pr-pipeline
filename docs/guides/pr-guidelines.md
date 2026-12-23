@@ -613,9 +613,10 @@ anything; the runbook is in the `pr-pipeline:tick` skill README under
 "Markerless in-flight items". Stranding is still cheaper than the alternative,
 which relabelled healthy work and burned down the
 credibility of `ai:needs-human-decision` — the label every custody escalation in
-the tick routes to. The separate `ai:max-iterations` label signals the
-[round cap](../architecture/control-plane.md#iteration-counter). See
-[why custody is not inferred](../architecture/control-plane.md#why-custody-is-not-inferred-and-not-yet-proven).
+the tick routes to. The controller reserves `ai:max-iterations` for the
+[shared round budget](../architecture/control-plane.md#iteration-counter)
+and posts a [limit notice](../../skills/tick/README.md#comment-trust-and-incomplete-history).
+See [why custody is not inferred](../architecture/control-plane.md#why-custody-is-not-inferred-and-not-yet-proven).
 
 Automation transitions (driven by the tick, not by a human):
 
@@ -624,6 +625,7 @@ pr:ai:implemented / ai:revised ──[dispatch reviewer]──▶ pr:ai:reviewin
 pr:ai:reviewing ──[verdict ready_for_human]──▶ pr:ai:ready-for-human
 pr:ai:reviewing ──[verdict changes_requested]──▶ pr:ai:changes-requested
 pr:ai:reviewing ──[changes_requested at iteration cap]──▶ pr:ai:max-iterations
+pr:ai:changes-requested / ai:needs-human-decision ──[fixer admission at limit]──▶ pr:ai:max-iterations
 pr:ai:changes-requested ──[dispatch fixer]──▶ pr:ai:fixing
 pr:ai:fixing ──[revision reported]──▶ pr:ai:revised
 any ──[scope/design question]──▶ ai:needs-human-decision
