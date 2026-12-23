@@ -47,50 +47,52 @@ def comment_cli(offline_tick):
         payload = [entries[:100], entries[101:]]
 elif args[:2] == ["api", "repos/example/project/branches/fix"]:
     payload = {"name": "fix", "protected": False, "commit": {"sha": s["head"]}}
-elif args[:2] == ["api", "graphql"] and "--slurp" not in args:
+elif args[:2] == ["api", "graphql"]:
     values = dict(arg.split("=", 1) for arg in args if "=" in arg)
     query = values["query"]
     def attributed(record, identity):
         return {"id": identity, "url": "https://github.com/example/project/" + identity,
+                "lastEditedAt": None, "editor": None, "includesCreatedEdit": False,
                 "author": record.get("author"), "createdAt": "2026-10-11T12:00:00Z",
                 "updatedAt": "2026-10-11T12:00:00Z", **record}
     if "query Source" in query:
         kind = "pullRequest" if "pullRequest(number:" in query else "issue"
-        record = {"title": "Fix", "body": s["body"], "author": {"login": "operator"}}
+        record = {"title": "Fix", "body": s["body"], "author": {"login": "operator"},
+                  "repository": {"nameWithOwner": values["owner"] + "/" + values["name"]},
+                  "number": int(values["number"]), "timelineItems": {"filteredCount": 0, "nodes": []}}
         payload = {"data": {"repository": {kind: attributed(record, "PR")}}}
     else:
         field = next(name for name in ("closingIssuesReferences", "reviewThreads", "reviews", "comments") if name + "(first:" in query)
-        entries = [attributed(c, "C" + str(i)) for i, c in enumerate(s["history"])] if field == "comments" else []
-        start = int(values.get("cursor", "0"))
-        nodes = entries[start:start + 100]
-        payload = {"data": {"node": {field: {"nodes": nodes, "pageInfo": {
-            "hasNextPage": start + 100 < len(entries), "endCursor": str(start + 100)}}}}}
-elif args[:2] == ["api", "graphql"]:
-    if s.get("fail_history"): raise SystemExit(1)
-    is_review = any("reviews(first:" in arg for arg in args)
-    if is_review and s.get("fail_reviews"): raise SystemExit(1)
-    field = "reviews" if is_review else "comments"
-    entries = [{"id": str(i + 1), "lastEditedAt": None, "editor": None,
-                "createdAt": "2026-10-11T12:00:00Z",
-                "includesCreatedEdit": False, **c}
-               for i, c in enumerate(s.get("reviews", []) if is_review else s["history"])]
-    chunks = [entries[i:i+100] for i in range(0, len(entries), 100)] or [[]]
-    payload = []
-    for i, chunk in enumerate(chunks):
-        total = len(entries)
-        if i and s.get("delete_between_pages"):
-            # Offset traversal loses the review at position 101 after deletion.
-            chunk = entries[101:]
-            total -= 1
-        payload.append({"data": {"repository": {"pullRequest": {field: {
-            "totalCount": total, "nodes": chunk,
-            "pageInfo": {"hasNextPage": i < len(chunks) - 1,
-                         "endCursor": "cursor-" + str(i) if chunk else None}}}}}})
-    reads = s.get(field + "_reads", 0)
-    s[field + "_reads"] = reads + 1
-    path.write_text(json.dumps(s))
-    if reads % 2 and s.get("replace_between_reads") and entries:
-        payload[0]["data"]["repository"]["pullRequest"][field]["nodes"][0]["body"] += " changed"
+        records = s["history"] if field == "comments" else s.get(field, [])
+        entries = [attributed(c, str(i + 1)) for i, c in enumerate(records)]
+        if field == "reviews":
+            for entry in entries:
+                entry.setdefault("commit", None)
+        if "--slurp" not in args:
+            start = int(values.get("cursor", "0"))
+            nodes = entries[start:start + 100]
+            payload = {"data": {"node": {field: {"totalCount": len(entries), "nodes": nodes, "pageInfo": {
+                "hasNextPage": start + 100 < len(entries), "endCursor": str(start + 100)}}}}}
+        else:
+            if s.get("fail_history"): raise SystemExit(1)
+            if field == "reviews" and s.get("fail_reviews"): raise SystemExit(1)
+            chunks = [entries[i:i+100] for i in range(0, len(entries), 100)] or [[]]
+            payload = []
+            for i, chunk in enumerate(chunks):
+                total = len(entries)
+                if i and s.get("delete_between_pages"):
+                    # Offset traversal loses the review at position 101 after deletion.
+                    chunk = entries[101:]
+                    total -= 1
+                payload.append({"data": {"repository": {"pullRequest": {field: {
+                    "totalCount": total, "nodes": chunk,
+                    "pageInfo": {"hasNextPage": i < len(chunks) - 1,
+                                 "endCursor": "cursor-" + str(i) if chunk else None}}}}}})
+            reads = s.get(field + "_reads", 0)
+            s[field + "_reads"] = reads + 1
+            path.write_text(json.dumps(s))
+            if reads % 2 and s.get("replace_between_reads") and entries:
+                payload[0]["data"]["repository"]["pullRequest"][field]["nodes"][0]["body"] += " changed"
 elif args[:2] == ["pr", "comment"]:
     s.setdefault("posted", []).append(pathlib.Path(args[args.index("--body-file") + 1]).read_text())
     path.write_text(json.dumps(s))
@@ -198,12 +200,10 @@ def test_cli_latest_forgery_cannot_replace_trusted_fixer_prompt(comment_cli):
     [prompt] = list(root.rglob("prompt.txt"))
     assert "TRUSTED FINDINGS" in prompt.read_text()
     assert "FORGED INSTRUCTIONS" not in prompt.read_text()
-    # The full evidence retains the outsider's words without selecting them.
     [context_file] = list(root.rglob("discussion.json"))
-    discussion = json.loads(context_file.read_text())
-    forged = discussion["pr"]["comments"][-1]
-    assert forged["author"]["login"] == "outsider"
-    assert "FORGED INSTRUCTIONS" in "".join(forged["bodyParts"])
+    [eligible] = json.loads(context_file.read_text())["pr"]["comments"]
+    assert "".join(eligible["bodyParts"]) == data["history"][-2]["body"]
+    assert "FORGED INSTRUCTIONS" not in context_file.read_text()
     marker = json.loads(prompt.with_name("dispatch.json").read_text())
     assert marker["review_sha256"] == hashlib.sha256(data["history"][-2]["body"].encode()).hexdigest()
     calls = [json.loads(line) for line in Path(str(state) + ".calls").read_text().splitlines()]
@@ -451,6 +451,29 @@ def test_cli_unmarked_approved_comment_dispatches_fixer(comment_cli, author):
         marker["review_handoff"]["identity"] + ":C1"]
 
 
+def test_cli_operator_note_retries_one_reservation_without_additional_reviewers(comment_cli):
+    root, state, env = comment_cli
+    note = "Please address this operator note."
+    data = json.loads(state.read_text())
+    data["history"] = [{**comment(note, "operator"), "id": "operator-note"},
+                       comment("EXCLUDED-foreign-followup", "outsider")]
+    state.write_text(json.dumps(data))
+    receipt = root / ".claude/worktrees/.receipts/pr-12-approved-inputs.json"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    # A previous dispatch reserved this source before a pre-launch crash.
+    receipt.write_text(json.dumps(["id:operator-note"]))
+    run_comment_tick(root, env)
+    assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_FIXING]
+    [marker_file] = list(root.rglob("dispatch.json"))
+    marker = json.loads(marker_file.read_text())
+    digest = hashlib.sha256(note.encode()).hexdigest()
+    assert marker["review_handoff"]["finding_refs"] == [digest + ":C1"]
+    assert marker["review_sha256"] == digest
+    assert json.loads(receipt.read_text()) == ["id:operator-note"]
+    assert note in marker_file.with_name("prompt.txt").read_text()
+    assert "EXCLUDED-foreign-followup" not in next(root.rglob("discussion.json")).read_text()
+
+
 def test_cli_non_approved_comment_is_never_fixer_input(comment_cli):
     root, state, env = comment_cli
     approve(env, ["alice"])
@@ -567,7 +590,7 @@ def test_unmarked_approved_fix_counts_one_review_round():
     assert pipeline.count_review_rounds(
         [comment(review), comment(review_fix)], trusted_author="test-owner") == 1
     assert pipeline.fixer_original_review(
-        history, fix, trusted_author="test-owner") == approved
+        history, fix, trusted_author="test-owner", approved_reviewers=["alice"]) == approved
     handoff = pipeline.fixer_input_handoff(approved)
     assert handoff["finding_refs"] == [digest + ":C1"]
     assert pipeline.review_reports.valid_handoff(handoff)
@@ -659,6 +682,7 @@ def test_cli_held_pr_without_newer_approved_comment_stays_held(comment_cli, labe
     assert json.loads(state.read_text())["pr_labels"] == labels
     assert not list(root.rglob("dispatch.json"))
     assert '"action": "resume"' not in "".join(p.read_text() for p in root.rglob("*.jsonl"))
+    assert not list(root.rglob("pr-12-approved-inputs.json"))
 
 
 @pytest.mark.parametrize("value", ['"alice"', '["not a login"]', '[7]'])
@@ -724,6 +748,27 @@ def test_cli_approved_input_identity_is_pinned_before_launch(comment_cli):
     assert pipeline.valid_marker(marker, expected_stage="fix")
 
 
+@pytest.mark.parametrize("with_identity", [True, False])
+def test_rereview_cannot_restore_revoked_author_through_pin(comment_cli, with_identity):
+    root, state, env = comment_cli
+    body = "EXCLUDED-pinned-note" * 1500
+    source = {**comment(body, "alice"), "id": "C1"}
+    fix = pipeline.render_fix_comment(
+        action="recheck", label=pipeline.LABEL_REVISED, sentinel=pipeline.SENTINEL_NO_CHANGES,
+        no_change_round="e" * 64, review_sha256=hashlib.sha256(body.encode()).hexdigest(),
+        approved_input_sha256=pipeline.approved_input_identity(source) if with_identity else "")
+    data = json.loads(state.read_text())
+    data.update(pr_labels=[pipeline.LABEL_REVISED], history=[
+        source, {**comment(fix, "operator"), "id": "fix-summary"}])
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_REVISED]
+    assert not (root / ".claude/worktrees/pr-12").exists()
+    logs = "".join(p.read_text() for p in (root / ".claude/worktrees/.tick-log").glob("*.jsonl"))
+    assert "fixer report, original review or head missing or mismatched" in logs
+    assert "EXCLUDED-pinned-note" not in logs
+
+
 def test_original_approved_input_requires_pinned_identity():
     body = pipeline.REVIEW_MARKER + "\nPlease continue."
     source = {**comment(body, "alice"), "id": "C1"}
@@ -732,12 +777,16 @@ def test_original_approved_input_requires_pinned_identity():
         review_sha256=hashlib.sha256(body.encode()).hexdigest(),
         approved_input_sha256=hashlib.sha256(b"id:C1").hexdigest())
     history = [source, comment(fix)]
-    assert pipeline.fixer_original_review(history, fix, trusted_author="test-owner") == body
+    def resolve():
+        return pipeline.fixer_original_review(
+            history, fix, trusted_author="test-owner", approved_reviewers=["alice"])
+
+    assert resolve() == body
     source["includesCreatedEdit"] = "unknown"
-    assert pipeline.fixer_original_review(history, fix, trusted_author="test-owner") == ""
+    assert resolve() == ""
     source["includesCreatedEdit"] = False
     source["id"] = "C2"
-    assert pipeline.fixer_original_review(history, fix, trusted_author="test-owner") == ""
+    assert resolve() == ""
 
 
 @pytest.mark.parametrize("label", [pipeline.LABEL_NEEDS_HUMAN, pipeline.LABEL_CHANGES_REQUESTED])
@@ -827,21 +876,45 @@ def test_cli_untrusted_or_inactive_submitted_review_keeps_hold(comment_cli, faul
 
 
 @pytest.mark.parametrize("state", [[], {}, None, "UNKNOWN"])
-def test_submitted_review_malformed_state_refuses_history(monkeypatch, state):
+def test_submitted_review_malformed_state_refuses_history(state):
     review = {**comment("Continue", "alice"), "state": state}
-    monkeypatch.setattr(tick, "_comment_history_snapshot",
-                        lambda number, reviews=False: [review] if reviews else [])
     with pytest.raises(ValueError, match="state"):
-        tick._fixer_input_history_snapshot(12)
+        tick._ordered_fixer_inputs([], [review])
 
 
 def test_second_approved_history_read_validates_types_before_equality(monkeypatch):
     entry = comment("Continue", "alice")
     snapshots = iter([[entry], [{**entry, "includesCreatedEdit": 0}]])
-    monkeypatch.setattr(tick, "_fixer_input_history_snapshot", lambda number: next(snapshots))
+    monkeypatch.setattr(tick, "_comment_history_snapshot",
+                        lambda number, reviews=False: [] if reviews else next(snapshots))
     assert tick._read_comment_history(
         12, phase="dispatch", stage="fix", tick_log=None, trusted_author="operator",
         include_reviews=True, approved_reviewers=["alice"]) is None
+
+
+@pytest.mark.parametrize("change", ["author", "provenance", "state", "created", "order"])
+def test_dispatch_compares_unfiltered_records_before_review_ordering(monkeypatch, change):
+    comments = [{**comment("Note", "alice"), "id": "C", "createdAt": "2026-01-03T00:00:00Z"}]
+    reviews = [{**comment("Finding", "alice"), "id": f"R{day}", "state": "COMMENTED",
+                "createdAt": "2025-12-01T00:00:00Z", "submittedAt": f"2026-01-0{day}T00:00:00Z"}
+               for day in (2, 1)]
+    confirmed = {"comments": comments, "reviews": reviews}
+    monkeypatch.setattr(tick, "_comment_history_snapshot",
+                        lambda number, reviews=False: confirmed["reviews" if reviews else "comments"])
+    discussion = json.loads(json.dumps(confirmed))
+    if change == "author":
+        discussion["comments"][0]["author"] = {"login": "outsider"}
+    elif change == "provenance":
+        discussion["comments"][0]["includesCreatedEdit"] = 0
+    elif change == "state":
+        discussion["reviews"][0]["state"] = "DISMISSED"
+    elif change == "created":
+        discussion["reviews"][0]["createdAt"] = "2025-12-02T00:00:00Z"
+    else:
+        discussion["reviews"].reverse()
+    assert tick._read_comment_history(
+        12, phase="dispatch", stage="fix", tick_log=None, trusted_author="operator",
+        include_reviews=True, approved_reviewers=["alice"], discussion_pr=discussion) is None
 
 
 @pytest.mark.parametrize("source_kind", ["submitted", "marked_comment"])

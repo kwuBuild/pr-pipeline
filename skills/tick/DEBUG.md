@@ -725,7 +725,10 @@ jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-l
   number is the per-item launch backstop, which escalates that item (see README
   "Prompt-bound skills")
 - Reviewer/fixer context: inspect the prompt's `.pr-pipeline-context-*/discussion.json`
-  and any selected-report files in the stage worktree. `bodyParts`, `diffHunkParts`
+  and any selected-report files in the stage worktree. They contain eligible
+  text only. Check `discussion_filtered` for omission counts. If dispatch
+  refuses a governing source, verify its repository, author, last body editor
+  and latest title change on GitHub. `bodyParts`, `diffHunkParts`
   and `textParts` concatenate without separators. A required read/page or file
   failure logs its cause as a dispatch `skip` and retains the pickup label for
   retry. See the [governing-context contract](README.md#governing-context-the-fixer-is-handed)

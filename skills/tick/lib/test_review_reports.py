@@ -752,13 +752,4 @@ if a[:2] == ["pr", "comment"]:
     sys.exit(0)
 if a[:2] == ["pr", "edit"] and (root / "fail-label").exists():
     sys.exit(1)
-if a[:2] == ["api", "graphql"] and "--slurp" in a:
-    nodes = [{"id": str(i), "body": body, "author": {"login": "test-owner"},
-              "lastEditedAt": None, "editor": None, "includesCreatedEdit": False}
-             for i, body in enumerate(reports)]
-    print(json.dumps([{"data": {"repository": {"pullRequest": {"reviews": {"totalCount": 0, "nodes": [],
-            "pageInfo": {"hasNextPage": False, "endCursor": None}}, "comments": {
-        "totalCount": len(nodes), "nodes": nodes,
-        "pageInfo": {"hasNextPage": False, "endCursor": "end" if nodes else None}}}}}}]))
-    sys.exit(0)
 '''

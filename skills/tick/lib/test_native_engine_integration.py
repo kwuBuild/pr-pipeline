@@ -112,9 +112,9 @@ def test_real_isolated_codex_dispatch_reads_installed_support(native_fixture, mo
     monkeypatch.setattr(tick, "git", fixture_git)
     monkeypatch.setattr(tick, "gh_text", lambda *args: "main" if "baseRefName" in args else head)
     monkeypatch.setattr(tick, "gh_json", lambda *args, **kwargs: comment_pages([]))
-    monkeypatch.setattr(tick, "_read_pr_discussion", lambda *args, **kwargs: {
-        "pr": {"title": "fixture", "body": ""}, "issues": [],
-    })
+    monkeypatch.setattr(tick, "_read_pr_discussion", lambda *args, **kwargs: (
+        {"pr": {"title": "fixture", "body": ""}, "issues": []}, [],
+    ))
     monkeypatch.setattr(tick, "relabel", lambda *args, **kwargs: None)
     monkeypatch.setattr(tick, "_publish_marker_or_revert", lambda **kwargs: True)
     monkeypatch.setattr(native_skills, "REVIEW_SKILLS", ("pipeline-skill-probe",))
