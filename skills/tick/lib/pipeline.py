@@ -96,12 +96,13 @@ def validate_target_context(
     *,
     cwd: str | Path,
     env: Mapping[str, str] | None = None,
-) -> None:
-    """Refuse destinations that differ in the actual Git execution context.
+) -> frozenset[str]:
+    """Return the validated fetch and push URLs in the actual Git context.
 
     Unlike startup resolution, this stays in ``cwd``. Engines must supply their
     child environment too, because Git's effective URLs depend on both inputs.
-    Only local Git configuration is read; no transport is opened.
+    Only local Git configuration is read. A mismatched destination raises
+    ValueError before the caller gets any URL to use in transport settings.
     """
     result = subprocess.run(
         ["bash", str(Path(__file__).resolve().parents[1] / "resolve-target.sh"),
@@ -110,6 +111,10 @@ def validate_target_context(
     )
     if result.returncode:
         raise ValueError(result.stderr.strip())
+    urls = result.stdout.splitlines()
+    if len(urls) < 2 or not all(urls):
+        raise ValueError("missing validated fetch or push URL")
+    return frozenset(urls)
 
 
 # Verdict values the Codex reviewer emits (pinned by review-schema.json).
@@ -2163,6 +2168,7 @@ _CONFIG_KEYS = (
     "checklist_paths",
     "verify_tools",
     "base_ref",
+    "git_transport",
     "permission_mode",
     "engine_settings",
     "max_in_flight",
@@ -2292,6 +2298,7 @@ class ResolvedConfig:
             a malformed value, which lands in :attr:`errors` instead.
         base_ref: The pinned base branch name. ``""`` means "resolve the
             target's default branch" and is not malformed.
+        git_transport: Git protocol for controller fetches and publication.
         permission_mode: The engine ``--permission-mode`` value.
         engine_settings: The implementer and fixer ``--settings`` value: a
             JSON object or an absolute path to a settings file. ``""`` omits
@@ -2378,6 +2385,7 @@ class ResolvedConfig:
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
     repo_configured: bool = False
+    git_transport: str = "https"
     engine_settings: str = ""
     approved_reviewers: tuple[str, ...] = ()
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
@@ -3046,6 +3054,13 @@ def resolve_config(
     if problem:
         errors.append(problem)
 
+    git_transport, problem = _resolve_string(
+        _pick(layers, "git_transport"), "git_transport", "https",
+        lambda v: v in ("https", "ssh"),
+    )
+    if problem:
+        errors.append(problem)
+
     permission_mode, problem = _resolve_string(
         _pick(layers, "permission_mode"), "permission_mode",
         _PERMISSION_MODES[0], lambda v: v in _PERMISSION_MODES,
@@ -3124,6 +3139,7 @@ def resolve_config(
         checklist_paths=checklist_paths,
         verify_tools=verify_tools,
         base_ref=base_ref,
+        git_transport=git_transport,
         permission_mode=permission_mode,
         engine_settings=engine_settings,
         max_in_flight=max_in_flight,

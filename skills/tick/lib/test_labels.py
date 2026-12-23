@@ -12,6 +12,8 @@ from pathlib import Path
 import pipeline
 import pytest
 
+from test_smoke_loop import install_remote_head
+
 
 @pytest.fixture
 def label_repo(tmp_path, monkeypatch):
@@ -26,6 +28,7 @@ def label_repo(tmp_path, monkeypatch):
     shutil.copytree(Path(__file__).resolve().parents[1], install)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    install_remote_head(bin_dir, "upstream")
     gh = bin_dir / "gh"
     gh.write_text(f"#!{sys.executable}\n" + GH_DOUBLE)
     gh.chmod(0o755)

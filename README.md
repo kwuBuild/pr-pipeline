@@ -170,7 +170,9 @@ puts a second provider's review between the code and you.
 - [Claude Code](https://code.claude.com/docs), with its CLI `claude` on `PATH`.
 - [Codex CLI](https://github.com/openai/codex) `codex` on `PATH`.
 - [GitHub CLI](https://cli.github.com/) `gh`, logged in to an account with
-  write access to the target repository.
+  write access to the target repository. The tick checks Git read access at
+  startup and uses HTTPS with this login by default. To use SSH, set
+  [`git_transport`](skills/tick/README.md#git-access-at-startup) once.
 - `git`, `jq`, and Python 3.11 or later. The pipeline uses only the Python
   standard library.
 

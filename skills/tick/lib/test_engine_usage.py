@@ -14,6 +14,7 @@ from unittest import mock
 import pytest
 
 from conftest import implementer_harvest_decision
+from test_smoke_loop import install_remote_head
 
 
 @pytest.fixture
@@ -76,6 +77,7 @@ def offline_tick_repo(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     )
     bin_dir = repo / "bin"
     bin_dir.mkdir()
+    install_remote_head(bin_dir)
     gh = bin_dir / "gh"
     gh.write_text(
         f"#!{sys.executable}\n"
