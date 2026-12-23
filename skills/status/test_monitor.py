@@ -1,9 +1,12 @@
 """Read-only Mission Control boundaries and status rules."""
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -13,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 import monitor
+import pipeline
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "skills/tick/pr-pipeline.sh"
@@ -63,6 +67,18 @@ def test_launcher_get_gate(server):
     assert request(server, "/../dispatch.json")[0] == 404
     for method in ("POST", "HEAD", "OPTIONS"):
         assert request(server, method=method)[0] >= 400
+
+
+def test_occupied_port_gives_one_line_before_any_collection(target):
+    with socket.create_server(("127.0.0.1", 0)) as occupied:
+        port = str(occupied.getsockname()[1])
+        result = subprocess.run(["pr-pipeline", "monitor", "--port", port], capture_output=True,
+                                text=True, timeout=30)
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert len(result.stderr.splitlines()) == 1 and "Traceback" not in result.stderr
+    assert port in result.stderr and "--port 0" in result.stderr
+    assert not (target.parent / "calls").exists()
 
 
 def test_two_tabs_share_reads_and_failed_github_is_unknown(server, target):
@@ -310,6 +326,56 @@ def test_stage_order(kind, labels, children, actor, closing, expected):
     item = dict(kind=kind, labels=["ai:" + v for v in labels], children=children,
                 actor=actor, closing=closing)
     assert monitor.stage(item, "me", monitor.WORKFLOW) == expected
+
+
+def test_every_workflow_label_has_one_station_or_planning_meaning():
+    # A new pipeline label fails here until someone decides where the page puts it.
+    placed = [label for labels in monitor.STATIONS.values() for label in labels]
+    assert sorted([*placed, *monitor.PLANNING]) == sorted(pipeline.WORKFLOW_LABELS)
+
+
+def test_a_renamed_pipeline_label_keeps_its_meaning(monkeypatch):
+    # Load the monitor against a pipeline whose labels all have other names.
+    # Any label name written into the monitor again loses its meaning here.
+    source = Path(pipeline.__file__).read_text()
+    source, count = re.subn(r'^(LABEL_\w+ = "ai:)', r"\1new-", source, flags=re.M)
+    assert count == len(pipeline.WORKFLOW_LABELS)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    renamed_pipeline = load_module("pipeline", pipeline.__file__, source, monkeypatch)
+    renamed = load_module("renamed_monitor", monitor.__file__, Path(monitor.__file__).read_text(), monkeypatch)
+    names = {label: label.replace("ai:", "ai:new-") for label in pipeline.WORKFLOW_LABELS}
+    assert set(names.values()) == renamed_pipeline.WORKFLOW_LABELS
+
+    for kind in ("issue", "pr"):
+        for first in names:
+            for second in names:
+                item = dict(kind=kind, children=0, actor="me", closing=[])
+                assert (renamed.stage(dict(item, labels=[names[first], names[second]]), "me")
+                        == monitor.stage(dict(item, labels=[first, second]), "me"))
+    for label in names:
+        for kind, stage in (("terminal", "review"), ("review_handoff", "review"), ("revision_handoff", "fix")):
+            event = dict(event=kind, stage=stage, entity="pr", number=3)
+            assert (accepts(renamed, dict(event, details={"label": names[label]}))
+                    == accepts(monitor, dict(event, details={"label": label})))
+        for target in names:
+            for stage in ("implement", "review", "fix"):
+                event = dict(event="requeued", stage=stage, number=3,
+                             entity="issue" if stage == "implement" else "pr")
+                assert (accepts(renamed, dict(event, details=dict(from_label=names[label], to_label=names[target])))
+                        == accepts(monitor, dict(event, details=dict(from_label=label, to_label=target))))
+
+
+def test_page_receives_every_label_name_it_uses(server):
+    page = request(server)[2].decode()
+    state = wait_state(server, lambda s: "labels" in s)
+    used = set(re.findall(r"\bdata\.labels\.(\w+)", page))
+    assert used and used == set(state["labels"])
+    assert not [label for label in pipeline.WORKFLOW_LABELS if label in page]
+    assert state["labels"] == dict(
+        available=pipeline.LABEL_AVAILABLE, revised=pipeline.LABEL_REVISED,
+        hold=pipeline.LABEL_NEEDS_HUMAN, round_limit=pipeline.LABEL_MAX_ITERATIONS,
+        planning=["ai:goal", "ai:planned", "ai:proposed"],
+        pickup=["ai:available", "ai:changes-requested", "ai:implemented", "ai:revised"])
 
 
 def test_parked_stage_tracks_vocabulary_between_github_reads(tmp_path):
@@ -958,6 +1024,22 @@ def test_stop_reaps_hung_github_without_blocking_local_snapshots(target):
 
 
 # --- Helpers ---
+
+
+def load_module(name, path, source, monkeypatch):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(compile(source, path, "exec"), module.__dict__)
+    return module
+
+
+def accepts(module, event):
+    try:
+        module.validate_recovery(event)
+        return True
+    except ValueError:
+        return False
 
 
 def attention_event(entity, stage):

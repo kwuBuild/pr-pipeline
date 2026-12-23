@@ -6,6 +6,11 @@ const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 
 const script = readFileSync(join(__dirname, "monitor.html"), "utf8").match(/<script>([\s\S]*?)<\/script>/)[1];
+// These are not the pipeline's names. The page must use the names that the server sends.
+const labels = {
+  available: "ai:t-available", revised: "ai:t-revised", hold: "ai:t-hold", round_limit: "ai:t-rounds",
+  planning: ["ai:t-goal"], pickup: ["ai:t-available", "ai:t-revised"]
+};
 const result = {
   id: "retry", generation: 0, ts: 5, entity: "pr", number: 7, stage: "review", dispatch_id: "d",
   event: "result", message: "PR result", details: { duration_ms: 1000, reported_cost: { amount: 1.25, unit: "USD" } }
@@ -41,6 +46,30 @@ test("the sheet shows the retained boundary and counts each dispatch once", () =
   assert.match(detailFor([], [result, updated]), /Duration 500 ms/);
   assert.match(detailFor([], [result, { ...retry, dispatch_id: null }]), /Duration 2000 ms/);
   assert.match(detailFor([], []), /Duration unknown ms/);
+});
+
+test("the sheet gives labels the meaning that the server names", () => {
+  const vocabulary = ["ai:t-hold", "ai:t-revised", "ai:t-active"];
+  const held = detailFor([], [{ ...result, event: "terminal",
+    details: { label: "ai:t-hold", reason: "Operator must choose" } }],
+    { stage: "Needs decision", labels: ["ai:t-hold", "ai:t-goal", "ai:t-other"] }, { vocabulary });
+  assert.match(held, /ai:t-hold · hold</);
+  assert.match(held, /ai:t-goal</);
+  assert.match(held, /ai:t-other · unknown</);
+  assert.match(held, /<small>Operator must choose<\/small>/);
+
+  const active = { stage: "Reviewing", labels: ["ai:t-active", "ai:t-revised"] };
+  const reviewing = detailFor([], [], active, { vocabulary, in_flight: ["Reviewing"] });
+  assert.match(reviewing, /Re-review/);
+  assert.match(reviewing, /Extra label/);
+  const alone = detailFor([], [], { ...active, labels: ["ai:t-active"] }, { vocabulary, in_flight: ["Reviewing"] });
+  assert.doesNotMatch(alone, /Re-review|Extra label/);
+
+  const queued = detailFor([], [], { kind: "issue", labels: ["ai:t-available"], actor: "octo" });
+  assert.match(queued, /ai:t-available added by octo/);
+  assert.match(queued, /Label actor octo/);
+  const limit = { ...result, event: "terminal", details: { label: "ai:t-rounds", rounds: 3, max_iterations: 3 } };
+  assert.match(detailFor([], [limit]), /Round 3 of 3/);
 });
 
 test("the alarm strip announces a failed read once and rearms after recovery", () => {
@@ -96,7 +125,7 @@ test("the strip updates a continuous stall silently and announces each new incid
   const state = {
     sources: { GitHub: { status: "ok" } }, unavailable: [], loop: { reason: "record_missing" },
     schedule: { text: "No tick evidence" }, outcome: { text: "Tick outcome unknown" },
-    items: { "pr-7": { kind: "pr", number: 7, title: "PR" } },
+    items: { "pr-7": { kind: "pr", number: 7, title: "PR" } }, labels,
     events: [], attention: {}, in_flight: [], your_turn: [], engines: []
   };
   const stall = { key: "pr-7", kind: "stalled", dispatch_id: "one", text: "Stalled 31 min" };
@@ -125,7 +154,7 @@ test("the task list preserves an unknown total while showing the affected issue"
   const issue = { kind: "issue", number: 2, title: "Check login", stage: "Unknown", labels: ["ai:available"] };
   const state = {
     repo: "example/consumer", items: { "issue-2": issue }, events: [], engines: [], attention: {},
-    in_flight: [], your_turn: [], stations: { Queued: ["ai:available"] }, counts: { tasks: null },
+    in_flight: [], your_turn: [], labels, stations: { Queued: ["ai:available"] }, counts: { tasks: null },
     sources: { GitHub: { status: "ok" }, Events: { status: "ok" }, "Operator configuration": { status: "failed" } }
   };
   render(state);
@@ -141,8 +170,8 @@ test("the task list preserves an unknown total while showing the affected issue"
 
 test("the crowd preview reports a single hidden alarm", () => {
   const rows = [1, 2, 3].map(n => ({ key: "pr-" + n, level: n < 3 ? "alarm" : "waiting", labels: [] }));
-  const preview = runInNewContext(script + '\ntokens("Reviewing", rows, 2).value', {
-    rows, AbortSignal, matchMedia: () => ({}), fetch: () => new Promise(() => {}),
+  const preview = runInNewContext(script + '\ndata = { labels }; tokens("Reviewing", rows, 2).value', {
+    rows, labels, AbortSignal, matchMedia: () => ({}), fetch: () => new Promise(() => {}),
     document: { addEventListener() {}, getElementById: () => ({}) }
   });
   assert.match(preview, /1 alarm not shown/);
@@ -151,15 +180,16 @@ test("the crowd preview reports a single hidden alarm", () => {
 
 // --- Helpers ---
 
-function detailFor(issues, events) {
+function detailFor(issues, events, item = {}, overrides = {}) {
   // Keep the first fetch pending. Drive the shipped index and detail renderer
   // with an API fixture and capture the HTML where the browser would insert it.
   const sheet = { contains: () => false, querySelectorAll: () => [] };
   const state = {
     repo: "example/consumer", now: 10, events, engines: [], attention: {}, in_flight: [], your_turn: [],
     sources: { GitHub: { status: "ok" }, Events: { status: "ok" } },
-    items: { "pr-7": { kind: "pr", number: 7, title: "PR", issues, handoffs: events.includes(handoff) ? [2] : [] } },
-    reader: { oldest_retained_at: events[0]?.ts, history_complete: true }
+    items: { "pr-7": { kind: "pr", number: 7, title: "PR", issues, handoffs: events.includes(handoff) ? [2] : [],
+      ...item } },
+    reader: { oldest_retained_at: events[0]?.ts, history_complete: true }, labels, ...overrides
   };
   runInNewContext(script + '\ndata = state; selected = "pr-7"; indexTasks(); detail();', {
     state, AbortSignal, matchMedia: () => ({}), fetch: () => new Promise(() => {}),

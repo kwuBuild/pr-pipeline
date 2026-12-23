@@ -330,7 +330,7 @@ function tokens(stage,rows,limit) {
     const cond=t.engine?.condition;
     const minutes=cond?.text.match(/(\d+) min/)?.[1];
     const hint=t.attention?"attn":minutes?minutes+"m":
-      t.level==="unknown"?"?":t.labels.includes("ai:revised")?"re":t.level==="alarm"?"alarm":"";
+      t.level==="unknown"?"?":t.labels.includes(data.labels.revised)?"re":t.level==="alarm"?"alarm":"";
     return html`<button class="${t.level}" data-task="${t.key}" id="map-${t.key}"
       title="${t.stage} · ${t.attention?"Attention":cond?.text||t.level}" aria-label="${name(t)}: ${t.title}, ${t.stage}, ${t.level}">
       ${glyph(t.level,t.attention?"attention":cond?.breathing?"breathing":cond?.dot?"dot":cond?.dim?"dim":"")}${label(t.key)}${hint?" · "+hint:""}</button>`;
@@ -412,13 +412,13 @@ function flags(t) {
   if(t.attention)flags.push("Attention · "+t.attention.join(", "));
   if(t.stage==="Needs decision"){
     if(t.engine?.classification==="live"&&!t.engine.condition.text.includes("unavailable"))flags.push("Held, engine still running");
-    if(t.terminal?.details.label==="ai:needs-human-decision"&&t.terminal.details.reason)flags.push(t.terminal.details.reason);
+    if(t.terminal?.details.label===data.labels.hold&&t.terminal.details.reason)flags.push(t.terminal.details.reason);
   }
   if(t.stage==="Unsupported workflow label")flags.push("This item type and label combination is not dispatched");
   if(t.stage==="Parked")flags.push("No dispatch query selects these labels");
-  if(t.labels.includes("ai:revised"))flags.push("Re-review");
-  if(data.in_flight.includes(t.stage)&&t.labels.some(v=>["ai:available","ai:implemented","ai:changes-requested","ai:revised"].includes(v)))flags.push("Extra label");
-  if(t.actor)flags.push("ai:available added by "+t.actor);
+  if(t.labels.includes(data.labels.revised))flags.push("Re-review");
+  if(data.in_flight.includes(t.stage)&&t.labels.some(v=>data.labels.pickup.includes(v)))flags.push("Extra label");
+  if(t.actor)flags.push(data.labels.available+" added by "+t.actor);
   for(const [repo,n] of t.closing||[]) flags.push("Open closing PR · "+repo+"#"+n);
   if(t.retry)flags.push(html`${t.retry.event} · ${t.retry.details.domain} · ${stamp(t.retry.ts)} · until ${stamp(t.retry.details.cooldown_until)}`);
   if(t.children)flags.push(t.children+" sub-issues");
@@ -428,8 +428,8 @@ function flags(t) {
   return flags.map(f=>html`<small>${f}</small>`);
 }
 function chips(t){
-  return t.labels.map(l=>html`<span class="chip mono">${l}${l==="ai:needs-human-decision"?" · hold":
-   ["ai:planned","ai:goal","ai:proposed"].includes(l)?"":!data.vocabulary?" · vocabulary unavailable":
+  return t.labels.map(l=>html`<span class="chip mono">${l}${l===data.labels.hold?" · hold":
+   data.labels.planning.includes(l)?"":!data.vocabulary?" · vocabulary unavailable":
    data.vocabulary.includes(l)?"":" · unknown"}</span>`);
 }
 function progress(t) {
@@ -567,7 +567,7 @@ function detail() {
   if(!t)return;
   const counter=data.records?.counters[t.key];
   const review=t.events.findLast(e=>e.event==="review_handoff")?.details;
-  const round=t.events.findLast(e=>e.event==="review_handoff"||e.event==="terminal"&&e.details.label==="ai:max-iterations")?.details;
+  const round=t.events.findLast(e=>e.event==="review_handoff"||e.event==="terminal"&&e.details.label===data.labels.round_limit)?.details;
   const findings=review?.finding_counts;
   const row=t.engine;
   fill("detail",html`<h2 id="heading" tabindex="-1" class="pad">${taskTitle(t)}</h2>
@@ -576,7 +576,7 @@ function detail() {
    <div class="item">${chips(t)} ${flags(t)}</div>
    ${(t.issues||[]).map(n=>html`<a href="https://github.com/${data.repo}/issues/${n}" target="_blank" rel="noopener noreferrer">Issue #${n} ↗</a> `)}
    <p class="small pad">Author eligibility unknown · provider cooldown applicability unknown. This view cannot verify an existing loop’s configuration.</p>
-   ${t.kind==="issue"&&t.labels.includes("ai:available")?html`<p>Label actor ${t.actor} · standalone operator ${data.operator} · sub-issues ${t.children}</p>`:""}
+   ${t.kind==="issue"&&t.labels.includes(data.labels.available)?html`<p>Label actor ${t.actor} · standalone operator ${data.operator} · sub-issues ${t.children}</p>`:""}
    ${t.kind==="pr"?html`<p>PR pickup actor unknown</p>`:""}
    <h3>Local evidence</h3>
    <div class="module">${progress(t)}${badge(t)}${deadline(t)}

@@ -19,6 +19,8 @@ It cannot start or stop work, change labels, or send instructions to an engine.
 3. Open the printed address, normally `http://127.0.0.1:8765`. Use
    `monitor --port 0` for a free port, or supply another port number.
    Keep the terminal open. Ctrl-C stops this server and its event reader.
+   If another process uses the port, the monitor names the port, suggests
+   `--port 0` and exits with status 1 before it reads anything from GitHub.
 
 If the launcher rejects `monitor`, refresh the copied launcher with
 `skills/tick/install-launcher.sh` from the current install. For development,

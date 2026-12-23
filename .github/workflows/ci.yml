@@ -114,6 +114,13 @@ jobs:
             command -v "$binary" || { echo "missing: $binary" >&2; exit 1; }
           done
 
+      # The Mission Control page logic runs in Node's own test runner, which the
+      # runner image supplies. It needs no npm package. The page does not depend
+      # on the Python version or the platform, so one Linux leg is enough.
+      - name: Test the Mission Control page
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
+        run: node --test skills/status/test_monitor.cjs
+
       # -n auto starts one worker for each CPU of this runner. Many tests run
       # the real tick.sh against subprocess shims, so a serial run spends most
       # of its time waiting on child processes. The workers use CPUs that the

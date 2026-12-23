@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import errno
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -23,6 +24,9 @@ LIB = TICK / "lib"
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(LIB))
+from pipeline import (
+    ENTITY_PICKUP_LABELS, ENTITY_STAGE_LABELS, LABEL_AVAILABLE, LABEL_MAX_ITERATIONS, LABEL_NEEDS_HUMAN,
+    LABEL_READY_FOR_HUMAN, LABEL_REVISED, PLANNING_LABELS, STAGE_IN_FLIGHT_LABELS, STAGE_PICKUP_LABELS)
 from status_evidence import decode_artifact
 
 PY = [sys.executable, "-B"]
@@ -141,25 +145,30 @@ def open_items(repo, run):
     return [item for page in pages for item in page]
 
 
+# pipeline.py owns the label names. The monitor owns the station names and order.
+HOLD = LABEL_NEEDS_HUMAN
 STATIONS = {
-    "Queued": ["ai:available"],
-    "Implementing": ["ai:implementing"],
-    "Awaiting review": ["ai:implemented", "ai:revised"],
-    "Reviewing": ["ai:reviewing"],
-    "Ready for you": ["ai:ready-for-human"],
-    "Needs decision": ["ai:needs-human-decision"],
-    "Fixing": ["ai:fixing"],
-    "Waiting for fixer": ["ai:changes-requested"],
-    "Round limit": ["ai:max-iterations"],
+    "Queued": list(STAGE_PICKUP_LABELS["implement"]),
+    "Implementing": [STAGE_IN_FLIGHT_LABELS["implement"]],
+    "Awaiting review": list(STAGE_PICKUP_LABELS["review"]),
+    "Reviewing": [STAGE_IN_FLIGHT_LABELS["review"]],
+    "Ready for you": [LABEL_READY_FOR_HUMAN],
+    "Needs decision": [HOLD],
+    "Fixing": [STAGE_IN_FLIGHT_LABELS["fix"]],
+    "Waiting for fixer": list(STAGE_PICKUP_LABELS["fix"]),
+    "Round limit": [LABEL_MAX_ITERATIONS],
 }
-PLANNING = {"ai:goal", "ai:proposed", "ai:planned"}
-HOLD = "ai:needs-human-decision"
-IMPLEMENT = {"ai:implementing", "ai:available"}
+PLANNING = PLANNING_LABELS
+IMPLEMENT = ENTITY_STAGE_LABELS["issue"]
 PICKUPS = {"Queued", "Awaiting review", "Waiting for fixer"}
 IN_FLIGHT = {"Implementing": "Queued", "Fixing": "Waiting for fixer", "Reviewing": "Awaiting review"}
 YOUR_TURN = {"Needs decision", "Ready for you", "Round limit", "Unsupported workflow label",
              "Conflicting labels", "Parked"}
 WORKFLOW = {label for labels in STATIONS.values() for label in labels}
+# The labels that monitor.html gives a meaning of its own.
+PAGE_LABELS = dict(available=LABEL_AVAILABLE, revised=LABEL_REVISED, hold=HOLD,
+                   round_limit=LABEL_MAX_ITERATIONS, planning=sorted(PLANNING),
+                   pickup=sorted(frozenset().union(*ENTITY_PICKUP_LABELS.values())))
 
 
 def stage(item, operator, vocabulary=None):
@@ -177,7 +186,7 @@ def stage(item, operator, vocabulary=None):
                     workflow.intersection(STATIONS[pickup])):
                 return active
         return "Conflicting labels"
-    if "ai:available" in workflow:
+    if LABEL_AVAILABLE in workflow:
         if planning or item["children"] or item["closing"]:
             return "Conflicting labels"
         if item["actor"] and operator and item["actor"].casefold() != operator.casefold():
@@ -221,7 +230,7 @@ def relationships(repo, items, targets, run):
         n = item["number"]
         if item["kind"] == "pr":
             pending[f"p{n}"] = {"closingIssuesReferences": refs}
-        elif "ai:available" in item["labels"]:
+        elif LABEL_AVAILABLE in item["labels"]:
             pending[f"i{n}"] = {"closedByPullRequestsReferences": refs,
                                "timelineItems": "... on LabeledEvent { actor { login } label { name } }"}
     for n in targets:
@@ -264,7 +273,7 @@ def relationships(repo, items, targets, run):
         n = int(alias[1:])
         if field == "timelineItems":
             for event in nodes:
-                if event["label"]["name"] == "ai:available":
+                if event["label"]["name"] == LABEL_AVAILABLE:
                     login = (event.get("actor") or {}).get("login")
                     require(login is None or isinstance(login, str))
                     items[f"issue-{n}"]["actor"] = login
@@ -477,7 +486,8 @@ class Collector:
                     engines=engines.get("engines"), loop=observation.get("loop_process"),
                     tick=current("Tick"), records=current("Records"), vocabulary=current("Vocabulary"),
                     items=(values.get("GitHub") or {}).get("items"),
-                    operator=(values.get("GitHub") or {}).get("operator"), stations=STATIONS)
+                    operator=(values.get("GitHub") or {}).get("operator"), stations=STATIONS,
+                    labels=PAGE_LABELS)
         state["relationship_errors"] = (values.get("GitHub") or {}).get("errors", [])
         state["root"] = str(self.root)
         state["python"] = platform.python_version()
@@ -494,10 +504,9 @@ class Collector:
 FOLLOW = ["bash", TICK / "pr-pipeline.sh", "events", "--json", "--follow", "--snapshots"]
 RECOVERIES = {"launch", "pr_handoff", "review_handoff", "revision_handoff", "terminal",
               "requeued", "held_result_published"}
-TERMINAL_LABELS = {HOLD, "ai:max-iterations", "ai:ready-for-human"}
-PICKUP_BY_STAGE = {"implement": ("ai:implementing", {"ai:available"}),
-                   "review": ("ai:reviewing", {"ai:implemented", "ai:revised"}),
-                   "fix": ("ai:fixing", {"ai:changes-requested"})}
+TERMINAL_LABELS = {HOLD, LABEL_MAX_ITERATIONS, LABEL_READY_FOR_HUMAN}
+PICKUP_BY_STAGE = {name: (active, set(STAGE_PICKUP_LABELS[name]))
+                   for name, active in STAGE_IN_FLIGHT_LABELS.items()}
 
 
 def validate_recovery(event):
@@ -519,9 +528,9 @@ def validate_recovery(event):
     elif kind == "review_handoff":
         # A discarded review can restore either review pickup label.
         require(stage == "review" and details["label"] in
-                TERMINAL_LABELS | {"ai:implemented", "ai:revised", "ai:changes-requested"})
+                TERMINAL_LABELS | PICKUP_BY_STAGE["review"][1] | PICKUP_BY_STAGE["fix"][1])
     elif kind == "revision_handoff":
-        require(stage == "fix" and details["label"] == "ai:revised")
+        require(stage == "fix" and details["label"] == LABEL_REVISED)
     elif kind == "requeued":
         active, pickups = PICKUP_BY_STAGE[stage]
         require(details["from_label"] == active and details["to_label"] in pickups)
@@ -1033,6 +1042,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def listen(port):
+    try:
+        return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        sys.exit(f"Port {port} is already in use. Use --port 0 to select a free port.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765, help="Local port (0 selects a free port)")
@@ -1042,7 +1060,7 @@ def main():
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+    with listen(args.port) as server:
         server.page = HERE.joinpath("monitor.html").read_bytes()
         collector = Collector(stop)
         collector.start()
