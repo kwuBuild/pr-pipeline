@@ -676,8 +676,9 @@ jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-l
 ```
 
 - A listed item that never launches is ineligible or unreadable: look for its
-  `skip` entry (hold, in-flight label, untrusted author, admission, or a
-  direct read that failed). A listed PR at another stage's pickup label is
+  `skip` entry (hold, in-flight label, planning label, a stage label that its
+  type cannot carry, untrusted author, admission, or a direct read that
+  failed). `details.blocking_labels` names the labels that refused it. A listed PR at another stage's pickup label is
   silently not a candidate for that stage.
 - A banner that shows `(requested; scope not resolved; no engine started)`
   means the newest tick stopped at startup, target resolution, or harvest

@@ -137,6 +137,55 @@ def test_vocabulary_cli_needs_neither_a_repository_nor_github(label_repo):
     assert not log.exists()
 
 
+def test_upgrade_provisions_only_the_planning_labels_and_verify_requires_them(
+    label_repo, monkeypatch,
+):
+    """A repository provisioned before the planning labels needs one more run.
+
+    Until then every tick refuses at startup and names the three labels, so an
+    upgrade cannot dispatch with a vocabulary that status and setup disagree on.
+    """
+    repo, script, state, log = label_repo
+    planning = {"ai:goal", "ai:proposed", "ai:planned"}
+    state.write_text(json.dumps({
+        name: {"color": "abcdef"} for name in pipeline.WORKFLOW_LABELS - planning
+    }))
+    config = repo.parent / "operator.toml"
+    config.write_text('[operator]\nlogin = "test-owner"\n[repos."elsewhere/project"]\n')
+    monkeypatch.setenv("PR_PIPELINE_CONFIG", str(config))
+
+    refused = subprocess.run(
+        [sys.executable, str(script.with_name("tick.py")), "--loop"],
+        cwd=repo, capture_output=True, text=True, timeout=10,
+    )
+
+    assert refused.returncode == 3, refused.stderr
+    assert "missing labels on elsewhere/project: ai:goal, ai:planned, ai:proposed" in (
+        refused.stderr
+    )
+
+    result = run_labels(repo, script, "provision")
+
+    assert result.returncode == 0, result.stderr
+    assert {args[2] for args in create_calls(log)} == planning
+    assert set(json.loads(state.read_text())) == pipeline.WORKFLOW_LABELS
+
+
+def test_vocabulary_and_planning_cli_list_the_planning_labels(label_repo):
+    """Status classifies items with these lists; neither needs GitHub."""
+    repo, script, state, log = label_repo
+    planning = {"ai:goal", "ai:proposed", "ai:planned"}
+
+    vocabulary = run_labels(repo.parent, script, "vocabulary")
+    listed = run_labels(repo.parent, script, "planning")
+
+    assert vocabulary.returncode == 0, vocabulary.stderr
+    assert planning <= set(json.loads(vocabulary.stdout))
+    assert listed.returncode == 0, listed.stderr
+    assert json.loads(listed.stdout) == sorted(planning)
+    assert not log.exists()
+
+
 def test_installed_tick_loop_rejects_missing_labels_before_any_other_github_work(
     label_repo, monkeypatch,
 ):

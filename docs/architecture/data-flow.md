@@ -176,7 +176,8 @@ there.
 ## Reviewer dispatch marker lifecycle
 0. Label eligibility, before the marker is even read: dispatch point-reads the
    candidate's complete label set and requires exactly one pickup label across
-   all stages — this stage's — with no hold and no in-flight label, rejecting
+   all stages — this stage's — with no hold, in-flight label, planning label
+   or issue-only stage label, rejecting
    identities already in the tick's shared authoritative in-flight set first.
    The marker scan below answers "did *this* machine already launch?"; only the
    label set can answer "did *any* machine?", and a partial transition elsewhere

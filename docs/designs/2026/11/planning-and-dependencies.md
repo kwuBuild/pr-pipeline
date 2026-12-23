@@ -451,7 +451,8 @@ Dispatch keeps today's order and today's `max_in_flight` cap. It does not read
 - a Goal, and an issue that carries a planning label (§2.1, rule 3);
 - an item with a stage label that its type cannot carry (§2.1, rule 3), for
   example an issue with `ai:available` and `ai:ready-for-human`, or a PR with
-  `ai:revised` and `ai:available`. Today's shared pickup rule admits both;
+  `ai:revised` and `ai:available`. The shared pickup rule admitted both
+  before #154, which added this exclusion;
 - an item whose pickup label someone other than the operator added (D18,
   below);
 - an issue that an open PR already closes (§2.4, issue row 8);
