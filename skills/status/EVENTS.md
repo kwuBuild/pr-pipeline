@@ -27,6 +27,7 @@ If an older copied launcher rejects `events`, refresh it using the
 | `'#N'` | Show issue N and PR events whose link to N exists in a retained `pr_handoff` record. Quote the `#`. |
 | `pr:N` | Show events owned by PR N. |
 | `--follow` | Replay retained history, then inspect logs every second until interrupted. |
+| `--snapshots` | With `--json --follow`, send a [replacement window](#replacement-windows) when retained logs change. Incompatible with milestones. |
 | `--mark` | Record the current end of the retained logs in a new milestone cursor file in the system temporary directory, print the file's path, and exit `0`. It takes no other option. |
 | `--milestones --cursor PATH` | Emit new `launch`, `terminal`, `attention`, `stalled`, `stopped`, `startup_failure` and `crash` events and save the position after printing. By default, read once. Add `--follow` to stream or `--wait EXIT_FILE` for one batch. Either cursor option alone exits `2`. |
 | `--wait EXIT_FILE` | With `--milestones --cursor PATH`, wait locally for the next selected batch or for the loop to exit. Incompatible with `--follow` and `--mark`. See [Wait for a milestone in chat](../tick/README.md#wait-for-a-milestone-in-chat). |
@@ -76,7 +77,7 @@ scheduling, engine prompts, or spending limits.
    after `tick_complete`. It normally displays them within about 10 seconds of
    publication. It does not wait for the next tick. New logs are discovered and
    pruned files are dropped from its in-memory window.
-4. Each record is consumed once per reader process. Identical observations for
+4. Outside snapshot mode, each record is consumed once per reader process. Identical observations for
    the same dispatch are suppressed across harvest retries. Repeated cooldown
    observations are suppressed until the relevant item/stage state changes;
    a changed cooldown deadline or a new attempt is visible. Other items do not
@@ -122,6 +123,7 @@ text diagnostics. Check the exit status too.
 | `incomplete_logs`, `pending_logs` | The first list names files that disappeared during the scan, changed generation or contained invalid records or observations. The second names empty files or files with an incomplete tail. The lists can overlap. |
 | `read_failure` | Null after a successful scan. Otherwise an object with `error` (exception class) and `source_log` (basename, null for directory enumeration). |
 | `notices` | Human-readable retention notice and new warnings. Use structured fields for decisions. |
+| `snapshot_size` | Only in snapshot mode, the number of stdout lines in a replacement window. Absent when the previous window still applies. |
 
 The event and scope readers check the common record fields before filtering
 actions. They skip duplicate JSON keys at any depth by rejecting the entire
@@ -149,6 +151,20 @@ or restored file identity, the reader checks the names and file identities
 again. If a rotation changed them, it rescans once using the original
 positions. Continued instability fails the poll. This prevents a renamed
 log from replaying a stop that a milestone watch already consumed.
+
+### Replacement windows
+
+Use `pr-pipeline events --json --follow --snapshots` to maintain a view of
+retained events. A timestamp alone cannot identify pruned records. Logs can
+overlap in time and several events can share a timestamp.
+
+The first successful poll and each change to the retained files supply
+`snapshot_size` on stderr. Read that many consecutive event lines from stdout
+in poll order. The pipes can deliver data in either order. Replace the previous
+window only when the entire batch arrives. Zero clears the window. An idle or
+failed poll has no batch. On interruption, discard the unfinished batch and
+restart the reader. Each window uses the same ordering, filters and suppression
+rules as a fresh read of the retained logs.
 
 ## Events and confirmation
 

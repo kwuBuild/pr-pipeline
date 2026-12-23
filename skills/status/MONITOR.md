@@ -1,0 +1,127 @@
+# Mission Control
+
+Use Mission Control to check alarms, open work, and engines on this machine.
+The monitor makes read-only GitHub requests and spends no model tokens.
+It cannot start or stop work, change labels, or send instructions to an engine.
+
+## Start the monitor
+
+1. Open a terminal in the target repository or a linked worktree. Use the same
+   user and process permissions as the tick. Restricted process visibility
+   can change what the [engine and loop probes](SNAPSHOT.md) can establish.
+2. Run the [installed launcher](../tick/README.md) with Python 3.11 or later,
+   Git and an authenticated GitHub CLI on PATH.
+
+   ```bash
+   ~/.claude/pr-pipeline/bin/pr-pipeline monitor
+   ```
+
+3. Open the printed address, normally `http://127.0.0.1:8765`. Use
+   `monitor --port 0` for a free port, or supply another port number.
+   Keep the terminal open. Ctrl-C stops this server and its event reader.
+
+If the launcher rejects `monitor`, refresh the copied launcher with
+`skills/tick/install-launcher.sh` from the current install. For development,
+set `PR_PIPELINE_HOME` to an absolute checkout path. The launcher resolves
+code there and keeps the target as the working directory. The monitor uses
+the [status target resolver](SKILL.md) and anchors state at the Git common
+directory. Set `PIPELINE_REPO` to the intended `owner/name` if you have
+multiple remotes.
+
+The server accepts only the printed IPv4 loopback address and port. It serves
+the page at `/` and cached JSON at `/api/state`. Both require GET. Browser
+requests must come from the same origin or direct navigation. There is no
+authentication between local users. Treat the host as trusted and keep the
+port local. The page can contain private issue titles, event messages and
+worktree paths.
+
+## Read the page
+
+1. Check **Source health** and the alarm strip. A failed required read raises
+   an alarm. The strip lists observed alarms even when the total and other
+   affected counts are unknown. The page announces each new alarm once.
+   A stall's elapsed minutes update silently. A stall after recovery or on
+   a new dispatch triggers a new announcement.
+   Loading, event replay and stale data alone do not raise a source alarm.
+   A previous GitHub stage can remain visible as stale.
+   Check the source and retry from the same terminal environment if necessary.
+2. Read the last completed tick separately from the scheduling evidence and
+   the [recorded loop process](LOOP-STATUS.md). A wake time is an upper bound.
+   A retained loop record with a process that no longer runs raises an alarm
+   when tick evidence is stale and local markers remain or current pickup work
+   exists in that record's scope. An issue target includes its one open closing
+   PR. If expansion fails, the monitor cannot establish the count. Damage
+   confined to logs older than the selected tick leaves its scheduling
+   evidence usable. The monitor still reports degraded history and cannot
+   confirm the latest outcome or recovery from a fault.
+   A launch alarm requires a tick completion after the marker's modification
+   time and a later engine scan that still reports **Launching**. The tick
+   records whole seconds. If the tick finished after the marker was written,
+   a scan before or during the completion second leaves the age check
+   unknown until the next scan. The completion can
+   come from a different log than the current schedule. If history is degraded,
+   an intact completion log can still confirm the alarm.
+3. Select a station or **+N more** to see all its tasks. **All tasks** also
+   includes items outside the stations. Order reflects conditions and item
+   numbers. It does not predict dispatch order. Planning-only issues stay
+   outside the pipeline map.
+4. Select a task to inspect its labels, engine evidence, failure counter,
+   retained results and timeline. Escape closes the sheet. Use **Your turn**
+   to distinguish decisions, ready work, round limits and label conflicts.
+   Before acting on an in-flight item with unknown custody, follow the
+   [markerless item procedure](../tick/README.md#markerless-in-flight-items--why-the-tick-leaves-them-alone).
+5. **Pause motion** and the system reduced-motion setting suppress decorative
+   animation. **Pause updates** holds the recent event list in place. Both
+   leave collection, pipeline loops and engines running.
+
+## Evidence and limits
+
+One collector serves all tabs. It samples the [local snapshots](SNAPSHOT.md),
+label vocabulary, provider records and failure counters every five seconds.
+It reads open GitHub items at most once per minute, with increasing delays
+after errors. Local data becomes stale after 15 seconds and GitHub data after
+180 seconds. The GitHub clock starts when the open-item read returns.
+Relationship queries and operator lookup share the remaining time. Once the
+labels expire, current links and pickup counts are unknown. GitHub failures
+do not suspend local polling.
+
+**Parked** means the item has only unrecognized `ai:` labels and no other
+stage applies. If the label vocabulary is loading, stale or unavailable, the
+monitor shows the raw labels in **Source health** and the task sheet. The
+affected stage and counts stay unknown until a current vocabulary read.
+Stages established by other evidence, such as **Needs decision**, remain visible.
+
+When an issue's stage depends on who added `ai:available`, the monitor compares
+the latest label actor with the operator for [this standalone invocation](CONFIG.md).
+If the lookup fails and `PIPELINE_TRUSTED_AUTHOR` supplies no login, **Operator
+configuration** shows the error class in **Source health** and raises an alarm.
+A successful read with no login leaves the comparison unknown without raising
+that alarm. In both cases the affected stage and counts stay unknown.
+
+This comparison cannot identify the operator or routes of a running loop.
+Author eligibility, the PR pickup actor and per-item cooldown applicability
+remain unknown. A provider record shows its file time and recorded end time.
+
+One [event reader](EVENTS.md#replacement-windows) follows retained logs without
+a cursor. Idle polls update freshness. Each complete snapshot replaces the
+previous window, including after a restart. A failed or interrupted read leaves
+the last window visible with a source warning. The recent list shows up to 100
+events. Timelines, attention and estimates use the full retained window.
+
+When an event replays, the monitor keeps known launch model and effort values.
+If the same ID carries incompatible content, the monitor assigns the new event
+a new generation and marks history incomplete. Source health shows the previous
+observation separately until that ID leaves the window.
+
+**Closes** lists current same-repository GitHub references. The PR timeline
+and estimates include those issues' retained events. A historical handoff
+adds only the handoff itself. If GitHub removes the reference or the read
+fails, the PR excludes the issue's other events. A failed read leaves the
+current links unknown. Estimates use the latest result per item, stage and
+dispatch. Results without a dispatch ID count separately.
+
+Malformed recovery events leave attention open and mark history incomplete.
+Other hosts and pruned logs can leave gaps. Readers without
+[the recovery update](https://github.com/kwuBuild/pr-pipeline/issues/119)
+omit confirmed requeues and results published under a hold. An attention
+alarm can remain open when the reader or the retained log lacks confirmation.
