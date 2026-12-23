@@ -236,6 +236,85 @@ def test_events_confirmed_escalation_carries_the_same_ticks_decision_reason(cons
     assert events[0]["message"] == "terminal label: ai:needs-human-decision; escalated: hung"
 
 
+def test_events_show_only_confirmed_recovery_with_bounded_details(consumer):
+    repo, _ = consumer
+    requeue = row("revert_confirmed", stage="implement", number=27, details={
+        "entity": "issue", "from_label": "ai:implementing", "to_label": "ai:available\n",
+        "raw": "private",
+    })
+    requeue["reason"] = "stale\x1b"
+    append(repo, "tick-001.jsonl",
+           *(row(action, stage="implement", number=27) for action in (
+               "revert", "human_hold_retained", "stale_label_retained", "held_result_comment_failed",
+           )),
+           requeue,
+           row("held_result_published", stage="fix", number=81, dispatch_id="d2",
+               details={"outcome": "DONE\t" + "x" * 250, "result": "private"}))
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0, result.stderr
+    assert "private" not in result.stdout
+    queued, held = map(json.loads, result.stdout.splitlines())
+    assert [(e["schema_version"], e["event"], e["entity"], e["number"], e["stage"], e["dispatch_id"])
+            for e in (queued, held)] == [
+        (1, "requeued", "issue", 27, "implement", "d1"),
+        (1, "held_result_published", "pr", 81, "fix", "d2"),
+    ]
+    assert queued["details"] == {"reason": "stale ", "from_label": "ai:implementing",
+                                 "to_label": "ai:available "}
+    assert held["details"] == {"outcome": "DONE " + "x" * 235}
+    assert "requeued" in queued["message"] and "ai:available" in queued["message"]
+    assert "held result published" in held["message"] and "DONE" in held["message"]
+
+
+def test_events_recovery_keeps_legacy_identity_and_unknown_observations(consumer):
+    repo, _ = consumer
+    append(repo, "tick-001.jsonl",
+           {"ts": 1, "action": "held_result_published", "pr": 27, "stage": "implement"},
+           {"ts": 2, "action": "revert_confirmed", "pr": 27, "details": {"entity": "issue"}},
+           row("held_result_published", number=27, stage="implement", ts=3, dispatch_id="unknown",
+               details={"outcome": None}))
+    result = run_events(consumer, "--json", "#27")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stderr)["status"] == "ok"
+    assert [(e["event"], e["stage"], e["dispatch_id"], e["details"])
+            for e in map(json.loads, result.stdout.splitlines())] == [
+        ("held_result_published", "implement", None, {"outcome": None}),
+        ("requeued", "", None, {"reason": None, "from_label": None, "to_label": None}),
+        ("held_result_published", "implement", None, {"outcome": None}),
+    ]
+
+
+@pytest.mark.parametrize("action, kind", [
+    ("revert_confirmed", "requeued"),
+    ("held_result_published", "held_result_published"),
+])
+def test_events_recovery_ends_attention_once_in_follow_and_replay(consumer, action, kind):
+    repo, _ = consumer
+    failure = row("kill_failed", stage="fix", number=81)
+    other = row("kill_failed", stage="fix", number=82)
+    confirmation = row(action, stage="fix", number=81, ts=3, details={
+        "outcome": "FIXES_PUSHED_RECHECK_NEEDED", "to_label": "ai:changes-requested",
+    })
+    append(repo, "tick-001.jsonl", failure, other)
+    with following(consumer) as lines:
+        live = [json.loads(lines.get(timeout=10)) for _ in range(2)]
+        append(repo, "tick-002.jsonl", dict(failure, ts=2), confirmation,
+               dict(failure, ts=4), dict(other, ts=4),
+               # A replay must not resolve the episode that started at t=4.
+               dict(confirmation, ts=5), dict(confirmation, ts=5, details={}),
+               dict(failure, ts=6),
+               dict(confirmation, ts=7, dispatch_id="d2"))
+        live.extend(json.loads(lines.get(timeout=10)) for _ in range(3))
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0, result.stderr
+    replay = list(map(json.loads, result.stdout.splitlines()))
+    assert [(e["event"], e["number"], e["ts"]) for e in replay] == [
+        ("attention", 81, 1), ("attention", 82, 1), (kind, 81, 3),
+        ("attention", 81, 4), (kind, 81, 7),
+    ]
+    assert live == replay
+
+
 def test_events_failed_termination_is_one_attention_event_until_it_escalates(consumer):
     # Termination fails on two ticks, then succeeds on a third.
     repo, _ = consumer
@@ -309,11 +388,13 @@ def test_wait_returns_one_milestone_batch_before_loop_exit(consumer, tmp_path):
     completion = tmp_path / "loop.exit"
     append(repo, "tick-001.jsonl", row("tick_complete"),
            row("launch", stage="review", number=226, ts=2),
-           row("launch", stage="review", number=227, ts=3))
+           row("revert_confirmed", stage="fix", number=81, ts=3),
+           row("held_result_published", stage="review", number=12, ts=4),
+           row("launch", stage="review", number=227, ts=5))
     result = run_events(consumer, "--milestones", "--cursor", cursor, "--wait", completion, "--json")
     assert result.returncode == 0, result.stderr
     assert [(e["event"], e["number"]) for e in map(json.loads, result.stdout.splitlines())] == [
-        ("launch", 226), ("launch", 227)]
+        ("launch", 226), ("held_result_published", 12), ("launch", 227)]
     assert not completion.exists() and not Path(env["EVENT_TEST_CALLS"]).exists()
     assert run_events(consumer, "--milestones", "--cursor", cursor).stdout == ""
 
@@ -449,6 +530,28 @@ def test_wait_refuses_an_unusable_exit_path_without_losing_milestones(consumer, 
     assert "exit file" in result.stderr
     remaining = run_events(consumer, "--milestones", "--cursor", cursor, "--json")
     assert json.loads(remaining.stdout)["event"] == "crash"
+
+
+def test_events_milestones_report_held_publication_once_and_keep_following(consumer):
+    repo, _ = consumer
+    failure = row("kill_failed", stage="implement", number=27)
+    held = row("held_result_published", stage="review", number=81, ts=3)
+    append(repo, "tick-001.jsonl", failure)
+    cursor = mark(consumer)
+    append(repo, "tick-002.jsonl",
+           row("revert_confirmed", stage="implement", number=27, ts=2),
+           held, dict(failure, ts=4))
+    with following(consumer, "--milestones", "--cursor", cursor) as lines:
+        assert json.loads(lines.get(timeout=10))["event"] == "held_result_published"
+        # The filtered requeue still ends the episode from before the mark.
+        assert json.loads(lines.get(timeout=10))["event"] == "attention"
+        append(repo, "tick-003.jsonl", dict(held, ts=5), row("loop_only_stop", ts=6))
+        assert json.loads(lines.get(timeout=10))["event"] == "stopped"
+        wait_for(lambda: len(json.loads(Path(cursor).read_text())["files"]) == 3)
+    append(repo, "tick-004.jsonl", dict(held, ts=7), dict(failure, ts=8))
+    resumed = run_events(consumer, "--milestones", "--cursor", cursor, "--json")
+    assert resumed.returncode == 0, resumed.stderr
+    assert resumed.stdout == ""
 
 
 def test_events_milestones_rearm_reports_records_written_while_unwatched(consumer):

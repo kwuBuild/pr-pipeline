@@ -35,6 +35,7 @@ KINDS = {
     "launch": "launch", "model_resolved": "_model", "engine_result_summary": "result",
     "reviewer_skill_observation": "result", "pr_handoff": "pr_handoff",
     "review_handoff": "review_handoff", "revision_handoff": "revision_handoff",
+    "revert_confirmed": "requeued", "held_result_published": "held_result_published",
     "transient_revert": "retry", "cooldown_skip": "cooldown",
     "engine_stalled": "stalled", "notify_terminal_label": "terminal",
     "loop_quiescent_stop": "stopped", "loop_target_stop": "stopped", "loop_only_stop": "stopped",
@@ -47,8 +48,12 @@ KINDS = {
     "tick_crash": "crash",
     **{action: "startup_failure" for action in STARTUP_FAILURES},
 }
+RECOVERIES = {"requeued", "held_result_published"}
 # --milestones emits only these kinds, and ends after a loop-ending kind.
-MILESTONES = {"launch", "terminal", "attention", "stalled", "stopped", "startup_failure", "crash"}
+MILESTONES = {
+    "launch", "terminal", "held_result_published", "attention", "stalled",
+    "stopped", "startup_failure", "crash",
+}
 LOOP_ENDING = {"stopped", "startup_failure", "crash"}
 ATTENTION = {
     "kill_failed": "engine termination failed",
@@ -57,9 +62,10 @@ ATTENTION = {
     "terminal_label_failed": "terminal label not applied",
     "label_convergence_unverified": "terminal label not confirmed",
 }
-# A new attempt, a confirmed handoff, or a landed terminal label ends an item's
-# attention episodes: a later failure on that item is a new episode.
-EPISODE_ENDS = {"launch", "pr_handoff", "review_handoff", "revision_handoff", "terminal"}
+ATTEMPT_EVENTS = RECOVERIES | {
+    "launch", "result", "pr_handoff", "review_handoff", "revision_handoff", "retry", "stalled",
+}
+EPISODE_ENDS = RECOVERIES | {"launch", "pr_handoff", "review_handoff", "revision_handoff", "terminal"}
 NEEDS_HUMAN = "ai:needs-human-decision"
 TERMINAL_LABELS = {NEEDS_HUMAN, "ai:ready-for-human", "ai:max-iterations"}
 CURSOR_VERSION = 1
@@ -123,11 +129,11 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
         raise ValueError("malformed handoff identity")
     if kind in {"review_handoff", "revision_handoff", "terminal"} and not clean(details.get("label")):
         raise ValueError("malformed transition label")
-    if kind == "attention":
+    if kind == "attention" or kind in RECOVERIES:
         # A missing or null optional identity uses the stage as before.
         recorded = details.get("entity")
         if isinstance(recorded, (list, dict)):
-            raise ValueError("malformed attention identity")
+            raise ValueError("malformed item identity")
         if recorded in ("pr", "issue"):
             entity = recorded
     if kind == "terminal":
@@ -187,6 +193,20 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
                 else None
             )
         message = f"{'review' if kind == 'review_handoff' else 'revision'} handoff confirmed: {data['label']}"
+    elif kind == "requeued":
+        data = {"reason": optional_text(entry.get("reason")),
+                "from_label": optional_text(details.get("from_label")),
+                "to_label": optional_text(details.get("to_label"))}
+        message = "requeued"
+        if data["to_label"]:
+            message += f" to {data['to_label']}"
+        if data["reason"]:
+            message += f": {data['reason']}"
+    elif kind == "held_result_published":
+        data = {"outcome": optional_text(details.get("outcome"))}
+        message = "held result published"
+        if data["outcome"]:
+            message += f": {data['outcome']}"
     elif kind in {"retry", "cooldown"}:
         data = {"domain": optional_text(details.get("domain")),
                 "failure_class": optional_text(details.get("failure_class")),
@@ -232,10 +252,13 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
         "duration_ms", "rounds", "max_iterations", "finding_counts", "cooldown_until",
         "progress_age_seconds", "seconds_to_deadline",
     ) if key in data)
+    dispatch_id = clean(entry.get("dispatch_id")) or None
+    if kind in RECOVERIES and dispatch_id == "unknown":
+        dispatch_id = None  # _read_dispatch_id's archive fallback is not an attempt ID.
     event = {"schema_version": 1, "id": event_id, "repo": repo, "ts": entry["ts"],
              "event": kind, "entity": entity, "number": item, "stage": stage,
              "engine": clean(entry.get("engine")) or None,
-             "dispatch_id": clean(entry.get("dispatch_id")) or None,
+             "dispatch_id": dispatch_id,
              "details": data, "message": message}
     return event, malformed
 
@@ -529,12 +552,12 @@ class EventReader:
             # are separate occurrences, even when their details are equal.
             duplicate = event["event"] == "cooldown" and last.get(scope) == signature
             last[scope] = signature
-            if event["dispatch_id"] and event["event"] in {
-                "launch", "result", "pr_handoff", "review_handoff", "revision_handoff", "retry", "stalled",
-            }:
+            if event["dispatch_id"] and event["event"] in ATTEMPT_EVENTS:
                 # A harvest retry can repeat its result and confirmation. A
                 # rediscovered PR is the same handoff, even if created is false.
-                data = dict(event["details"])
+                # Each recovery kind settles a dispatch once, even when a
+                # retained copy lacks optional observations.
+                data = {} if event["event"] in RECOVERIES else dict(event["details"])
                 if event["event"] == "pr_handoff":
                     data.pop("created", None)
                 attempt = (scope, json.dumps([event["event"], event["dispatch_id"], data], sort_keys=True))
@@ -549,7 +572,8 @@ class EventReader:
                 if reason and event["details"]["reason"] is None:
                     event["details"]["reason"] = reason
                     event["message"] += f"; escalated: {reason}"
-            if event["event"] in EPISODE_ENDS:
+            # A replay of an earlier confirmation cannot resolve a later failure.
+            if not duplicate and event["event"] in EPISODE_ENDS:
                 episodes.pop(event["number"], None)
             if event["event"] == "attention":
                 # A failed action repeats each tick until it succeeds or a

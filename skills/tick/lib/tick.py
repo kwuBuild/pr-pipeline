@@ -4720,6 +4720,10 @@ def _reconcile_one(
             and result["action"] in ("harvest", "report_missing")):
         # The completion and liveness checks apply only to this dispatch.
         result["reconciled_marker"] = pipeline.review_reports.canonical(marker)
+    if result["action"] == "revert":
+        result["from_label"] = current_label
+        result["dispatch_id"] = _marker_dispatch_id
+        result["reason"] = classify_state
     return result
 
 
@@ -5143,6 +5147,33 @@ def _publish_held_result_and_archive(
     return True
 
 
+def _log_confirmed_revert(
+    tick_log: TickLog,
+    config: pipeline.StageConfig,
+    number: int,
+    label: str,
+    decision: Mapping[str, object],
+) -> None:
+    """Observe the label swap without changing reconciliation or retry policy."""
+    # A stale marker still permits a retry when the pickup label never changed.
+    from_label = decision.get("from_label")
+    if from_label != config.in_flight_label:
+        return
+    entity = _gh_entity(config)
+    try:
+        labels = _pipeline_labels(gh_json(entity, "view", str(number), "--json", "labels"))
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return
+    if labels is None or label not in labels or from_label in labels:
+        return
+    tick_log.log(
+        pr=number, phase="harvest", stage=config.stage, action="revert_confirmed",
+        reason=str(decision.get("reason", "")),
+        dispatch_id=str(decision.get("dispatch_id", "")),
+        details={"entity": entity, "from_label": from_label, "to_label": label},
+    )
+
+
 def _execute_reconcile_actions(
     decisions: list[dict[str, object]],
     config: pipeline.StageConfig,
@@ -5213,6 +5244,8 @@ def _execute_reconcile_actions(
                         attempts.incr(n)
                     else:
                         attempts.clear(n)
+                if action == "revert" and tick_log is not None:
+                    _log_confirmed_revert(tick_log, config, n, label, decision)
 
         # A held item whose engine is provably dead releases the pipeline's
         # own in-flight label. Do it BEFORE the archive/delete below: if the

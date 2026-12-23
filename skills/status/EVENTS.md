@@ -28,7 +28,7 @@ If an older copied launcher rejects `events`, refresh it using the
 | `pr:N` | Show events owned by PR N. |
 | `--follow` | Replay retained history, then inspect logs every second until interrupted. |
 | `--mark` | Record the current end of the retained logs in a new milestone cursor file in the system temporary directory, print the file's path, and exit `0`. It takes no other option. |
-| `--milestones --cursor PATH` | Emit new `launch`, `terminal`, `attention`, `stalled`, `stopped`, `startup_failure` and `crash` events and save the position after printing. By default, read once. Add `--follow` to stream or `--wait EXIT_FILE` for one batch. Either cursor option alone exits `2`. |
+| `--milestones --cursor PATH` | Emit new `launch`, `terminal`, `held_result_published`, `attention`, `stalled`, `stopped`, `startup_failure` and `crash` events and save the position after printing. By default, read once. Add `--follow` to stream or `--wait EXIT_FILE` for one batch. Either cursor option alone exits `2`. |
 | `--wait EXIT_FILE` | With `--milestones --cursor PATH`, wait locally for the next selected batch or for the loop to exit. Incompatible with `--follow` and `--mark`. See [Wait for a milestone in chat](../tick/README.md#wait-for-a-milestone-in-chat). |
 | `--json` | Emit version 1 events on stdout and [reader health](#reader-health-version-1) on stderr. |
 
@@ -159,14 +159,32 @@ log from replaying a stop that a milestone watch already consumed.
 | `pr_handoff` | PR creation or rediscovery, PR label handoff, and issue custody convergence succeeded. | `issue_number`, `pr_number`, `created` |
 | `review_handoff` | Review comment publication, if required, and label convergence succeeded. An outcome can also discard a stale review. | `label`, `outcome`, `head_sha`, `rounds`, `max_iterations`, `finding_counts` |
 | `revision_handoff` | Revision publication and re-review label convergence succeeded. This includes a validated no-change result. | `label`, `outcome`, `head_sha` |
+| `requeued` | The tick observed the in-flight label before the edit. After the edit succeeded, it read back the pickup label without the in-flight label. | `reason`, `from_label`, `to_label` |
+| `held_result_published` | The tick published the completed result under a human hold, released any in-flight label and finalized the evidence archive. The hold stays in force. | `outcome` |
 | `retry` | Transient failure was requeued and its cooldown recorded. | `domain`, `failure_class`, `cooldown_until` |
 | `cooldown` | Dispatch was skipped for an active provider cooldown. | `domain`, `failure_class`, `cooldown_until` |
 | `stalled` | The existing stall reporter detected a live engine with no recent output. | `progress_age_seconds`, `seconds_to_deadline` |
 | `terminal` | A terminal workflow label landed. For `ai:needs-human-decision`, `reason` is the escalation reason that the same tick log recorded before the label landed, or `null`. An `escalate` or `kill_escalate` decision can be cancelled and is never emitted on its own. For `ai:max-iterations`, the text view includes the round count and limit when both are known. | `label`, `reason`; for `ai:max-iterations`: also `rounds`, `max_iterations` |
-| `attention` | An action failed, its outcome is unconfirmed, or custody was retained: engine termination failed (`kill_failed`), an escalation comment is held for retry (`escalation_comment_retry`), a marker cannot prove engine death (`corrupt_marker_escalate`), or a terminal label could not be read or edited, or its verification found a mismatched label set (`terminal_label_failed`). A successful edit followed by an unreadable confirmation is `label_convergence_unverified`; only targets `ai:ready-for-human`, `ai:needs-human-decision`, and `ai:max-iterations` are emitted. Its reason includes the target label and its message says "terminal label not confirmed": the remote label may already have changed. An unchanged episode (item, stage, dispatch, source action, reason) is emitted once. A `launch`, a confirmed handoff, or a `terminal` event for the item ends its episodes, so a later failure is emitted again. Episodes are derived from retained history, so a restarted or newly marked reader reaches the same result. | `reason`, `source_action` |
+| `attention` | An action failed, its outcome is unconfirmed, or custody was retained: engine termination failed (`kill_failed`), an escalation comment is held for retry (`escalation_comment_retry`), a marker cannot prove engine death (`corrupt_marker_escalate`), or a terminal label could not be read or edited, or its verification found a mismatched label set (`terminal_label_failed`). A successful edit followed by an unreadable confirmation is `label_convergence_unverified`; only targets `ai:ready-for-human`, `ai:needs-human-decision`, and `ai:max-iterations` are emitted. Its reason includes the target label and its message says "terminal label not confirmed": the remote label may already have changed. See [Attention recovery](#attention-recovery). | `reason`, `source_action` |
 | `stopped` | The native loop stopped: full-queue quiescence (`loop_quiescent_stop`), a terminal target (`loop_target_stop`), or a settled or exhausted `--only` list (`loop_only_stop`). | `reason`, `source_action` |
 | `startup_failure` | Startup could not proceed with the target, configuration, labels, or required tools. | `reason`, `source_action` |
 | `crash` | Tick recorded an unexpected failure. | `reason`, `source_action` |
+
+The tick logs `revert` before it tries the edit. Only `revert_confirmed` produces
+`requeued`. If the item already has only the pickup label, a successful revert
+edit still increments the attempt counter. It emits no confirmation, so any
+open attention episode stays open. A failed edit, an unreadable label set or
+a mismatch also leaves the feed silent. The extra read only controls this
+log entry.
+
+The tick logs `held_result_published` after the publication and archive sequence
+succeeds. The repeated custody observations `human_hold_retained` and
+`stale_label_retained` remain diagnostic only.
+
+Both kinds extend version 1. The reader uses the recorded entity when present
+and otherwise uses the stage. An unavailable dispatch ID or detail is null.
+The milestone watch skips `requeued` and `retry`. A held result can be the last
+delivery for an item, so it wakes the watch and the watch keeps following.
 
 Reviewer launch model/effort are joined from a matching retained
 `model_resolved` record when absent on the launch record. Model resolution alone
@@ -205,6 +223,21 @@ are null, never inferred zero. `reported_cost` is either null or
 invoice or subscription-quota measurement. Raw result excerpts, tool payloads,
 and startup environment dumps are excluded. Display strings are bounded and
 terminal control characters are removed.
+
+### Attention recovery
+
+The reader emits an unchanged failure once per episode. The item, stage,
+dispatch ID, source action and reason identify the failure. A new `launch`,
+a confirmed handoff, `terminal`, `requeued` or `held_result_published` ends
+the item's open episodes. A later failure starts a new episode even if the
+reason and dispatch ID match. For example, a held engine can exit after
+`kill_failed`. Publication then resolves the alarm without another launch.
+
+The reader rebuilds episodes from retained history before it filters
+milestones, including events before the cursor. For each item, stage and
+known dispatch ID, only the first confirmation of each recovery kind takes
+effect. Replaying it neither delivers the outcome again nor clears a newer
+alarm. Without a dispatch ID, separate log records remain distinct.
 
 ## JSON-lines version 1
 
