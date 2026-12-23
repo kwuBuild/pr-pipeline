@@ -21,7 +21,7 @@ import pipeline
 import process_control
 import pytest
 
-from conftest import seed_managed_pr
+from conftest import PICKUP_SHIM, seed_managed_pr
 
 
 @pytest.fixture
@@ -744,7 +744,7 @@ else:
     print(json.dumps(event), flush=True)
 '''
 
-GH_SHIM = '''
+GH_SHIM = PICKUP_SHIM + '''
 import json, os, sys
 from pathlib import Path
 root = Path(os.environ["LOOP_TEST_ROOT"])
@@ -754,8 +754,9 @@ with (root / "calls.jsonl").open("a") as log:
 kind = "issue" if os.environ["LOOP_TEST_STAGE"] == "implement" else "pr"
 label = (root / "label").read_text()
 item = {"number": 7, "title": "Loop fixture", "body": "Fixture contract",
-        "state": "OPEN", "author": {"login": "test-owner"},
-        "labels": [{"name": label}], "baseRefName": "main", "headRefName": "fix",
+        "state": (root / "pr-state").read_text() if (root / "pr-state").exists() else "OPEN",
+        "author": {"login": "test-owner"},
+        "labels": [{"name": name} for name in label.splitlines()], "baseRefName": "main", "headRefName": "fix",
         "headRefOid": os.environ["LOOP_TEST_SHA"], "isCrossRepository": False,
         "headRepositoryOwner": {"login": "example"},
         "headRepository": {"name": "loop", "nameWithOwner": "example/loop"},
@@ -772,6 +773,13 @@ elif a[:2] == ["repo", "view"] and "defaultBranchRef" in a:
     result = {"defaultBranchRef": {"name": "main"}}
 elif a[:2] == ["api", "repos/example/loop/branches/fix"]:
     result = {"name": "fix", "protected": (root / "protected").exists(), "commit": {"sha": item["headRefOid"]}}
+elif a[:2] == ["api", "graphql"] and any("LABELED_EVENT" in value for value in a):
+    if (root / "fail-pickup").exists():
+        sys.exit(1)
+    number = int(a[-1].split("=", 1)[1])
+    pr = item if number == 7 else json.loads((root / "target-items.json").read_text())["pr:%d" % number]
+    events = json.loads((root / "label-events.json").read_text()) if (root / "label-events.json").exists() else None
+    result = pickup_pages(number, [x["name"] for x in pr["labels"]], "test-owner", pr["state"], events)
 elif a[:2] == ["api", "graphql"]:
     assert a[2:4] == ["--hostname", "github.com"]
     values = dict(value.split("=", 1) for value in a if "=" in value)
@@ -836,7 +844,7 @@ elif a[:2] == ["api", "graphql"]:
 elif a[0] == "api" and "/labels?" in a[1]:
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]
 elif a[:2] in (["issue", "list"], ["pr", "list"]):
-    result = [item] if a[0] == kind and "--label" in a and a[a.index("--label") + 1] == label else []
+    result = [item] if a[0] == kind and "--label" in a and a[a.index("--label") + 1] in label.splitlines() and item["state"] == "OPEN" else []
 elif a[:2] in (["issue", "view"], ["pr", "view"]) and a[2] != "7":
     targets = json.loads((root / "target-items.json").read_text())
     item = targets[f"{a[0]}:{a[2]}"]

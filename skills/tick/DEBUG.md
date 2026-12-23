@@ -643,7 +643,7 @@ Use these tick-log entries to find which branch a PR took:
 | `fixer_input` | The fixer selected an input; admission and launch can still fail. `details.kind` is `review` or `approved`, and `details.author` names the comment author. | None. |
 | `escalate`, reason `no trusted pipeline review comment or approved reviewer comment found — nothing to fix` | No operator review exists, and no approved comment is newer than the last pipeline comment. | Post a PR conversation comment or submit a change-request/comment review from the operator login or `approved_reviewers`. Only one leading review marker is allowed; inline-only threads do not start fixes. |
 | `resume` | A newer approved comment moved the PR from `ai:needs-human-decision` to `ai:changes-requested`. | None; the fixer runs when admission allows. |
-| `hold_retained` | The held PR kept its hold: another `ai:` label (known or unknown) other than `ai:changes-requested`, a local `dispatch.json`, unreadable labels, a failed relabel, an unreadable `.receipts/pr-<N>-approved-inputs.json`, a newest approved input that already started a fix, or the configured round cap (`ai:max-iterations`). | Remove the named label or resolve the marker; for an already-used comment, post a new comment. A failed read retries next tick. |
+| `hold_retained` | The held PR kept its hold: another `ai:` label (known or unknown) other than `ai:changes-requested`, an `ai:changes-requested` that the operator did not add, a local `dispatch.json`, unreadable labels or label events, a PR that closed or lost its hold while `tick` read its comments, a failed relabel, an unreadable `.receipts/pr-<N>-approved-inputs.json`, a newest approved input that already started a fix, or the configured round cap (`ai:max-iterations`). | Remove the named label or resolve the marker; for an already-used comment, post a new comment. A failed read retries next tick. |
 | `comment_history_refused` | History was incomplete, changed between reads, or an approved comment had unknown edit provenance. | Retry; no label changed and no engine started. |
 
 An unreadable approved-input receipt also emits `hold_retained` at `stage: review`
@@ -676,13 +676,18 @@ Triage:
 # What scope did each tick request, and did list expansion succeed or fail?
 jq -c 'select(.action=="tick_scope_requested" or .action=="only_scope_resolved" or .action=="only_scope_unreadable") | {ts, action, reason, details}' .claude/worktrees/.tick-log/tick-*.jsonl
 # Why was a listed item not dispatched?
-jq -c 'select(.phase=="dispatch" and .action=="skip")' .claude/worktrees/.tick-log/tick-*.jsonl
+jq -c 'select(.phase=="dispatch" and (.action=="skip" or .action=="launch_refused"))' .claude/worktrees/.tick-log/tick-*.jsonl
 ```
 
 - A listed item that never launches is ineligible or unreadable: look for its
   `skip` entry (hold, in-flight label, planning label, a stage label that its
-  type cannot carry, untrusted author, admission, or a direct read that
-  failed). `details.blocking_labels` names the labels that refused it. A listed PR at another stage's pickup label is
+  type cannot carry, untrusted author, a PR pickup label that the operator did
+  not add, admission, or a direct read that failed). `details.blocking_labels`
+  names the labels that refused it, and `details.actor` names who added a refused
+  pickup label. A `launch_refused` entry means that the PR no longer qualified
+  after worktree setup or that the final read failed. Check `reason` for the
+  cause. The next tick decides again. See the
+  [label actor gate](README.md#admission-gate-who-added-the-pr-label). A listed PR at another stage's pickup label is
   silently not a candidate for that stage.
 - A banner that shows `(requested; scope not resolved; no engine started)`
   means the newest tick stopped at startup, target resolution, or harvest

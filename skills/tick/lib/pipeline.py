@@ -850,11 +850,15 @@ class PickupLabelActor:
         reason: Empty when ``allowed``; otherwise why the label is not proven.
         actor: The login on the deciding event, or ``""`` when no event or no
             actor login was found. A refusal log names this actor.
+        unreadable: ``True`` when it refuses because the events could not be
+            read. Such a refusal does not prove that the item is not work, so
+            cadence must treat the item as unknown.
     """
 
     allowed: bool
     reason: str
     actor: str
+    unreadable: bool = False
 
 
 def resolve_pickup_label_actor(
@@ -887,7 +891,10 @@ def resolve_pickup_label_actor(
     ``createdAt`` is not GitHub's exact timestamp form. That form is
     ``YYYY-MM-DDTHH:MM:SS``, up to six fraction digits, and ``Z`` or a valid
     ``±HH:MM`` offset (see ``_parse_event_time``). Any other form can be read
-    as the wrong instant, so it refuses instead.
+    as the wrong instant, so it refuses instead. The deciding event's actor is
+    unreadable when it is absent, or is not ``null`` and has no login or type.
+    These refusals set ``unreadable``. A ``null`` actor is GitHub's answer for
+    some deleted accounts, so that refusal is proven.
 
     Args:
         events: The item's label events: a list of GraphQL ``timelineItems``
@@ -902,29 +909,31 @@ def resolve_pickup_label_actor(
     Returns:
         A :class:`PickupLabelActor`.
     """
-    def refuse(reason: str, actor: str = "") -> PickupLabelActor:
-        return PickupLabelActor(allowed=False, reason=reason, actor=actor)
+    def refuse(reason: str, actor: str = "", *, unreadable: bool = False) -> PickupLabelActor:
+        return PickupLabelActor(
+            allowed=False, reason=reason, actor=actor, unreadable=unreadable)
 
     if not operator_login:
         return refuse("operator login unknown; cannot prove who added the label")
     if not isinstance(events, list):
-        return refuse("label events unreadable")
+        return refuse("label events unreadable", unreadable=True)
 
     newest: dict | None = None
     newest_at: datetime.datetime | None = None
     for event in events:
         if not isinstance(event, dict):
-            return refuse("malformed label event")
+            return refuse("malformed label event", unreadable=True)
         kind = event.get("__typename")
         if not isinstance(kind, str) or not _GRAPHQL_NAME.fullmatch(kind):
-            return refuse("malformed label event: no readable event type")
+            return refuse(
+                "malformed label event: no readable event type", unreadable=True)
         if kind != "LabeledEvent":
             continue
         event_label = event.get("label")
         name = event_label.get("name") if isinstance(event_label, dict) else None
         created_at = _parse_event_time(event.get("createdAt"))
         if not isinstance(name, str) or not name or created_at is None:
-            return refuse("malformed label event")
+            return refuse("malformed label event", unreadable=True)
         if name != label:
             continue
         if newest_at is None or created_at >= newest_at:
@@ -936,14 +945,20 @@ def resolve_pickup_label_actor(
     actor = newest.get("actor")
     login = actor.get("login") if isinstance(actor, dict) else None
     if not isinstance(login, str) or not login:
-        return refuse(f"missing actor on the event that added {label}")
+        return refuse(
+            f"missing actor on the event that added {label}",
+            unreadable="actor" not in newest or actor is not None,
+        )
     kind = actor.get("__typename")
     if kind == "Bot" or login.endswith("[bot]"):
         return refuse(f"{label} was added by a bot", login)
     if login == _DELETED_ACCOUNT_LOGIN:
         return refuse(f"{label} was added by a deleted account", login)
     if kind != "User":
-        return refuse(f"{label} was added by an actor that is not a user account", login)
+        return refuse(
+            f"{label} was added by an actor that is not a user account", login,
+            unreadable=not isinstance(kind, str) or not kind,
+        )
     if login != operator_login:
         return refuse(f"{label} was added by another login", login)
     return PickupLabelActor(allowed=True, reason="", actor=login)

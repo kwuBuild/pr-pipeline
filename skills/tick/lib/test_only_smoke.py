@@ -23,6 +23,7 @@ from pathlib import Path
 import pipeline
 import pytest
 
+from conftest import PICKUP_SHIM
 from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM
 
 
@@ -454,7 +455,7 @@ def wait_for_engine_exit(pid, timeout=60):
     pytest.fail(f"engine {pid} did not exit")
 
 
-GH_SHIM = '''
+GH_SHIM = PICKUP_SHIM + '''
 import json, os, sys
 from pathlib import Path
 root = Path(os.environ["LOOP_TEST_ROOT"])
@@ -470,7 +471,8 @@ def item(kind, number):
         (root / "unexpected").write_text(repr(a))
         raise AssertionError(a)
     return {"number": number, "title": f"Fixture {number}", "body": "Fixture contract",
-            "state": "OPEN", "author": {"login": "test-owner"},
+            "state": "OPEN", "author": {"login": "test-owner"}, "isCrossRepository": False,
+            "headRepository": {"name": "loop", "nameWithOwner": "example/loop"},
             "labels": [{"name": name} for name in labels],
             "closedByPullRequestsReferences": [], "closingIssuesReferences": []}
 
@@ -502,6 +504,10 @@ elif a[:2] in (["issue", "edit"], ["pr", "edit"]):
     sys.exit(0)
 elif a[:2] in (["issue", "comment"], ["pr", "comment"]):
     print("https://example.invalid/comment/1"); sys.exit(0)
+elif a[:2] == ["api", "graphql"] and any("LABELED_EVENT" in value for value in a):
+    number = int(a[-1].split("=", 1)[1])
+    actors = json.loads((root / "actors.json").read_text()) if (root / "actors.json").exists() else {}
+    result = pickup_pages(number, state["pr:%d" % number], actors.get("pr:%d" % number, "test-owner"))
 elif a[:2] == ["api", "graphql"] and "--slurp" in a:
     # Held PRs read their comment history to decide a resume; none is present.
     result = [{"data": {"repository": {"pullRequest": {"reviews": {"totalCount": 0, "nodes": [],

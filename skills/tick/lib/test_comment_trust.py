@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import legacy_review, seed_managed_pr
+from conftest import PICKUP_SHIM, legacy_review, seed_managed_pr
 
 import pipeline
 import tick
@@ -47,6 +47,8 @@ def comment_cli(offline_tick):
         payload = [entries[:100], entries[101:]]
 elif args[:2] == ["api", "repos/example/project/branches/fix"]:
     payload = {"name": "fix", "protected": False, "commit": {"sha": s["head"]}}
+elif args[:2] == ["api", "graphql"] and any("LABELED_EVENT" in arg for arg in args):
+    payload = pickup_pages(12, s["pr_labels"], "operator", s.get("pr_state", "OPEN"), s.get("label_events"))
 elif args[:2] == ["api", "graphql"]:
     values = dict(arg.split("=", 1) for arg in args if "=" in arg)
     query = values["query"]
@@ -104,7 +106,8 @@ elif args[:2] == ["pr", "list"]:''')
     if "--remove-label" in args:
         for label in args[args.index("--remove-label") + 1].split(","):
             if label in s["pr_labels"]: s["pr_labels"].remove(label)''')
-    peer.write_text(source)
+    shebang, _, script = source.partition("\n")
+    peer.write_text(shebang + "\n" + PICKUP_SHIM + script)
     return root, state, env
 
 
@@ -207,7 +210,8 @@ def test_cli_latest_forgery_cannot_replace_trusted_fixer_prompt(comment_cli):
     marker = json.loads(prompt.with_name("dispatch.json").read_text())
     assert marker["review_sha256"] == hashlib.sha256(data["history"][-2]["body"].encode()).hexdigest()
     calls = [json.loads(line) for line in Path(str(state) + ".calls").read_text().splitlines()]
-    reads = [call for call in calls if call[:2] == ["api", "graphql"] and "--slurp" in call]
+    reads = [call for call in calls if call[:2] == ["api", "graphql"] and "--slurp" in call
+             and not any("LABELED_EVENT" in arg for arg in call)]
     assert len(reads) == 4
     assert reads[0] == ["api", "graphql", "--hostname", "github.com", "--paginate", "--slurp",
                         "-f", "query=" + tick._COMMENT_HISTORY_QUERY, "-f", "owner=example",

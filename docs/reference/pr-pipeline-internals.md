@@ -1025,8 +1025,33 @@ It does not use `datetime.fromisoformat`, which accepts other ISO 8601 forms
 and reads `+00:99` as `+01:39`. Seven or more fraction digits refuse, because a
 `datetime` keeps only microseconds and truncation can make a newer add tie
 with an older one. Supported times compare as instants. The verdict carries
-the actor for the refusal log. No caller reads label events yet: #155 applies
-the policy to issue dispatch and #179 to PR admission.
+the actor for the refusal log. It sets `unreadable` when it refuses because an
+event could not be read; only the other refusals prove that an item is not work.
+Issue dispatch does not read label events yet (#155).
+
+`tick._pr_pickup` applies both rules to one PR. Reviewer and fixer admission,
+the final check before launch, and every cadence probe call it, so they agree on
+which PR is work. It makes one paginated GraphQL read (`tick._read_pr_pickup`)
+of the PR's state, labels, and `LABELED_EVENT` timeline items. The read proves
+completeness from `filteredCount`, which counts the label events after the
+cursor. GitHub's `totalCount` ignores the event-type filter. If `gh` cannot
+start, `_read_pr_pickup` converts the OS error to `ValueError`. Incomplete,
+changed or malformed responses and an `unreadable` actor verdict also raise
+`ValueError`. Dispatch refuses the PR and cadence stays warm.
+
+`tick._hold_release_refusal` runs the same read and actor policy before
+releasing an answered hold. An `unreadable` verdict always blocks release.
+When `ai:changes-requested` is absent, the edit will create a new label event,
+so the operator need never have added that label before. See the tick README's
+[label actor gate](../../skills/tick/README.md#admission-gate-who-added-the-pr-label).
+
+`tick._pr_launch_allowed` is the final check. In a reviewer launch it runs after
+the lease marker is written and directly before the spawn. In a fixer launch it
+runs before every durable write: the approved-input receipt, then the
+publication record and the lease marker follow it, and then the spawn. This
+order matters because a stage has one publication record per PR. A refused fixer
+that had already pinned its own record would replace the record of the previous
+fix, which `publication.matches_fixer_handoff` needs for a later re-review.
 
 `status.sh` reads all open items from the paginated REST issues endpoint, which
 includes PRs, and uses `labels.py vocabulary` to obtain the installed known set.

@@ -2233,6 +2233,180 @@ def _resolve_dispatchable_pickup_label(
     return verdict.label
 
 
+# GitHub's ``totalCount`` ignores ``itemTypes``. ``filteredCount`` counts the
+# label events after the cursor, so it is the count that proves completeness.
+_PR_PICKUP_QUERY = """query(
+    $owner: String!, $name: String!, $number: Int!, $endCursor: String
+) {
+    repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+            number state
+            labels(first: 100) { totalCount nodes { name } }
+            timelineItems(first: 100, after: $endCursor, itemTypes: [LABELED_EVENT]) {
+                filteredCount
+                nodes {
+                    __typename
+                    ... on LabeledEvent {
+                        id createdAt actor { __typename login } label { name }
+                    }
+                }
+                pageInfo { hasNextPage endCursor }
+            }
+        }
+    }
+}"""
+
+
+class PRPickup(NamedTuple):
+    """Whether one PR may start an engine from its pickup label now.
+
+    Attributes:
+        admitted: ``True`` only when the PR is open, passes the shared pickup
+            rule, and the operator's login added its current pickup label.
+        reason: Empty when ``admitted``; otherwise why it is refused.
+        details: The labels or the label actor behind ``reason``, for the log.
+    """
+
+    admitted: bool
+    reason: str = ""
+    details: dict[str, object] | None = None
+
+
+def _read_pr_pickup(number: int) -> tuple[str, list[str], list[dict]]:
+    """Read one PR's state, labels, and every label event.
+
+    Returns:
+        ``(state, labels, events)``. State and labels come from the last page,
+        so they are not older than the events.
+
+    Raises:
+        subprocess.CalledProcessError: When ``gh`` exits with an error.
+        ValueError: When the query cannot run or the pages cannot prove
+            the complete current state.
+    """
+    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
+    try:
+        pages = gh_json(
+            "api", "graphql", "--hostname", "github.com", "--paginate", "--slurp",
+            "-f", f"query={_PR_PICKUP_QUERY}", "-f", f"owner={owner}",
+            "-f", f"name={name}", "-F", f"number={number}",
+        )
+    except OSError as exc:
+        raise ValueError("could not run gh to read PR label events") from exc
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("label event read returned no pages")
+    events: list[dict] = []
+    remaining: int | None = None
+    try:
+        for index, page in enumerate(pages):
+            pr = page["data"]["repository"]["pullRequest"]
+            state, labels, timeline = pr["state"], pr["labels"], pr["timelineItems"]
+            nodes, count = timeline["nodes"], timeline["filteredCount"]
+            if (
+                page.get("errors") or pr["number"] != number
+                or state not in ("OPEN", "CLOSED", "MERGED")
+                or labels["totalCount"] != len(labels["nodes"])
+                or type(count) is not int
+                or (remaining is not None and count != remaining)
+                or timeline["pageInfo"]["hasNextPage"] is not (index < len(pages) - 1)
+            ):
+                raise ValueError("label event read is incomplete or changed")
+            if any(
+                node["__typename"] != "LabeledEvent" or not node["label"]["name"]
+                for node in nodes
+            ):
+                raise ValueError("label event read returned a malformed event")
+            events.extend(nodes)
+            remaining = count - len(nodes)
+        names = _pipeline_labels({"labels": labels["nodes"]})
+        unique = len({node["id"] for node in events}) == len(events)
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("label event read returned a malformed page") from exc
+    if remaining != 0 or not unique or names is None:
+        raise ValueError("label event read is incomplete")
+    return state, names, events
+
+
+def _pr_pickup(number: int, *, stage: str = "", pre_label: str = "") -> PRPickup:
+    """Decide from one live read whether a PR may start an engine.
+
+    Reviewer and fixer admission, the final check before launch, and every
+    cadence probe call this one function, so they cannot disagree about which
+    PR is work. It applies :func:`pipeline.resolve_pickup_eligibility` and then
+    the D18 policy, :func:`pipeline.resolve_pickup_label_actor`.
+
+    Args:
+        number: The PR number.
+        stage: The stage that asks, or ``""`` for any stage.
+        pre_label: The pickup label the caller prepared for. Another current
+            pickup label refuses, because the stage inputs depend on it.
+
+    Raises:
+        subprocess.CalledProcessError: When the ``gh`` read fails.
+        ValueError: When the read cannot prove the current state. Dispatch
+            refuses; cadence stays warm.
+    """
+    state, labels, events = _read_pr_pickup(number)
+    if state != "OPEN":
+        return PRPickup(False, f"PR is {state}")
+    verdict = pipeline.resolve_pickup_eligibility(labels, entity="pr", stage=stage)
+    if not verdict.label:
+        return PRPickup(False, verdict.reason, {"blocking_labels": list(verdict.blocking)})
+    if pre_label and verdict.label != pre_label:
+        return PRPickup(False, "pickup label changed during dispatch",
+                        {"blocking_labels": [verdict.label]})
+    actor = pipeline.resolve_pickup_label_actor(
+        events, label=verdict.label, operator_login=TRUSTED_REVIEW_AUTHOR,
+    )
+    if actor.unreadable:
+        raise ValueError(actor.reason)
+    if not actor.allowed:
+        return PRPickup(False, actor.reason, {"label": verdict.label, "actor": actor.actor})
+    return PRPickup(True)
+
+
+def _pr_pickup_admitted(
+    number: int, *, stage: str, pre_label: str, engine: str,
+    tick_log: "TickLog | None", action: str = "skip",
+) -> bool:
+    """Apply :func:`_pr_pickup` for dispatch and log a refusal.
+
+    A refusal writes no label. A failed read refuses too: the next tick reads
+    the PR again.
+    """
+    try:
+        verdict = _pr_pickup(number, stage=stage, pre_label=pre_label)
+    except (subprocess.CalledProcessError, ValueError) as exc:
+        cause = "GitHub read failed" if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        verdict = PRPickup(False, f"cannot prove who added the pickup label: {cause}")
+    if not verdict.admitted and tick_log:
+        tick_log.log(
+            pr=number, phase="dispatch", stage=stage, action=action,
+            reason=verdict.reason, engine=engine, details=verdict.details,
+        )
+    return verdict.admitted
+
+
+def _pr_launch_allowed(
+    number: int, *, stage: str, pre_label: str, engine: str, wt_dir: str,
+    tick_log: "TickLog | None",
+) -> bool:
+    """Check the PR again just before its engine starts (design §5.4).
+
+    Worktree setup takes time, and the operator can hold, replan, or close the
+    PR during it. A refusal removes the prepared worktree with any lease
+    marker in it and writes no label. It is not a launch failure, so it never
+    escalates. The caller must not record a receipt before this check passes.
+    """
+    if _pr_pickup_admitted(
+        number, stage=stage, pre_label=pre_label, engine=engine,
+        tick_log=tick_log, action="launch_refused",
+    ):
+        return True
+    cleanup_scratch(wt_dir)
+    return False
+
+
 # --- cleanup_scratch ---
 
 
@@ -10696,6 +10870,13 @@ def dispatch_reviewers(
                 )
             continue
 
+        # Label actor gate (D18): the operator's login added this label.
+        if not _pr_pickup_admitted(
+            pr_number, stage="review", pre_label=pre_label, engine="codex",
+            tick_log=tick_log,
+        ):
+            continue
+
         # Launch
         _dispatch_one_reviewer(
             pr_number=pr_number,
@@ -11251,6 +11432,12 @@ def _dispatch_one_reviewer(
         "-c", f'model_reasoning_effort="{resolved_effort}"',
         review_prompt,
     ]
+
+    if not _pr_launch_allowed(
+        pr_number, stage="review", pre_label=pre_label, engine="codex",
+        wt_dir=wt_dir, tick_log=tick_log,
+    ):
+        return
 
     stderr_fh = None
     try:
@@ -12219,6 +12406,36 @@ def _fix_within_budget(
     return False
 
 
+def _hold_release_refusal(number: int) -> str:
+    """Return why an answered hold must stay now, or ``""`` when it may go.
+
+    Reads the PR's state, labels and label events together. The comment read
+    takes time, and the PR can change during it. An ``ai:changes-requested``
+    that is already present must pass D18: the release adds no new event for
+    it, so fixer admission would refuse the PR after the hold is gone.
+    """
+    try:
+        state, labels, events = _read_pr_pickup(number)
+    except (subprocess.CalledProcessError, ValueError):
+        return "PR state or label events unreadable"
+    if state != "OPEN":
+        return f"PR is {state}"
+    if pipeline.LABEL_NEEDS_HUMAN not in labels:
+        return f"no longer held by {pipeline.LABEL_NEEDS_HUMAN}"
+    others = set(labels) - {pipeline.LABEL_NEEDS_HUMAN, pipeline.LABEL_CHANGES_REQUESTED}
+    if others:
+        return ", ".join(sorted(others)) + " present"
+    # A new pickup label will get its own actor, but fixer admission still
+    # needs to read the entire event history after the hold is removed.
+    actor = pipeline.resolve_pickup_label_actor(
+        events, label=pipeline.LABEL_CHANGES_REQUESTED,
+        operator_login=TRUSTED_REVIEW_AUTHOR,
+    )
+    if actor.unreadable or pipeline.LABEL_CHANGES_REQUESTED in labels:
+        return actor.reason
+    return ""
+
+
 def _resume_answered_holds(
     *,
     target: tuple[str, int] | None,
@@ -12241,7 +12458,11 @@ def _resume_answered_holds(
     - the PR is in flight this tick, or a local dispatch marker exists;
     - the approved comment already started a fix (see
       :func:`_record_approved_input`);
-    - labels, comment history, or the receipt are unreadable or untrusted
+    - ``ai:changes-requested`` is already present and the operator's login did
+      not add it (D18);
+    - the PR closed, lost its hold, or got one of these labels while its
+      comments were read (see :func:`_hold_release_refusal`);
+    - labels, label events, comment history, or the receipt are unreadable or untrusted
       (fail closed).
 
     Args:
@@ -12327,6 +12548,10 @@ def _resume_answered_holds(
             log(number, "hold_retained",
                 "hold retained: the newest approved comment already started a fix "
                 "— post a new comment to resume")
+            continue
+        refusal = _hold_release_refusal(number)
+        if refusal:
+            log(number, "hold_retained", f"hold retained: {refusal}")
             continue
         if not _fix_within_budget(
             number, comments, selected, pre_label=pipeline.LABEL_NEEDS_HUMAN,
@@ -12523,6 +12748,13 @@ def dispatch_fixers(
                         "max": admission.max_in_flight,
                     },
                 )
+            continue
+
+        # Label actor gate (D18): the operator's login added this label.
+        if not _pr_pickup_admitted(
+            pr_number, stage="fix", pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+            engine=impl_engine, tick_log=tick_log,
+        ):
             continue
 
         # Launch
@@ -12916,20 +13148,6 @@ def _dispatch_one_fixer(
         )
         return
 
-    # Record an approved input as consumed before anything can launch on it, so
-    # a run that later ends without a comment cannot be resumed from it again.
-    if selected and selected["kind"] == "approved" and not _record_approved_input(
-        pr_number, selected["comment"],
-    ):
-        cleanup_scratch(wt_dir)
-        if tick_log:
-            tick_log.log(
-                pr=pr_number, phase="dispatch", stage="fix", action="skip",
-                reason="approved-input receipt write failed — retained for retry",
-                engine=impl_engine,
-            )
-        return
-
     # Resolve every skill the fixer prompt binds against the install that
     # supplies them. Nothing has been leased or relabelled yet, so an
     # unresolvable binding costs one worktree and escalates before any spend.
@@ -13011,22 +13229,6 @@ def _dispatch_one_fixer(
         "repo": TRUSTED_HEAD_REPO, "remote": TARGET_REMOTE,
         "branch": head_ref, "tree": staged_tree,
     }
-    try:
-        publication.pin(WT_ROOT, lease_marker)
-        pipeline.atomic_write(
-            os.path.join(wt_dir, "dispatch.json"),
-            json.dumps(lease_marker),
-        )
-    except (OSError, ValueError):
-        cleanup_scratch(wt_dir)
-        if tick_log:
-            tick_log.log(
-                pr=pr_number, phase="dispatch", stage="fix",
-                action="lease_write_failed",
-                reason="atomic_write of lease marker raised OSError",
-                engine=impl_engine,
-            )
-        return
 
     # Build the fixer prompt with the actual review findings. The skill doc path
     # and the summary budget are substituted rather than written into the
@@ -13106,6 +13308,46 @@ def _dispatch_one_fixer(
             tick_log=tick_log,
             cleanup_dir=wt_dir,
         )
+        return
+
+    # The check comes before every durable write of this launch. A refusal must
+    # leave the approved input unused, and must not replace the publication
+    # record of the previous fix, which a later re-review still reads.
+    if not _pr_launch_allowed(
+        pr_number, stage="fix", pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+        engine=impl_engine, wt_dir=wt_dir, tick_log=tick_log,
+    ):
+        return
+
+    # Record an approved input as consumed before anything can launch on it, so
+    # a run that later ends without a comment cannot be resumed from it again.
+    if selected and selected["kind"] == "approved" and not _record_approved_input(
+        pr_number, selected["comment"],
+    ):
+        cleanup_scratch(wt_dir)
+        if tick_log:
+            tick_log.log(
+                pr=pr_number, phase="dispatch", stage="fix", action="skip",
+                reason="approved-input receipt write failed — retained for retry",
+                engine=impl_engine,
+            )
+        return
+
+    try:
+        publication.pin(WT_ROOT, lease_marker)
+        pipeline.atomic_write(
+            os.path.join(wt_dir, "dispatch.json"),
+            json.dumps(lease_marker),
+        )
+    except (OSError, ValueError):
+        cleanup_scratch(wt_dir)
+        if tick_log:
+            tick_log.log(
+                pr=pr_number, phase="dispatch", stage="fix",
+                action="lease_write_failed",
+                reason="atomic_write of lease marker raised OSError",
+                engine=impl_engine,
+            )
         return
 
     result_path = os.path.join(wt_dir, "result.json")
@@ -15620,7 +15862,7 @@ def _queue_page_has_dispatchable(entity: str, label: str) -> bool:
         "--label", label,
         "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
         *(("--author", TRUSTED_REVIEW_AUTHOR) if entity == "issue" else ()),
-        "--json", "labels,author" if entity == "issue" else "labels",
+        "--json", "labels,author" if entity == "issue" else "number,labels",
     )
     return _any_dispatchable_item(items, entity)
 
@@ -15726,6 +15968,11 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
                 if trusted is None:
                     raise ValueError("unknown issue author")
                 actionable = actionable and trusted
+            elif entity == "pr" and actionable:
+                pickup = _pr_pickup(number)
+                actionable = pickup.admitted
+                if pickup.reason:
+                    detail += f" ({pickup.reason})"
             observations.append((actionable, terminal, detail))
     except (subprocess.CalledProcessError, ValueError):
         return pipeline.TargetCadenceState(None, False, f"{name}: state unknown")
@@ -15812,6 +16059,11 @@ def _observe_only_state(scope: OnlyScope) -> pipeline.TargetCadenceState:
                 if trusted is None:
                     raise ValueError("unknown issue author")
                 dispatchable = trusted
+            elif dispatchable:
+                pickup = _pr_pickup(number)
+                dispatchable = pickup.admitted
+                if pickup.reason:
+                    details[-1] += f" ({pickup.reason})"
             actionable = actionable or dispatchable
     except (subprocess.CalledProcessError, ValueError):
         return pipeline.TargetCadenceState(None, False, f"{name}: state unknown")
@@ -15871,11 +16123,13 @@ def _any_dispatchable_item(items: object, entity: str) -> bool:
     same rule the dispatch gate applies — with no stage, because cadence asks
     whether *any* stage can take the item. Dispatch and cadence must agree
     exactly: an item cadence counts as work but dispatch permanently refuses
-    holds the loop short of its quiescent stop forever.
+    holds the loop short of its quiescent stop forever. A PR that passes the
+    rule also gets the live :func:`_pr_pickup` read, so a PR whose pickup label
+    someone else added is not work.
 
     Args:
         items: Parsed JSON from ``gh ... list`` containing ``labels`` and,
-            for issues, ``author``.
+            for issues, ``author``, or, for PRs, ``number``.
         entity: ``"issue"`` or ``"pr"`` — which stage vocabulary applies.
 
     Returns:
@@ -15883,6 +16137,10 @@ def _any_dispatchable_item(items: object, entity: str) -> bool:
         cannot prove a fully blocked queue: an unreadable payload shape, or a
         page at the scan limit that may hide items beyond it (unknown state
         must stay warm).
+
+    Raises:
+        subprocess.CalledProcessError: When a PR's label-event read fails.
+        ValueError: When that read is incomplete.
     """
     if not isinstance(items, list):
         return True
@@ -15898,7 +16156,12 @@ def _any_dispatchable_item(items: object, entity: str) -> bool:
         labels = _pipeline_labels(item)
         if labels is None:
             return True
-        if pipeline.resolve_pickup_eligibility(labels, entity=entity).label:
+        if not pipeline.resolve_pickup_eligibility(labels, entity=entity).label:
+            continue
+        if entity == "issue":
+            return True
+        number = item.get("number")
+        if type(number) is not int or _pr_pickup(number).admitted:
             return True
     return False
 

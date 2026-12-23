@@ -673,7 +673,9 @@ cannot prove completion. No target check bypasses startup or reconciliation
 failures.
 
 The actionable-queue probe reads only resolved stage scopes, using
-`pipeline.resolve_pickup_eligibility` just as dispatch does. In-flight count and
+`pipeline.resolve_pickup_eligibility` and the
+[PR label actor gate](#admission-gate-who-added-the-pr-label) just as dispatch
+does. In-flight count and
 admission capacity remain global. Thus `tick-state` can report an unrelated
 engine in flight while `tick-cadence` reports that the requested target stopped.
 
@@ -1316,6 +1318,48 @@ log under `issue_authors_filtered`. A saturated count read reports `N or more`.
 If the operator page also saturates, only `0 or more` is provable without more
 reads. Failed, malformed, or detectably inconsistent reads produce no count.
 There is no author-widening setting in this release.
+
+### Admission gate: who added the PR label
+
+A pickup label starts a reviewer or a fixer only when the operator's login added
+it. Anyone with triage access, and any bot with a write token, can add a label,
+so the label alone does not prove the operator's decision. The gate covers
+`ai:implemented` and `ai:revised` for a reviewer, and `ai:changes-requested` for
+a fixer. It compares the label's actor with the login that the
+[issue author gate](#admission-gate-issue-authors) uses. There is no separate
+setting.
+
+`tick` checks each PR twice:
+
+1. **At admission.** After the other admission checks pass, `tick` reads the
+   PR's state, its labels, and every page of its label events. The newest event
+   that added the current pickup label decides. Another login, a bot, a deleted
+   account, or a missing event refuses the PR. The log records a `skip` whose
+   `details` name the label and the actor.
+2. **Just before the engine starts.** Worktree setup takes time, so `tick`
+   repeats the same read after the worktree is ready. The engine starts only
+   when the PR is open and still passes. Otherwise `tick` logs `launch_refused`
+   and removes the prepared worktree and any lease marker. This also applies
+   if `tick` cannot start `gh` for the final read. The PR's approved fixer
+   input stays unused, so a later start can use it.
+
+A refusal, or a failed read, writes no label and never escalates. The next tick
+decides again. A PR that this gate refuses is not work: it does not keep a loop
+awake. A failed read, or a label event that cannot be read (such as one with an
+invalid time), keeps the loop awake, because the state is unknown.
+
+`tick` writes its own labels through `gh`, so its stage changes pass only when
+`gh` is authenticated as the operator login. To start a refused PR, the operator
+removes the pickup label and adds it again. Adding a label that is already
+present creates no event.
+
+An answered hold resumes only under the same rule. After `tick` selects the
+approved comment, it reads the PR's state, labels, and label events again.
+If the read fails or the event history is unreadable, the hold stays even
+when `ai:needs-human-decision` is the only label. If `ai:changes-requested`
+is already present, the operator must have added it. Any other `ai:` label
+blocks release. `tick` also changes no label when the PR closed or lost its hold.
+The gate does not check who removed a hold.
 
 ### Admission gate: reviewer policy files (`allow_touching`)
 

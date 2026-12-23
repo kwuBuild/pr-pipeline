@@ -179,6 +179,11 @@ when both pages truncate only zero is provable, and unreadable or detectably
 inconsistent reads produce no count. The validated operator identity stays
 fixed through the tick and its following cadence observation.
 
+**PR label actor.** A reviewer or fixer starts only from a pickup label that the
+operator's login added, so triage access or a bot's write token cannot spend the
+operator's engine budget. See the
+[label actor gate](../../skills/tick/README.md#admission-gate-who-added-the-pr-label).
+
 **Candidate-controlled review policy (trust boundary).** Because the reviewer runs
 inside the PR's checked-out tree, auto-loads that tree's `AGENTS.md`, and reads its
 `CLAUDE.md` and review checklists at its own discretion, a PR that *edits* any of those

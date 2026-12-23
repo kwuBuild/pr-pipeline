@@ -203,12 +203,12 @@ def test_issue_trust_cadence_stays_warm_on_unreadable_author(author, target):
         assert not decision.stop and decision.next_wake_seconds == 270
 
 
-def test_issue_trust_cadence_keeps_pr_queries_unchanged():
+def test_issue_trust_cadence_does_not_filter_pr_queries_by_author():
     with mock.patch.object(tick, "gh_json", return_value=[]) as read:
         assert tick._queue_page_has_dispatchable("pr", "ai:implemented") is False
     args = read.call_args.args
     assert "--author" not in args
-    assert args[args.index("--json") + 1] == "labels"
+    assert args[args.index("--json") + 1] == "number,labels"
 
 
 def test_issue_trust_tick_binds_reloaded_login_through_following_cadence(tmp_path, monkeypatch):
