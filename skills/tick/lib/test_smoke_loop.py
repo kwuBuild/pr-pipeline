@@ -1,12 +1,14 @@
-"""Offline process proof of completion-driven wakes in the real --loop CLI.
+"""Offline process tests for the real tick.py --loop CLI.
 
-Run from the pipeline checkout:
-    .venv/bin/python -m pytest skills/tick/lib/test_child_reaping.py skills/tick/lib/test_smoke_loop.py -q
-Only external GitHub, fetch, engine, and notification calls are intercepted.
+Run from the source checkout with Python 3.13 and pytest installed.
+    python3.13 -m pytest skills/tick/lib/test_smoke_loop.py -q
+Use .venv/bin/python if pytest is installed in the project virtual environment.
+See ../DEBUG.md for timing, diagnostics and the external service boundary.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -18,9 +20,11 @@ import sys
 import time
 from pathlib import Path
 
+import discussion_context
 import pipeline
 import process_control
 import pytest
+import tick
 
 from conftest import PICKUP_SHIM, seed_managed_pr
 
@@ -30,14 +34,51 @@ def loop_repo(tmp_path):
     return make_loop_repo(tmp_path)
 
 
+@pytest.fixture
+def smoke_repo(tmp_path):
+    """Keep adopted orphans waitable even on Linux hosts with a non-reaping PID 1."""
+    repo, env = make_loop_repo(tmp_path, guarded=True)
+    if sys.platform == "linux":
+        import ctypes
+
+        prctl = ctypes.CDLL(None).prctl
+        previous = ctypes.c_int()
+        assert prctl(37, ctypes.byref(previous), 0, 0, 0) == 0  # PR_GET_CHILD_SUBREAPER
+        assert prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    try:
+        yield repo, env
+    finally:
+        try:
+            cleanup_engines(repo)
+        finally:
+            if sys.platform == "linux":
+                assert prctl(36, previous.value, 0, 0, 0) == 0
+    unexpected = repo / "unexpected"
+    assert not unexpected.exists(), unexpected.read_text()
+
+
+@pytest.fixture
+def graphql_read(smoke_repo):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "fix"
+    (repo / "label").write_text("ai:changes-requested")
+
+    def read(*args):
+        result = run_gh_shim(repo, env, *args)
+        result.check_returncode()
+        return json.loads(result.stdout)
+
+    return read
+
+
 @pytest.mark.parametrize("stage", ["implement", "fix"])
 @pytest.mark.parametrize("engine", ["claude", "codex"])
-def test_writer_leaves_publication_to_controller(loop_repo, stage, engine):
-    repo, env = loop_repo
+def test_writer_leaves_publication_to_controller(smoke_repo, stage, engine):
+    repo, env = smoke_repo
     env.update(LOOP_TEST_STAGE=stage, LOOP_TEST_ENGINE=engine)
     if engine == "codex":
         codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
-        codex.write_text(f"#!{sys.executable}\n" + ENGINE_SHIM)
+        write_peer(codex, ENGINE_SHIM, guarded=True)
     issue = stage == "implement"
     (repo / "label").write_text("ai:available" if issue else "ai:changes-requested")
     (repo / "engine-exit").touch()
@@ -62,6 +103,8 @@ def test_writer_leaves_publication_to_controller(loop_repo, stage, engine):
     assert "Do not push" in prompt and "What:" in prompt and "Why:" in prompt
     assert marker["base_sha"] in prompt and marker["engine"] == engine
     assert not any("Bash(git push" in arg for arg in argv)
+    launch, = launches(repo)
+    assert launch["argv"] == [engine, *argv]
     assert marker["publication"]["remote"] == "origin"
     assert marker["publication"]["branch"] == ("agent/issue-7" if issue else "fix")
 
@@ -77,9 +120,9 @@ def test_writer_leaves_publication_to_controller(loop_repo, stage, engine):
     ("fix", "target", False, False, False, True),
 ])
 def test_impl_settings_public_launcher_emits_inherited_or_explicit_route(
-    loop_repo, stage, mode, legacy, explicit, override, cross_engine,
+    smoke_repo, stage, mode, legacy, explicit, override, cross_engine,
 ):
-    repo, env = loop_repo
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = stage
     kind = "issue" if stage == "implement" else "pr"
     (repo / "label").write_text("ai:available" if stage == "implement" else "ai:changes-requested")
@@ -117,7 +160,6 @@ def test_impl_settings_public_launcher_emits_inherited_or_explicit_route(
     env["PR_PIPELINE_HOME"] = str(Path(__file__).resolve().parents[3])
     stderr = repo / "route.stderr"
     proc = None
-    engine_pid = None
     marker = repo / ".claude/worktrees" / f"{kind}-7" / "dispatch.json"
     try:
         with stderr.open("w") as err:
@@ -130,7 +172,8 @@ def test_impl_settings_public_launcher_emits_inherited_or_explicit_route(
                 assert time.monotonic() < deadline, stderr.read_text()
                 time.sleep(0.05)
             route = json.loads((repo / "engine-route.json").read_text())
-            engine_pid = json.loads(marker.read_text())["pid"]
+            launch, = launches(repo)
+            assert json.loads(marker.read_text())["pid"] == launch["pgid"]
             argv = route["argv"]
             expected_model = "haiku" if explicit else "opus" if override else "sonnet"
             if cross_engine:
@@ -145,9 +188,7 @@ def test_impl_settings_public_launcher_emits_inherited_or_explicit_route(
         # The local fixture exits cooperatively; wait for its wrapper to reap
         # it before stopping the controller, rather than signalling a stale PID.
         (repo / "engine-exit").touch()
-        if engine_pid is None and marker.exists():
-            engine_pid = json.loads(marker.read_text()).get("pid")
-        if engine_pid is not None:
+        if (repo / "engine-started").exists():
             deadline = time.monotonic() + 10
             result = marker.parent / "result.json"
             while time.monotonic() < deadline and not (result.exists() and result.stat().st_size):
@@ -162,8 +203,8 @@ def test_impl_settings_public_launcher_emits_inherited_or_explicit_route(
 
 
 @pytest.mark.parametrize("cli", [False, True])
-def test_impl_settings_conflicts_refuse_public_tick_before_launch(loop_repo, cli):
-    repo, env = loop_repo
+def test_impl_settings_conflicts_refuse_public_tick_before_launch(smoke_repo, cli):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "implement"
     (repo / "label").write_text("ai:available")
     flags = ["--impl-model", "sonnet", "--model", "opus"] if cli else []
@@ -178,140 +219,401 @@ def test_impl_settings_conflicts_refuse_public_tick_before_launch(loop_repo, cli
     assert (repo / "label").read_text() == "ai:available"
 
 
+@pytest.mark.parametrize("name", ["gh", "git", "codex", "claude", "osascript"])
+def test_shims_record_and_refuse_unknown_commands(smoke_repo, name):
+    repo, env = smoke_repo
+    argv = ["gh", "repo", "view", "unknown"] if name == "gh" else [name, "unknown"]
+    result = subprocess.run(argv, cwd=repo, env=env, capture_output=True, timeout=5)
+    assert result.returncode != 0
+    assert json.loads((repo / "argv.jsonl").read_text())["argv"] == argv
+    assert "unknown" in (repo / "unexpected").read_text()
+    (repo / "unexpected").unlink()
+
+
+@pytest.mark.parametrize("args", [
+    ["pr", "view", "7", "--json", "labels,state", "--unexpected"],
+    ["pr", "view", "7", "--json", "title", "-q", ".state"],
+    ["pr", "view", "7", "--json", "author", "-q", ".author"],
+    ["pr", "view", "7", "--json", "labels", "--json", "state"],
+    ["pr", "view", "8", "--json", "labels,state"],
+    ["pr", "view", "7", "--json", "unknown"],
+    ["issue", "list", "--label", "ai:implementing", "--state", "open", "--json", "number", "--extra"],
+    ["issue", "list", "--label", "ai:implementing", "--state", "closed", "--json", "number"],
+    ["issue", "list", "--label", "ai:implementing", "--state", "open", "--json", "headRefOid"],
+])
+def test_gh_rejects_unsupported_reads(smoke_repo, args):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "fix"
+    (repo / "label").write_text("ai:parked")
+    (repo / "target-items.json").write_text(json.dumps({"issue:8": scope_item(8)}))
+    argv = ["gh", *args, "--repo", "github.com/example/loop"]
+    result = subprocess.run(argv, cwd=repo, env=env, capture_output=True, timeout=5)
+    assert_refused(repo, argv, result)
+
+
+@pytest.mark.parametrize(("argument", "replacement"), [
+    ("number=7", "number=8"),
+    ("owner=example", "owner=other"),
+    ("name=loop", "name=other"),
+    ("-F", "-f"),
+    ("--paginate", "--unexpected"),
+    ("query", "query=query { viewer { login } }"),
+], ids=["number", "owner", "name", "number-type", "pagination", "query"])
+@pytest.mark.parametrize("read", ["history", "pickup"])
+def test_gh_rejects_unsupported_history(smoke_repo, read, argument, replacement):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "fix"
+    (repo / "label").write_text("ai:changes-requested")
+    # A valid target for the shim, so only the guard can refuse PR #8.
+    (repo / "target-items.json").write_text(json.dumps({"pr:8": scope_item(8, "ai:changes-requested")}))
+    query = tick._COMMENT_HISTORY_QUERY if read == "history" else tick._PR_PICKUP_QUERY
+    args = history_args(query)
+    args[args.index("query=" + query if argument == "query" else argument)] = replacement
+    assert_refused(repo, ["gh", *args], run_gh_shim(repo, env, *args))
+
+
+@pytest.mark.parametrize(("query", "field"), [
+    (tick._COMMENT_HISTORY_QUERY, "comments"),
+    (tick._REVIEW_INPUT_QUERY, "reviews"),
+], ids=["comments", "reviews"])
+def test_gh_returns_only_requested_history(smoke_repo, graphql_read, query, field):
+    _, env = smoke_repo
+    page, = graphql_read(*history_args(query))
+    pr = page["data"]["repository"]["pullRequest"]
+    assert list(pr) == [field]
+    nodes = pr[field]["nodes"]
+    assert pr[field]["totalCount"] == len(nodes)
+    if field == "comments":
+        comment, = nodes
+        assert comment["body"] == env["LOOP_TEST_REVIEW_BODY"]
+        assert comment["createdAt"]
+    else:
+        assert nodes == []
+
+
+@pytest.mark.parametrize("target", ["number=8", "id=OTHER"])
+def test_gh_rejects_unknown_discussion_target(smoke_repo, graphql_read, target):
+    repo, _ = smoke_repo
+    with pytest.raises(discussion_context.ContextError):
+        if target == "number=8":
+            discussion_context.source_record(graphql_read, "example/loop", 8, "pullRequest")
+        else:
+            discussion_context.comments(graphql_read, "OTHER", "PullRequest")
+    call, = commands(repo)
+    assert target in call["argv"]
+    assert repr(call["argv"]) in (repo / "unexpected").read_text()
+    (repo / "unexpected").unlink()
+
+
+def test_gh_returns_pickup_evidence_for_the_requested_pr(graphql_read):
+    page, = graphql_read(*history_args(tick._PR_PICKUP_QUERY))
+    pr = page["data"]["repository"]["pullRequest"]
+    assert set(pr) == {"number", "state", "labels", "timelineItems"}
+    assert (pr["number"], pr["state"]) == (7, "OPEN")
+    event, = pr["timelineItems"]["nodes"]
+    assert event["label"]["name"] == "ai:changes-requested"
+    assert event["actor"]["login"] == "test-owner"
+
+
+def test_gh_discussion_source_excludes_connections(graphql_read):
+    record = discussion_context.source_record(graphql_read, "example/loop", 7, "pullRequest")
+    assert set(record) == {
+        "id", "url", "title", "body", "author", "createdAt", "updatedAt", "lastEditedAt",
+        "editor", "includesCreatedEdit", "number", "repository", "timelineItems",
+    }
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (["pr", "view", "7", "--json", "title"], {"title": "Loop fixture"}),
+    (["issue", "view", "8", "--json", "state"], {"state": "OPEN"}),
+    (["pr", "list", "--label", "ai:fixing", "--state", "open", "--json", "number"], [{"number": 7}]),
+])
+def test_gh_returns_only_requested_fields(smoke_repo, args, expected):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "fix"
+    (repo / "label").write_text("ai:fixing")
+    (repo / "target-items.json").write_text(json.dumps({"issue:8": scope_item(8, "ai:ready-for-human")}))
+    result = subprocess.run(["gh", *args, "--repo", "github.com/example/loop"],
+                            cwd=repo, env=env, capture_output=True, check=True, timeout=5)
+    assert json.loads(result.stdout) == expected
+
+
+@pytest.mark.parametrize("damaged", ["dispatch.json", "argv.jsonl"])
+def test_cleanup_reaps_live_group_before_reporting_damaged_evidence(smoke_repo, damaged):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "implement"
+    (repo / "label").write_text("ai:available")
+    subprocess.run(["bash", str(Path(__file__).parents[1] / "tick.sh"), "#7"],
+                   cwd=repo, env=env, capture_output=True, check=True, timeout=60)
+    deadline = time.monotonic() + 10
+    while not (repo / "engine-started").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    launch, = launches(repo)
+    assert os.getpgid(launch["pid"]) == launch["pgid"]
+    marker = repo / ".claude/worktrees/issue-7/dispatch.json"
+    path = marker if damaged == "dispatch.json" else repo / "argv.jsonl"
+    original = path.read_bytes()
+    try:
+        path.write_bytes(b"{" if path == marker else original + b"{")
+        with pytest.raises(AssertionError, match=damaged):
+            cleanup_engines(repo)
+        # A fresh waitpid here could hide a failure to reap the engine.
+        assert not exists_pid(-launch["pgid"])
+    finally:
+        path.write_bytes(original)  # Keep the fixture finalizer usable on failure.
+
+
+def test_git_probe_only_reads_the_fixture_head(smoke_repo):
+    repo, env = smoke_repo
+    check = ["git", "ls-remote", "--exit-code", "origin"]
+    result = subprocess.run([*check, "HEAD"], cwd=repo, env=env, capture_output=True,
+                            text=True, timeout=5, check=True)
+    assert result.stdout == env["LOOP_TEST_SHA"] + "\tHEAD\n"
+    refused = subprocess.run([*check, "other"], cwd=repo, env=env, capture_output=True, timeout=5)
+    assert refused.returncode != 0 and "other" in (repo / "unexpected").read_text()
+    (repo / "unexpected").unlink()
+
+
+@pytest.mark.parametrize("fail_watcher", [False, True], ids=["wake-request", "timer-fallback"])
+def test_target_loop_mutex_and_wake_request(smoke_repo, fail_watcher):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "fix"
+    label = repo / "label"
+    label.write_text("ai:parked")
+    # Use the shortest supported heartbeat. A quiet nonterminal target
+    # must keep waiting even at the queue's one-heartbeat stop threshold.
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write("loop_heartbeat_seconds=60\nloop_quiescent_stop_after=1\n")
+    root = repo / ".claude/worktrees"
+    request = root / ".tick-state/wake-request"
+    with running_loop(repo, env, "pr:7") as (proc, stderr):
+        first, = wait_for(lambda: cadence_lines(stderr), proc, stderr, timeout=90)
+        started = time.monotonic()
+        assert "stop=false" in first and "not terminal" in first and "waiting" in first
+        interval = next_wake(first)
+        before = (repo / "calls.jsonl").read_bytes()
+        contender = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("tick.py")), "pr:7"],
+            cwd=repo, env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert contender.returncode == tick.LOCK_HELD_EXIT_CODE, contender.stderr
+        assert "lock held" in contender.stderr
+        assert (repo / "calls.jsonl").read_bytes() == before
+        if fail_watcher:
+            # Inject a decoding failure between ticks. Remove the bad input
+            # before the next HARVEST so only the advisory thread sees it.
+            fault = root / "pr-8/dispatch.json"
+            fault.parent.mkdir()
+            fault.write_bytes(b"\xff")
+            try:
+                wait_for(lambda: "wake_watcher_failed" in tick_log_text(repo), proc, stderr, timeout=20)
+            finally:
+                fault.unlink()
+            assert "wake watcher stopped: UnicodeDecodeError" in stderr.read_text()
+
+        label.write_text("ai:ready-for-human")
+        request.touch()
+        if fail_watcher:
+            wait_for(lambda: len(cadence_lines(stderr)) == 2, proc, stderr, timeout=90)
+            assert request.exists(), "failed watcher unexpectedly consumed the request"
+            # Startup times in the JSONL log have one-second resolution.
+            # Check tick start, since a slow HARVEST can hide an early wake.
+            entries = tick_entries(repo)
+            first_end, _ = [e["ts"] for e in entries if e["action"] == "tick_complete"]
+            _, retry = [e["ts"] for e in entries if e["action"] == "startup_context"]
+            assert interval <= retry - first_end <= interval + 2, stderr.read_text()
+        else:
+            early_tick(proc, stderr, 2, first, started)
+            assert not request.exists()
+        assert proc.wait(timeout=10) == 0, stderr.read_text()
+        _, final = cadence_lines(stderr)
+        assert "stop=true" in final and "ai:ready-for-human" in final
+        assert not (root / ".tick-state/loop.json").exists()
+
+
+def test_reviewer_loop_harvests_atomic_completion(smoke_repo):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "review"
+    (repo / "label").write_text("ai:revised")
+    worktree = repo / ".claude/worktrees/pr-7"
+    with running_loop(repo, env, "pr:7") as (proc, stderr):
+        first, = wait_for(lambda: cadence_lines(stderr), proc, stderr, timeout=90)
+        started = time.monotonic()
+        assert "in-flight" in first, first + tick_log_text(repo)
+        marker = json.loads((worktree / "dispatch.json").read_text())
+        assert marker["pgid"] == marker["pid"]
+        wait_for(lambda: (repo / "engine-started").exists(), proc, stderr, timeout=10)
+        assert not (worktree / "completion.json").exists()
+        assert not (worktree / "review.json").exists()
+        (repo / "engine-exit").touch()
+        second = early_tick(proc, stderr, 2, first, started)
+        assert "stop=true" in second and "ai:ready-for-human" in second
+        assert proc.wait(timeout=10) == 0, stderr.read_text()
+        assert (repo / "label").read_text() == "ai:ready-for-human"
+        assert not (worktree / "dispatch.json").exists()
+        archive = worktree.parent / ".harvest-evidence" / f"pr-7-{marker['dispatch_id']}"
+        envelope = json.loads((archive / "completion.json").read_text())
+        assert envelope["dispatch_id"] == marker["dispatch_id"]
+        assert envelope["wrapper_pid"] == marker["pid"]
+        assert envelope["result_valid"] and envelope["exit_status"] == 0
+        assert json.loads((archive / "review.json").read_text())["verdict"] == "ready_for_human"
+        assert edits(repo, "pr") == [
+            ("ai:revised", "ai:reviewing"), ("ai:reviewing", "ai:ready-for-human"),
+        ]
+        launch, = launches(repo)
+        assert launch["argv"][0] == "codex" and launch["ppid"] == marker["pid"]
+        assert any(e["action"] == "harvest" and e["dispatch_id"] == marker["dispatch_id"]
+                   for e in tick_entries(repo))
+        assert "No changes requested." in (repo / "posted-comment.md").read_text()
+
+
+def test_killed_wrapper_retains_custody_until_orphan_exits(smoke_repo):
+    repo, env = smoke_repo
+    env["LOOP_TEST_STAGE"] = "review"
+    (repo / "label").write_text("ai:revised")
+    root = repo / ".claude/worktrees"
+    path = root / "pr-7/dispatch.json"
+    with running_loop(repo, env, "pr:7") as (proc, stderr):
+        first, = wait_for(lambda: cadence_lines(stderr), proc, stderr, timeout=90)
+        started = time.monotonic()
+        assert "in-flight" in first, first + tick_log_text(repo)
+        marker = json.loads(path.read_text())
+        wrapper = marker["pid"]
+        wait_for(lambda: (repo / "engine-started").exists(), proc, stderr, timeout=10)
+        launch, = launches(repo)
+        assert launch["argv"][0] == "codex" and launch["ppid"] == wrapper
+        child = launch["pid"]
+        assert child != wrapper == marker["pgid"] == os.getpgid(child)
+        os.kill(wrapper, signal.SIGKILL)
+        wait_for(lambda: not exists_pid(wrapper), proc, stderr, timeout=20)
+        # Once the watcher reaps the wrapper, allow a full further scan and
+        # the debounce floor. A premature nudge would already start a tick.
+        time.sleep(tick.WAKE_WATCH_POLL_SECONDS + tick.LOOP_NUDGE_FLOOR_SECONDS)
+        assert sum(e["action"] == "startup_context" for e in tick_entries(repo)) == 1
+        assert cadence_lines(stderr) == [first]
+        assert os.getpgid(child) == wrapper
+
+        # Force HARVEST and DISPATCH to reconsider the dead wrapper now.
+        request = root / ".tick-state/wake-request"
+        request.touch()
+        second = early_tick(proc, stderr, 2, first, started)
+        nudged = time.monotonic()
+        assert not request.exists()
+        assert "1 in-flight" in second and "stop=false" in second
+        assert json.loads(path.read_text()) == marker
+        assert not (path.parent / "completion.json").exists()
+        assert edits(repo, "pr") == [("ai:revised", "ai:reviewing")]
+        assert launches(repo) == [launch]
+        assert review_actions(repo, marker) == [("leave", "live")]
+        assert os.getpgid(child) == wrapper
+
+        # The same scan must now notice death. With no envelope the next
+        # tick reverts the stale attempt, then launches exactly one retry.
+        (repo / "engine-started").unlink()
+        release = repo / f"release-{child}"
+        release.touch()
+        wait_for(lambda: group_gone(wrapper), proc, stderr, timeout=10)
+        # A zombie also answers a group probe. Only a live orphan can
+        # acknowledge a release issued after the forced tick.
+        assert not release.exists(), "orphan did not acknowledge release"
+        third = early_tick(proc, stderr, 3, second, nudged)
+        assert "1 in-flight" in third
+        retry = json.loads(path.read_text())
+        assert retry["dispatch_id"] != marker["dispatch_id"]
+        assert edits(repo, "pr") == [
+            ("ai:revised", "ai:reviewing"), ("ai:reviewing", "ai:revised"),
+            ("ai:revised", "ai:reviewing"),
+        ]
+        assert review_actions(repo, marker) == [("leave", "live"), ("revert", "stale")]
+        wait_for(lambda: (repo / "engine-started").exists(), proc, stderr, timeout=10)
+        original, replacement = launches(repo)
+        assert original == launch and replacement["pgid"] == retry["pgid"]
+
+
 @pytest.mark.parametrize("stage", ["implement", "fix"])
 @pytest.mark.parametrize("engine", ["claude", "codex"])
-def test_real_loop_wakes_after_child_exit_before_emitted_cadence(loop_repo, stage, engine):
-    repo, env = loop_repo
+def test_real_loop_wakes_after_child_exit_before_emitted_cadence(smoke_repo, stage, engine):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = stage
     env["LOOP_TEST_ENGINE"] = engine
     if engine == "codex":
         codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
-        codex.write_text(f"#!{sys.executable}\n" + ENGINE_SHIM)
+        write_peer(codex, ENGINE_SHIM, guarded=True)
         with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
             config.write('impl_engine="codex"\n')
     kind = "issue" if stage == "implement" else "pr"
     (repo / "label").write_text(
         "ai:available" if stage == "implement" else "ai:changes-requested"
     )
-    stderr = repo / "tick.stderr"
-    marker_path = repo / ".claude" / "worktrees" / f"{kind}-7" / "dispatch.json"
-    proc = None
-    engine_pid = None
-    try:
-        with stderr.open("w") as err:
-            proc = subprocess.Popen(
-                [sys.executable, str(Path(__file__).with_name("tick.py")),
-                 "--loop", "#7" if kind == "issue" else "pr:7"],
-                cwd=repo, env=env, stdout=err, stderr=err, start_new_session=True,
-            )
-            first = wait_for(lambda: cadence_lines(stderr), proc, stderr, timeout=90)
-            cadence_at = time.monotonic()
-            assert len(first) == 1
-            next_wake = int(re.search(r"next_wake=(\d+)", first[0]).group(1))
-            marker = json.loads(marker_path.read_text())
-            engine_pid = marker["pid"]
-            assert marker["stage"] == stage and marker["pgid"] == engine_pid
-            wait_for(lambda: (repo / "engine-started").exists(), proc, stderr, timeout=90)
-            # Keep the engine live through one production watcher interval.
-            time.sleep(5.5)
-            assert len(cadence_lines(stderr)) == 1
-            assert marker_path.exists()
-            released = time.monotonic()
-            (repo / "engine-exit").touch()
-            # Production polling is 5s and the nudge floor is 10s. Allow host
-            # scheduling overhead; the assertion below still requires an early wake.
-            wait_for(lambda: len(cadence_lines(stderr)) >= 2, proc, stderr, timeout=90)
-            elapsed = time.monotonic() - released
-            assert time.monotonic() - cadence_at < next_wake
-            assert (repo / "label").read_text() == "ai:needs-human-decision"
-            assert not marker_path.exists(), "harvest must consume the completed fixture"
-            unexpected = repo / "unexpected"
-            assert not unexpected.exists(), unexpected.read_text()
-            calls = [json.loads(line) for line in (repo / "calls.jsonl").read_text().splitlines()]
-            assert sum(call[0] == engine for call in calls) == 1
-            assert any(
-                call[:3] == ["gh", kind, "edit"] and "ai:needs-human-decision" in call
-                for call in calls
-            )
-            entries = [
-                json.loads(line)
-                for log in (repo / ".claude/worktrees/.tick-log").glob("*.jsonl")
-                for line in log.read_text().splitlines()
-            ]
-            assert any(
-                entry["action"] == "harvest" and entry["stage"] == stage
-                and entry["details"] == {"classify_state": "complete", "identity": "dead"}
-                for entry in entries
-            )
-            assert any(
-                entry["action"] == "engine_result_summary"
-                and entry["details"]["sentinel"] == "NEEDS_HUMAN_DECISION"
-                for entry in entries
-            )
-            print(f"{stage}: harvest {elapsed:.2f}s after release; emitted cadence {next_wake}s")
-    finally:
-        if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5)
-        # A failing baseline still has its live fixture engine. Its separate
-        # process group must not outlive the test's temporary repository.
-        if engine_pid is None and marker_path.exists():
-            engine_pid = json.loads(marker_path.read_text()).get("pid")
-        if engine_pid:
-            try:
-                os.killpg(engine_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    marker_path = repo / ".claude/worktrees" / f"{kind}-7/dispatch.json"
+    with running_loop(repo, env, "#7" if kind == "issue" else "pr:7") as (proc, stderr):
+        first, = wait_for(lambda: cadence_lines(stderr), proc, stderr, timeout=90)
+        started = time.monotonic()
+        marker = json.loads(marker_path.read_text())
+        assert marker["stage"] == stage and marker["pgid"] == marker["pid"]
+        wait_for(lambda: (repo / "engine-started").exists(), proc, stderr, timeout=15)
+        # Keep the engine live through one production watcher interval.
+        time.sleep(tick.WAKE_WATCH_POLL_SECONDS + 0.5)
+        assert cadence_lines(stderr) == [first]
+        assert marker_path.exists()
+        (repo / "engine-exit").touch()
+        second = early_tick(proc, stderr, 2, first, started)
+        assert "stop=true" in second and proc.wait(timeout=10) == 0, stderr.read_text()
+        assert (repo / "label").read_text() == "ai:needs-human-decision"
+        assert not marker_path.exists(), "harvest must consume the completed fixture"
+        launch, = launches(repo)
+        assert launch["argv"][0] == engine and launch["pgid"] == marker["pgid"]
+        initial, active = (("ai:available", "ai:implementing") if stage == "implement"
+                           else ("ai:changes-requested", "ai:fixing"))
+        assert edits(repo, kind) == [(initial, active), (active, "ai:needs-human-decision")]
+        entries = tick_entries(repo)
+        assert any(
+            entry["action"] == "harvest" and entry["stage"] == stage
+            and entry["details"] == {"classify_state": "complete", "identity": "dead"}
+            for entry in entries
+        )
+        assert any(
+            entry["action"] == "engine_result_summary"
+            and entry["details"]["sentinel"] == "NEEDS_HUMAN_DECISION"
+            for entry in entries
+        )
 
 
 @pytest.mark.parametrize("stage", ["implement", "fix"])
-def test_real_launch_records_the_os_start_time_identity_reads(loop_repo, stage):
+def test_real_launch_records_the_os_start_time_identity_reads(smoke_repo, stage):
     # macOS reports start time in whole seconds. A wall-clock stamp taken after
     # spawn can sit more than the 1s tolerance away and read as PID reuse.
-    repo, env = loop_repo
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = stage
     kind = "issue" if stage == "implement" else "pr"
     (repo / "label").write_text(
         "ai:available" if stage == "implement" else "ai:changes-requested"
     )
     marker_path = repo / ".claude" / "worktrees" / f"{kind}-7" / "dispatch.json"
-    engine_pid = None
-    try:
-        dispatch = subprocess.run(
-            ["bash", str(Path(__file__).parents[1] / "tick.sh"),
-             "#7" if kind == "issue" else "pr:7"],
-            cwd=repo, env=env, text=True, capture_output=True, timeout=90,
-        )
-        assert dispatch.returncode == 0, dispatch.stderr
-        marker = json.loads(marker_path.read_text())
-        engine_pid = marker["pid"]
-        # Read the live engine the way the tick does, from a separate process:
-        # this suite's guard hides other processes' start times in-process.
-        live_start = json.loads(subprocess.run(
-            [sys.executable, process_control.__file__, "get-start-time",
-             "--pid", str(engine_pid)],
-            capture_output=True, text=True, check=True, timeout=30,
-        ).stdout)["start_time"]
-        if live_start is None:
-            pytest.skip("process start time is unreadable on this host")
-        assert marker["start_time"] == live_start
-    finally:
-        if engine_pid is None and marker_path.exists():
-            engine_pid = json.loads(marker_path.read_text()).get("pid")
-        if engine_pid:
-            try:
-                os.killpg(engine_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    dispatch = subprocess.run(
+        ["bash", str(Path(__file__).parents[1] / "tick.sh"),
+         "#7" if kind == "issue" else "pr:7"],
+        cwd=repo, env=env, text=True, capture_output=True, timeout=90,
+    )
+    assert dispatch.returncode == 0, dispatch.stderr
+    marker = json.loads(marker_path.read_text())
+    engine_pid = marker["pid"]
+    # Read the live engine the way the tick does, from a separate process:
+    # this suite's guard hides other processes' start times in-process.
+    live_start = json.loads(subprocess.run(
+        [sys.executable, process_control.__file__, "get-start-time",
+         "--pid", str(engine_pid)],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout)["start_time"]
+    if live_start is None:
+        pytest.skip("process start time is unreadable on this host")
+    assert marker["start_time"] == live_start
 
 
 @pytest.mark.parametrize("label", ["ai:ready-for-human", "ai:needs-human-decision", "ai:max-iterations"])
-def test_targeted_one_shot_stops_on_first_terminal_tick(loop_repo, label):
-    repo, env = loop_repo
+def test_targeted_one_shot_stops_on_first_terminal_tick(smoke_repo, label):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "fix"
     (repo / "label").write_text(label)
     result = subprocess.run(
@@ -328,13 +630,12 @@ def test_targeted_one_shot_stops_on_first_terminal_tick(loop_repo, label):
 
 
 @pytest.mark.parametrize("target", ["pr:8", "#8"])
-def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(loop_repo, target):
-    repo, env = loop_repo
+def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(smoke_repo, target):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "fix"
     (repo / "label").write_text("ai:changes-requested")
     script = str(Path(__file__).parents[1] / "tick.sh")
     marker_path = repo / ".claude/worktrees/pr-7/dispatch.json"
-    engine_pid = None
     proc = None
     stderr = repo / "target-loop.stderr"
     try:
@@ -360,6 +661,7 @@ def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(loop_rep
                                     stdout=err, stderr=err, start_new_session=True)
             wait_for(lambda: cadence_lines(stderr), proc, stderr, timeout=90)
             first = cadence_lines(stderr)[0]
+            started = time.monotonic()
             # On failure, show the loop's own log: the cadence line alone
             # cannot say why the live fixture engine was not counted.
             assert "stop=false" in first and "in-flight" in first, (
@@ -371,8 +673,10 @@ def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(loop_rep
             replacement = repo / "target-items.new"
             replacement.write_text(json.dumps(targets))
             replacement.replace(target_file)
-            (repo / ".claude/worktrees/.tick-state/wake-request").touch()
-            wait_for(lambda: len(cadence_lines(stderr)) >= 2, proc, stderr, timeout=90)
+            request = repo / ".claude/worktrees/.tick-state/wake-request"
+            request.touch()
+            early_tick(proc, stderr, 2, first, started)
+            assert not request.exists()
             proc.wait(timeout=10)
         assert proc.returncode == 0, stderr.read_text()
         lines = cadence_lines(stderr)
@@ -395,17 +699,10 @@ def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(loop_rep
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-        if engine_pid is None and marker_path.exists():
-            engine_pid = json.loads(marker_path.read_text()).get("pid")
-        if engine_pid is not None:
-            try:
-                os.killpg(engine_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
 
 
-def test_real_alternating_target_ticks_and_queue_keep_separate_streaks(loop_repo):
-    repo, env = loop_repo
+def test_real_alternating_target_ticks_and_queue_keep_separate_streaks(smoke_repo):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "fix"
     (repo / "label").write_text("ai:parked")
     (repo / "target-items.json").write_text(json.dumps({"pr:8": scope_item(8, "ai:parked")}))
@@ -433,8 +730,8 @@ def test_real_alternating_target_ticks_and_queue_keep_separate_streaks(loop_repo
 
 
 @pytest.mark.parametrize("mode", [[], ["--loop"]], ids=["one-shot", "native-loop"])
-def test_terminal_tick_uses_its_reported_decision_when_later_reads_fail(loop_repo, mode):
-    repo, env = loop_repo
+def test_terminal_tick_uses_its_reported_decision_when_later_reads_fail(smoke_repo, mode):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "fix"
     env["LOOP_TEST_FAIL_AFTER_OBSERVATION"] = "1"
     (repo / "label").write_text("ai:parked")
@@ -453,8 +750,8 @@ def test_terminal_tick_uses_its_reported_decision_when_later_reads_fail(loop_rep
     assert len((repo / "target-observations").read_text().splitlines()) == 1
 
 
-def test_issue_tick_does_not_finish_when_selected_closing_pr_is_abandoned(loop_repo):
-    repo, env = loop_repo
+def test_issue_tick_does_not_finish_when_selected_closing_pr_is_abandoned(smoke_repo):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "fix"
     env["LOOP_TEST_ABANDON_CLOSING_PR"] = "1"
     (repo / "label").write_text("ai:parked")
@@ -475,8 +772,8 @@ def test_issue_tick_does_not_finish_when_selected_closing_pr_is_abandoned(loop_r
     assert "state unknown" in lines[0]
 
 
-def test_real_queue_loop_consumes_the_reported_stop_from_a_retained_streak(loop_repo):
-    repo, env = loop_repo
+def test_real_queue_loop_consumes_the_reported_stop_from_a_retained_streak(smoke_repo):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "fix"
     (repo / "label").write_text("ai:parked")
     counter = repo / ".claude/worktrees/.tick-state/quiescent-counters/queue.txt"
@@ -489,18 +786,16 @@ def test_real_queue_loop_consumes_the_reported_stop_from_a_retained_streak(loop_
     assert counter.read_text() == "3"
 
 
-def test_real_queue_nudge_does_not_satisfy_one_heartbeat_limit(loop_repo):
-    repo, env = loop_repo
+def test_real_queue_nudge_does_not_satisfy_one_heartbeat_limit(smoke_repo):
+    repo, env = smoke_repo
     env["LOOP_TEST_STAGE"] = "fix"
     with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
         config.write("loop_quiescent_stop_after=1\n")
     (repo / "label").write_text("ai:changes-requested")
     script = str(Path(__file__).parents[1] / "tick.sh")
     stderr = repo / "nudged-queue.stderr"
-    marker_path = repo / ".claude/worktrees/pr-7/dispatch.json"
     counter = repo / ".claude/worktrees/.tick-state/quiescent-counters/queue.txt"
     proc = None
-    engine_pid = None
     try:
         with stderr.open("w") as err:
             proc = subprocess.Popen(
@@ -508,13 +803,12 @@ def test_real_queue_nudge_does_not_satisfy_one_heartbeat_limit(loop_repo):
                 stdout=err, stderr=err, start_new_session=True,
             )
             wait_for(lambda: cadence_lines(stderr), proc, stderr, timeout=90)
-            engine_pid = json.loads(marker_path.read_text())["pid"]
+            started = time.monotonic()
             wait_for(lambda: (repo / "engine-started").exists(), proc, stderr, timeout=90)
             assert "in-flight" in cadence_lines(stderr)[0]
             assert counter.read_text() == "0"
             (repo / "engine-exit").touch()
-            wait_for(lambda: len(cadence_lines(stderr)) >= 2, proc, stderr, timeout=90)
-            quiet = cadence_lines(stderr)[1]
+            quiet = early_tick(proc, stderr, 2, cadence_lines(stderr)[0], started)
             assert "stop=false" in quiet and "heartbeat 0/1" in quiet, stderr.read_text()
             assert counter.read_text() == "0"
             assert proc.poll() is None
@@ -535,29 +829,209 @@ def test_real_queue_nudge_does_not_satisfy_one_heartbeat_limit(loop_repo):
         if proc is not None and proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=10)
-        if engine_pid is None and marker_path.exists():
-            engine_pid = json.loads(marker_path.read_text()).get("pid")
-        if engine_pid is not None:
-            try:
-                os.killpg(engine_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
 
 
 # --- Helpers ---
 
 
-def write_peer(path, code):
+def run_gh_shim(repo, env, *args):
+    # GraphQL uses POST. Run only the local Python fixture, with the suite's
+    # backstop against invoking the real gh unchanged.
+    return subprocess.run([sys.executable, repo.parent / "bin/gh", *args],
+                          cwd=repo, env=env, capture_output=True, timeout=5)
+
+
+def assert_refused(repo, argv, result):
+    assert result.returncode != 0 and not result.stdout
+    assert commands(repo)[0]["argv"] == argv
+    assert repr(argv) in (repo / "unexpected").read_text()
+    (repo / "unexpected").unlink()
+
+
+def history_args(query):
+    return ["api", "graphql", "--hostname", "github.com", "--paginate", "--slurp",
+            "-f", "query=" + query, "-f", "owner=example", "-f", "name=loop", "-F", "number=7"]
+
+
+@contextmanager
+def running_loop(repo, env, target):
+    stderr = repo / "tick.stderr"
+    with stderr.open("w") as err:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).with_name("tick.py")), "--loop", target],
+            cwd=repo, env=env, stdout=err, stderr=err, start_new_session=True,
+        )
+        try:
+            yield proc, stderr
+        finally:
+            (repo / "engine-exit").touch()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+
+
+def next_wake(line):
+    return int(re.search(r"next_wake=(\d+)", line).group(1))
+
+
+def early_tick(proc, stderr, count, previous, started):
+    interval = next_wake(previous)
+    remaining = started + interval - time.monotonic()
+    wait_for(lambda: len(cadence_lines(stderr)) >= count, proc, stderr, timeout=min(remaining, 90))
+    elapsed = time.monotonic() - started
+    assert elapsed < interval, stderr.read_text()
+    print(f"tick {count} after {elapsed:.2f}s of {interval}s")
+    return cadence_lines(stderr)[count - 1]
+
+
+def exists_pid(pid):
+    # The suite stubs process_control for other PIDs. Probe our own fixture
+    # directly. A denied probe cannot prove that the process or group exited.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def group_gone(pgid):
+    # Reap only adopted children of this fixture's process group.
+    try:
+        while os.waitpid(-pgid, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+    return not exists_pid(-pgid)
+
+
+def tick_entries(repo):
+    return [json.loads(line) for line in tick_log_text(repo).splitlines() if line]
+
+
+def review_actions(repo, marker):
+    # A confirmed label edit can follow a reconciliation decision. Only
+    # decisions classify the process that held this dispatch.
+    return [(e["action"], e["details"]["classify_state"]) for e in tick_entries(repo)
+            if e["phase"] == "harvest" and e["dispatch_id"] == marker["dispatch_id"]
+            and "classify_state" in e.get("details", {})]
+
+
+def launches(repo, *, errors=None):
+    return [c for c in commands(repo, errors=errors)
+            if c["argv"][:2] in (["codex", "exec"], ["claude", "-p"])]
+
+
+def edits(repo, kind):
+    transitions = []
+    for command in commands(repo):
+        call = command["argv"]
+        if call[0] == "gh" and call[2:3] == ["edit"]:
+            assert call[1:4] == [kind, "edit", "7"]
+            transitions.append((call[call.index("--remove-label") + 1],
+                                call[call.index("--add-label") + 1]))
+    return transitions
+
+
+def commands(repo, *, errors=None):
+    # Normal assertions require a complete log. Teardown must also recover
+    # valid launches beside a torn write.
+    log = repo / "argv.jsonl"
+    records = []
+    try:
+        lines = log.read_bytes().splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if errors is None:
+            raise
+        errors.append(f"{log}: {exc}")
+        return []
+    for number, line in enumerate(lines, 1):
+        try:
+            record = json.loads(line)
+            if not isinstance(record, dict) or not isinstance(record.get("argv"), list):
+                raise ValueError("invalid command record")
+            records.append(record)
+        except (ValueError, RecursionError) as exc:
+            if errors is None:
+                raise
+            errors.append(f"{log}:{number}: {exc}")
+    return records
+
+
+def cleanup_engines(repo):
+    # A marker can already be archived or replaced. Keep every observed group,
+    # including the previous attempt when a test forces redispatch.
+    errors = []
+    groups = set()
+
+    def remember(group, source):
+        if type(group) is int and 1 < group < 2**31 and group != os.getpgrp():
+            groups.add(group)
+        else:
+            errors.append(f"{source}: unsafe fixture process group {group!r}")
+
+    try:
+        (repo / "engine-exit").touch()
+    except OSError as exc:
+        errors.append(str(exc))
+    for launch in launches(repo, errors=errors):
+        remember(launch.get("pgid"), "argv.jsonl")
+    for path in (repo / ".claude/worktrees").glob("*/dispatch.json"):
+        try:
+            marker = json.loads(path.read_text())
+            if not isinstance(marker, dict):
+                raise ValueError("invalid dispatch marker")
+            if marker.get("state") == "launching" and "pgid" not in marker:
+                continue
+            if marker.get("pgid") != marker.get("pid"):
+                raise ValueError("dispatch PID and group disagree")
+            remember(marker.get("pgid"), path)
+        except (OSError, ValueError, RecursionError) as exc:
+            errors.append(f"{path}: {exc}")
+    for sig in (None, signal.SIGTERM, signal.SIGKILL):
+        if sig:
+            for group in groups:
+                try:
+                    os.killpg(group, sig)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    errors.append(f"signal {sig} to group {group}: {exc}")
+        deadline = time.monotonic() + 3
+        while groups and time.monotonic() < deadline:
+            groups = {group for group in groups if not group_gone(group)}
+            if groups:
+                time.sleep(0.05)
+    if groups:
+        errors.append(f"fixture process groups survived teardown: {groups}")
+    assert not errors, "\n".join(errors)
+
+
+def write_peer(path, code, *, guarded=False):
     if path.name == "git":
         git = shutil.which("git")
         assert git
-        offline = path.with_name("git-offline")
-        write_git_shim(path, git, offline)
-        path = offline
         code = f"git = {git!r}\n" + code
+        if guarded:
+            # The guard must also record local commands, so forward them here
+            # instead of bypassing Python through the shell shim.
+            code = FORWARD_LOCAL_GIT.replace("GIT", repr(git)) + code
+        else:
+            offline = path.with_name("git-offline")
+            write_git_shim(path, git, offline)
+            path = offline
+    if guarded:
+        code = "import guard\n" + code
     # The Git and GitHub shims use only the standard library. Skip site
     # discovery on every invocation, leaving engine and tick startup alone.
-    flags = " -S" if path.name in {"git-offline", "gh"} else ""
+    flags = " -S" if path.name in {"git", "git-offline", "gh"} else ""
     path.write_text(f"#!{sys.executable}{flags}\n" + code)
     path.chmod(0o755)
 
@@ -577,10 +1051,14 @@ exec {shlex.quote(git)} "$@"
     shim.chmod(0o755)
 
 
-def make_loop_repo(tmp_path):
+def make_loop_repo(tmp_path, *, guarded=False):
     """Return a consumer checkout and an explicit shim-only environment."""
     repo = tmp_path / "consumer"
     repo.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    isolated = {"HOME": str(home), "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0", "TMPDIR": str(tmp_path)}
     git = shutil.which("git")
     assert git
     for args in (
@@ -592,16 +1070,21 @@ def make_loop_repo(tmp_path):
         ["update-ref", "refs/remotes/origin/main", "HEAD"],
         ["update-ref", "refs/remotes/origin/fix", "HEAD"],
     ):
-        subprocess.run([git, *args], cwd=repo, check=True, capture_output=True)
-    sha = subprocess.check_output([git, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        subprocess.run([git, *args], cwd=repo, env=isolated, check=True, capture_output=True, timeout=10)
+    sha = subprocess.check_output(
+        [git, "rev-parse", "HEAD"], cwd=repo, env=isolated, text=True, timeout=10,
+    ).strip()
     seed_managed_pr(repo, "example/loop", 7, sha)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    smoke = Path(__file__).with_name("smoke")
+    reviewer = VERSION_SHIM
+    if guarded:
+        shutil.copyfile(smoke / "guard.py", bin_dir / "guard.py")
+        reviewer = (smoke / "reviewer.py").read_text()
     for name, source in (("gh", GH_SHIM), ("git", GIT_SHIM), ("claude", ENGINE_SHIM),
-                         ("codex", VERSION_SHIM), ("osascript", "")):
-        write_peer(bin_dir / name, source)
-    home = tmp_path / "home"
-    home.mkdir()
+                         ("codex", reviewer), ("osascript", "")):
+        write_peer(bin_dir / name, source, guarded=guarded)
     config = home / "operator.toml"
     config.write_text(
         '[operator]\nlogin="test-owner"\n[repos."example/loop"]\n'
@@ -621,6 +1104,16 @@ def make_loop_repo(tmp_path):
             findings=[{"severity": "major", "file": "app.py:1", "summary": "Fix fixture"}],
         ),
     }
+    # Other CLI suites import loop_repo and supply their own shims, Python
+    # discovery settings or disposable Git transport for publication tests.
+    if guarded:
+        env.update(isolated)
+        env.update(PATH=f"{bin_dir}:{isolated['PATH']}", PR_PIPELINE_PYTHON=sys.executable)
+    assert all(shutil.which(name, path=env["PATH"]) == str(bin_dir / name)
+               for name in ("gh", "git", "codex", "claude", "osascript"))
+    assert subprocess.check_output(
+        [git, "rev-parse", "--show-toplevel"], cwd=repo, env=env, text=True, timeout=10,
+    ).strip() == str(repo.resolve())
     return repo, env
 
 
@@ -662,7 +1155,7 @@ os.execv({real_git!r}, ["git", *args])
 
 
 def scope_item(number, label=None):
-    return {"number": number, "state": "OPEN", "author": {"login": "test-owner"},
+    return {"number": number, "title": "Scope fixture", "state": "OPEN", "author": {"login": "test-owner"},
             "labels": [] if label is None else [{"name": label}]}
 
 
@@ -679,13 +1172,22 @@ def cadence_lines(path):
 def wait_for(predicate, proc, stderr, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        # A terminal loop can exit immediately after emitting the line we
+        # need. Read the output after polling so a final write cannot race us.
+        exited = proc.poll() is not None
         value = predicate()
         if value:
             return value
-        assert proc.poll() is None, stderr.read_text()
+        assert not exited, stderr.read_text()
         time.sleep(0.05)
     pytest.fail("loop observation timed out:\n" + stderr.read_text())
 
+
+FORWARD_LOCAL_GIT = '''
+import os, sys
+if not {"fetch", "push", "ls-remote"}.intersection(sys.argv[1:]):
+    os.execv(GIT, [GIT, *sys.argv[1:]])
+'''
 
 GIT_SHIM = '''
 import os, sys
@@ -742,7 +1244,10 @@ with (root / "calls.jsonl").open("a") as log:
 }))
 (root / "engine-started").touch()
 (root / "engine-effort").write_text(os.environ.get("CLAUDE_CODE_EFFORT_LEVEL", ""))
+deadline = time.monotonic() + 120
 while not (root / "engine-exit").exists():
+    if time.monotonic() > deadline:
+        sys.exit("fixture release timed out")
     time.sleep(0.02)
 result = "Offline completion fixture\\nNEEDS_HUMAN_DECISION"
 event = {"type": "result", "is_error": False}
@@ -780,6 +1285,7 @@ a = sys.argv[1:]
 with (root / "calls.jsonl").open("a") as log:
     log.write(json.dumps(["gh", *a]) + "\\n")
 kind = "issue" if os.environ["LOOP_TEST_STAGE"] == "implement" else "pr"
+fields = a[a.index("--json") + 1].split(",") if "--json" in a else []
 label = (root / "label").read_text()
 item = {"number": 7, "title": "Loop fixture", "body": "Fixture contract",
         "state": (root / "pr-state").read_text() if (root / "pr-state").exists() else "OPEN",
@@ -811,18 +1317,24 @@ elif a[:2] == ["api", "graphql"] and any("LABELED_EVENT" in value for value in a
 elif a[:2] == ["api", "graphql"]:
     assert a[2:4] == ["--hostname", "github.com"]
     values = dict(value.split("=", 1) for value in a if "=" in value)
-    query = values["query"]
+    query = " ".join(values["query"].split())
     payload = json.loads((root / "context.json").read_text()) if (root / "context.json").exists() else {
         "pr": item, "issues": {"example/loop#7": {"body": "Original issue"}}}
+    # Other CLI suites use this shim without the loop guard. They can supply
+    # linked issues from other repositories, but the PR is always the same.
+    if "--slurp" in a or "pullRequest(number:" in query:
+        assert (values["owner"], values["name"], values["number"]) == ("example", "loop", str(item["number"]))
     def attributed(record, identity):
         if record == "read-failure":
             sys.exit(1)
-        return {"id": identity, "url": "https://github.com/example/loop/" + identity,
-                "title": "Fixture title", "author": {"login": "test-owner"},
-                "lastEditedAt": None, "editor": None, "includesCreatedEdit": False,
-                "repository": {"nameWithOwner": repository}, "number": int(values["number"]),
-                "timelineItems": {"nodes": [], "filteredCount": 0},
-                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", **record}
+        source = {"id": identity, "url": "https://github.com/example/loop/" + identity,
+                  "title": "Fixture title", "author": {"login": "test-owner"},
+                  "lastEditedAt": None, "editor": None, "includesCreatedEdit": False,
+                  "repository": {"nameWithOwner": repository}, "number": int(values["number"]),
+                  "timelineItems": {"nodes": [], "filteredCount": 0},
+                  "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", **record}
+        return {key: source[key] for key in ("id", "url", "title", "body", "author", "createdAt", "updatedAt",
+            "lastEditedAt", "editor", "includesCreatedEdit", "number", "repository", "timelineItems")}
     discussion = payload.get("discussion", {})
     pr_pages = discussion.get("PR", {})
     if "comments" not in pr_pages:
@@ -834,7 +1346,7 @@ elif a[:2] == ["api", "graphql"]:
             "updatedAt": "2026-01-01T00:00:00Z", "lastEditedAt": None, "editor": None,
             "includesCreatedEdit": False} for i, body in enumerate(bodies)]]
     if "--slurp" in a:
-        field = "reviews" if "reviews(first:" in query else "comments"
+        field, = [name for name in ("comments", "reviews") if name + "(first:" in query]
         # Both controller traversals see the same records, even after a concurrent change.
         entries = [node for page in pr_pages.get(field, []) for node in page]
         entries = payload.get("after_discussion", {}).get(field, entries)
@@ -848,15 +1360,24 @@ elif a[:2] == ["api", "graphql"]:
         source_kind = "pullRequest" if "pullRequest(number:" in query else "issue"
         repository = values["owner"] + "/" + values["name"]
         if source_kind == "pullRequest":
-            assert repository == "example/loop"
             record = attributed(payload["pr"], "PR")
         else:
             key = repository + "#" + values["number"]
-            record = attributed(payload["issues"].get(key, {}), "ISSUE:" + key)
+            record = attributed(payload["issues"][key], "ISSUE:" + key)
         result = {"data": {"repository": {source_kind: record}}}
     else:
-        field = next(name for name in ("closingIssuesReferences", "reviewThreads", "reviews", "comments") if name + "(first:" in query)
         identity = values["id"]
+        fields = ("comments",)
+        if " on PullRequest " in query:
+            assert identity == "PR"
+            fields = ("closingIssuesReferences", "reviewThreads", "reviews", "comments")
+        elif " on Issue " in query:
+            assert identity in {"ISSUE:" + key for key in payload["issues"]}
+        else:
+            assert " on PullRequestReviewThread " in query
+            threads = discussion.get("PR", {}).get("reviewThreads", [])
+            assert any(thread["id"] == identity for page in threads for thread in page)
+        field, = [name for name in fields if name + "(first:" in query]
         if field == "closingIssuesReferences":
             pages = [payload["pr"].get(field)]
         else:
@@ -876,15 +1397,14 @@ elif a[:2] in (["issue", "list"], ["pr", "list"]):
 elif a[:2] in (["issue", "view"], ["pr", "view"]) and a[2] != "7":
     targets = json.loads((root / "target-items.json").read_text())
     item = targets[f"{a[0]}:{a[2]}"]
+    assert str(item["number"]) == a[2]
     if a[0] == "pr" and "labels,state" in a:
         if os.environ.get("LOOP_TEST_FAIL_AFTER_OBSERVATION") and (root / "target-observations").exists():
             sys.exit(1)
         if os.environ.get("LOOP_TEST_ABANDON_CLOSING_PR"):
             item["state"] = "CLOSED"
     result = item
-    label = "\\n".join(x["name"] for x in item["labels"])
 elif a[:2] == [kind, "view"]:
-    fields = a[a.index("--json") + 1].split(",") if "--json" in a else []
     if fields == ["headRefOid", "body"]:
         if (root / "late-head").exists():
             (root / "published-head").write_text("c" * 40)
@@ -909,14 +1429,18 @@ elif a[:2] == [kind, "comment"]:
 else:
     (root / "unexpected").write_text(repr(a))
     raise AssertionError(a)
+if a[0] in ("issue", "pr") and a[1] in ("list", "view"):
+    def project(record):
+        return {field: record[field] for field in fields}
+    result = [project(row) for row in result] if a[1] == "list" else project(result)
 if "-q" in a:
     query = a[a.index("-q") + 1]
     if query == ".[].number":
         print("\\n".join(str(x["number"]) for x in result))
     elif query == ".labels[].name":
-        print(label)
-    elif query.startswith(".") and query[1:] in item:
-        print(item[query[1:]])
+        print("\\n".join(x["name"] for x in result["labels"]))
+    elif query.startswith(".") and query[1:] in result:
+        print(result[query[1:]])
     else:
         (root / "unexpected").write_text(query)
         raise AssertionError(query)

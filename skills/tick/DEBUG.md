@@ -4,23 +4,38 @@ Read this when a tick fails, an engine stalls, or the operator SOP says "inspect
 DEBUG.md." For normal operation, use `SKILL.md` (the injected SOP). For usage
 examples and observability, use `README.md`.
 
-## Offline completion-wake regression
+## Offline loop smoke tests
 
-The developer test command is in the header of
-[`test_smoke_loop.py`](lib/test_smoke_loop.py). Run it from the pipeline source
-checkout, not from a target repository.
+In the pipeline source checkout, [set up the test environment](../../AGENTS.md#implementation-and-verification).
+Run the command at the top of [`test_smoke_loop.py`](lib/test_smoke_loop.py).
+The module takes several minutes in serial. The timer fallback case waits for
+one real heartbeat. For a faster local run, add
+`--ignore=skills/tick/lib/test_smoke_loop.py` to the full suite command. Keep
+the module in final verification.
 
-`test_smoke_loop.py` runs the real `tick.py --loop` command in an isolated git
-repository. Local executables replace GitHub, remote fetches, paid engines, and
-notifications. Both implementer and fixer cases hold a real engine child alive,
-release it after the loop emits its cadence, and require harvest before that
-deadline. The fixture returns `NEEDS_HUMAN_DECISION`; label edits remain local.
-The tests take about 30 seconds with the production watcher and nudge intervals.
+The fixture runs `tick.py --loop` in a temporary Git
+checkout. It needs no GitHub login or engine subscription. The tests compare
+completion and file-triggered wakes with the preceding `tick-cadence:` deadline.
+They also check that a second tick cannot take the lock, a parked target keeps
+waiting and a terminal target stops. One case interrupts the review wrapper.
+The surviving child must retain the slot through a forced tick. Only its exit
+permits a retry. Another case trips the watcher with an invalid UTF-8 marker
+between ticks and requires the next scheduled tick to run.
 
-`test_child_reaping.py` checks that a live descendant prevents the completion
-nudge after its wrapper is reaped, and that unrelated children retain their wait
-status. These tests prove process behavior, not provider integration. The other
-loop smoke scenarios remain in issue #34.
+On failure, inspect `consumer/` in the temporary directory for the failed test.
+
+- `tick.stderr` records the native loop's cadence and stop reason. Use
+  `-s` to see the elapsed time for successful early wakes.
+- `argv.jsonl` records each shim's arguments, working directory and process
+  identifiers. `unexpected` identifies a rejected call. Teardown uses both
+  the launch log and dispatch markers to find engine groups. If a record is
+  unreadable, teardown reports it after it tries to reap all known groups.
+- `.claude/worktrees/.tick-log/` records the controller's decisions.
+  Match the dispatch ID to the marker and archived completion. A failed
+  watcher logs `wake_watcher_failed` and leaves the wake request untouched.
+
+See the [offline test boundary](../../docs/reference/pr-pipeline-internals.md#offline-loop-test-boundary)
+for what the shims replace.
 
 ## Operational invariants
 

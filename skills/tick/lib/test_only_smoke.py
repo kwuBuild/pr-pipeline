@@ -24,7 +24,7 @@ import pipeline
 import pytest
 
 from conftest import PICKUP_SHIM
-from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM
+from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM, group_gone
 from test_smoke_loop import write_peer
 
 
@@ -73,6 +73,21 @@ def only_repo(tmp_path):
             os.killpg(json.loads(marker.read_text())["pid"], signal.SIGKILL)
         except (ProcessLookupError, KeyError, ValueError, PermissionError):
             pass
+
+
+def test_engine_exit_wait_retries_inconclusive_group_probe(monkeypatch):
+    probes = []
+
+    def probe(group, sig):
+        probes.append((group, sig))
+        if len(probes) == 1:
+            raise PermissionError
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "waitpid", lambda *_: (0, 0))
+    monkeypatch.setattr(os, "kill", probe)
+    wait_for_engine_exit(12345)
+    assert probes == [(-12345, 0), (-12345, 0)]
 
 
 def test_full_tick_harvests_unlisted_engine_at_capacity_then_dispatches_listed(only_repo):
@@ -446,9 +461,7 @@ def wait_for_engine_exit(pid, timeout=60):
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
+        if group_gone(pid):
             return
         time.sleep(0.05)
     pytest.fail(f"engine {pid} did not exit")
