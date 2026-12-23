@@ -320,7 +320,10 @@ dispatch marker}` and folds the current label into a single tested decision
   probes call the same predicate with no stage ("can *any* stage take this?"),
   so a queue of held, in-flight, or ambiguously labelled items reads as
   quiescent instead of keeping the loop awake over items dispatch will
-  never take. The implementer's PR-creation success path
+  never take. For a PR, dispatch and cadence also require that the operator's
+  login added the pickup label, and dispatch repeats the whole check just before
+  the engine starts
+  ([label actor gate](../../skills/tick/README.md#admission-gate-who-added-the-pr-label)). The implementer's PR-creation success path
   converges its issue to no pipeline label through the same helper, so a
   partially applied dispatch transition (`ai:implementing` + `ai:available`)
   cannot leave the issue re-dispatchable after its PR exists. Any other sole label means the item has left pipeline custody — a human took over: the

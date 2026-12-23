@@ -76,6 +76,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "real_gh_helper: exercise tick.gh/relabel itself; the autouse "
         "mutation guard leaves tick.gh unpatched for this test",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_pr_pickup: exercise the live PR pickup check itself; other unit "
+        "tests get an operator-added label on an open PR",
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -569,7 +574,44 @@ def isolate_label_vocabulary(monkeypatch):
     monkeypatch.setattr(labels, "read_labels", lambda repo: pipeline.WORKFLOW_LABELS)
 
 
+@pytest.fixture(autouse=True)
+def isolate_pr_pickup(request, monkeypatch):
+    """Unit dispatch and cadence tests start from an operator-added PR label.
+
+    ``test_pr_pickup.py`` opts out and proves the check. Subprocess tests run
+    the real check against ``PICKUP_SHIM``, so this seam cannot hide its I/O.
+    """
+    import tick
+
+    if request.node.get_closest_marker("real_pr_pickup") is None:
+        monkeypatch.setattr(tick, "_pr_pickup", lambda number, **kwargs: tick.PRPickup(True))
+
+
 # --- Helpers ---
+
+
+# Source text for the ``gh`` shims: answers the live PR pickup query with the
+# pages that ``gh api graphql --paginate --slurp`` returns. GitHub's
+# ``totalCount`` ignores the event-type filter, and its ``filteredCount``
+# counts the events that remain after the cursor.
+PICKUP_SHIM = '''
+def pickup_pages(number, labels, login, state="OPEN", events=None):
+    if events is None:
+        events = [{"__typename": "LabeledEvent", "id": "LE_%d" % i,
+                   "createdAt": "2026-12-06T10:00:00Z",
+                   "actor": {"__typename": "User", "login": login}, "label": {"name": name}}
+                  for i, name in enumerate(labels)]
+    pages = []
+    for start in range(0, len(events) or 1, 100):
+        nodes = events[start:start + 100]
+        pages.append({"data": {"repository": {"pullRequest": {
+            "number": number, "state": state,
+            "labels": {"totalCount": len(labels), "nodes": [{"name": name} for name in labels]},
+            "timelineItems": {"totalCount": len(events) + 13, "filteredCount": len(events) - start,
+                "nodes": nodes, "pageInfo": {"hasNextPage": start + 100 < len(events),
+                "endCursor": "event-%d" % start if nodes else None}}}}}})
+    return pages
+'''
 
 
 def legacy_writer_marker(worktree: Path, *, pre_upgrade: bool = True) -> None:

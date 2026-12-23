@@ -519,8 +519,10 @@ Planning Phase 1 adds two more checks that need a GitHub read: a Goal is never
 dispatched even without `ai:goal` (an open issue with sub-issues), and a pickup
 label starts work only when the operator's login added it.
 `pipeline.resolve_pickup_label_actor` decides the second check from the label
-events. #155 applies both checks to issues and #179 applies the actor check to
-PRs. Until then, `tick` reads no label events.
+events. `tick` applies it to PRs at admission and again just before the engine
+starts ([label actor gate](../../skills/tick/README.md#admission-gate-who-added-the-pr-label)).
+#155 applies both checks to issues. Until then, `tick` reads no label events for
+an issue.
 
 #### Issue lifecycle
 

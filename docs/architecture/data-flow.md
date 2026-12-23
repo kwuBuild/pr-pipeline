@@ -185,6 +185,11 @@ there.
    the third answer — "did this *tick* already launch, at any stage?" — and it
    is the only one that survives a GitHub read that lags within one DISPATCH
    phase.
+0a. Label actor: dispatch reads the PR's label events and requires that the
+   operator's login added the pickup label. It repeats this check, with the
+   state and labels, after worktree setup and directly before the spawn. A
+   refusal removes the worktree and its lease and writes no label
+   ([label actor gate](../../skills/tick/README.md#admission-gate-who-added-the-pr-label)).
 0b. Replay safety: before launching, dispatch skips any PR whose worktree already has a
    live `dispatch.json` with no result file — an engine is already in-flight. A prior
    tick may have written the marker and launched the engine but failed to flip the

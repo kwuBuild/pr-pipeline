@@ -5777,6 +5777,36 @@ def test_label_actor_refuses_an_unidentifiable_node_beside_a_valid_operator_add(
         assert "malformed" in verdict.reason
 
 
+@pytest.mark.parametrize(
+    ("change", "unreadable"),
+    [
+        ({"createdAt": "yesterday"}, True),
+        ({"createdAt": None}, True),
+        ({"label": {"name": 7}}, True),
+        ({"__typename": ""}, True),
+        ({"actor": {"__typename": "User"}}, True),
+        ({"actor": {"login": OPERATOR}}, True),
+        ({"actor": "someone-else"}, True),
+        # GitHub sends a null actor for some deleted accounts: a real refusal.
+        ({"actor": None}, False),
+        ({"actor": {"__typename": "User", "login": "someone-else"}}, False),
+        ({"actor": {"__typename": "Mannequin", "login": OPERATOR}}, False),
+        ({"label": {"name": "ai:implemented"}}, False),
+    ],
+)
+def test_label_actor_separates_unreadable_events_from_a_proven_refusal(
+    change: dict, unreadable: bool,
+) -> None:
+    """Both refuse, but only a readable refusal proves the item is not work."""
+    verdict = pipeline.resolve_pickup_label_actor(
+        [{**labeled_event(OPERATOR, "ai:revised"), **change}],
+        label="ai:revised", operator_login=OPERATOR,
+    )
+
+    assert verdict.allowed is False
+    assert verdict.unreadable is unreadable
+
+
 def test_label_actor_skips_nodes_that_name_another_event_type() -> None:
     """A node whose type names another event is not an add, so it is skipped.
 
