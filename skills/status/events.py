@@ -15,7 +15,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -266,7 +266,7 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
 @dataclass
 class Cursor:
     identity: tuple[int, int]
-    generation: int = 0
+    generation: int = 0  # Distinguishes record IDs even on healthy inode reuse.
     offset: int = 0
     dropping: bool = False
     partial: bool = False
@@ -279,7 +279,24 @@ class Cursor:
     # reported, except those at the ``undelivered`` offsets.
     delivered: int = 0
     undelivered: frozenset[int] = frozenset()
-    expected: bytes | None = None  # Saved digest of the bytes before ``delivered``.
+    expected: bytes | None = None  # Prefix digest from disk, before the first scan.
+
+    def matches_prefix(self, stream: BinaryIO, size: int, *, unchanged: bool) -> bool:
+        """Check the bytes already read, including after truncate-and-regrow."""
+        if size < self.offset:
+            return False
+        if unchanged:
+            return True
+        digest = hashlib.sha256()
+        remaining = self.offset
+        while remaining:
+            chunk = stream.read(min(remaining, 65536))
+            if not chunk:
+                return False
+            digest.update(chunk)
+            remaining -= len(chunk)
+        expected = self.expected if self.expected is not None else self.digest.digest()
+        return digest.digest() == expected
 
 
 class EventReader:
@@ -297,8 +314,8 @@ class EventReader:
         self.reading_log: str | None = None
         self.vanished: list[str] = []
         self.last_successful_poll_at: float | None = None
-        # Positions restored from a milestone cursor, until their file is read.
-        self.restored: dict[tuple[int, int], Cursor] = {}
+        # Older version 1 milestone cursors stored identities without log names.
+        self.unnamed: dict[tuple[int, int], Cursor] = {}
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:
@@ -318,9 +335,7 @@ class EventReader:
             failure = {"source_log": self.reading_log, "error": type(error.__cause__ or error).__name__}
             self.warn("history unavailable: cannot read retained tick logs")
         pending = sorted(p.name for p, c in self.files.items() if not c.offset or c.partial or c.dropping)
-        incomplete = sorted(self.vanished + [
-            p.name for p, c in self.files.items() if c.incomplete or c.generation
-        ])
+        incomplete = sorted(self.vanished + [p.name for p, c in self.files.items() if c.incomplete])
         oldest = min((c.oldest_at for c in self.files.values() if c.oldest_at is not None),
                      default=None)
         if failure:
@@ -359,31 +374,24 @@ class EventReader:
             with opened as stream:
                 stat = os.fstat(stream.fileno())
                 file_identity = (stat.st_dev, stat.st_ino)
-                # Renames retain the cursor and record IDs of the same inode.
-                cursor = known.get(file_identity, self.files.get(path))
-                if cursor is not None and cursor.identity == file_identity and cursor.expected is not None:
-                    cursor = self.resume(stream, path, cursor)
                 modified = (stat.st_mtime_ns, stat.st_ctime_ns)
-                rewritten = False
-                if (cursor and cursor.identity == file_identity and cursor.offset
-                        and cursor.modified != modified and stat.st_size >= cursor.offset):
-                    # Size alone misses truncate-and-regrow between polls. Check
-                    # consumed bytes only when the file changes; unchanged logs
-                    # need no rehash or parse.
-                    digest = hashlib.sha256()
-                    remaining = cursor.offset
-                    while remaining:
-                        chunk = stream.read(min(remaining, 65536))
-                        if not chunk:
-                            break
-                        digest.update(chunk)
-                        remaining -= len(chunk)
-                    rewritten = remaining != 0 or digest.digest() != cursor.digest.digest()
-                if cursor is None or cursor.identity != file_identity or stat.st_size < cursor.offset or rewritten:
-                    generation = cursor.generation + 1 if cursor else 0
-                    if cursor:
-                        self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
-                    cursor = Cursor(file_identity, generation)
+                previous = self.files.get(path)
+                # Follow renames only when the consumed prefix still matches.
+                # Unchanged files at the same path need no rehash or parse.
+                cursor = known.get(file_identity, previous)
+                if cursor is None:
+                    cursor = Cursor(file_identity)
+                elif cursor.identity != file_identity or not cursor.matches_prefix(
+                    stream, stat.st_size, unchanged=cursor is previous and cursor.modified == modified
+                ):
+                    # Distinguish new records at reused offsets. Only the full
+                    # scan can tell whether a retained log was lost.
+                    cursor = Cursor(file_identity, cursor.generation + 1)
+                elif cursor.expected is not None:
+                    # Rebuild linkage, models and attention episodes from the
+                    # whole file, preserving delivery up to the saved offset.
+                    cursor = Cursor(file_identity, cursor.generation, incomplete=cursor.incomplete,
+                                    delivered=cursor.offset, undelivered=cursor.undelivered)
                 elif cursor.modified == modified and stat.st_size == cursor.offset:
                     return cursor
                 else:
@@ -434,28 +442,6 @@ class EventReader:
                 return cursor
         except OSError as exc:
             raise OSError(f"cannot read {path.name}: {exc.strerror}") from exc
-
-    def resume(self, stream: Any, path: Path, saved: Cursor) -> Cursor:
-        """Re-read a restored file from its start, marking delivered records.
-
-        The whole retained file is read again so that issue linkage, reviewer
-        model records, escalation reasons, and attention episodes written
-        before the restart still apply to the records that follow it.
-        """
-        digest = hashlib.sha256()
-        remaining = saved.delivered
-        while remaining:
-            chunk = stream.read(min(remaining, 65536))
-            if not chunk:
-                break
-            digest.update(chunk)
-            remaining -= len(chunk)
-        stream.seek(0)
-        if remaining == 0 and digest.digest() == saved.expected:
-            return Cursor(saved.identity, saved.generation, delivered=saved.delivered,
-                          undelivered=saved.undelivered)
-        self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
-        return Cursor(saved.identity, saved.generation + 1)
 
     def _log_paths(self) -> list[Path]:
         self.reading_log = None
@@ -508,20 +494,32 @@ class EventReader:
         # Keep the old inode map until a scan can account for each identity.
         # A replacement opened after enumeration may have moved its predecessor
         # to a name we have not seen yet. Retry once before reporting churn.
-        previous = self.restored | {c.identity: c for c in self.files.values()}
+        previous = self.unnamed | {c.identity: c for c in self.files.values()}
         for _ in range(2):
             scanned, delivered = self._scan(previous.copy())
-            retiring = previous.keys() - {c.identity for c in scanned.values()}
+            retained = {c.identity: c.generation for c in scanned.values()}
+            retiring = {identity for identity, old in previous.items()
+                        if retained.get(identity) != old.generation}
             if not retiring or self._same_window(scanned):
                 break
         else:
             raise BlockingIOError("retained tick logs changed during scan")
+        # A rename can preserve the incoming log and displace a different one.
+        # Warn only if the previous contents at this name did not survive
+        # anywhere in the window. Legacy cursors can only match by identity.
+        for path, cursor in scanned.items():
+            old = self.files.get(path) or self.unnamed.get(cursor.identity)
+            if old and old.identity in retiring:
+                self.reading_log = path.name
+                self.warn(f"{path.name} was replaced or truncated; history may be incomplete")
+                scanned[path] = replace(cursor, incomplete=True)
+        self.reading_log = None
         # An I/O failure above leaves the entire previous window available
         # for retry, even when a replacement preceded its renamed predecessor.
         self.files = scanned
         self.consumed.update(delivered)
         # A restored position whose file is gone has nothing left to read.
-        self.restored.clear()
+        self.unnamed.clear()
         # Timestamps have second precision. Break ties by file and numeric
         # record position, never by the decimal offset embedded in an opaque ID.
         ordered = [(event["ts"], path.name, index, event)
@@ -602,10 +600,11 @@ class EventReader:
         as a PR record that an issue filter can select after later linkage.
         """
         files = []
-        for c in self.files.values():
+        for log, c in self.files.items():
             undelivered = sorted(int(e["id"].rsplit(":", 1)[1]) for e in c.events
                                  if e["id"] not in self.consumed and not e["event"].startswith("_"))
-            files.append({"dev": c.identity[0], "ino": c.identity[1], "generation": c.generation,
+            files.append({"name": log.name, "incomplete": c.incomplete,
+                          "dev": c.identity[0], "ino": c.identity[1], "generation": c.generation,
                           "offset": c.offset, "digest": c.digest.digest().hex(),
                           "undelivered": undelivered})
         state = {"version": CURSOR_VERSION, "repo": self.repo, "files": files}
@@ -631,9 +630,20 @@ class EventReader:
                 values = (*file_identity, item["generation"], item["offset"], *item["undelivered"])
                 if not all(type(v) is int and v >= 0 for v in values):
                     raise ValueError("malformed position")
-                self.restored[file_identity] = Cursor(
-                    file_identity, item["generation"], delivered=item["offset"],
+                incomplete = item.get("incomplete", bool(item["generation"]))
+                if type(incomplete) is not bool:
+                    raise ValueError("malformed log health")
+                cursor = Cursor(
+                    file_identity, item["generation"], offset=item["offset"], incomplete=incomplete,
                     undelivered=frozenset(item["undelivered"]), expected=bytes.fromhex(item["digest"]))
+                if "name" not in item:
+                    self.unnamed[file_identity] = cursor
+                    continue
+                name = item["name"]
+                if (not isinstance(name, str) or Path(name).name != name
+                        or not name.startswith("tick-") or not name.endswith(".jsonl")):
+                    raise ValueError("malformed log name")
+                self.files[self.log_dir / name] = cursor
         except (OSError, UnicodeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"cannot read milestone cursor {path}: {exc}") from exc
 

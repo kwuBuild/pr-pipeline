@@ -13,6 +13,7 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -605,15 +606,39 @@ def test_events_milestones_keep_records_after_a_stop_for_the_next_reader(consume
     assert [e["event"] for e in map(json.loads, second.stdout.splitlines())] == ["launch"]
 
 
-def test_events_milestones_detect_a_log_rewritten_after_the_mark(consumer):
+@pytest.mark.parametrize("change", ["rewrite", "replace", "legacy cursor"])
+def test_events_milestones_detect_a_log_rewritten_after_the_mark(consumer, change):
     repo, _ = consumer
     path = append(repo, "tick-001.jsonl", row("launch", stage="implement", number=27))
     cursor = mark(consumer)
-    path.write_text(json.dumps(row("launch", stage="implement", number=28)) + "\n")
+    if change == "legacy cursor":
+        state = json.loads(Path(cursor).read_text())
+        del state["files"][0]["name"], state["files"][0]["incomplete"]
+        Path(cursor).write_text(json.dumps(state))
+    entry = row("launch", stage="implement", number=28)
+    if change == "replace":
+        append(repo, "replacement", entry).replace(path)
+    else:
+        path.write_text(json.dumps(entry) + "\n")
     result = run_events(consumer, "--milestones", "--cursor", cursor, "--json")
     assert result.returncode == 0, result.stderr
     assert [json.loads(line)["number"] for line in result.stdout.splitlines()] == [28]
     assert "replaced or truncated" in result.stderr
+    again = run_events(consumer, "--milestones", "--cursor", cursor, "--json")
+    assert again.returncode == 0 and not again.stdout
+    assert json.loads(again.stderr)["incomplete_logs"] == [path.name]
+
+
+@pytest.mark.parametrize("field,value", [("name", "../tick-001.jsonl"), ("incomplete", "false")])
+def test_events_milestones_reject_invalid_log_metadata(consumer, field, value):
+    repo, _ = consumer
+    append(repo, "tick-001.jsonl", row("launch", number=1))
+    cursor = Path(mark(consumer))
+    state = json.loads(cursor.read_text())
+    state["files"][0][field] = value
+    cursor.write_text(json.dumps(state))
+    result = run_events(consumer, "--milestones", "--cursor", str(cursor))
+    assert result.returncode == 2 and "cannot read milestone cursor" in result.stderr
 
 
 def test_events_mark_prints_a_new_cursor_without_touching_the_repo(consumer):
@@ -1467,6 +1492,124 @@ def test_events_skips_oversized_and_unsafe_records_without_leaking_payloads(cons
     assert "oversized" in result.stderr
 
 
+def test_snapshot_health_after_rotation_reuses_expired_inode(consumer, tmp_path, capsys):
+    import pipeline
+
+    repo, _ = consumer
+    logs = repo / ".claude/worktrees/.tick-log"
+    for i in range(51):
+        with patch.object(pipeline.time, "time", return_value=1798050000 + i):
+            path = pipeline.open_tick_log(str(logs))
+        pipeline.append_tick_entry(path, row("launch", number=1) if i == 0
+                                   else row("startup_probe", ts=i + 1))
+    live = events.EventReader(logs, "example/consumer", snapshots=True)
+    old_event, = live.poll()
+
+    # Hold the inode outside the log window so reuse is independent of the allocator.
+    oldest = min(logs.iterdir())
+    held = tmp_path / "held"
+    held.hardlink_to(oldest)
+    with patch.object(pipeline.time, "time", return_value=1798050051):
+        new = Path(pipeline.open_tick_log(str(logs)))
+    assert not oldest.exists() and len(list(logs.iterdir())) == 51
+    held.replace(new)
+    new.write_text(json.dumps(row("kill_failed", stage="review", number=52, ts=52)) + "\n")
+
+    for reader in (live, events.EventReader(logs, "example/consumer", snapshots=True)):
+        reader.notices = []
+        alarm, = reader.poll()
+        reader.report_health()
+        health = json.loads(capsys.readouterr().err)
+        assert health["status"] == "ok" and health["history_complete"]
+        assert health["oldest_retained_at"] == 2
+        assert health["incomplete_logs"] == health["notices"] == []
+        assert (alarm["event"], alarm["number"]) == ("attention", 52)
+        if reader is live:
+            assert alarm["id"] != old_event["id"]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_reused_inode_delivers_once_across_empty_log_rename_and_resume(
+    consumer, monkeypatch, capsys, resume,
+):
+    repo, _ = consumer
+    old = append(repo, "tick-001.jsonl", row("launch", number=1))
+    new = old.with_name("tick-002.jsonl")
+    renamed = old.with_name("tick-003.jsonl")
+
+    def rotate():
+        old.rename(new)
+        new.write_bytes(b"")
+
+    cursor = mark(consumer) if resume else None
+    steps = [lambda: append(repo, new.name, row("launch", number=2, ts=2)),
+             lambda: new.rename(renamed)]
+    if resume:
+        rotate()
+    else:
+        steps.insert(0, rotate)
+
+    batch, polls = follow_polls(old, steps, cursor, monkeypatch, capsys)
+    assert [event["number"] for event in batch] == ([2] if resume else [1, 2])
+    assert [p["status"] for p in polls[-3:]] == ["pending", "ok", "ok"]
+    assert all(not p["incomplete_logs"] for p in polls)
+    if resume:
+        again = run_events(consumer, "--json", "--milestones", "--cursor", cursor)
+        assert again.returncode == 0 and not again.stdout
+        assert json.loads(again.stderr)["status"] == "ok"
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_rename_over_retained_log_warns_without_replaying_source(
+    consumer, monkeypatch, capsys, resume,
+):
+    repo, _ = consumer
+    source = append(repo, "tick-a.jsonl", row("launch", number=1))
+    destination = append(repo, "tick-b.jsonl", row("kill_failed", stage="review", number=2, ts=2))
+    cursor = mark(consumer) if resume else None
+    steps = [lambda: append(repo, destination.name, row("launch", number=3, ts=3)), lambda: None]
+    if resume:
+        source.replace(destination)
+    else:
+        steps.insert(0, lambda: source.replace(destination))
+
+    batch, polls = follow_polls(source, steps, cursor, monkeypatch, capsys)
+    expected = [] if resume else [("launch", 1), ("attention", 2)]
+    assert [(e["event"], e["number"]) for e in batch] == expected + [("launch", 3)]
+    replaced, appended, idle = polls[-3:]
+    for health in (replaced, appended, idle):
+        assert health["status"] == "degraded" and not health["history_complete"]
+        assert health["incomplete_logs"] == [destination.name]
+    assert any(f"{destination.name} was replaced" in notice for notice in replaced["notices"])
+    assert appended["notices"] == idle["notices"] == []
+    if resume:
+        again = run_events(consumer, "--json", "--milestones", "--cursor", cursor)
+        assert again.returncode == 0 and not again.stdout
+        assert json.loads(again.stderr)["incomplete_logs"] == [destination.name]
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_rename_checks_whether_the_displaced_history_survived(
+    consumer, monkeypatch, capsys, reuse,
+):
+    repo, _ = consumer
+    source = append(repo, "tick-a.jsonl", row("launch", number=1))
+    destination = append(repo, "tick-b.jsonl", row("kill_failed", stage="review", number=2, ts=2))
+    moved = destination.with_name("tick-c.jsonl")
+
+    def rotate():
+        destination.rename(moved)
+        source.rename(destination)
+        append(repo, source.name, row("launch", number=3, ts=3))
+        if reuse:
+            moved.write_text(json.dumps(row("launch", number=4, ts=4)) + "\n")
+
+    batch, polls = follow_polls(source, [rotate], None, monkeypatch, capsys)
+    assert [e["number"] for e in batch] == ([1, 2, 3, 4] if reuse else [1, 2, 3])
+    assert polls[-1]["incomplete_logs"] == ([destination.name] if reuse else [])
+    assert polls[-1]["status"] == ("degraded" if reuse else "ok")
+
+
 def test_events_follow_survives_replacement_and_restart_replays_retained_history(consumer):
     repo, _ = consumer
     path = append(repo, "tick-001.jsonl", row("launch", number=27, stage="implement"))
@@ -1590,9 +1733,10 @@ def follow_polls(log, steps, cursor, monkeypatch, capsys):
             "--json", "--follow"]
     if cursor:
         args.extend(["--milestones", "--cursor", str(cursor)])
-    monkeypatch.setattr(sys, "argv", args)
-    monkeypatch.setattr(events.time, "sleep", next_poll)
-    assert events.main() == 0
+    with monkeypatch.context() as polling:
+        polling.setattr(sys, "argv", args)
+        polling.setattr(events.time, "sleep", next_poll)
+        assert events.main() == 0
     output = capsys.readouterr()
     return list(map(json.loads, output.out.splitlines())), list(map(json.loads, output.err.splitlines()))
 

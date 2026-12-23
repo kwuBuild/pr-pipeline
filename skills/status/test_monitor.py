@@ -189,6 +189,31 @@ def test_real_reader_restarts_same_inode_and_shutdown(target):
     assert collector.follower.poll() is not None
 
 
+def test_monitor_counts_attention_after_log_inode_reuse(target):
+    (target.parent / "gh").write_text('#!/bin/sh\necho "[[]]"\n')
+    logs = target / ".claude/worktrees/.tick-log"
+    logs.mkdir(parents=True)
+    old, new = logs / "tick-001.jsonl", logs / "tick-002.jsonl"
+    launch = dict(ts=1, pr=7, phase="dispatch", stage="review", action="launch", reason="",
+                  engine="codex", dispatch_id="d1")
+    old.write_text(json.dumps(launch) + "\n")
+    collector = monitor.Collector(threading.Event())
+    collector.start()
+    try:
+        until(lambda: collector.state()["counts"]["alarms"] == 0 and collector.state()["events"])
+        # Give the next log the same inode and first record offset.
+        old.rename(new)
+        new.write_text(json.dumps(dict(launch, ts=2, pr=8, phase="harvest", action="kill_failed",
+                                       reason="termination failed", dispatch_id="d2")) + "\n")
+        until(lambda: "pr-8" in collector.state()["attention"])
+        state = collector.state()
+        assert state["counts"]["alarms"] == 1
+        assert state["alarms"][0]["key"] == "pr-8"
+        assert not state["superseded"]
+    finally:
+        collector.close()
+
+
 def test_rotation_and_restart_replace_the_retained_window(target):
     logs = target / ".claude/worktrees/.tick-log"
     logs.mkdir(parents=True)

@@ -2731,10 +2731,11 @@ position, then advances the cursor. The cursor, not the reader's start time,
 decides what is new. A milestone written before the watch starts, or while
 it is being re-armed, is therefore still reported.
 
-The cursor stores positions only. Each reader reads every retained tick log
-again from its start, so context from records the watch already passed still
-applies: issue-to-PR linkage for a `'#N'` filter, reviewer model records,
-escalation reasons, and attention episodes. A PR record that an issue filter
+The cursor stores delivery positions and
+[log tracking metadata](../status/EVENTS.md#history-and-delivery).
+Each reader rereads every retained tick log from the start. This preserves
+issue-to-PR linkage for a `'#N'` filter, reviewer model records, escalation
+reasons and attention episodes. A PR record that an issue filter
 could not select yet stays unreported in the cursor until its linkage
 appears. A log pruned from retention takes its context with it, as for any
 `events` read.

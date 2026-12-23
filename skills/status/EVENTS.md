@@ -86,9 +86,22 @@ scheduling, engine prompts, or spending limits.
    match. Other observations without a dispatch identity are separate occurrences.
 5. Restarting the reader intentionally replays retained history. Only a
    milestone cursor (`--milestones --cursor`) keeps a delivery position across
-   restarts, and it gives at-least-once delivery, not exactly-once. Renaming a log preserves its consumed records. Log
-   replacement or truncation starts a new local file generation and warns that
-   history may be incomplete.
+   restarts. It provides at-least-once delivery.
+
+The reader follows a rename when the device, inode and bytes already read
+still match. If a new log name reuses an expired log's inode and those bytes
+no longer match, the reader starts at byte zero with distinct event IDs.
+This rotation leaves history complete once the new log is complete.
+
+After scanning all logs, the reader checks each retained name for lost
+history. If a replacement or truncation removes the previous contents from
+the window, the reader lists that name in `incomplete_logs`. For example,
+when log A replaces log B, the reader keeps A's delivery position and warns
+about B. If B also moved and its contents survive, both renames are healthy.
+
+Milestone cursors save the log name and incomplete status. Older cursors
+without names still work, but the reader warns if their saved bytes no
+longer match because it cannot distinguish rotation from truncation.
 
 Incomplete final lines remain pending during follow mode. A one-shot read warns
 and omits them. The reader warns and skips records it cannot decode or identify
@@ -120,7 +133,7 @@ text diagnostics. Check the exit status too.
 | `status` | `ok`, `absent` (no directory), `empty` (no retained logs), `pending` (waiting for an append), `degraded` (incomplete logs) or `unreadable` (poll failed). |
 | `history_complete` | True only for `ok`. Refers to the retained local window only. It cannot establish completeness across pruning, failed writes or hosts. |
 | `oldest_retained_at` | Earliest readable record time in Unix seconds, including internal records and records outside the filter. Null without usable evidence or on a failed poll. |
-| `incomplete_logs`, `pending_logs` | The first list names files that disappeared during the scan, changed generation or contained invalid records or observations. The second names empty files or files with an incomplete tail. The lists can overlap. |
+| `incomplete_logs`, `pending_logs` | The first list names files that disappeared during the scan, showed evidence of replacement or truncation, or contained invalid records or observations. The second names empty files or files with an incomplete tail. The lists can overlap. |
 | `read_failure` | Null after a successful scan. Otherwise an object with `error` (exception class) and `source_log` (basename, null for directory enumeration). |
 | `notices` | Human-readable retention notice and new warnings. Use structured fields for decisions. |
 | `snapshot_size` | Only in snapshot mode, the number of stdout lines in a replacement window. Absent when the previous window still applies. |
