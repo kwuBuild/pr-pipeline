@@ -285,8 +285,10 @@ class Cursor:
 class EventReader:
     """Incrementally read complete lines; retain only the current log window."""
 
-    def __init__(self, log_dir: Path, repo: str, target: tuple[str, int] | None = None):
+    def __init__(self, log_dir: Path, repo: str, target: tuple[str, int] | None = None,
+                 *, snapshots: bool = False):
         self.log_dir, self.repo, self.target = log_dir, repo, target
+        self.snapshots = snapshots
         self.files: dict[Path, Cursor] = {}
         self.consumed: set[str] = set()
         self.warnings: dict[str, str | None] = {}
@@ -306,7 +308,7 @@ class EventReader:
                 self.notices.append(text)
             self.warnings[text] = self.reading_log
 
-    def report_health(self, error: OSError | None = None) -> None:
+    def report_health(self, error: OSError | None = None, *, snapshot_size: int | None = None) -> None:
         """Keep JSON stdout exclusively for version 1 domain events."""
         now = time.time()
         failure = None
@@ -339,6 +341,7 @@ class EventReader:
             "history_complete": status == "ok", "oldest_retained_at": oldest,
             "incomplete_logs": incomplete, "pending_logs": pending,
             "read_failure": failure, "notices": self.notices,
+            **({"snapshot_size": snapshot_size} if snapshot_size is not None else {}),
         }, allow_nan=False), file=sys.stderr, flush=True)
         self.notices = []
 
@@ -586,7 +589,7 @@ class EventReader:
                         or self.target == (event["entity"], event["number"])
                         or (event["entity"] == "pr" and event["number"] in linked))
             if selected:
-                if event["id"] not in self.consumed and not duplicate:
+                if (self.snapshots or event["id"] not in self.consumed) and not duplicate:
                     output.append(event)
                 self.consumed.add(event["id"])
         return output
@@ -684,6 +687,8 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="emit versioned JSON lines")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--follow", action="store_true", help="replay retained history, then follow new records")
+    parser.add_argument("--snapshots", action="store_true",
+                        help="with --json --follow, replace the retained window on change")
     mode.add_argument("--wait", type=Path, metavar="EXIT_FILE",
                       help="with --milestones, return the next batch or finish when EXIT_FILE appears")
     parser.add_argument("--mark", action="store_true",
@@ -695,6 +700,8 @@ def main() -> int:
     parser.add_argument("--cursor", type=Path, help="milestone cursor file printed by --mark")
     parser.add_argument("target", nargs="?", type=parse_target, help="'#N' (issue and known linked PRs) or pr:N")
     args = parser.parse_args()
+    if args.snapshots and (not args.json or not args.follow or args.milestones):
+        parser.error("--snapshots requires --json --follow without milestones")
     if args.mark and (args.milestones or args.follow or args.wait or args.cursor or args.json or args.target):
         parser.error("--mark takes no other option")
     if args.wait and not args.milestones:
@@ -703,7 +710,7 @@ def main() -> int:
         parser.error("--milestones requires --cursor (create one with --mark)")
     if args.cursor is not None and not args.milestones:
         parser.error("--cursor requires --milestones")
-    reader = EventReader(args.log_dir, args.repo, args.target)
+    reader = EventReader(args.log_dir, args.repo, args.target, snapshots=args.snapshots)
     if args.mark:
         # The position is fixed before the caller starts the loop, so the
         # watch reports every milestone that loop writes, however late it starts.
@@ -727,6 +734,7 @@ def main() -> int:
         reader.notices = [HISTORY_NOTICE]
     else:
         print(HISTORY_NOTICE, file=sys.stderr, flush=True)
+    previous_files = None
     try:
         while True:
             # Observe completion before scanning so the last write cannot land
@@ -752,7 +760,16 @@ def main() -> int:
             if args.json:
                 if not args.follow and any(c.partial or c.dropping for c in reader.files.values()):
                     reader.warn("partial final record omitted; use --follow to wait for completion")
-                reader.report_health()
+                size = None
+                if args.snapshots:
+                    # A successful scan replaces changed cursors. Even a
+                    # deletion with no new stdout can change the projection.
+                    if reader.files != previous_files:
+                        size = len(batch)
+                        previous_files = reader.files
+                    else:
+                        batch = []
+                reader.report_health(snapshot_size=size)
             elif args.wait:
                 for notice in reader.notices:
                     print(notice, file=sys.stderr, flush=True)
