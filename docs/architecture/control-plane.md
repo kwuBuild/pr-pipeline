@@ -176,6 +176,10 @@ worktree therefore cannot forge either a stage transition or a human handoff.
 The [workflow guidelines](../guides/pr-guidelines.md#workflow-labels) define
 the label vocabulary. Setup provisions it for the target. The transient
 labels distinguish a queued request from a worker already in flight.
+Setup also provisions the [planning labels](../guides/pr-guidelines.md#planning-labels).
+The operator uses these labels before dispatch. The dashboard lists them
+separately. An incomplete approval that leaves both `ai:planned` and
+`ai:available` on an issue cannot start an implementer.
 
 **Issue states (implementation stage):**
 
@@ -298,7 +302,8 @@ dispatch marker}` and folds the current label into a single tested decision
   eligibility proofs, so before anything mutates — scratch, setup, or a paid
   launch — dispatch point-reads the candidate's complete label set and judges
   it with one pure predicate, `pipeline.resolve_pickup_eligibility`: no hold,
-  no in-flight label, and **exactly one pickup label counted across every
+  no in-flight label, no planning label, no stage label for the wrong type
+  of item, and **exactly one pickup label counted across every
   stage** for that entity, which must be the calling stage's. Counting within
   one stage is not enough: a PR at `ai:implemented` + `ai:changes-requested`
   shows review exactly one of its labels and fix exactly one of its own, so

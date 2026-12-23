@@ -129,6 +129,14 @@ failure. Unknown labels do not block a tick. The status dashboard's **PARKED
 ITEMS** section keeps items with only unknown `ai:` labels visible across all
 pages of open issues and PRs.
 
+Setup provisions `ai:goal`, `ai:proposed`, and `ai:planned` for the
+operator to use before dispatch. The status dashboard lists items with
+these labels under **PLANNING ITEMS**. Dispatch and cadence both use
+`pipeline.resolve_pickup_eligibility` to skip items with a planning label
+or a stage label for the wrong type of item. A dispatch `skip` records
+the reason and `blocking_labels`. To stop work that already has a marker,
+use `ai:needs-human-decision`. See [planning labels and custody](../../docs/guides/pr-guidelines.md#planning-labels).
+
 ### Reviewer access
 
 Run preflight on each host before the first review and after changes to the
@@ -599,8 +607,8 @@ The existing human-hold priority applies: `ai:needs-human-decision` is terminal
 even beside another workflow label, including a live engine's label. The reason
 names all observed labels, and stopping does not release the marker.
 
-Non-dispatchable does not mean finished. A target that is parked (it carries
-only `ai:` labels outside the vocabulary), has no `ai:` label and no closing PR,
+Non-dispatchable does not mean finished. A target with a planning label, only
+unknown `ai:` labels, no `ai:` label and no closing PR,
 or has conflicting workflow labels reports `not terminal` and continues
 polling. Quiet heartbeats do not stop an unfinished target.
 Unreadable scope, item, or control-plane state stays on the short poll and
@@ -670,8 +678,9 @@ Normal flow of one tick with a list:
    between joins the scope.
 
 `--only` does not bypass trust, eligibility, reconciliation, or admission
-gates. A listed issue by another author, a held item, or an item at an
-in-flight label is skipped exactly as in a full-queue tick.
+gates. A listed issue by another author, a held item, an item at an
+in-flight label, or an item with a planning label or a stage label that its
+type cannot carry is skipped exactly as in a full-queue tick.
 
 Input rules. Tokens are `#N` (issue) or `pr:N` (PR) with a positive number,
 separated by commas; spaces around tokens are ignored. A duplicate keeps its
