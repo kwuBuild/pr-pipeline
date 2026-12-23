@@ -6683,6 +6683,29 @@ def _bound_failed_harvest(
         attempts.incr(n)
 
 
+def _post_review_comment(number: int, body: str) -> None:
+    """Post a report or limit notice whose replay proof is the PR conversation."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as comment:
+        comment.write(body)
+        comment.flush()
+        gh("pr", "comment", str(number), "--body-file", comment.name)
+
+
+def _publish_iteration_limit(
+    number: int, comments: list[object], *, stage: str, source: str, rounds: int, limit: int,
+) -> None:
+    """Require the notice before relabeling. Replay uses the authenticated PR history."""
+    body = pipeline.render_iteration_limit_notice(
+        stage=stage, source=source, rounds=rounds, limit=limit,
+    )
+    notices = pipeline.trusted_marker_comments(
+        comments, pipeline.ITERATION_LIMIT_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR,
+    )
+    if any(entry["body"].replace("\r\n", "\n") == body for entry in notices):
+        return
+    _post_review_comment(number, body)
+
+
 def _harvest_one_reviewer(
     decision: dict[str, object],
     wt_root: str,
@@ -6947,21 +6970,18 @@ def _harvest_one_reviewer(
 
     skip_cleanup = False
 
-    # Post comment when due. Gate relabel on successful post.
-    if post_comment:
-        comment_body = str(harvest_result.get("comment_body", ""))
-        tmp_path = os.path.join(wt_dir, "review-comment-body.txt")
-        try:
-            with open(tmp_path, "w") as fh:
-                fh.write(comment_body)
-            gh("pr", "comment", str(n), "--body-file", tmp_path)
-        except (OSError, subprocess.CalledProcessError):
-            skip_cleanup = True
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    # Each post has its own replay proof in the authenticated history. A
+    # landed verdict can still be missing its budget notice after a crash.
+    try:
+        if post_comment:
+            _post_review_comment(n, str(harvest_result["comment_body"]))
+        if harvest_label == pipeline.LABEL_MAX_ITERATIONS:
+            _publish_iteration_limit(
+                n, comments, stage="review", source=dispatch_id,
+                rounds=harvest_result["rounds_after"], limit=harvest_result["max_iterations"],
+            )
+    except (OSError, subprocess.CalledProcessError):
+        skip_cleanup = True
 
     # Flip the label only when comment posted (or not needed) and edit succeeds.
     if not skip_cleanup:
@@ -8975,6 +8995,13 @@ def _publish_dispatch_escalation(
     ):
         return True
 
+    return _allow_unpublished_escalation(number, stage, tick_log, engine)
+
+
+def _allow_unpublished_escalation(
+    number: int, stage: str, tick_log: TickLog | None, engine: str = "",
+) -> bool:
+    """Bound pre-launch publication retries even if a PR cannot accept comments."""
     attempts = _dispatch_attempts(stage)
     if attempts.read(number) < pipeline.MAX_DISPATCH_ATTEMPTS:
         try:
@@ -11984,13 +12011,22 @@ def _fix_within_budget(
         )
         if not pipeline.at_max_iterations(rounds, max_iterations):
             return True
+        try:
+            _publish_iteration_limit(
+                number, comments, stage="fix", source=selected["comment"]["id"],
+                rounds=rounds, limit=max_iterations,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            if not _allow_unpublished_escalation(number, "fix", tick_log):
+                return False
         relabel("pr", number, pre_label, pipeline.LABEL_MAX_ITERATIONS)
+        _dispatch_attempts("fix").clear(number)
         _notify_terminal_label(
             "pr", number, pipeline.LABEL_MAX_ITERATIONS, tick_log, "dispatch", "fix",
             rounds=rounds, max_iterations=max_iterations,
         )
         reason = f"fixer input reached round cap ({rounds}/{max_iterations})"
-    except (ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         reason = f"fixer admission refused: {exc} — retained for retry"
     if tick_log:
         tick_log.log(pr=number, phase="dispatch", stage="fix", action="hold_retained", reason=reason)

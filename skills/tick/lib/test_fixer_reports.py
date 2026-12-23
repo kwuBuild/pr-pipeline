@@ -581,7 +581,10 @@ def test_reviewer_requires_the_controlled_fixer_handoff(report_repo, original, r
     failure.touch()
     run_report_tick(root, env)
     posted = json.loads(comments.read_text())
-    assert "Fresh finding after recovery" in posted[-1]
+    assert posted[:-2] == [*history, latest]
+    review, notice = posted[-2:]
+    assert review.startswith(pipeline.REVIEW_MARKER) and "Fresh finding after recovery" in review
+    assert notice.startswith(pipeline.ITERATION_LIMIT_MARKER) and f"{threshold}/{threshold}" in notice
     failure.unlink()
     run_report_tick(root, env)
     assert json.loads(comments.read_text()) == posted

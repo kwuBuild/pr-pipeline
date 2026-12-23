@@ -880,6 +880,7 @@ def test_cli_rereview_preserves_approved_source_and_single_finding(comment_cli, 
 
 
 def test_approved_budget_counts_silent_receipts_and_retains_failed_relabel(tmp_path, monkeypatch):
+    monkeypatch.setattr(tick, "gh", lambda *args: None)
     monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
     source = {**comment("Continue", "alice"), "id": "new-input"}
     selected = {"kind": "approved", "comment": source}
@@ -1055,6 +1056,7 @@ def test_cli_approved_input_can_use_last_available_round(comment_cli, source, pr
 
 @pytest.mark.parametrize("published", [False, True])
 def test_marked_approved_candidate_retries_only_unpublished_reservation(tmp_path, monkeypatch, published):
+    monkeypatch.setattr(tick, "gh", lambda *args: None)
     monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
     source = {**comment(pipeline.REVIEW_MARKER + "\nContinue"), "id": "current-input"}
     history = [source]
