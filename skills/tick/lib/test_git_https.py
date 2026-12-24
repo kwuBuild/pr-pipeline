@@ -17,8 +17,9 @@ from test_smoke_loop import ENGINE_SHIM, GH_SHIM, cadence_lines, make_loop_repo,
 
 
 @pytest.fixture
-def https_repo(tmp_path):
+def https_repo(tmp_path, monkeypatch):
     repo, env = make_loop_repo(tmp_path)
+    monkeypatch.setenv("PIPELINE_REPO", env["PIPELINE_REPO"])
     env["LOOP_TEST_STAGE"] = "implement"
     (repo / "label").write_text("ai:available")
     git = env["LOOP_TEST_GIT"]
@@ -35,6 +36,14 @@ def https_repo(tmp_path):
     )
     helper.chmod(0o755)
     return repo, env
+
+
+@pytest.mark.real_target
+def test_https_repo_uses_the_child_target_despite_an_inherited_override(monkeypatch, request):
+    monkeypatch.setenv("PIPELINE_REPO", "operator/project")
+    repo, env = request.getfixturevalue("https_repo")
+    assert tick.resolve_target(repo).repo == env["PIPELINE_REPO"] == "example/loop"
+    assert os.environ["PIPELINE_REPO"] == env["PIPELINE_REPO"]
 
 
 def test_https_refusal_stops_loop_before_dispatch(https_repo):

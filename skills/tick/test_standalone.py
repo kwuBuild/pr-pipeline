@@ -19,7 +19,7 @@ ROOT = SKILL.parents[1]
 
 
 @pytest.fixture
-def installed(tmp_path):
+def installed(tmp_path, monkeypatch):
     home = tmp_path / "operator home"
     home.mkdir()
     target = tmp_path / "target repo"
@@ -29,6 +29,7 @@ def installed(tmp_path):
     commands = tmp_path / "commands"
     commands.mkdir()
     listing = tmp_path / "plugins.json"
+    monkeypatch.delenv("PIPELINE_REPO", raising=False)
     env = {k: v for k, v in os.environ.items()
            if k not in {"CLAUDE_PLUGIN_ROOT", "PR_PIPELINE_HOME", "PR_PIPELINE_PYTHON"}}
     env.update(HOME=str(home), PATH=f"{commands}:{env['PATH']}",
@@ -206,7 +207,9 @@ def test_failed_reinstall_preserves_working_launcher(installed):
     assert run(launcher, "labels", "vocabulary", cwd=target, env=env).returncode == 0
 
 
-def test_real_status_from_separate_git_target(installed):
+def test_real_status_from_separate_git_target(monkeypatch, request):
+    monkeypatch.setenv("PIPELINE_REPO", "operator/project")
+    installed = request.getfixturevalue("installed")
     home, target, install, listing, env = installed
     launcher = install_launcher(installed)
     subprocess.run(["git", "init", "-q", str(target)], check=True)
