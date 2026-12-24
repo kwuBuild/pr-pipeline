@@ -290,6 +290,9 @@ print("" if "-q" in args else json.dumps(payload))
             "gh_found": True, "git_found": True, "codex_found": True,
         }),
         mock.patch.object(tick, "verify_codex_bin", return_value="codex"),
+        # This peer only handles gh issue/pr. Keep the GraphQL POST guard
+        # intact and model the same empty author-filtered queue for Goals.
+        mock.patch.object(tick, "_goal_queue", return_value=[]) as goals,
         mock.patch.object(tick, "_start_wake_watcher", return_value=None),
         mock.patch.object(tick, "_wait_next_tick", side_effect=wait) as waits,
         mock.patch.object(tick, "_notify_loop_quiescent_stop") as notify,
@@ -302,6 +305,7 @@ print("" if "-q" in args else json.dumps(payload))
     else:
         waits.assert_called_once()
         notify.assert_called_once()
+    assert goals.call_count == (0 if target else 2)
     launch.assert_not_called()
     calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
     assert all("--repo" in args for args in calls)

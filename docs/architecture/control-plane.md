@@ -11,8 +11,9 @@ for the normal path. For specific decisions, see [cadence](#loop-and-cadence),
 1. **Harvest.** Read [worker evidence](data-flow.md#file-based-handoff),
    reconcile outstanding dispatches and publish validated results. A
    transition here can make a PR eligible for the next stage in this cycle.
-2. **Dispatch.** If the admission checks pass, read eligible work from
-   GitHub and apply the local concurrency limit. The controller records
+2. **Dispatch.** On a full queue, first [close completed Goals](../../skills/tick/README.md#goal-closure).
+   Read eligible work from GitHub and apply the admission checks and local
+   concurrency limit. The controller records
    a lease before it [launches a worker](engine-execution.md), records the
    process identity and updates the workflow label.
 
@@ -101,8 +102,9 @@ launches beyond it, and the cadence tightens to ~270s while saturated so slots
 free promptly. The full queue reaches quiescence when no supervisable engines
 or actionable work remain. It then heartbeats slowly and stops at the configured
 quiet threshold. Targeted runs use the target completion rule instead. An
-`--only` list bounds new launches only; HARVEST, stale reconciliation, and
-occupancy stay global so unlisted engines still free their slots.
+`--only` list bounds new launches. HARVEST, stale reconciliation and
+occupancy stay global so unlisted engines still free their slots. Both a
+positional target and `--only` skip Goal closure.
 
 Admission counts **local dispatch markers only** — those classified `live`,
 `launching`, or `hung`, or whose process group is still alive — keyed by
@@ -407,15 +409,19 @@ Both posts are therefore best-effort: the label lands either way and a failure i
 logged as `escalation_comment_failed`.
 
 **Silent escalations, stated by complement.** The publishing surface is small and
-closed. Exactly two functions in `tick.py` run `gh <entity> comment`:
+closed. Exactly three functions in `tick.py` run `gh <entity> comment`:
 
+- `_close_goal` lists the sub-issues before closing a Goal. The
+  [marked issue comment](../reference/pr-pipeline-internals.md#goal-closure)
+  survives a failed close. On retry the controller corrects a stale list
+  in that same comment through GraphQL and verifies the list before closing.
 - `_post_review_comment` publishes review verdicts and review-limit notices.
   Reviewer harvest checks the round token before posting a verdict. Both
   reviewer harvest and fixer admission check trusted PR history for the same
   notice before posting. A separate notice keeps the verdict and its finding
   references intact. A retry can post a missing notice without repeating
   the verdict.
-- `_post_harvest_comment` posts everything else, under one of four receipted
+- `_post_harvest_comment` posts engine outcomes and escalations under four receipted
   kinds: `fix-comment` (implementer `escalate`, fixer `recheck` and `escalate`),
   `cap-escalation` (the attempt cap), `transient-escalation` (exhaustion and the
   counter-write failure), and `dispatch-escalation` (setup, policy and ambiguous-marker
@@ -429,7 +435,7 @@ then hand-named as four — because it is large, spread across reconcile, harves
 and dispatch, and was maintained by hand in three documents at once. Bounding the
 publishing side instead is checkable against the source in one pass, so the
 complement cannot drift: a new silent path leaves the statement true, and a new
-publishing site fails `test_tick_publishes_from_only_two_places`.
+publishing site fails `test_tick_publishes_only_from_documented_sites`.
 
 The escalating side is pinned the other way round, by census:
 `test_every_needs_human_transition_is_a_recorded_decision` enumerates every

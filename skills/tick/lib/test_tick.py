@@ -47,6 +47,12 @@ from conftest import (  # type: ignore[import-untyped]
     fixer_revision_file,
 )
 
+@pytest.fixture(autouse=True)
+def empty_goal_queue(monkeypatch):
+    """Whole-tick unit tests have no Goals. test_goal_close runs the real scan."""
+    monkeypatch.setattr("tick._goal_queue", lambda: [])
+
+
 # --- WT_ROOT anchoring ---
 
 

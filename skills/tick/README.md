@@ -608,13 +608,39 @@ tick, and where to inspect outcomes.
 ~/.claude/pr-pipeline/bin/pr-pipeline tick
 ```
 
-Runs one full tick: HARVEST all three stages (review → implement → fix) with full
-side-effect processing (PR creation, comment posting, label transitions), then
-DISPATCH all three stages (reviewer → implementer → fixer). Exit code is 0 on
+Runs one full tick. HARVEST processes reviews, implementations and fixes.
+DISPATCH first [closes completed Goals](#goal-closure), then dispatches
+reviewers, implementers and fixers. The controller's GitHub writes include
+branch publication, PR creation and body edits, comment posts, corrections
+to Goal lists, label transitions and closing completed Goal issues. Exit code is 0 on
 success, 1 when reconciliation failed and dispatch was skipped, and 2 when a
 DISPATCH gate held some or all dispatch: the authoritative in-flight label read
 failed, or an installed doc a stage requires is unreadable (see
 [prompt-bound skills](#prompt-bound-skills-skill_unresolved)).
+
+### Goal closure
+
+In the full queue, with or without `--loop`, an open issue by the configured
+operator is a Goal if it carries `ai:goal` or has sub-issues. When it has at
+least one sub-issue and all are closed, the tick posts one comment listing
+them and closes the Goal as completed. Every close reason counts, including
+`NOT_PLANNED` and `DUPLICATE`. The tick leaves the labels in place.
+
+An empty Goal, a Goal with `ai:needs-human-decision`, or any open sub-issue
+keeps the Goal open. This includes work only the operator can do. To keep
+a Goal open while planning more work, leave a placeholder sub-issue open.
+
+If the close fails after the comment lands, the next full tick finds the
+[marked list](../../docs/reference/pr-pipeline-internals.md#goal-closure)
+under the same GitHub account. It reuses a matching list or corrects a stale
+list in the same comment. It checks the Goal before each write and verifies
+the list immediately before closing.
+
+An incomplete read, an unconfirmed edit or multiple marked lists leave the
+Goal open. If someone replaced the list with a note, the tick preserves the
+note and leaves the Goal open. Look for `goal_closed` or `goal_close_failed`
+in the tick log. Goal closure never keeps a quiet loop running. A positional
+target and `--only` skip the entire step, even for an explicitly listed Goal.
 
 ### Targeted (single issue/PR)
 
@@ -2570,10 +2596,12 @@ When the label does land, the counter is cleared so a later cycle for the same
 item starts fresh — except on the ambiguous-marker path, which retains the
 marker and therefore leaves the counter to whoever still owns it.
 
-Exactly two functions run `gh … comment`. The publication owners are
+Exactly three functions run `gh … comment`. The publication owners are
 `_post_harvest_comment` (implementer/fixer result,
-attempt-cap, transient, held-result, and setup escalation comments) and
-`_post_review_comment` (review verdicts and review-limit notices).
+attempt-cap, transient, held-result, and setup escalation comments),
+`_post_review_comment` (review verdicts and review-limit notices) and
+`_close_goal` (the [sub-issue list before Goal closure](#goal-closure),
+including in-place corrections through GraphQL).
 `_publish_dispatch_escalation` serves setup failures,
 review-policy checks, and ambiguous markers. `_complete_terminal_escalation`
 owns the attempt-cap comment; `_complete_transient_exhaustion` owns transient

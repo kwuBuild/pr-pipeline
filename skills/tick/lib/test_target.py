@@ -179,6 +179,7 @@ def test_foreign_repository_runs_a_whole_tick_without_target_configuration(repos
 
     monkeypatch.setattr(tick.subprocess, "run", run)
     assert tick.main() == 0
+    check_goal_query(github_calls, "elsewhere", "operator", prefix=["gh"])
     assert github_calls
     assert all(call[-2:] == ["--repo", "github.com/elsewhere/project"] for call in github_calls)
     assert tick.TARGET_REMOTE == "upstream"
@@ -459,6 +460,7 @@ else:
     assert [call for call in calls if call[:2] == ["repo", "view"]] == [
         ["repo", "view", "github.com/selected/project", "--json", "defaultBranchRef"],
     ]
+    check_goal_query(calls, "selected", "test-owner", prefix=[])
     assert all(call[-2:] == ["--repo", "github.com/selected/project"]
                for call in calls[1:] if call[0] != "repo")
     assert all(call[1] in {"list", "view"} for call in calls[1:])
@@ -792,6 +794,17 @@ def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, m
 
 
 # --- Helpers ---
+
+
+def check_goal_query(calls, owner, login, *, prefix):
+    """Check and consume the one read that binds its target via GraphQL variables."""
+    import tick
+
+    expected = [*prefix, "api", "graphql", "--hostname", "github.com",
+                "-f", f"query={tick._GOAL_QUEUE_QUERY}", "-f", f"owner={owner}",
+                "-f", "name=project", "-f", f"login={login}"]
+    assert expected in calls
+    calls.remove(expected)
 
 
 def git(repo, *args):
