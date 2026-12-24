@@ -124,13 +124,17 @@ def test_impl_settings_public_launcher_emits_inherited_or_explicit_route(
             proc = subprocess.Popen(["bash", str(launcher), "tick", *flags], cwd=repo, env=env,
                                     stdout=err, stderr=err, start_new_session=True)
             deadline = time.monotonic() + 60
-            # The shim signals startup only after it closes engine-route.json.
-            while not ((repo / "engine-started").exists() and marker.exists()):
+            # The shim signals after closing engine-route.json, but the controller
+            # may still need to replace the launching lease with the PID.
+            while True:
+                if (repo / "engine-started").exists() and marker.exists():
+                    engine_pid = json.loads(marker.read_text()).get("pid")
+                    if engine_pid is not None:
+                        break
                 assert proc.poll() in (None, 0), stderr.read_text()
                 assert time.monotonic() < deadline, stderr.read_text()
                 time.sleep(0.05)
             route = json.loads((repo / "engine-route.json").read_text())
-            engine_pid = json.loads(marker.read_text())["pid"]
             argv = route["argv"]
             expected_model = "haiku" if explicit else "opus" if override else "sonnet"
             if cross_engine:
