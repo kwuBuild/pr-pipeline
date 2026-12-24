@@ -165,6 +165,125 @@ pipeline drives a repository it does not own, so a shipped default would be a
 trust decision made on the adopter's behalf. Full untrusted-review isolation
 requires additional controls. See [reviewer hardening](https://github.com/kwuBuild/pr-pipeline/issues/36).
 
+## Worker access to GitHub
+
+The controller filters the discussion that it supplies to a worker. A filtered
+input does not limit what the worker's own tools can read. These are separate
+properties, and the pipeline reports them separately. The operator selects the
+required one with [`worker_access`](../../skills/tick/README.md#worker-access-to-github-worker_access).
+
+| Role | Needs from GitHub | Direct access by default | With `worker_access = "isolated"` |
+|---|---|---|---|
+| Controller | Issue, PR and discussion reads; Git fetch and push; labels and comments | Operator login | Unchanged. It runs outside every worker sandbox. |
+| Claude writer | Nothing. The prompt and context files supply the discussion. | Operator environment, network, web tools and configured tool servers | OS sandbox with no network, fixed tool list, no tool servers, no GitHub environment |
+| Codex writer | Nothing, as above | `--approve-for-me`: an approved command can leave the sandbox. User tool servers and web tools load. | Not supported. Dispatch holds the stage. |
+| Codex reviewer | Nothing, as above | Commands without approval have no network. Hosted web search remains available. | Escalation, web search, connectors and subagents removed |
+
+**Enforcement is outside the prompt.** `worker_access.py` owns the policy. The
+Claude writer launches with `--restricted`, `--strict-mcp-config`, a `--tools`
+allowlist and a sandbox that must start. `--restricted` ignores user, project
+and local settings, so a candidate branch cannot weaken the sandbox. Tool
+grants and `permission_mode` keep their meaning inside that boundary. The CLI
+still reaches its model provider, because only its tools run in the sandbox.
+
+**Setup measures execution.** A loopback server scripts tool calls through the
+real CLI and records fixture reads. The controller first checks that the
+fixture is reachable without isolation by each method. Inside the worker, the
+network script requires a connection refusal or permission denial for direct
+curl, Python HTTP, Git and a Unix socket. Curl with proxy settings must also
+show a refusal or the sandbox proxy's explicit HTTP 403 allowlist denial.
+A missing client, failed import, timeout or unrelated Git error leaves the
+check unknown. A worker request that reaches the fixture shows a leak.
+
+The network script prints a fresh value only after all five checks pass.
+The local work script prints its own value on completion. The submitted
+commands omit these values, so quoting a rejected command cannot prove
+execution. The escalation attempt must pass the same network checks or return
+Codex's explicit policy denial. A failed CLI, ambiguous result or incomplete
+tool list cannot establish isolation.
+
+**Evidence is bound to the launch.** Setup fingerprints and measures one
+resolved reviewer command. For Claude writers it fingerprints the configured
+grants and widens only those grants to exercise the sandbox. Both writer
+probes keep the configured `permission_mode`. A successful `dontAsk` probe
+cannot establish that `auto` works. Both setup and isolated dispatch require
+absolute directories throughout `PATH`. This keeps CLI and sandbox helper
+lookup independent of the working directory.
+
+The evidence stores a fingerprint of the CLI and sandbox binaries, operating
+system, provider settings and complete arguments. Those arguments include the
+grants, permission mode and model. The provider settings are the engine route
+and the nonsecret variables that select an endpoint, its models and its tools. `claude` and `claude-ds` therefore need separate evidence.
+Dispatch recomputes the fingerprint before it creates a worktree, and again
+immediately before it starts the engine wrapper. Missing, failed or stale
+evidence launches no worker.
+
+The controller checks for native ELF or Mach-O binaries after resolving
+symlinks. It trusts the installed native programs to implement their named
+roles. A script can stay unchanged while the executable it calls changes,
+so the controller refuses scripts except for the supported Codex launcher.
+
+For that launcher, the controller checks the Node shebang and the
+`@openai/codex` package's declared entry point. Node resolves the platform
+package from the launcher's real path. This covers dependencies installed
+under the launcher and those installed in an ancestor's `node_modules`
+directory. When the package is absent, the probe checks the launcher's
+bundled `vendor` directory. The fingerprint covers the package manifest,
+Node, the launcher and the platform package. Node and the selected Codex
+executable must both be native.
+
+For both direct and JavaScript launches, the controller locates helpers
+relative to the resolved Codex executable. It checks the adjacent
+`codex-code-mode-host` and includes the package's `codex-resources` and
+`codex-path` files. This covers the bundled `bwrap` even when a system copy
+is on `PATH`. Standalone binaries need no manifest. If `codex-package.json`
+is present, the controller fingerprints it and requires layout version 1
+with matching entry point and directory names. An unknown layout, an
+unreadable component or a directory link in a helper tree or in the npm
+platform package prevents isolated launch. The code-mode host, bundled `bwrap`
+and packaged `rg` must be native executables when present.
+
+**Managed policy prevents isolation.** Both CLIs load administrator policy
+regardless of launch flags. That policy can allow a domain, run a named command
+outside the sandbox or replace the sandbox proxy. The probe reaches only a
+loopback fixture, so it can report every denial while policy permits GitHub.
+Setup and dispatch therefore refuse the isolated route when they find policy
+for its CLI:
+
+| CLI | Locations checked |
+|---|---|
+| Claude | `/etc/claude-code`, `/Library/Application Support/ClaudeCode`, the `com.anthropic.claudecode` managed preferences and the server-managed cache `remote-settings.json` in the Claude configuration directory |
+| Codex | `/etc/codex` and the `com.openai.codex` managed preferences |
+
+An absent location, an empty directory and an empty server-managed cache are
+accepted. The controller does not search policy for safe content, because a CLI
+release can add another setting that widens access. Policy for one CLI does not
+affect a route that uses the other.
+
+**The requirement lasts for the tick.** Startup validates `worker_access` once.
+Dispatch reads the configuration again before each launch. If that file is now
+missing or invalid, or no longer requires isolation, dispatch holds the item.
+It does not fall back to an unrestricted launch. The reviewer model is also
+resolved once, so the model that dispatch checks is the model that runs.
+
+A verified route still has these limits:
+
+- The claim covers live reads by model tools. Files that the OS account can
+  read stay readable to shell commands, including other local worktrees. The
+  Claude sandbox denies the usual GitHub, SSH and provider login paths. The
+  reviewer can still read login files; [reviewer hardening](https://github.com/kwuBuild/pr-pipeline/issues/36)
+  owns that boundary and can reuse this evidence.
+- The probe uses inert accounts. Connectors tied to a real provider login are
+  switched off by flag, but the probe cannot observe them.
+- An organization can deliver policy from the provider's server. The controller
+  detects it for Claude only after the CLI has cached it. It cannot detect
+  cloud-managed Codex policy. Either can widen access, so do not rely on
+  isolation with an account whose organization manages these settings.
+- On WSL, policy inherited from Windows is not checked.
+- The wrapper finds the CLI on `PATH` when it starts. A replacement in the
+  moment between the last check and that start is not detected until the next
+  launch.
+
 ## Review policy
 
 **Issue-author admission.** Only issues authored by the configured operator can

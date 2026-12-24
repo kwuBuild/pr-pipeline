@@ -413,8 +413,9 @@ that an upgrade needs.
 
 Read [AGENTS.md](AGENTS.md) first. It links the
 [PR guidelines](docs/guides/pr-guidelines.md),
-[commit guidelines](docs/guides/commit-guidelines.md), and test commands. Run
-the tests with a Python 3.11 or later interpreter:
+[commit guidelines](docs/guides/commit-guidelines.md), and test commands.
+The worker access launch tests use `cc` to build a disposable native CLI.
+Run the tests with Python 3.11 or later.
 
 ```bash
 python3.13 -m pytest skills/ -q

@@ -2435,6 +2435,7 @@ _CONFIG_KEYS = (
     "git_transport",
     "permission_mode",
     "engine_settings",
+    "worker_access",
     "max_in_flight",
     "impl_engine",
     "impl_model",
@@ -2482,6 +2483,10 @@ _CONFIG_KEYS += tuple(_INT_SETTINGS)
 _IMPL_PROBE_KEYS = ("probed_impl_engine", "probed_model")
 _FIX_PROBE_KEYS = ("probed_fix_engine", "probed_fix_model")
 _CONFIG_PROBE_KEYS = (*_IMPL_PROBE_KEYS, *_FIX_PROBE_KEYS)
+
+# "report" launches workers with their documented access. "isolated" refuses a
+# route without current evidence that its tools cannot read GitHub directly.
+WORKER_ACCESS_MODES = ("report", "isolated")
 
 CODEX_WRITE_POLICY = "workspace-write with --approve-for-me"
 
@@ -2568,6 +2573,8 @@ class ResolvedConfig:
         engine_settings: The implementer and fixer ``--settings`` value: a
             JSON object or an absolute path to a settings file. ``""`` omits
             the flag, so engines load only the Claude settings hierarchy.
+        worker_access: One of :data:`WORKER_ACCESS_MODES`. A malformed value
+            lands in :attr:`errors` and resolves to ``"isolated"``.
         max_in_flight: The admission cap: how many engines this checkout's
             dispatch markers may hold at once. At least 1; a malformed value
             lands in :attr:`errors` and this holds the shipped default, which
@@ -2654,6 +2661,7 @@ class ResolvedConfig:
     repo_configured: bool = False
     git_transport: str = "https"
     engine_settings: str = ""
+    worker_access: str = WORKER_ACCESS_MODES[0]
     approved_reviewers: tuple[str, ...] = ()
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
     implementer_timeout_seconds: int = IMPLEMENTER_TIMEOUT_SECONDS
@@ -3344,6 +3352,19 @@ def resolve_config(
     if problem:
         errors.append(problem)
 
+    worker_access, problem = _resolve_string(
+        _pick(layers, "worker_access"), "worker_access", WORKER_ACCESS_MODES[0],
+        lambda v: v in WORKER_ACCESS_MODES,
+    )
+    if problem:
+        errors.append(problem)
+        worker_access = WORKER_ACCESS_MODES[1]
+    elif worker_access == WORKER_ACCESS_MODES[1] and engine_settings:
+        errors.append(
+            f'{_pick(layers, "engine_settings")[0]} engine_settings: must be blank with '
+            'worker_access = "isolated", which supplies its own sandbox settings'
+        )
+
     tuning_errors: list[str] = []
     max_in_flight, problem = _resolve_max_in_flight(_pick(layers, "max_in_flight"))
     if problem:
@@ -3428,6 +3449,7 @@ def resolve_config(
         git_transport=git_transport,
         permission_mode=permission_mode,
         engine_settings=engine_settings,
+        worker_access=worker_access,
         max_in_flight=max_in_flight,
         scan_repos=scan_repos,
         errors=tuple(errors),

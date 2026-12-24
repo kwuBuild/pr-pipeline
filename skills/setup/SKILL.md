@@ -139,6 +139,14 @@ not work around it.
       the grants. Deadlines, stall limits, the round limit and
       cadence keep their shipped defaults unless the operator edits them (tick
       README "Deadlines, stall limits, routing and cadence").
+   7. If the operator requires that workers cannot read GitHub directly, follow
+      [worker access](../tick/README.md#worker-access-to-github-worker_access).
+      After they set `worker_access = "isolated"`, run
+      `setup.sh access <owner/name>` with Bash `dangerouslyDisableSandbox: true`.
+      It makes no model call. Show `isolated`, each route's `status` and every
+      control that is not `verified`. Say that workers are isolated only when
+      `isolated` is `true`. `routes_verified` alone is a capability, and
+      filtered discussion input is a separate property.
 5. **Deny rules.** Run `setup.sh deny-rules` and show the rules. Under `auto`
    the engine allowlist is not a ceiling, so force-push, remote-branch
    deletion, forced refspecs, and mirror/prune pushes can reach the
