@@ -1246,12 +1246,14 @@ def listen(port, listener):
         # Inherit the bound port across exec, including a port selected by --port 0.
         sock = socket.socket(fileno=listener)
         sock.set_inheritable(False)
-        require(sock.getsockname() == ("127.0.0.1", port)
-                and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+        require(sock.getsockname() == ("127.0.0.1", port))
         server = ThreadingHTTPServer(sock.getsockname(), Handler, bind_and_activate=False)
         server.socket.close()
         server.socket = sock
         server.server_port = port
+        # macOS does not support reading SO_ACCEPTCONN, so listen again. A listener keeps
+        # its waiting connections. A connected or datagram socket raises an error.
+        server.server_activate()
         return server
     try:
         return ThreadingHTTPServer(("127.0.0.1", port), Handler)
