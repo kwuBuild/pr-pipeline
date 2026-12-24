@@ -474,8 +474,10 @@ source. Last tick incomplete is a warning. Other your-turn items are not alarms.
 
 ### 4.7 Unknown and stale data
 
-1. Each source has a freshness stamp (S9). Local sources are stale after 15 s
-   without a successful read. GitHub is stale after 3 missed polls.
+1. Each source has a freshness stamp (S9). Local observations are stale after
+   15 s without a successful read. The install's
+   [label vocabulary](../../../../../skills/status/MONITOR.md#evidence-and-limits)
+   stays current until restart. GitHub is stale after 3 missed polls.
 2. A failed source makes its components say "unavailable: <source>". They never
    show an empty list or a zero.
 3. A count that depends on a failed source shows "—" and the word "unknown".

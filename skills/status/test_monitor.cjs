@@ -22,6 +22,45 @@ const handoff = {
 const later = { ...result, id: "later", ts: 4, entity: "issue", number: 2, stage: "implement",
   message: "Later issue result", details: { duration_ms: 99 } };
 
+test("polling retries, reports an update failure and reloads only a changed page", async () => {
+  const boxes = {}, timers = [];
+  let state, reloads = 0;
+  const refresh = runInNewContext(script + "\nrender=()=>{}; refresh", {
+    AbortSignal, matchMedia: () => ({}), location: { reload() { reloads++; } },
+    document: { addEventListener() {}, querySelectorAll: () => [], getElementById: id => boxes[id] ??= {
+      contains: () => false, querySelectorAll: () => []
+    } },
+    fetch: () => state === undefined ? new Promise(() => {}) : { ok: !!state, json: () => state },
+    setTimeout: (callback, delay) => timers.push([callback, delay])
+  });
+  state = null;
+  await refresh();
+  assert.match(boxes.loading.textContent, /retrying/);
+  const [retry, delay] = timers.pop();
+  assert.equal(delay, 5000);
+  let announcements = 0, message = "";
+  boxes.update = {
+    get textContent() { return message; },
+    set textContent(value) { message = value; announcements++; }
+  };
+  state = { page_id: "__MONITOR_PAGE_ID__", update_error: "Update check failed" };
+  await retry();
+  await refresh();
+  assert.equal(announcements, 1);
+  assert.equal(boxes.update.hidden, false);
+  assert.match(boxes.update.textContent, /Update check failed/);
+  state = null;
+  await refresh();
+  assert.ok(boxes.update.hidden);
+  state = { page_id: "__MONITOR_PAGE_ID__", update_error: null };
+  await refresh();
+  assert.ok(boxes.update.hidden);
+  assert.equal(reloads, 0);
+  state.page_id = "changed";
+  await refresh();
+  assert.equal(reloads, 1);
+});
+
 test("the PR sheet includes other issue events only for a current closing reference", () => {
   for (const issues of [[], [4], null, [2]]) {
     const sheet = detailFor(issues, [handoff, later, result]);
@@ -70,6 +109,31 @@ test("the sheet gives labels the meaning that the server names", () => {
   assert.match(queued, /Label actor octo/);
   const limit = { ...result, event: "terminal", details: { label: "ai:t-rounds", rounds: 3, max_iterations: 3 } };
   assert.match(detailFor([], [limit]), /Round 3 of 3/);
+});
+
+test("an invalid date leaves the schedule and task sheet readable", () => {
+  const boxes = {};
+  const render = runInNewContext(script + "\n(state => { data = state; toolbar(); })", {
+    AbortSignal, matchMedia: () => ({}), fetch: () => new Promise(() => {}),
+    document: { addEventListener() {}, getElementById: id => boxes[id] ??= {
+      contains: () => false, querySelectorAll: () => []
+    } }
+  });
+  render({
+    now: 10, sources: { GitHub: { status: "ok", at: 5 } }, counts: { alarms: 0 },
+    unavailable: [], alarms: [], loop: { reason: "record_missing" },
+    schedule: { text: "Next tick due by", wake: 11 }, outcome: { text: "Last tick completed" },
+    tick: { last_completed_tick_at: 1e13 }
+  });
+  assert.match(boxes.schedule.innerHTML, /Last tick completed<\/span> unknown/);
+  assert.match(boxes.schedule.innerHTML, /1970-01-01T00:00:11.000Z/);
+  const row = { name: "pr-7", condition: { text: "Running" }, observed_at: 5, start_time: -1e13, deadline: 1e13 };
+  const sheet = detailFor([], [], {}, { engines: [row] });
+  assert.match(sheet, /Started unknown · deadline unknown/);
+  assert.match(sheet, /Deadline unknown/);
+  assert.doesNotMatch(sheet, /min left/);
+  const valid = { ...row, start_time: 0, deadline: 120 };
+  assert.match(detailFor([], [], {}, { engines: [valid] }), /2 min left of 2/);
 });
 
 test("the alarm strip announces a failed read once and rearms after recovery", () => {

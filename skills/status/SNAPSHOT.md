@@ -31,6 +31,8 @@ using it. Treat a nonzero exit, invalid JSON or unknown version as unavailable.
 Ignore additional fields within version 1. Times are Unix seconds, including
 fractional seconds where available. `observed_at` dates the scan. Concurrent
 writers can advance between reads. Null means unknown or inapplicable.
+Engine row times and the calculated tick wake time must fall between the
+Unix epoch and the end of year 9999 UTC. This range does not apply to durations.
 
 | `source_health.status` | What the reader established |
 |---|---|
@@ -50,13 +52,20 @@ absence. A failed check cannot establish absence.
 `engines` contains one row per observed `issue-*/dispatch.json` or
 `pr-*/dispatch.json`, sorted by directory name. A worktree without a marker
 contributes no row. Unreadable or malformed markers keep their name, any
-observed modification time and a `?` label. Their classification and clocks
-are null. An empty array alone cannot establish absence.
+usable modification time and a `?` label. Their classification and recorded
+clocks are null. An empty array alone cannot establish absence.
 
-The JSON reader rejects a marker with duplicate keys or non-finite numbers
-before probing its PID. Each recorded stall limit must fit a signed 64-bit
+The JSON reader marks a marker `malformed` before probing its PID if it has
+duplicate keys, non-finite numbers or an out-of-range `start_time` or
+`deadline`. Each recorded stall limit must fit a signed 64-bit
 integer so the reader can safely encode the threshold after adding startup
 grace. A damaged row does not prevent observation of other engines.
+
+An out-of-range file time sets only `marker_mtime` or `heartbeat` health to
+`malformed`. The reader keeps the classification and identity. A bad marker
+time makes the launch age unknown. A bad heartbeat time makes progress
+unknown and suppresses the stall verdict. Neither invalid time appears in
+the row.
 
 | Row field | Meaning |
 |---|---|
@@ -127,7 +136,9 @@ relationship.
 
 Missing summary fields stay null. A stop notice or explicit `stop=true` gives
 `ended`, even without an interval. A wake requires both `stop=false` and a
-valid interval. Evidence is `active` through the advertised wake plus 120
+valid interval. If the calculated wake falls outside the calendar range,
+`next_wake_at` is null. The interval, scheduling classification and completion
+evidence remain available. Evidence is `active` through the advertised wake plus 120
 seconds or for 1800 seconds after an unfinished tick starts. It is `STALE`
 after those limits or for a completion without usable cadence. The legacy
 text banner requires an interval to honor a cadence stop and assumes a

@@ -18,7 +18,8 @@ It cannot start or stop work, change labels, or send instructions to an engine.
 
 3. Open the printed address, normally `http://127.0.0.1:8765`. Use
    `monitor --port 0` for a free port, or supply another port number.
-   Keep the terminal open. Ctrl-C stops this server and its event reader.
+   Keep the terminal open. Ctrl-C stops the server, both snapshot helpers
+   and the event reader.
    If another process uses the port, the monitor names the port, suggests
    `--port 0` and exits with status 1 before it reads anything from GitHub.
 
@@ -29,6 +30,25 @@ code there and keeps the target as the working directory. The monitor uses
 the [status target resolver](SKILL.md) and anchors state at the Git common
 directory. Set `PIPELINE_REPO` to the intended `owner/name` if you have
 multiple remotes.
+
+Every three minutes, the monitor runs the installed launcher shown above
+to find the enabled plugin. This copy stays available when Claude removes
+the old plugin cache. Before switching versions, the monitor checks the
+new page and sends two successive requests to each new helper. Each helper
+must return a complete JSON line for each request while its input stays
+open. The monitor validates both replies as it does during polling.
+Only then does it stop the current helpers and event reader.
+It restarts on the same port. Open tabs reconnect and reload automatically
+if the page changed. GitHub items load at the next scheduled read, including
+any retry delay. If the check fails or the monitor cannot start the new
+process, the page shows the current version and a warning. The monitor
+retries at the next check. If the new process starts and then exits,
+run the launcher again with the same port.
+It never installs an update.
+
+Setting `PR_PIPELINE_HOME` disables these checks. After changing code in
+that checkout, stop the monitor with Ctrl-C and run the launcher again.
+Supply the previous port number to reconnect open tabs.
 
 The server accepts only the printed IPv4 loopback address and port. It serves
 the page at `/` and cached JSON at `/api/state`. Both require GET. Browser
@@ -79,16 +99,32 @@ worktree paths.
 ## Evidence and limits
 
 One collector serves all tabs. It samples the [local snapshots](SNAPSHOT.md),
-label vocabulary, provider records and failure counters every five seconds.
-It reads open GitHub items at most once per minute, with increasing delays
-after errors. Local data becomes stale after 15 seconds and GitHub data after
-180 seconds. The GitHub clock starts when the open-item read returns.
+provider records and failure counters every five seconds. Separate helpers
+keep the engine and tick code loaded. If a stored clock is outside the
+[snapshot range](SNAPSHOT.md#run), the reader reports the affected evidence
+as unknown. A damaged marker leaves other engines and the loop observation
+visible. The monitor accepts these degraded observations during polling and
+update checks.
+
+An out-of-range clock in a helper reply fails validation. If a helper exits,
+sends an invalid reply or takes longer than 12 seconds, the monitor reports
+a failed read and replaces only that helper. Retry delays start at one
+second and double up to 30 seconds. Local observations become stale after
+15 seconds.
+
+The collector reads open GitHub items at most once per minute, with increasing
+delays after errors. GitHub data becomes stale after 180 seconds.
+The GitHub clock starts when the open-item read returns.
 Relationship queries and operator lookup share the remaining time. Once the
 labels expire, current links and pickup counts are unknown. GitHub failures
 do not suspend local polling.
 
+The collector reads the label vocabulary at startup and retries failed reads
+every five seconds. The names belong to the install. A successful read stays
+current until the monitor restarts.
+
 **Parked** means the item has only unrecognized `ai:` labels and no other
-stage applies. If the label vocabulary is loading, stale or unavailable, the
+stage applies. If the label vocabulary is loading or unavailable, the
 monitor shows the raw labels in **Source health** and the task sheet. The
 affected stage and counts stay unknown until a current vocabulary read.
 Stages established by other evidence, such as **Needs decision**, remain visible.

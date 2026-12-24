@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -17,6 +19,7 @@ import pytest
 
 import monitor
 import pipeline
+import process_control
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "skills/tick/pr-pipeline.sh"
@@ -53,6 +56,122 @@ def server(target):
     finally:
         child.terminate()
         child.wait(timeout=4)
+
+
+@pytest.fixture
+def installs(target, monkeypatch):
+    monkeypatch.delenv("PR_PIPELINE_HOME")
+    monkeypatch.setenv("HOME", str(target.parent))
+    old, new = (target.parent / name for name in ("old", "new"))
+    for path, version in ((old, "0.9.0"), (new, "0.10.0")):
+        shutil.copytree(ROOT / "skills", path / "skills", ignore=shutil.ignore_patterns("__pycache__"))
+        manifest = path / ".claude-plugin/plugin.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps(dict(version=version)))
+        script = path / "skills/status/monitor.py"
+        script.write_text(script.read_text().replace("UPDATE_INTERVAL = 180", "UPDATE_INTERVAL = 0.5"))
+    subprocess.run(["bash", old / "skills/tick/install-launcher.sh"], check=True)
+    launcher_dir = Path.home() / ".claude/pr-pipeline/bin"
+    monkeypatch.setenv("PATH", str(launcher_dir) + os.pathsep + os.environ["PATH"])
+    page = new / "skills/status/monitor.html"
+    page.write_text(page.read_text().replace("Mission Control", "Updated monitor"))
+    shim = target.parent / "claude"
+    shim.write_text('#!/bin/sh\necho "$*" >> ../checks\ncat ../inventory\n')
+    shim.chmod(0o755)
+    select_install(old)
+    return old, new
+
+
+@pytest.mark.parametrize("remove_old", [False, True])
+def test_installed_monitor_upgrades_once_and_keeps_port(target, installs, remove_old):
+    old, new = installs
+    (target.parent / "gh").write_text('#!/bin/sh\necho "$*" >> ../calls\necho "[[]]"\n')
+    with subprocess.Popen(["pr-pipeline", "monitor", "--port", "0"], stdout=subprocess.PIPE,
+                          text=True) as child:
+        try:
+            url = child.stdout.readline().strip()
+            port = int(url.rsplit(":", 1)[1])
+            before = wait_state(port, lambda s: s.get("tick") and s["reader"] and s["items"] == {})
+            assert before["plugin_version"] == "0.9.0"
+            assert before["page_id"].encode() in request(port)[2]
+            if remove_old:
+                shutil.rmtree(old)
+            select_install(new)
+            after = wait_state(port, lambda s: s.get("plugin_version") == "0.10.0" and s["tick"] and s["reader"])
+            assert before["page_id"] != after["page_id"]
+            assert b"Updated monitor" in request(port)[2]
+            checks = target.parent / "checks"
+            count = len(checks.read_text().splitlines())
+            until(lambda: len(checks.read_text().splitlines()) >= count + 2)
+            assert child.poll() is None
+            assert (target.parent / "calls").read_text().count("issues?state=open") == 1
+        finally:
+            child.terminate()
+            output, _ = child.communicate(timeout=6)
+    assert output.splitlines() == [url]
+
+
+def test_update_rejects_a_candidate_removed_during_the_probe(tmp_path):
+    updates = monitor.Updates("1.2.3")
+    candidate = dict(version="1.2.4", python=sys.executable, script=str(tmp_path / "removed.py"))
+    waits = iter([False, True])
+    updates.watch(SimpleNamespace(stop=SimpleNamespace(wait=lambda _: next(waits)),
+                                  run=lambda args: json.dumps(candidate)))
+    assert updates.error and updates.restart is None
+
+
+@pytest.mark.parametrize("failure", ["inventory", "broken", "malformed", "single", "buffered", "clock", "checkout"])
+def test_failed_update_keeps_monitor_and_checkout_skips_checks(target, installs, failure):
+    old, new = installs
+    env = os.environ.copy()
+    if failure == "checkout":
+        env["PR_PIPELINE_HOME"] = str(old)
+    if failure == "broken":
+        (new / "skills/tick/lib/tick.py").write_text("raise SystemExit(1)")
+    live_marker(target / ".claude/worktrees")
+    if failure in ("malformed", "single"):
+        args = [sys.executable, old / "skills/tick/lib/tick.py", "engine-progress",
+                "--wt-root", target / ".claude/worktrees", "--json"]
+        reply = subprocess.check_output(args, text=True).strip()
+        if failure == "malformed":
+            reply = malformed_engine_reply(reply)
+        script = f"import sys\nfor line in sys.stdin:\n    print({reply!r}, flush=True)\n"
+        if failure == "single":
+            script += "    break\n"
+        (new / "skills/tick/lib/tick.py").write_text(script)
+    if failure in ("buffered", "clock"):
+        # Keep the engine responder and the candidate monitor's imports intact.
+        lib = new / "skills/tick/lib/pipeline.py"
+        if failure == "buffered":
+            env.pop("PYTHONUNBUFFERED", None)
+            lib.write_text(lib.read_text().replace("allow_nan=False), flush=True)",
+                           "allow_nan=False), flush=sys.argv[1] != 'dispatch-scope')"))
+        else:
+            lib.write_text(lib.read_text().replace('"last_completed_tick_at": last_completed',
+                                                   '"last_completed_tick_at": 10000000000000'))
+    before = tree_state(target, old, new)
+    with subprocess.Popen(["pr-pipeline", "monitor", "--port", "0"], stdout=subprocess.PIPE,
+                          env=env, text=True) as child:
+        try:
+            port = int(child.stdout.readline().strip().rsplit(":", 1)[1])
+            initial = wait_state(port, lambda s: s.get("tick") and s["reader"] and s["engines"])
+            if failure == "inventory":
+                (target.parent / "inventory").write_text("[]")
+            else:
+                select_install(new)
+            state = wait_state(port, lambda s: s["plugin_version"] != "0.9.0" or (
+                s["tick"] and s["tick"]["observed_at"] > initial["tick"]["observed_at"]
+                and (failure == "checkout" or s["update_error"])))
+            assert state["plugin_version"] == "0.9.0"
+            assert bool(state["update_error"]) == (failure != "checkout")
+            assert state["engines"][0]["identity"] == "matched"
+            assert b"Mission Control" in request(port)[2]
+            assert (target.parent / "checks").exists() == (failure != "checkout")
+        finally:
+            child.terminate()
+            output, _ = child.communicate(timeout=6)
+    assert not output
+    assert tree_state(target, old, new) == before
 
 
 def test_launcher_get_gate(server):
@@ -101,6 +220,209 @@ def test_hung_command_is_bounded():
     with pytest.raises(subprocess.TimeoutExpired):
         monitor.command(["bash", "-c", "sleep 20"], timeout=0.1)
     assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("engines", [True, False])
+def test_snapshot_protocol_reuses_observer_and_matches_command(target, engines):
+    root = target / ".claude/worktrees"
+    args = ([monitor.LIB / "tick.py", "engine-progress", "--wt-root", root] if engines else
+            [monitor.LIB / "pipeline.py", "dispatch-scope", "--log-dir", root / ".tick-log"])
+    with subprocess.Popen([sys.executable, *args, "--json-lines"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as proc, selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        try:
+            for active in (False, True):
+                if active:
+                    live_marker(root)
+                    log = root / ".tick-log/tick-001.jsonl"
+                    log.parent.mkdir()
+                    log.write_text(json.dumps(dict(ts=100, pr=None, phase="startup", stage="",
+                                   action="startup_context", reason="", details={})) + "\n")
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+                assert selector.select(12)
+                reply = json.loads(proc.stdout.readline())
+                once = json.loads(subprocess.check_output([sys.executable, *args, "--json"]))
+                for value in (reply, once):
+                    del value["observed_at"]
+                    if engines:
+                        del value["loop_process"]["observed_at"]
+                    if active and engines:
+                        row, = value["engines"]
+                        assert (row["classification"], row["identity"]) == ("live", "matched")
+                        del row["observed_at"], row["progress_age_seconds"]
+                    if active and not engines:
+                        assert value["tick_started_at"] == 100
+                assert reply == once
+            proc.stdin.close()
+            assert proc.wait(timeout=3) == 0
+        finally:
+            proc.kill()
+
+
+@pytest.mark.parametrize("failure", ["hang", "kill", "invalid", "malformed"])
+def test_collector_replaces_only_failed_helper_and_reaps_both(target, monkeypatch, failure):
+    collector = monitor.Collector(threading.Event())
+    collector.start()
+    try:
+        until(lambda: collector.state()["tick"] and collector.state()["engines"] == [])
+        engines = collector.helpers["Engines"]
+        first = engines.proc
+        tick = collector.helpers["Tick"].proc
+        at = collector.sources["Engines"]["at"]
+        live_marker(collector.root)
+        until(lambda: collector.state()["engines"])
+        assert collector.state()["engines"][0]["classification"] == "live"
+        assert collector.sources["Engines"]["at"] > at and engines.proc is first
+        tick_at = collector.sources["Tick"]["at"]
+        if failure == "hang":
+            os.kill(first.pid, signal.SIGSTOP)
+            until(lambda: collector.state()["sources"]["Engines"].get("stale"))
+        elif failure == "kill":
+            first.kill()
+        else:
+            request = engines.request
+
+            def invalid():
+                monkeypatch.setattr(engines, "request", request)
+                if failure == "malformed":
+                    return malformed_engine_reply(request())
+                return b'{"schema_version":2}\n'
+
+            monkeypatch.setattr(engines, "request", invalid)
+        until(lambda: collector.state()["sources"]["Engines"]["error"])
+        state = collector.state()
+        assert state["engines"] is None
+        assert dict(source="Engines", text="Engines read failed") in state["alarms"]
+        assert state["tick"] and not state["sources"]["Tick"].get("stale")
+        until(lambda: collector.state()["engines"] and collector.sources["Tick"]["at"] > tick_at)
+        assert first.poll() is not None and engines.proc is not first
+        assert collector.helpers["Tick"].proc is tick and tick.poll() is None
+        replacement = engines.proc
+    finally:
+        collector.close()
+    assert replacement.poll() is not None and tick.poll() is not None
+
+
+def test_damaged_marker_preserves_polling_and_candidate_admission(target, installs):
+    root = target / ".claude/worktrees"
+    live_marker(root)
+    marker = json.loads((root / "pr-7/dispatch.json").read_text())
+    record = root / ".tick-state/loop.json"
+    record.parent.mkdir()
+    collector = monitor.Collector(threading.Event())
+    record.write_text(json.dumps(dict(schema_version=1, invocation_id="loop", host=collector.host,
+                      pid=marker["pid"], process_start_time=marker["start_time"], recorded_at=time.time(),
+                      scope=dict(mode="full", targets=[]))))
+    collector.start()
+    try:
+        until(lambda: collector.state()["engines"])
+        reader = collector.helpers["Engines"]
+        first = reader.proc
+        path = root / "pr-8/dispatch.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(dict(marker, pr_number=8, dispatch_id="review-8", deadline=10**13)))
+        until(lambda: collector.state()["sources"]["Engines"]["status"] != "ok")
+        state = collector.state()
+        assert state["sources"]["Engines"]["status"] == "degraded"
+        assert state["loop"]["state"] == "running"
+        good, bad = state["engines"]
+        assert (good["name"], good["classification"], good["identity"]) == ("pr-7", "live", "matched")
+        assert bad["name"] == "pr-8" and bad["condition"]["kind"] == "engine_evidence"
+        assert reader.proc is first and first.poll() is None
+        select_install(installs[1])
+        candidate = monitor.command(["pr-pipeline", "monitor", "--check-update", "0.9.0"])
+        assert json.loads(candidate)["version"] == "0.10.0"
+    finally:
+        collector.close()
+
+
+def test_tick_clock_failure_replaces_only_tick_reader(target, monkeypatch):
+    collector = monitor.Collector(threading.Event())
+    collector.start()
+    try:
+        until(lambda: collector.state()["tick"] and collector.state()["engines"] == [])
+        tick = collector.helpers["Tick"]
+        first, peer = tick.proc, collector.helpers["Engines"].proc
+        at = collector.sources["Engines"]["at"]
+        previous = collector.state()["tick"]
+        request = tick.request
+
+        def invalid():
+            return json.dumps(dict(json.loads(request()), last_completed_tick_at=10**13))
+
+        monkeypatch.setattr(tick, "request", invalid)
+        until(lambda: collector.state()["tick"] != previous)
+        state = collector.state()
+        assert state["tick"] is None
+        assert dict(source="Tick", text="Tick read failed") in state["alarms"]
+        assert state["engines"] == [] and first.poll() is not None
+        monkeypatch.setattr(tick, "request", request)
+        until(lambda: collector.state()["tick"] and collector.sources["Engines"]["at"] > at)
+        assert tick.proc is not first and collector.helpers["Engines"].proc is peer
+    finally:
+        collector.close()
+
+
+@pytest.mark.parametrize("source,fields", [
+    ("Engines", ("observed_at", "marker_mtime", "start_time", "deadline", "progress_at")),
+    ("Tick", ("tick_started_at", "tick_completed_at", "next_wake_at", "last_completed_tick_at",
+              "last_successful_tick_completion_at")),
+])
+def test_snapshot_clock_range_preserves_unknowns_and_durations(tmp_path, source, fields):
+    reader = monitor.snapshot_readers(threading.Event(), tmp_path)[source]
+    state = base_state()
+    data = dict(schema_version=1, observed_at=1, source_health={"status": "ok"})
+    if source == "Engines":
+        record = dict(engine("live"), name="pr-7", label="quiet-1m",
+                      effective_threshold_seconds=10**13, progress_age_seconds=10**13)
+        data.update(engines=[record], loop_process=state["loop"])
+    else:
+        data.update(state["tick"], coverage={"complete": True})
+        record = data
+    for field in fields:
+        for value in (None, 0, 1760000000.5, 253402300799.5):
+            record[field] = value
+            assert reader.decode(json.dumps(data)) == data
+        for value in (10**13, -1, 253402300800, False):
+            record[field] = value
+            with pytest.raises(ValueError):
+                reader.decode(json.dumps(data))
+        del record[field]
+
+
+def test_snapshot_decoder_checks_nested_projection_inputs(target):
+    root = target / ".claude/worktrees"
+    live_marker(root)
+    readers = monitor.snapshot_readers(threading.Event(), root)
+    engines, tick = readers["Engines"], readers["Tick"]
+    try:
+        scan, evidence = engines.read(), tick.read()
+    finally:
+        engines.close()
+        tick.close()
+
+    row, = scan["engines"]
+    loop = scan["loop_process"]
+    for bad_row in (dict(row, label=["quiet"]), dict(row, classification={}), dict(row, progress_age_seconds=False),
+                    dict(row, source_health=dict(row["source_health"], marker=[]))):
+        with pytest.raises(ValueError):
+            engines.decode(json.dumps(dict(scan, engines=[bad_row])))
+    for change in (dict(record_present="yes"), dict(source_health={"process": []})):
+        with pytest.raises(ValueError):
+            engines.decode(json.dumps(dict(scan, loop_process=dict(loop, **change))))
+    for record in ("unknown", {"scope": "full"}, {"scope": {"mode": "only", "targets": [7]}}):
+        with pytest.raises(ValueError):
+            engines.decode(json.dumps(dict(scan, loop_process=dict(loop, record=record))))
+
+    for change in (dict(tick_state={"status": []}), dict(coverage={"complete": "false"}),
+                   dict(next_wake_at={}), dict(source_health={"status": "unreadable", "error": 1}),
+                   dict(completion_source_log=[]), dict(scope={"resolution": []}),
+                   dict(scope="full"), dict(scope={"mode": "only", "items": [7]}),
+                   dict(evidence_state="ended", loop_stop={"reason": {}}),
+                   dict(evidence_state="ended", cadence=["stopped"])):
+        with pytest.raises(ValueError):
+            tick.decode(json.dumps(dict(evidence, **change)))
 
 
 def test_snapshot_health_and_unreadable_counters(target):
@@ -403,6 +725,26 @@ def test_page_receives_every_label_name_it_uses(server):
         pickup=["ai:available", "ai:changes-requested", "ai:implemented", "ai:revised"])
 
 
+def test_vocabulary_retries_until_first_success():
+    collector = monitor.Collector(threading.Event())
+    calls = []
+
+    def read(args):
+        calls.append(args)
+        if len(calls) == 2:
+            assert collector.sources["Vocabulary"]["error"] == "ValueError"
+        return "[]" if len(calls) == 1 else '["ai:available"]'
+
+    collector.run = read
+    collector.poll("Vocabulary", collector.vocabulary, interval=.1)
+    try:
+        collector.workers[0].join(timeout=3)
+        assert not collector.workers[0].is_alive()
+        assert len(calls) == 2 and collector.values["Vocabulary"] == ["ai:available"]
+    finally:
+        collector.close()
+
+
 def test_parked_stage_tracks_vocabulary_between_github_reads(tmp_path):
     collector = monitor.Collector(threading.Event())
     collector.repo, collector.root = "example/consumer", tmp_path
@@ -424,22 +766,22 @@ def test_parked_stage_tracks_vocabulary_between_github_reads(tmp_path):
 
     collector.run = read
     collector.values["GitHub"] = monitor.github(collector)
-    for status in ("loading", "ok", "failed", "stale", "ok", "recognized"):
+    for status in ("loading", "failed", "ok", "cached", "recognized"):
         if status != "loading":
             collector.values["Vocabulary"] = list(monitor.WORKFLOW)
             if status == "recognized":
                 collector.values["Vocabulary"].append("ai:other")
         collector.sources["Vocabulary"] = dict(
-            status="ok" if status in ("stale", "recognized") else status,
+            status="ok" if status in ("cached", "recognized") else status,
             error="TimeoutExpired" if status == "failed" else None,
-            at=time.time() - (16 if status == "stale" else 0))
+            at=time.time() - (3600 if status == "cached" else 0))
         state = collector.state()
         item = state["items"]["pr-7"]
         assert item["labels"] == ["ai:other"]
         assert state["items"]["issue-8"]["stage"] == "Needs decision"
         assert state["alarms"] == ([dict(source="Vocabulary", text="Vocabulary read failed")]
                                    if status == "failed" else [])
-        if status == "ok":
+        if status in ("ok", "cached"):
             assert item["stage"] == "Parked" and state["counts"]["turn"] == 2
             assert state["counts"]["tasks"] == 2 and state["counts"]["queued"] == 0
             assert state["schedule"]["waiting"] == 0
@@ -820,21 +1162,18 @@ def test_project_joins_identity_alarms_and_partial_history():
 
 
 def test_nested_loop_evidence_survives_failed_marker_scan(target, monkeypatch):
-    def read(args, **kw):
-        if "engine-progress" in args:
+    def read(helper):
+        if "engine-progress" in helper.args:
             return json.dumps(dict(schema_version=1, observed_at=time.time(), engines=[],
                                    loop_process=base_state()["loop"],
                                    source_health={"status": "unreadable", "error": "PermissionError"}))
-        if "dispatch-scope" in args:
-            return '{"schema_version":1,"observed_at":1,"source_health":{"status":"ok"}}'
-        return real(args, **kw)
+        return '{"schema_version":1,"observed_at":1,"source_health":{"status":"ok"}}'
 
-    real = monitor.command
-    monkeypatch.setattr(monitor, "command", read)
+    monkeypatch.setattr(monitor.SnapshotReader, "request", read)
     collector = monitor.Collector(threading.Event())
     collector.start()
     try:
-        until(lambda: collector.state()["sources"]["Engines"]["error"])
+        until(lambda: all(collector.state()["sources"][key]["error"] for key in ("Engines", "Tick")))
         state = collector.state()
         assert state["loop"]["state"] == "running"
         assert state["engines"] is None
@@ -920,11 +1259,15 @@ def test_first_github_read_expands_record_after_slow_local_scan(target, monkeypa
                    cadence=dict(next_wake_seconds=270, stop=False, reason="wait")))) + "\n")
     began = threading.Event()
     real = monitor.command
+    request = monitor.SnapshotReader.request
 
-    def read(args, **kw):
-        if "engine-progress" in args:
+    def slow(helper):
+        if "engine-progress" in helper.args:
             began.wait(2)
             time.sleep(.15)
+        return request(helper)
+
+    def read(args, **kw):
         if args[0] != "gh":
             return real(args, **kw)
         if "graphql" not in args:
@@ -936,6 +1279,7 @@ def test_first_github_read_expands_record_after_slow_local_scan(target, monkeypa
             i121={"closedByPullRequestsReferences": dict(nodes=[pr], pageInfo=page)},
             p122={"closingIssuesReferences": dict(nodes=[], pageInfo=page)}))))
 
+    monkeypatch.setattr(monitor.SnapshotReader, "request", slow)
     monkeypatch.setattr(monitor, "command", read)
     collector = monitor.Collector(threading.Event())
     collector.start()
@@ -963,7 +1307,7 @@ def test_scheduling_uses_only_independently_readable_tick_evidence(tmp_path, dam
     with (logs / damaged).open("a") as log:
         log.write("{bad}\n")
     state = base_state()
-    tick = state["tick"] = monitor.tick_snapshot(tmp_path, monitor.command)
+    tick = state["tick"] = read_tick(tmp_path)
     assert tick["source_health"]["status"] == "degraded" and tick["evidence_state"] == "STALE"
     state["sources"]["Tick"]["status"] = "degraded"
     state["loop"].update(state="not_running", reason="process_dead", record={"scope": {"mode": "full"}})
@@ -1021,7 +1365,7 @@ def test_launch_age_uses_the_completion_log_independently_of_schedule(tmp_path, 
     with (logs / damaged).open("a") as log:
         log.write("{bad}\n")
     state = base_state()
-    tick = state["tick"] = monitor.tick_snapshot(tmp_path, monitor.command)
+    tick = state["tick"] = read_tick(tmp_path)
     assert tick["source_health"]["status"] == "degraded"
     assert tick["source_log"] == "tick-003.jsonl" and tick["completion_source_log"] == "tick-002.jsonl"
     state["sources"]["Tick"]["status"] = "degraded"
@@ -1049,6 +1393,42 @@ def test_stop_reaps_hung_github_without_blocking_local_snapshots(target):
 
 
 # --- Helpers ---
+
+
+def malformed_engine_reply(reply):
+    data = json.loads(reply)
+    data["engines"][0]["source_health"] = "ok"
+    return json.dumps(data)
+
+
+def select_install(path):
+    record = dict(id="pr-pipeline@pr-pipeline", enabled=True, installPath=str(path))
+    inventory = path.parent / "inventory"
+    inventory.write_text(json.dumps([dict(record, enabled=False, installPath="/disabled"), record]))
+
+
+def tree_state(*roots):
+    return {p: p.stat().st_mtime_ns for root in roots for p in root.rglob("*")}
+
+
+def read_tick(root):
+    helper = monitor.SnapshotReader(threading.Event(), [monitor.LIB / "pipeline.py", "dispatch-scope",
+                                    "--log-dir", root / ".tick-log"], monitor.tick_snapshot)
+    try:
+        return helper.read()
+    finally:
+        helper.close()
+
+
+def live_marker(root):
+    path = root / "pr-7"
+    path.mkdir(parents=True)
+    pid = os.getpid()
+    (path / "dispatch.json").write_text(json.dumps(dict(
+        stage="review", engine="codex", pr_number=7, base_ref="main", base_sha="b", head_sha="h",
+        pre_label="ai:implemented", dispatch_id="review-7", deadline=time.time() + 600,
+        pid=pid, pgid=os.getpgid(pid), start_time=process_control.get_process_start_time(pid))))
+    (path / "heartbeat").touch()
 
 
 def load_module(name, path, source, monkeypatch):

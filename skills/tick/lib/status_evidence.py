@@ -8,6 +8,11 @@ from collections.abc import Callable
 from typing import Any
 
 
+def timestamp(value: object) -> bool:
+    """Absolute Unix seconds from the epoch through the last fraction of 9999 UTC."""
+    return type(value) in (float, int) and 0 <= value < 253402300800
+
+
 def entry_present(path: str | os.PathLike[str]) -> bool | None:
     """Check a failed lookup without following a possibly dangling link."""
     try:
