@@ -30,6 +30,9 @@
 #                        grouped by label so the queue is visible at a glance.
 #                        Planning labels have their own section below; without
 #                        Python they stay here as raw rows.
+#   HANDED-OFF ISSUES  — open issues with no ai: label and an open closing PR,
+#                        shown with each such PR's number and ai: label;
+#                        two or more open closing PRs read as ambiguous.
 #   PLANNING ITEMS     — items with ai:goal, ai:proposed, or ai:planned, with
 #                        all their ai: labels. The tick never dispatches these.
 #   PARKED ITEMS       — items with unknown ai: labels and no known workflow
@@ -231,6 +234,156 @@ for kind in PRs issues; do
     | sort \
     | awk -F'\t' '{ printf "  %-22s %-6s %s\n", $1, $2, $3 }'
 done
+
+# --- HANDED-OFF ISSUES (GitHub closing-PR linkage) -------------------------
+# When an implementer opens its PR, the issue loses its ai: label and the PR's
+# label carries the stage. Without this section that issue reads as backlog.
+# Candidates are open issues with no ai: label. The section reads, in order:
+#   1. each candidate's issue-side linkage (closedByPullRequestsReferences, the
+#      field _resolve_stage_targets reads), in GraphQL batches, not per issue;
+#   2. the ai: labels of the open closing PRs the ITEMS read did not list (PRs
+#      in another repository, or opened after that read), by PR node ID, in
+#      GraphQL batches. A PR that ITEMS listed keeps its label from ITEMS, so
+#      its row agrees with the PR's row in PIPELINE STATE.
+# Each response is validated strictly. Any failed, partial, or malformed read
+# makes the whole section unavailable, never "(none)" or a short list.
+HANDOFF_BATCH=100
+HANDOFF_FIELDS='number closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {'
+HANDOFF_FIELDS+=' pageInfo { hasNextPage } nodes { id number state repository { nameWithOwner } } }'
+HANDOFF_LABEL_FIELDS='id number labels(first: 100) { pageInfo { hasNextPage } nodes { name } }'
+
+# Print READER's validated results for each slice of up to HANDOFF_BATCH
+# elements of the JSON array $1, joined with jq's `+` onto the start value $3.
+# The loop is counted and has no input redirection: a here-string needs a
+# temporary file under bash 3.2, and a failed loop redirection skips the
+# loop without failing the script. Any failure returns 1.
+read_in_batches() {
+  local all=$1 reader=$2 merged=$3 count offset=0 chunk part
+  count=$(printf '%s' "$all" | jq 'length') || return 1
+  while (( offset < count )); do
+    chunk=$(printf '%s' "$all" | jq -c --argjson offset "$offset" --argjson size "$HANDOFF_BATCH" \
+              '.[$offset:$offset + $size]') \
+      && part=$("$reader" "$chunk") \
+      && merged=$(jq -cn --argjson a "$merged" --argjson b "$part" '$a + $b') \
+      || return 1
+    offset=$(( offset + HANDOFF_BATCH ))
+  done
+  printf '%s' "$merged"
+}
+
+# $1: a JSON array of issue numbers. Prints the issues that have one or more
+# open closing PRs, each PR as its number, repository and node ID. The query
+# text holds only aliases and validated integers; owner and name are variables.
+# A repository name must match the tick config grammar (_CONFIG_REPO_RE);
+# \A and \z also reject a final newline, which a `$` anchor would accept.
+read_linkage_batch() {
+  local query
+  query=$(printf '%s' "$1" | jq -r --arg fields "$HANDOFF_FIELDS" '
+      "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
+      + (map("i\(.): issue(number: \(.)) { \($fields) }") | join(" ")) + " } }"') || return 1
+  gh api --hostname github.com graphql \
+      -f owner="${REPO%%/*}" -f name="${REPO#*/}" -f query="$query" </dev/null \
+    | jq -ce --argjson want "$1" '
+        def positive: type == "number" and . > 0 and . == floor;
+        def repository_name: type == "string"
+          and test("\\A[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+\\z")
+          and (split("/")[1] | . != "." and . != "..");
+        def reference: type == "object" and (.number | positive)
+          and (.id | type == "string" and length > 0)
+          and (.state == "OPEN" or .state == "CLOSED" or .state == "MERGED")
+          and (.repository | type == "object")
+          and (.repository.nameWithOwner | repository_name);
+        def linkage($n): type == "object" and .number == $n
+          and (.closedByPullRequestsReferences | type == "object")
+          and (.closedByPullRequestsReferences.pageInfo | type == "object")
+          and .closedByPullRequestsReferences.pageInfo.hasNextPage == false
+          and (.closedByPullRequestsReferences.nodes | type == "array")
+          and all(.closedByPullRequestsReferences.nodes[]; reference);
+        if type == "object" and (.data | type == "object")
+          and (.data.repository | type == "object")
+          and (.data.repository | keys) == ($want | map("i\(.)") | sort)
+          and ([$want[] as $n | .data.repository["i\($n)"] | linkage($n)] | all)
+        then [$want[] as $n
+              | .data.repository["i\($n)"].closedByPullRequestsReferences.nodes
+              | {number: $n, prs: [.[] | select(.state == "OPEN")
+                                   | {number, id, repo: .repository.nameWithOwner}]}
+              | select(.prs | length > 0)]
+        else error("invalid closing-PR linkage response") end'
+}
+
+# $1: a JSON array of PRs, each {id, number} from the linkage read. Prints an
+# object that maps each ID to the PR's ai: labels. The IDs travel as a GraphQL
+# variable in the request body on stdin, so the query text holds no response
+# data. Each node must repeat the linkage read's number for its ID. A label
+# name with a control character is rejected: a tab or newline breaks the row.
+read_label_batch() {
+  printf '%s' "$1" \
+    | jq -c --arg fields "$HANDOFF_LABEL_FIELDS" '
+        {query: "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { \($fields) } } }",
+         variables: {ids: map(.id)}}' \
+    | gh api --hostname github.com graphql --input - \
+    | jq -ce --argjson want "$1" '
+        def label_name: type == "string" and all(explode[]; . >= 32 and . != 127);
+        def pull($pr): type == "object" and .id == $pr.id and .number == $pr.number
+          and (.labels | type == "object")
+          and (.labels.pageInfo | type == "object")
+          and .labels.pageInfo.hasNextPage == false
+          and (.labels.nodes | type == "array")
+          and all(.labels.nodes[]; type == "object" and (.name | label_name));
+        if type == "object" and (.data | type == "object")
+          and (.data.nodes | type == "array")
+          and (.data.nodes | length) == ($want | length)
+          and ([range(0; $want | length) as $k | .data.nodes[$k] | pull($want[$k])] | all)
+        then .data.nodes
+             | map({key: .id, value: [.labels.nodes[].name | select(startswith("ai:"))]})
+             | from_entries
+        else error("invalid closing-PR label response") end'
+}
+
+echo
+echo "HANDED-OFF ISSUES (open issues with no ai: label → open closing PR and its label)"
+if [[ -z "$ITEMS" ]]; then
+  echo "  (unavailable — GitHub read failed)"
+elif ! HANDOFF_CANDIDATES=$(printf '%s' "$ITEMS" | jq -c '
+    [.[] | select((has("pull_request") | not)
+                  and all(.labels[]; .name | startswith("ai:") | not))
+         | .number
+         | if . > 0 and . == floor then . else error("invalid issue number") end]
+    | unique'); then
+  echo "  (unavailable — candidate selection failed)"
+# Mark each open closing PR as in this repository or not, and attach its ai:
+# labels from ITEMS when ITEMS listed it; null marks a label to read by ID.
+elif ! HANDOFFS=$(read_in_batches "$HANDOFF_CANDIDATES" read_linkage_batch '[]') \
+     || ! HANDOFFS=$(printf '%s' "$ITEMS" | jq -c --argjson handoffs "$HANDOFFS" --arg repo "$REPO" '
+          (map(select(has("pull_request")) | {key: (.number | tostring),
+                value: [.labels[].name | select(startswith("ai:"))]}) | from_entries) as $listed
+          | $handoffs
+          | map(.prs |= map(((.repo | ascii_downcase) == ($repo | ascii_downcase)) as $here
+                            | . + {here: $here,
+                                   labels: (if $here then $listed[.number | tostring] else null end)}))'); then
+  echo "  (unavailable — GitHub closing-PR linkage read failed)"
+  echo "WARN: GitHub closing-PR linkage unavailable; handed-off issues are not shown." >&2
+elif ! HANDOFF_UNREAD=$(printf '%s' "$HANDOFFS" \
+          | jq -c '[.[].prs[] | select(.labels == null) | {id, number}] | unique') \
+     || ! HANDOFF_LABELS=$(read_in_batches "$HANDOFF_UNREAD" read_label_batch '{}'); then
+  echo "  (unavailable — GitHub closing-PR label read failed)"
+  echo "WARN: GitHub closing-PR labels unavailable; handed-off issues are not shown." >&2
+elif ! HANDOFF_ROWS=$(printf '%s' "$ITEMS" | jq -r --argjson handoffs "$HANDOFFS" \
+          --argjson fetched "$HANDOFF_LABELS" '
+      (map(select(has("pull_request") | not) | {key: (.number | tostring), value: .title})
+       | from_entries) as $titles
+      | $handoffs | sort_by(.number)[]
+      | [.prs[] | (.labels // $fetched[.id] // error("closing-PR label not read")) as $ai
+                | "PR \(if .here then "" else .repo end)#\(.number) \(if ($ai | length) == 0 then "no ai: label" else ($ai | join(",")) end)"] as $prs
+      | "#\(.number)\t\(if ($prs | length) > 1 then "ambiguous: " else "" end)\($prs | join(", "))\t\(($titles[.number | tostring] // "")[0:60])"
+    '); then
+  echo "  (unavailable — handed-off issue rendering failed)"
+elif [[ -n "$HANDOFF_ROWS" ]]; then
+  printf '%s\n' "$HANDOFF_ROWS" \
+    | awk -F'\t' '{ printf "  %-6s → %-32s %s\n", $1, $2, $3 }'
+else
+  echo "  (none)"
+fi
 
 echo
 PLANNING_NAMES=$(printf '%s' "${PLANNING_LABELS:-[]}" | jq -r 'join(", ")' 2>/dev/null)
