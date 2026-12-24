@@ -17423,8 +17423,11 @@ def test_harvest_withholds_a_revision_it_cannot_verify(
     """
     from tick import harvest_fixers  # type: ignore[import-untyped]
 
+    # Older dispatches could cut the engine's copy even when the live body
+    # still matched the full digest. A newer harvest must honor that marker.
+    live_body = STALE_PR_BODY + "Evidence line.\n" * 1500 + "## Test plan\nKeep this section."
     overrides: dict[str, object] = {} if pinned is None else {
-        "pr_body": fixer_body_provenance(STALE_PR_BODY, truncated=pinned),
+        "pr_body": fixer_body_provenance(live_body, truncated=pinned),
     }
     wt_root, wt_dir = fixer_harvest_scratch(tmp_path)
     (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(**overrides))
@@ -17434,7 +17437,7 @@ def test_harvest_withholds_a_revision_it_cannot_verify(
 
     calls: list[str] = []
     staged: list[tuple[str, str]] = []
-    with fixer_harvest_gh(calls, staged, live_body=STALE_PR_BODY):
+    with fixer_harvest_gh(calls, staged, live_body=live_body):
         with mock.patch("tick.cleanup_scratch"):
             harvest_fixers(tick_log=None, target=None, wt_root=str(wt_root))
 
@@ -17442,68 +17445,6 @@ def test_harvest_withholds_a_revision_it_cannot_verify(
     assert f"- PR body: {expected}" in staged[0][1], (
         f"{scenario}: the comment does not state the reason: {staged[0][1]}"
     )
-
-
-def test_a_body_whose_tail_the_engine_never_saw_is_never_replaced(
-    tmp_path: Path,
-) -> None:
-    """The truncation flag is pinned by dispatch, not asserted by a test fixture.
-
-    This is the one rejection whose evidence is unreachable from the harvest: a
-    perfectly well-formed replacement, over a live body whose digest still
-    matches, that happens to delete a required section the engine never read. No
-    structural gate can see the difference, so the fact has to travel in the
-    marker — and this drives both halves through production, dispatch's excerpt builder
-    (``_fixer_pr_context``) into ``harvest_fixers``, because a hand-set flag
-    would prove only that the harvest honours a field nothing sets.
-
-    The body puts its ``## Test plan`` past ``FIXER_CONTEXT_BUDGET`` and the
-    candidate omits that section entirely — the exact silent loss at issue.
-    """
-    from tick import (  # type: ignore[import-untyped]
-        FIXER_CONTEXT_BUDGET,
-        _fixer_pr_context,
-        harvest_fixers,
-    )
-
-    filler = "\n".join(f"- Detail {i}: prior context." for i in range(1200))
-    long_body = (
-        f"## Summary\n\nCloses #7\n- Problem: stale.\n\n"
-        f"## What changed\n\n{filler}\n\n"
-        f"## Test plan\n\n- [x] `uv run pytest` — the section past the cut.\n"
-    )
-    assert long_body.index("## Test plan") > FIXER_CONTEXT_BUDGET, (
-        "the fixture no longer puts required material past the context bound"
-    )
-
-    context = _fixer_pr_context({
-        "pr": {"body": long_body},
-        "issues": [{"repository": "owner/repo", "number": 7, "title": "t", "body": "b"}],
-    })
-    assert context is not None and context.body_provenance is not None
-    assert context.body_provenance.truncated, (
-        "dispatch did not record that the engine was shown a prefix"
-    )
-
-    wt_root, wt_dir = fixer_harvest_scratch(tmp_path)
-    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(
-        pr_body=context.body_provenance.as_marker_field(),
-    ))
-    (wt_dir / ".pr-body-revision.md").write_text(
-        fixer_revision_file(REVISED_PR_BODY),
-    )
-
-    calls: list[str] = []
-    staged: list[tuple[str, str]] = []
-    with fixer_harvest_gh(calls, staged, live_body=long_body):
-        with mock.patch("tick.cleanup_scratch"):
-            harvest_fixers(tick_log=None, target=None, wt_root=str(wt_root))
-
-    assert "pr edit" not in calls, "a body the engine never fully read was replaced"
-    assert (
-        "- PR body: left unchanged — the fixer was shown only part of it, so a "
-        "full replacement could drop what it never saw"
-    ) in staged[0][1], f"the truncation reason was not published: {staged[0][1]}"
 
 
 @pytest.mark.parametrize(("scenario", "revision_body"), [

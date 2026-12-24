@@ -284,14 +284,12 @@ def test_launch_filters_every_discussion_surface(discussion_repo, stage, args):
     if args:
         file = next(wt.glob('.pr-pipeline-context-*/pr_body.json'))
         assert str(file) in proof['prompt']
-        excerpt = ''.join(json.loads(file.read_text())['textParts'])
-        if stage == 'review':
-            assert excerpt == body
-        else:
-            assert excerpt.startswith('## Summary\nCloses #7')
+        assert ''.join(json.loads(file.read_text())['textParts']) == body
+        if stage == 'fix':
             contract_file = next(wt.glob('.pr-pipeline-context-*/issue_contract.json'))
             assert str(contract_file) in proof['prompt']
-            assert '(title withheld)' in ''.join(json.loads(contract_file.read_text())['textParts'])
+            assert ''.join(json.loads(contract_file.read_text())['textParts']) == (
+                '### Issue other/contracts#7 — (title withheld)\n\n' + contract)
     else:
         assert body in proof['prompt']
         if stage == 'fix':

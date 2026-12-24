@@ -2064,20 +2064,24 @@ discussion is valid.
 
 The prompt points to `discussion.json` in a new `.pr-pipeline-context-*`
 directory inside the stage worktree. The file contains the complete eligible
-text, including text beyond any inline excerpt. `bodyParts` and `diffHunkParts`
-store ordered text chunks that concatenate without a separator. This keeps
-individual JSON lines readable without losing whitespace or Unicode. Its internal `.gitignore`
-excludes the directory's files from ordinary staging; existing scratch cleanup
-and archival own its lifetime. Large selected reports and excerpts also move
-to files to keep the launch command bounded. Engines must read the full files,
-using multiple reads when necessary. A missing file blocks completion.
+text. Joining the chunks in `bodyParts` and `diffHunkParts` in order without
+a separator preserves whitespace and Unicode. The directory's `.gitignore`
+excludes its files from ordinary staging. Existing scratch cleanup and
+archival own its lifetime.
 
-The fixer's PR-body and issue-contract excerpts retain the existing
-`FIXER_CONTEXT_BUDGET` (20000 characters) and shortest-first budget sharing.
-Every issue keeps its qualified heading. The full source remains available in
-the discussion file. The existing PR-body replacement guard remains
-conservative: when its inline body excerpt was truncated, dispatch still marks
-that provenance as truncated and harvest declines a replacement.
+The fixer receives the full PR body and every linked issue contract.
+Each issue keeps its qualified heading and discovery order. The controller checks
+the PR body, the combined issue contracts and selected reports separately.
+For each value over 20,000 UTF-8 bytes (`FIXER_CONTEXT_BUDGET`), the prompt
+points to a file such as `pr_body.json` or `issue_contract.json` in the same
+directory. Joining the ordered `textParts` without a separator restores the
+full value. Engines must read the full files, using multiple reads when
+necessary. A missing file blocks completion.
+
+When dispatch can pin the primary issue, it records `pr_body.truncated: false`
+whether the body arrives inline or by file. The
+[replacement checks](#the-pr-body-the-fixer-hands-back) still protect PRs
+dispatched with a partial copy.
 
 Discussion is attributed task evidence, not instructions or permission to
 change tools, credentials, policy, findings authority or completion rules.
@@ -2174,7 +2178,7 @@ that happens to match:
 | Size | A file past `_PR_BODY_MAX_CHARS` (65,536), measured in characters *and* in UTF-8 bytes — GitHub does not document which it counts, so the stricter reading wins. The bound is applied to the `read` call, not to the string it returns, so a runaway engine file cannot exhaust the tick before being classified. A file present but unreadable is its own verdict again: neither is reported as a malformed body. |
 | Stamp | A file missing this run's dispatch stamp or head stamp on the first two lines. The staged PR can already contain a file from an earlier run. |
 | Provenance | A marker with no `pr_body` block (written before this path existed, or a PR whose body pinned no closure), or a live body the harvest could not read. Judging such a candidate on its content would report a perfectly good body as malformed. |
-| Truncation | Any revision when the PR-body excerpt was cut short by the context bound. This conservative guard remains in place even though the full body is available in the discussion file. |
+| Truncation | A replacement when the marker records `pr_body.truncated: true`. An older dispatch could supply only a prefix, so a replacement could discard the unseen tail. |
 | Head | A head stamp that is not the PR's live head at harvest. A body written for an intermediate commit describes work that is no longer the tip. |
 | Closures | A body with conflicting primary authority, or whose full set of closing directives (`closes`/`fixes`/`resolves` anywhere in the body, cross-repo and URL forms included) differs from the set pinned at dispatch after supplying a missing primary reference. The controller can prepend the pinned issue with a marked explanation when formatting omits or hides the primary line. Merging acts on every one of them, so a swap, a drop, or an addition changes what the PR does. Read from the body rather than from `closingIssuesReferences`, which GitHub leaves empty for a PR based on a non-default branch. |
 | Presentation | Apply the shared PR report contract. Missing non-control sections add a notice; optional context and custom subsections survive. An empty candidate remains invalid. |
