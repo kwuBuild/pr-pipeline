@@ -1,4 +1,5 @@
 """Read-only Mission Control boundaries and status rules."""
+import errno
 import http.client
 import importlib.util
 import json
@@ -109,6 +110,40 @@ def test_installed_monitor_upgrades_once_and_keeps_port(target, installs, remove
             child.terminate()
             output, _ = child.communicate(timeout=6)
     assert output.splitlines() == [url]
+
+
+def test_inherited_listener_works_without_acceptconn_and_keeps_waiting_connections(monkeypatch):
+    class MacSocket(socket.socket):
+        def getsockopt(self, level, option, *args):
+            if (level, option) == (socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+                raise OSError(errno.ENOPROTOOPT, "Protocol not available")
+            return super().getsockopt(level, option, *args)
+
+    with socket.create_server(("127.0.0.1", 0)) as old:
+        port = old.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as waiting:
+            handed = os.dup(old.fileno())
+            os.set_inheritable(handed, True)
+            monkeypatch.setattr(socket, "socket", MacSocket)
+            with monitor.listen(port, handed) as server:
+                assert server.server_port == port and not server.socket.get_inheritable()
+                server.socket.settimeout(3)
+                accepted, address = server.get_request()
+                accepted.close()
+                assert address == waiting.getsockname()
+
+
+@pytest.mark.parametrize("wrong", ["address", "port", "connected", "datagram"])
+def test_inherited_listener_refuses_another_socket(wrong):
+    with socket.create_server(("0.0.0.0" if wrong == "address" else "127.0.0.1", 0)) as old:
+        with socket.create_connection(("127.0.0.1", old.getsockname()[1]), timeout=3), \
+                old.accept()[0] as connected, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+            datagram.bind(("127.0.0.1", 0))
+            # The last two have the expected address and port, but they are not listeners.
+            handed = dict(connected=connected, datagram=datagram).get(wrong, old)
+            port = handed.getsockname()[1] + (wrong == "port")
+            with pytest.raises((ValueError, OSError)):
+                monitor.listen(port, os.dup(handed.fileno()))
 
 
 def test_update_rejects_a_candidate_removed_during_the_probe(tmp_path):
