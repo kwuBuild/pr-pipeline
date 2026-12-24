@@ -39,7 +39,7 @@ def export_install(tmp_path):
         stub.chmod(0o755)
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("PIPELINE_", "PR_PIPELINE_", "CLAUDE_", "GIT_", "PYTHON"))}
-    env.update(HOME=str(home), PR_PIPELINE_CONFIG=str(config),
+    env.update(HOME=str(home), CODEX_HOME=str(home / ".codex"), PR_PIPELINE_CONFIG=str(config),
                PR_PIPELINE_PYTHON=sys.executable,
                PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -92,9 +92,13 @@ max_in_flight=7
     assert config["operator_login"] == "file-operator"
     assert config["max_in_flight"] == 7
     assert config["routes"] == {
-        stage: {"engine": "claude-ds", "model": "route-model", "effort": "high",
-                "cooldown_domain": "claude-ds"}
-        for stage in ("implement", "fix")
+        "implement": {"engine": "claude-ds", "model": "route-model", "effort": "high",
+                      "model_source": "defaults", "effort_source": "defaults", "cooldown_domain": "claude-ds"},
+        "fix": {"engine": "claude-ds", "model": "route-model", "effort": "high",
+                "model_source": "implementer", "effort_source": "implementer", "cooldown_domain": "claude-ds"},
+        "review": {"engine": "codex", "model": "gpt-5.5", "effort": "high",
+                   "model_source": "pipeline_fallback", "effort_source": "pipeline_fallback",
+                   "cooldown_domain": "codex"},
     }
     for secret in ("hidden-settings-value", "hidden-arbitrary-value", "hidden-environment-value",
                    "hidden-rejected-value",
@@ -268,7 +272,40 @@ def test_config_uses_resolver_fixer_inheritance(export_install, fix_keys, expect
     case.config.write_text('[defaults]\nimpl_engine="claude-ds"\nmodel="implement-model"\neffort="high"\n' + fix_keys)
     result = run_export(case)
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["config"]["routes"]["fix"] == expected
+    fixer = json.loads(result.stdout)["config"]["routes"]["fix"]
+    assert {key: fixer[key] for key in expected} == expected
+    for field in ("model", "effort"):
+        if not expected[field]:
+            assert fixer[field + "_source"] == "provider_default"
+            assert "may change" in fixer["limitation"]
+
+
+def test_config_previews_provider_defaults_without_exporting_provider_config(export_install):
+    case = export_install
+    codex = Path(case.env["CODEX_HOME"])
+    codex.mkdir()
+    case.config.write_text('[defaults]\nimpl_engine="codex"\nreview_model="pinned"\n'
+                           '[repos."example/project"]\nfix_effort="low"\nreview_model=""\n')
+    prefs = codex / "config.toml"
+    prefs.write_text('model="gpt-example"\nmodel_reasoning_effort="medium"\n'
+                     'notify=["secret-hook"]\n[mcp_servers.private]\nargs=["secret-token"]')
+    result = run_export(case)
+    assert result.stderr == "" and "secret" not in result.stdout
+    roles = json.loads(result.stdout)["config"]["routes"]
+    assert roles["implement"] == {
+        "engine": "codex", "model": "gpt-example", "effort": "medium",
+        "model_source": "codex_config", "effort_source": "codex_config", "cooldown_domain": "codex",
+    }
+    assert roles["fix"]["model"] == "gpt-example"
+    assert (roles["fix"]["effort"], roles["fix"]["effort_source"]) == ("low", "repository")
+    assert (roles["review"]["model"], roles["review"]["model_source"]) == ("pinned", "defaults")
+    assert (roles["review"]["effort"], roles["review"]["effort_source"]) == ("medium", "codex_config")
+    prefs.write_text('model="--secret"\nmodel_reasoning_effort="secret value"')
+    result = run_export(case)
+    assert result.stderr == "" and "secret" not in result.stdout
+    roles = json.loads(result.stdout)["config"]["routes"]
+    assert roles["implement"]["model_source"] == roles["implement"]["effort_source"] == "provider_default"
+    assert roles["review"]["effort_source"] == "pipeline_fallback"
 
 
 def test_standalone_context_can_differ_from_tick_overrides_and_environment(export_install, monkeypatch):

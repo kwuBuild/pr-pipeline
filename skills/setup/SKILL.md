@@ -40,19 +40,15 @@ not work around it.
 2. **Login.** Run `setup.sh login`, show the login, and ask the operator to
    confirm it. Issue pickup and review admission trust this identity only. If
    they name another login, use theirs.
-3. **Repositories and route.** Ask which repositories to drive, as
-   `owner/name`. Ask which engine route the tick will run: `--impl-engine`
-   (`claude`, `claude-ds`, or opt-in `codex`) and `--impl-model` (blank for the
-   operator's default). Offer `--impl-effort` only when the operator wants an
-   effort override.
-   The probe measures that route, and `write-config` records it as the
-   repository's `impl_engine` and `impl_model`, so the tick runs it without flags.
-   It preserves blank model intent and existing or inherited effort when no
-   effort flag is given. Fixer settings remain explicit or inherited as before.
-   It records each measured route in `probed_impl_engine` / `probed_model`
-   and `probed_fix_engine` / `probed_fix_model`.
-   A config edit or flag selecting another route reports `startup_route_unprobed`;
-   rerun setup to measure that route. See the [route metadata contract](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
+3. **Repositories and routes.** Ask which repositories to drive as
+   `owner/name`. After inspection, show the `role_preview` for implementer,
+   fixer and reviewer, including each model, effort and source. Mark a
+   `provider_default` as unknown and subject to change. Offer each role's
+   model and effort flags and both writer engine flags. The reviewer always
+   uses Codex. Pass only the operator's explicit choices to the probe.
+   Omitted values keep their configuration layer. A blank model or effort
+   continues to the next applicable setting. See the
+   [precedence and migration rules](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
 4. **Each repository**, in order:
    1. `setup.sh inspect <owner/name>`. Use the returned `repo` spelling from
       here on. Report `default_branch`: a blank `base_ref` resolves it at each
@@ -82,8 +78,13 @@ not work around it.
       different environment. Tell the operator it makes paid model calls: two
       per distinct Claude route, or one per Codex write stage.
       ```bash
-      bash ${CLAUDE_PLUGIN_ROOT}/skills/setup/setup.sh probe <owner/name> [--impl-engine claude|claude-ds|codex] [--impl-model <model>] [--impl-effort <level>] [--fix-engine <engine>] [--fix-model <model>] [--fix-effort <level>] [--verify-tool '<grant>' ...] [--engine-settings '<json-or-absolute-path>']
+      bash ${CLAUDE_PLUGIN_ROOT}/skills/setup/setup.sh probe <owner/name> [--impl-engine claude|claude-ds|codex] [--impl-model <model>] [--impl-effort <level>] [--fix-engine <engine>] [--fix-model <model>] [--fix-effort <level>] [--review-model <model>] [--review-effort <level>] [--verify-tool '<grant>' ...] [--engine-settings '<json-or-absolute-path>']
       ```
+      Show the returned `role_preview` with overrides applied. Only the
+      implementer and fixer have probe results. If setup refuses an engine
+      change because it would reuse a repository model or a shared default,
+      ask the operator for a compatible `--impl-model` or `--fix-model` and
+      probe again. `--model` and `--effort` are aliases for the implementer flags.
       `--engine-settings` is the `engine_settings` value that dispatch passes
       to Claude engines as `--settings`. Omit it unless the operator chooses it in
       step 5. Pass the same value to `write-config`. A path must name a
@@ -129,11 +130,13 @@ not work around it.
       preserves other settings, normalises formatting
       and drops comments. The previous file is kept as `config.toml.bak`. On
       the operator's approval, rerun without `--dry-run`. `changed: false`
-      means the file already says this. `write-config` refuses a combination
-      the probe did not support, and it refuses after a probe attempt that did not
-      finish: the latest attempt replaces any earlier result, so probe again.
-      It writes routing defaults and separate probe metadata beside the
-      grants; deadlines, stall limits, the round limit and
+      means the file already says this. If the merged engine, model or effort
+      differs from either writer's measurement, rerun the probe. An older
+      record with a blank setting can trigger this check after an upgrade.
+      An unfinished probe blocks the write even if an earlier attempt passed.
+      Run the probe again and follow step 5 for the new result.
+      `write-config` saves routing defaults and separate probe metadata beside
+      the grants. Deadlines, stall limits, the round limit and
       cadence keep their shipped defaults unless the operator edits them (tick
       README "Deadlines, stall limits, routing and cadence").
 5. **Deny rules.** Run `setup.sh deny-rules` and show the rules. Under `auto`
@@ -168,9 +171,9 @@ and names this skill. See
 
 Probe the effective implementer and fixer routes, including `--impl-effort`,
 `--fix-engine`, `--fix-model`, and `--fix-effort` when selected. Setup records
-both stage results. It writes an effort or fixer key only when the request
-differs from the current configuration, so a blank fixer key still inherits
-the implementer route; see the
+both writer results and keeps the reviewer preview separate. Setup saves
+explicit choices without copying inherited models and efforts into the
+repository. See the
 [route metadata contract](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
 Codex uses its own fixed
 `--approve-for-me` preset; Claude grants, settings, negative control, and

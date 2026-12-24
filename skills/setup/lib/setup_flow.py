@@ -279,8 +279,15 @@ def run_probe(
     return {**report, "outcome": AUTO_FAILED, "detail": detail}
 
 
+WRITER_ROUTE_FIELDS = (
+    ("implement", "impl_engine", "model", "effort"),
+    ("fix", "fix_engine", "fix_model", "fix_effort"),
+)
+
+
 def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequence[str],
-                     engine_settings: str = "") -> dict[str, object]:
+                     engine_settings: str = "",
+                     roles: Mapping[str, tick.RoleSettings] | None = None) -> dict[str, object]:
     """Probe both effective stages, including a detached Codex fixer probe.
 
     ``routes`` holds the requested write-stage keys, where a blank fixer key is
@@ -288,13 +295,10 @@ def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequ
     beside the effective ``routes`` it measured, so ``write-config`` persists
     the rule rather than pinning today's resolved fixer route.
     """
-    requested, resolved = route_request(routes, engine_settings)
+    requested, resolved = route_request(routes, engine_settings, roles)
     reports: dict[str, dict[str, object]] = {}
     previous = None
-    for stage, engine_key, model_key, effort_key in (
-        ("implement", "impl_engine", "model", "effort"),
-        ("fix", "fix_engine", "fix_model", "fix_effort"),
-    ):
+    for stage, engine_key, model_key, effort_key in WRITER_ROUTE_FIELDS:
         route = (resolved[engine_key], resolved[model_key], resolved[effort_key])
         if route == previous and route[0] != "codex":
             reports[stage] = dict(reports["implement"], stage=stage)
@@ -319,8 +323,8 @@ def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequ
     return record
 
 
-def route_request(routes: Mapping[str, str],
-                  engine_settings: str) -> tuple[dict[str, str], dict[str, str]]:
+def route_request(routes: Mapping[str, str], engine_settings: str,
+                  roles: Mapping[str, tick.RoleSettings] | None = None) -> tuple[dict[str, str], dict[str, str]]:
     """Validate a probe request before anything is measured.
 
     Returns:
@@ -332,7 +336,15 @@ def route_request(routes: Mapping[str, str],
             under a policy it cannot honour.
     """
     requested = {key: routes.get(key, "") for key in pipeline.WRITE_ROUTE_KEYS}
-    resolved = effective_routes(requested)
+    if roles is None:
+        resolved = effective_routes(requested)
+    else:
+        # Only writers are measured. Keep reviewer choices in role_preview.
+        impl, fix = roles["implement"], roles["fix"]
+        resolved = {
+            "impl_engine": impl.engine, "model": impl.model, "effort": impl.effort,
+            "fix_engine": fix.engine, "fix_model": fix.model, "fix_effort": fix.effort,
+        }
     if "codex" in (resolved["impl_engine"], resolved["fix_engine"]):
         if problem := pipeline.codex_policy_problem("auto", engine_settings):
             raise SetupRefused(problem)
@@ -690,7 +702,7 @@ def plan_config(
     permission_mode: str,
     base_ref: str | None,
     engine_settings: str = "",
-) -> tuple[str, dict[str, object], dict[str, object], tuple[str, str]]:
+) -> tuple[str, dict[str, object], dict[str, object], dict[str, str]]:
     """Merge one repository's settings into the operator config, or refuse.
 
     Enforces the probe's contract for the combination being written:
@@ -703,13 +715,13 @@ def plan_config(
 
     The requested route supplies canonical repository routing defaults;
     the measured route supplies separate ``probed_impl_engine`` /
-    ``probed_model`` evidence. Legacy records contain only the measured model.
+    ``probed_model`` evidence. Single-stage records lack a fixer measurement.
     Unspecified effort and fixer settings keep their existing inheritance.
     The tick reports a different route even after those defaults are edited.
 
     Returns:
-        ``(path, existing, merged, route)``: the documents, equal when nothing
-        changes, and the ``(impl_engine, model)`` route written.
+        ``(path, existing, merged, measured)``: the documents and the validated
+        writer measurements. Single-stage records supply only engine and model.
 
     Raises:
         SetupRefused: With the reason to relay to the operator.
@@ -814,14 +826,21 @@ def plan_config(
     # Old records contain only the measured model; retain their old meaning.
     # An omitted effort does not overwrite an existing setting or pin defaults.
     section["impl_engine"] = probed_engine
-    section["impl_model"] = record.get("impl_model", probed_model)
-    if "impl_effort" in record:
-        section["impl_effort"] = record["impl_effort"]
+    if "routes" not in record:
+        section["impl_model"] = record.get("impl_model", probed_model)
+        if "impl_effort" in record:
+            section["impl_effort"] = record["impl_effort"]
+        if section.get("fix_model") or "probed_fix_model" in section:
+            # Check the proposed engine before dropping fixer evidence. The
+            # model it protects may come from shared defaults.
+            impl_keys = ("impl_engine", "impl_model", "impl_effort")
+            probe_config(repo, {key: section[key] for key in impl_keys if key in section})
     section["probed_impl_engine"] = probed_engine
     section["probed_model"] = probed_model
     # A legacy single-stage probe supplies no evidence for the fixer.
     section.pop("probed_fix_engine", None)
     section.pop("probed_fix_model", None)
+    measured = {"impl_engine": probed_engine, "model": probed_model}
     if "routes" in record:
         # Persist the request, not the measurement: a blank fixer key keeps
         # following the implementer route a later run resolves (#127). The
@@ -831,24 +850,40 @@ def plan_config(
                 or set(requested) != set(pipeline.WRITE_ROUTE_KEYS)
                 or not all(isinstance(value, str) for value in requested.values())):
             raise SetupRefused("the probe record has no valid requested stage routes; rerun the probe")
-        resolved = effective_routes(requested)
+        if "route_overrides" in record:
+            overrides = record["route_overrides"]
+            if not isinstance(overrides, dict) or not all(
+                key in SETUP_ROUTE_KEYS and isinstance(value, str) for key, value in overrides.items()
+            ):
+                raise SetupRefused("invalid route overrides; rerun the probe")
+            # Recheck the request against today's layers before persisting
+            # only the flags the operator supplied. Never pin a fallback.
+            config = probe_config(repo, overrides)
+            roles = tick.resolve_role_settings(config)
+            current, resolved = route_request(dict(config.requested_routes), engine_settings, roles)
+            if current != requested:
+                raise SetupRefused("configured routes changed; rerun the probe")
+            section.update(overrides)
+            if not requested["impl_model"]:
+                section.setdefault("impl_model", "")
+        else:
+            # Legacy probes did not distinguish explicit flags from defaults.
+            resolved = effective_routes(requested)
+            section["impl_model"] = requested["impl_model"]
+            current = dict(pipeline.resolve_config(repo).requested_routes)
+            for key in ("impl_effort", "fix_engine", "fix_model", "fix_effort"):
+                if requested[key] != current.get(key, ""):
+                    section[key] = requested[key]
         if any(resolved[field] != routes.get(field) for field in pipeline.ROUTE_FIELDS.values()):
             raise SetupRefused("the requested stage routes do not resolve to the measured routes; rerun the probe")
         if (resolved["impl_engine"], resolved["model"]) != (probed_engine, probed_model):
             raise SetupRefused("recorded impl_engine/model route mismatch; rerun the probe")
         section["probed_fix_engine"] = resolved["fix_engine"]
         section["probed_fix_model"] = resolved["fix_model"]
-        section["impl_model"] = requested["impl_model"]
-        # Write a key only when the request differs from what the config
-        # already resolves to, so an unspecified setting keeps its layer
-        # (a [defaults] value is not pinned into this section).
-        current = dict(pipeline.resolve_config(repo).requested_routes)
-        for key in ("impl_effort", "fix_engine", "fix_model", "fix_effort"):
-            if requested[key] != current.get(key, ""):
-                section[key] = requested[key]
+        measured = {field: resolved[field] for field in pipeline.ROUTE_FIELDS.values()}
     if base_ref is not None:
         section["base_ref"] = base_ref
-    return str(path), existing, merged, (probed_engine, probed_model)
+    return str(path), existing, merged, measured
 
 
 def _read_probe_record(repo: str) -> dict[str, object] | None:
@@ -878,7 +913,7 @@ def write_config(
     Raises:
         SetupRefused: When the plan or the resolver refuses.
     """
-    path_text, existing, merged, route = plan_config(
+    path_text, existing, merged, measured = plan_config(
         repo, login=login, verify_tools=verify_tools,
         permission_mode=permission_mode, base_ref=base_ref,
         engine_settings=engine_settings,
@@ -887,13 +922,10 @@ def write_config(
     if merged == existing:
         errors = _resolved_errors(
             pipeline.resolve_config(repo), repo, verify_tools, permission_mode,
-            engine_settings, route,
+            engine_settings, measured,
         )
         if errors:
-            raise SetupRefused(
-                "the configuration already says this, but the tick would refuse "
-                "it: " + "; ".join(errors)
-            )
+            raise SetupRefused("the existing configuration failed validation: " + "; ".join(errors))
         return {"path": path_text, "changed": False, "diff": ""}
     try:
         text = dump_toml(merged)
@@ -914,7 +946,7 @@ def write_config(
             fh.write(text)
         errors = _resolved_errors(
             _resolve_staged(staged, repo), repo, verify_tools, permission_mode,
-            engine_settings, route,
+            engine_settings, measured,
         )
         if errors:
             raise SetupRefused("the merged configuration is invalid: " + "; ".join(errors))
@@ -936,20 +968,27 @@ def _resolved_errors(
     verify_tools: Sequence[str],
     permission_mode: str,
     engine_settings: str,
-    route: tuple[str, str],
+    measured: Mapping[str, str],
 ) -> list[str]:
     """Return why a tick would refuse, or misread, this repository's settings."""
     errors = list(config.errors)
-    # The probe evidence must round-trip exactly as recorded. Routing defaults
-    # are compared by the model each route runs, as the tick's unprobed-route
-    # check does: an early inconclusive probe records a blank model, while
-    # legacy and canonical defaults may spell the engine default either way.
-    effective_route = (
-        config.impl_engine, pipeline.effective_engine_model(config.impl_engine, config.model),
-    )
-    probed_effective = (route[0], pipeline.effective_engine_model(*route))
-    if config.probed_route != route or effective_route != probed_effective:
-        errors.append("the probed engine route does not resolve as written")
+    # Check the final layers, including provider defaults. A blank from an
+    # older probe can now expose a different model or effort in [defaults].
+    roles = tick.resolve_role_settings(config)
+    evidence = {"implement": config.probed_route, "fix": config.probed_fix_route}
+    for stage, engine_key, model_key, effort_key in WRITER_ROUTE_FIELDS:
+        if engine_key not in measured:
+            continue  # Single-stage probes did not measure the fixer or effort.
+        engine, model = measured[engine_key], measured[model_key]
+        effort = measured.get(effort_key)
+        # Legacy DeepSeek probes recorded a blank for the adapter's fixed default.
+        if engine == "claude-ds" and effort == "":
+            effort = pipeline.CLAUDE_DS_DEFAULT_EFFORT
+        role = roles[stage]
+        if (evidence[stage] != (engine, model) or role.engine != engine
+                or role.model != pipeline.effective_engine_model(engine, model)
+                or (effort is not None and role.effort != effort)):
+            errors.append(f"the {stage} route differs from the measurement; rerun the probe")
     if not config.repo_configured:
         errors.append(f"the file does not configure {repo}")
     if config.verify_tools != tuple(verify_tools):
@@ -1066,6 +1105,7 @@ def inspect_repository(repo: str) -> dict[str, object]:
         "proposed_verify_tools": proposals,
         "guidance_files": [name for name in _GUIDANCE_FILES if name in names],
         "configured": config.repo_configured,
+        "role_preview": tick.role_preview(tick.resolve_role_settings(config, quiet=True)) if not config.errors else None,
         "current": current,
         "config_errors": list(config.errors),
     }
@@ -1197,6 +1237,28 @@ def install_deny_rules(path: Path) -> list[str]:
 # --- CLI ---
 
 
+SETUP_ROUTE_KEYS = (*pipeline.WRITE_ROUTE_KEYS, "review_model", "review_effort")
+
+
+def probe_config(repo: str, overrides: Mapping[str, str]) -> pipeline.ResolvedConfig:
+    """Validate all roles, allowing the probe to repair its own old evidence."""
+    config = pipeline.resolve_config(repo, cli_overrides=overrides)
+    if problems := [problem for problem in config.tuning_errors
+                    if problem not in config.probe_metadata_errors]:
+        raise SetupRefused("; ".join(problems))
+    # A CLI switch can ignore an incompatible lower-layer model for a run.
+    # Saving that switch beside a repository model would rebind the model
+    # to the new engine. Require an explicit replacement before a paid probe.
+    if "impl_engine" in overrides or "fix_engine" in overrides:
+        current = pipeline.resolve_config(repo)
+        sources = dict(current.route_sources)
+        for key, old, new in (("impl_model", current.impl_engine, config.impl_engine),
+                              ("fix_model", current.fix_engine, config.fix_engine)):
+            if old != new and sources.get(key) == "repository" and key not in overrides:
+                raise SetupRefused(f"engine change requires a compatible {key}; select a model and probe again")
+    return config
+
+
 class ImplementerSetting(argparse.Action):
     """Reject conflicting CLI aliases at the first conflicting occurrence."""
 
@@ -1229,13 +1291,15 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument("--model", action=ImplementerSetting, type=str.strip,
                        help="compatibility alias for --impl-model")
     probe.add_argument("--impl-effort", action=ImplementerSetting, type=str.strip,
-                       choices=pipeline.ENGINE_EFFORT_LEVELS)
+                       choices=("", *pipeline.ENGINE_EFFORT_LEVELS))
     probe.add_argument("--effort", action=ImplementerSetting, type=str.strip,
-                       choices=pipeline.ENGINE_EFFORT_LEVELS,
+                       choices=("", *pipeline.ENGINE_EFFORT_LEVELS),
                        help="compatibility alias for --impl-effort")
     probe.add_argument("--fix-engine", choices=("", *pipeline.ENGINE_ROUTES))
     probe.add_argument("--fix-model", type=str.strip)
     probe.add_argument("--fix-effort", type=str.strip)
+    probe.add_argument("--review-model", type=str.strip)
+    probe.add_argument("--review-effort", type=str.strip)
     probe.add_argument("--verify-tool", action="append", default=[])
     probe.add_argument("--engine-settings", default="")
     write = commands.add_parser("write-config", help="record one repository")
@@ -1292,16 +1356,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         record = probe_record_path(args.repo)
         tools = _checked_tools(args.verify_tool)
         settings = _checked_settings(args.engine_settings)
-        overrides = {key: getattr(args, key) for key in pipeline.WRITE_ROUTE_KEYS
-                     if getattr(args, key) is not None}
-        config = pipeline.resolve_config(args.repo, cli_overrides=overrides)
-        # The probe exists to replace setup's own evidence, so a missing or
-        # invalid probed_* key cannot block it; routes and policy still must.
-        if problems := [problem for problem in config.tuning_errors
-                        if problem not in config.probe_metadata_errors]:
-            raise SetupRefused("; ".join(problems))
+        overrides = {key: value for key, value in vars(args).items()
+                     if key in SETUP_ROUTE_KEYS and (value or (key == "fix_engine" and value == ""))}
+        config = probe_config(args.repo, overrides)
+        roles = tick.resolve_role_settings(config)
         routes = dict(config.requested_routes)
-        requested, resolved = route_request(routes, settings)
+        requested, resolved = route_request(routes, settings, roles)
         # The latest attempt is authoritative: until this attempt records its
         # own result, the record says it is unfinished, so an earlier pass
         # cannot authorize a write after an interrupted or crashed attempt.
@@ -1309,7 +1369,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         pipeline.atomic_write(str(record), json.dumps(unfinished_probe_record(
             args.repo, requested=requested, resolved=resolved, verify_tools=tools,
             engine_settings=settings), indent=2) + "\n")
-        report = run_route_probes(args.repo, routes=routes, verify_tools=tools, engine_settings=settings)
+        report = run_route_probes(args.repo, routes=routes, verify_tools=tools,
+                                  engine_settings=settings, roles=roles)
+        report["route_overrides"] = overrides
+        report["role_preview"] = tick.role_preview(roles)
         report["recorded_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         pipeline.atomic_write(str(record), json.dumps(report, indent=2) + "\n")
         _emit(report)

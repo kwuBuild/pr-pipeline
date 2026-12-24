@@ -37,7 +37,7 @@ newline; standard error is empty. Version 1 has exactly these top-level fields:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `operator_login` | string | Resolver's operator login, including supported environment precedence; empty if unset |
-| `routes` | object | `implement` and `fix`, each with `engine`, `model`, `effort`, and `cooldown_domain` strings |
+| `routes` | object | `implement`, `fix` and `review`, each with `engine`, `model`, `effort`, `model_source`, `effort_source` and `cooldown_domain` strings, plus `limitation` for provider defaults |
 | `max_in_flight` | integer | Admission cap |
 | `max_iterations` | integer | Review/fix round limit |
 | `implementer_timeout_seconds` | integer | Implementer deadline |
@@ -46,13 +46,22 @@ newline; standard error is empty. Version 1 has exactly these top-level fields:
 | `engine_stall_seconds` | integer | Engine output silence threshold |
 | `engine_stall_startup_grace_seconds` | integer | Additional grace before the first output event |
 
-Routes are the resolver's resolved values. A blank fixer engine inherits the
-implementer engine. A blank fixer model inherits the implementer model only
-when the engines match. Blank fixer effort inherits within the Claude family
-or within Codex; crossing that boundary uses the destination default.
-An empty resolved model or effort means no override; this export
-does not query a provider's model defaults or convert engine-specific effort
-defaults into applied settings. `cooldown_domain` uses the tick's shared domain
+The [route resolver](../tick/README.md#deadlines-stall-limits-routing-and-cadence)
+selects each field independently. A source identifies the winning layer or
+fallback. The same names appear in setup previews and launch evidence.
+
+| Source | Meaning |
+| --- | --- |
+| `cli` | Explicit flag in setup or a tick invocation. The standalone export takes no such flags. |
+| `repository`, `defaults`, `packaged` | Repository table, operator defaults or packaged floor |
+| `implementer` | Compatible configured implementer value inherited by the fixer |
+| `codex_config` | Validated top-level `model` or `model_reasoning_effort` in `$CODEX_HOME/config.toml` or `~/.codex/config.toml` |
+| `pipeline_fallback` | Controller default for the isolated reviewer or DeepSeek |
+| `provider_default` | Empty string in this preview and `null` in launch details. The provider chooses the value. |
+
+For a provider default, `limitation` explains that the value is unobserved
+and may change between launches. The command never queries a provider.
+`cooldown_domain` uses the tick's shared domain
 mapping (`claude`, `claude-ds`, or `codex`). It is a route domain, not evidence that a
 cooldown is active or applies to a particular item.
 

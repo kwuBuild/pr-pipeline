@@ -1657,6 +1657,29 @@ def test_events_suppresses_replayed_attempt_observations_across_ticks(consumer):
     assert [event["event"] for event in events] == ["result", "pr_handoff", "launch"]
 
 
+def test_events_exposes_only_known_launch_setting_sources(consumer):
+    repo, _ = consumer
+    append(repo, "tick-001.jsonl", row("launch", number=7, stage="implement", engine="claude",
+           details={"model_source": "provider_default", "effort_source": "repository",
+                    "effort": "high", "limitation": "private text", "prompt": "private prompt"}),
+           row("launch", number=8, stage="review", engine="codex",
+               details={"model": "gpt-pinned", "model_source": "cli",
+                        "effort": "medium", "effort_source": "codex_config"}),
+           row("launch", number=9, stage="fix", engine="claude",
+               details={"model_source": "implementer", "effort_source": "private key"}))
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0 and "private" not in result.stdout + result.stderr
+    impl, review, fix = [json.loads(line)["details"] for line in result.stdout.splitlines()]
+    assert impl["model"] is None and impl["model_source"] == "provider_default"
+    assert impl["effort_source"] == "repository"
+    assert (review["model_source"], review["effort_source"]) == ("cli", "codex_config")
+    assert fix["model_source"] == "implementer"
+    terminal = run_events(consumer).stdout
+    assert "model provider default" in terminal and "effort high (repository)" in terminal
+    assert "model gpt-pinned (cli)" in terminal and "effort medium (codex_config)" in terminal
+    assert "private" not in terminal
+
+
 def test_events_resolves_reviewer_launch_model_from_matching_metadata(consumer):
     repo, _ = consumer
     append(repo, "tick-001.jsonl", row("model_resolved", number=99, stage="review", engine="codex",

@@ -71,7 +71,7 @@ out of its rules.
   an item needs you, or when a Claude Code agent produces no output for 30
   minutes.
 - **Better agents, same pipe.** Add a skill or switch models, and the next
-  agent uses it, with no pipeline change.
+  run uses it, with no pipeline change.
 
 ## Assign it like a teammate. Review it like a teammate.
 
@@ -279,10 +279,11 @@ flags again when you start the loop.
 Flags select the agents for one run: `--impl-engine` chooses the implementation
 engine (`claude`, `claude-ds` for DeepSeek through Claude Code, or opt-in
 `codex`), `--impl-model` the implementer model, `--impl-effort` its effort,
-`--fix-engine` and `--fix-model` the fixer's own route, and
-`--review-model` and `--review-effort` the Codex reviewer. Setup records the
-implementation route it tested for each repository, so you need no flags for
-it. Deadlines, the review limit, agent routes, and loop timing are settings in
+`--fix-engine`, `--fix-model` and `--fix-effort` the fixer's route, and
+`--review-model` and `--review-effort` the Codex reviewer. Setup previews all
+three roles and probes both writers. Use `tick config --json` to see the
+choices and sources for a new run. Restart a native loop to adopt changed
+model or effort settings. Deadlines, the review limit, agent routes, and loop timing are settings in
 your operator config. See the [operator guide](skills/tick/README.md#deadlines-stall-limits-routing-and-cadence).
 
 ## How it works

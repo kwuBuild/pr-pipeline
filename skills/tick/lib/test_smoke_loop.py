@@ -30,6 +30,75 @@ def loop_repo(tmp_path):
     return make_loop_repo(tmp_path)
 
 
+def test_loop_pins_codex_choices_while_holds_and_routes_stay_live(loop_repo, tmp_path):
+    repo, env = loop_repo
+    launcher = ["bash", str(Path(__file__).parents[1] / "tick.sh")]
+    prefs = tmp_path / "home/config.toml"
+    prefs.write_text('model="gpt-first"\nmodel_reasoning_effort="low"\n')
+    env.update(LOOP_TEST_STAGE="implement", LOOP_TEST_ENGINE="codex", CODEX_HOME=str(prefs.parent))
+    write_peer(tmp_path / "bin/codex", ENGINE_SHIM)
+    config = Path(env["PR_PIPELINE_CONFIG"])
+    with config.open("a") as out:
+        out.write('impl_engine="codex"\n')
+    (repo / "label").write_text("ai:available")
+    items = {f"issue:{n}": dict(scope_item(n), title="Other", body="", closedByPullRequestsReferences=[])
+             for n in (8, 9)}
+    targets = repo / "target-items.json"
+    targets.write_text(json.dumps(items))
+    preview = subprocess.check_output([*launcher, "config", "--json"], cwd=repo, env=env)
+    first = json.loads(preview)["config"]["routes"]["implement"]
+    stderr = repo / "loop.stderr"
+    with stderr.open("w") as err:
+        proc = subprocess.Popen([*launcher, "--loop", "--only", "#7,#8,#9"], cwd=repo, env=env,
+                                stdout=err, stderr=err, start_new_session=True)
+        try:
+            wait_for(lambda: cadence_lines(stderr) and (repo / "engine-started").exists(), proc, stderr, 90)
+            prefs.write_text('model="gpt-second"\nmodel_reasoning_effort="high"\n')
+            # While this loop is alive a separate checkout reads the new preferences.
+            other_root = tmp_path / "other"
+            other_root.mkdir()
+            other, other_env = make_loop_repo(other_root)
+            other_env.update(LOOP_TEST_STAGE="implement", LOOP_TEST_ENGINE="codex", CODEX_HOME=str(prefs.parent))
+            write_peer(other_root / "bin/codex", ENGINE_SHIM)
+            (other / "label").write_text("ai:available")
+            (other / "engine-exit").touch()
+            subprocess.run([*launcher, "#7", "--impl-engine", "codex"], cwd=other, env=other_env,
+                           check=True, capture_output=True, timeout=90)
+            for item in items.values():
+                item["labels"] = [{"name": "ai:available"}]
+            items["issue:9"]["labels"].append({"name": "ai:needs-human-decision"})
+            targets.write_text(json.dumps(items))
+            (repo / "engine-started").unlink()
+            wake = repo / ".claude/worktrees/.tick-state/wake-request"
+            wake.touch()
+            wait_for(lambda: len(cadence_lines(stderr)) >= 2, proc, stderr, 90)
+            entries = [json.loads(line) for line in tick_log_text(repo).splitlines() if line]
+            launches = [e for e in entries if e["action"] == "launch"]
+            assert [e["pr"] for e in launches] == [7, 8], stderr.read_text()
+            assert any(e["pr"] == 9 and e["reason"] == "human hold label present" for e in entries)
+            assert not (repo / ".claude/worktrees/issue-9").exists()
+            wait_for(lambda: all((r / "engine-started").exists() for r in (repo, other)), proc, stderr, 30)
+            for checkout, count, model, effort in ((repo, 2, "gpt-first", "low"), (other, 1, "gpt-second", "high")):
+                calls = [json.loads(line) for line in (checkout / "calls.jsonl").read_text().splitlines()]
+                engines = [call for call in calls if call[0] == "codex"]
+                assert len(engines) == count
+                for argv in engines:
+                    assert argv[argv.index("--model") + 1] == model
+                    assert f'model_reasoning_effort="{effort}"' in argv
+            for event in launches:
+                for key in ("model", "effort", "model_source", "effort_source"):
+                    assert event["details"][key] == first[key]
+            config.write_text(config.read_text().replace('impl_engine="codex"', 'impl_engine="claude"'))
+            wake.touch()
+            assert proc.wait(timeout=90) == 3, stderr.read_text()
+            assert "engine changed" in stderr.read_text()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            (repo / "engine-exit").touch()
+            proc.wait(timeout=15)
+
+
 @pytest.mark.parametrize("stage", ["implement", "fix"])
 @pytest.mark.parametrize("engine", ["claude", "codex"])
 def test_writer_leaves_publication_to_controller(loop_repo, stage, engine):

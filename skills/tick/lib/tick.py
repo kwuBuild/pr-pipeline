@@ -43,6 +43,7 @@ if sys.version_info < _PYTHON_FLOOR:  # pragma: no cover - not reached above the
         ">= 3.11 interpreter."
     )
 
+import dataclasses
 import datetime as dt
 import fcntl
 import hashlib
@@ -831,7 +832,7 @@ def _resolve_engine(
         "ANTHROPIC_DEFAULT_SONNET_MODEL": resolved_model,
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-flash",
         "CLAUDE_CODE_SUBAGENT_MODEL": resolved_model,
-        "CLAUDE_CODE_EFFORT_LEVEL": effort or "max",
+        "CLAUDE_CODE_EFFORT_LEVEL": effort or pipeline.CLAUDE_DS_DEFAULT_EFFORT,
     }
     return ("claude", extra)
 
@@ -916,28 +917,122 @@ def resolve_reviewer_model_settings(
         "model_reasoning_effort", effort_override, "--review-effort",
     )
 
-    if not model or not effort:
-        path = os.path.expanduser(
-            config_path if config_path is not None else _reviewer_config_path()
-        )
-        config: dict[str, Any] = {}
-        try:
-            with open(path, "rb") as fh:
-                config = tomllib.load(fh)
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
-            # Fail soft to the pinned fallbacks: a missing or broken operator
-            # config must not silently hand the review to codex's defaults,
-            # and must never abort a dispatch.
-            config = {}
-        if not model:
-            model = _reviewer_config_str(config, "model", path)
-        if not effort:
-            effort = _reviewer_config_str(
-                config, "model_reasoning_effort", path,
-            )
+    defaults = _codex_defaults(config_path) if not model or not effort else {}
+    role = _codex_settings(model, effort, defaults, reviewer=True)
+    return role.model, role.effort
 
-    return (model or _REVIEWER_MODEL_FALLBACK,
-            effort or _REVIEWER_EFFORT_FALLBACK)
+
+def _codex_defaults(config_path: str | None = None, *, quiet: bool = False) -> dict[str, str]:
+    """Read only the two safe scalars, together, from the operator's Codex file."""
+    path = os.path.expanduser(config_path if config_path is not None else _reviewer_config_path())
+    try:
+        with open(path, "rb") as fh:
+            config = tomllib.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return {key: _reviewer_config_str(config, key, quiet=quiet) for key in _REVIEWER_CONFIG_KEYS}
+
+
+class RoleSettings(NamedTuple):
+    """Controller choices. An empty value leaves the choice to the provider."""
+
+    engine: str
+    model: str
+    effort: str
+    model_source: str
+    effort_source: str
+
+    def sources(self) -> dict[str, str]:
+        result = {"model_source": self.model_source, "effort_source": self.effort_source}
+        if not self.model or not self.effort:
+            result["limitation"] = "Provider defaults are unobserved and may change between launches."
+        return result
+
+    def preview(self) -> dict[str, str]:
+        return {"engine": self.engine, "model": self.model, "effort": self.effort,
+                **self.sources(), "cooldown_domain": _engine_quota_domain(self.engine)}
+
+
+def _codex_settings(
+    model: str, effort: str, defaults: Mapping[str, str], *, reviewer: bool,
+    model_source: str = "cli", effort_source: str = "cli",
+) -> RoleSettings:
+    """Share top-level defaults. Only the isolated reviewer needs pinned fallbacks."""
+    if not model:
+        model = defaults.get("model", "")
+        model_source = "codex_config" if model else "provider_default"
+        if reviewer and not model:
+            model, model_source = _REVIEWER_MODEL_FALLBACK, "pipeline_fallback"
+    if not effort:
+        candidate = defaults.get("model_reasoning_effort", "")
+        if candidate and (reviewer or candidate in pipeline.CODEX_EFFORT_LEVELS):
+            effort, effort_source = candidate, "codex_config"
+        elif reviewer:
+            effort, effort_source = _REVIEWER_EFFORT_FALLBACK, "pipeline_fallback"
+        else:
+            effort_source = "provider_default"
+    return RoleSettings("codex", model, effort, model_source, effort_source)
+
+
+def resolve_role_settings(
+    config: pipeline.ResolvedConfig, *, quiet: bool = False,
+) -> dict[str, RoleSettings]:
+    """Complete validated pipeline routes once, without importing provider policy."""
+    sources = dict(config.route_sources)
+    codex = None
+    roles = {}
+    for stage, prefix, engine, model, effort in (
+        ("implement", "impl", config.impl_engine, config.model, config.effort),
+        ("fix", "fix", config.fix_engine, config.fix_model, config.fix_effort),
+        ("review", "review", "codex", config.review_model, config.review_effort),
+    ):
+        # Inheritance precedes provider defaults. A fixer without its own
+        # layer can only have a value from the compatible implementer.
+        model_source = sources.get(prefix + "_model", "implementer" if model else "provider_default")
+        effort_source = sources.get(prefix + "_effort", "implementer" if effort else "provider_default")
+        if engine == "codex":
+            if codex is None and (not model or not effort):
+                codex = _codex_defaults(quiet=quiet)
+            roles[stage] = _codex_settings(
+                model, effort, codex or {}, reviewer=stage == "review",
+                model_source=model_source, effort_source=effort_source,
+            )
+            continue
+        if engine == "claude-ds":
+            if not model:
+                model, model_source = pipeline.effective_engine_model(engine, model), "pipeline_fallback"
+            if not effort:
+                effort, effort_source = pipeline.CLAUDE_DS_DEFAULT_EFFORT, "pipeline_fallback"
+        roles[stage] = RoleSettings(engine, model, effort, model_source, effort_source)
+    return roles
+
+
+def role_preview(roles: Mapping[str, RoleSettings]) -> dict[str, dict[str, str]]:
+    """One allowlist for setup, standalone config and the applied tick log."""
+    return {stage: role.preview() for stage, role in roles.items()}
+
+
+class InvocationSettings:
+    """Retain only role choices and the identity needed to reuse them safely."""
+
+    def __init__(self) -> None:
+        self.repo = ""
+        self.roles: dict[str, RoleSettings] = {}
+
+    def apply(self, repo: str, config: pipeline.ResolvedConfig) -> pipeline.ResolvedConfig:
+        """Overlay the first tick's choices on this tick's live policy."""
+        if not self.roles:
+            self.repo = repo
+            self.roles = resolve_role_settings(config)
+        impl, fix, review = self.roles["implement"], self.roles["fix"], self.roles["review"]
+        if not pipeline.same_repository(repo, self.repo) or (
+            config.impl_engine, config.fix_engine
+        ) != (impl.engine, fix.engine):
+            raise ValueError("target or writer engine changed during loop; restart to select new role settings")
+        return dataclasses.replace(
+            config, model=impl.model, effort=impl.effort, fix_model=fix.model,
+            fix_effort=fix.effort, review_model=review.model, review_effort=review.effort,
+        )
 
 
 def _operator_codex_home() -> str:
@@ -963,7 +1058,7 @@ def _reviewer_config_path() -> str:
 
 
 def _reviewer_config_str(
-    config: dict[str, Any], key: str, source: str = "operator config",
+    config: dict[str, Any], key: str, source: str = "operator config", *, quiet: bool = False,
 ) -> str:
     """Extract one whitelisted reviewer config key as a safe scalar string.
 
@@ -979,10 +1074,10 @@ def _reviewer_config_str(
     Raises:
         ValueError: If ``key`` is not whitelisted.
     """
-    return _reviewer_safe_value(key, config.get(key), source)
+    return _reviewer_safe_value(key, config.get(key), source, quiet=quiet)
 
 
-def _reviewer_safe_value(key: str, value: object, source: str) -> str:
+def _reviewer_safe_value(key: str, value: object, source: str, *, quiet: bool = False) -> str:
     """Return ``value`` when it is a usable value for ``key``, else ``""``.
 
     A present-but-unusable value is reported on stderr rather than swapped
@@ -1010,8 +1105,10 @@ def _reviewer_safe_value(key: str, value: object, source: str) -> str:
         return ""
     if isinstance(value, str) and _REVIEWER_VALUE_RE[key].fullmatch(value):
         return value
+    if quiet:
+        return ""
     print(
-        f"tick: ignoring {key}={value!r} from {source}: "
+        f"tick: ignoring {key} from {source}: "
         f"not a usable {key} value, falling back",
         file=sys.stderr,
     )
@@ -3486,6 +3583,7 @@ class TickLog:
             path: Absolute path to the ``*.jsonl`` log file.
         """
         self.path = path
+        self.roles: Mapping[str, RoleSettings] = {}
 
     @staticmethod
     def open(log_dir: str, keep: int = 50) -> "TickLog":
@@ -3539,6 +3637,10 @@ class TickLog:
             "engine": engine,
             "dispatch_id": dispatch_id,
         }
+        # Keep the actual flag/env values from the launch site. Only the
+        # provenance comes from this tick's invocation.
+        if action in ("launch", "model_resolved") and stage in self.roles:
+            details = {**(details or {}), **self.roles[stage].sources()}
         if details is not None:
             entry["details"] = details
         try:
@@ -11454,9 +11556,8 @@ def _dispatch_one_reviewer(
                          action="review_auto_approval", engine="codex", dispatch_id=dispatch_id,
                          reason="Approved commands may run outside the read-only sandbox.")
 
-    # Resolve model/effort on the trusted side and record what this review
-    # actually ran with: the operator config can change between ticks, so
-    # without this the provenance of a given review is unrecoverable.
+    # The production tick passes both validated choices, so this check
+    # reads no preferences. Direct callers may still omit either field.
     resolved_model, resolved_effort = resolve_reviewer_model_settings(
         model_override=review_model, effort_override=review_effort,
     )
@@ -11629,7 +11730,8 @@ def _dispatch_one_reviewer(
             reason=f"pid={proc.pid}",
             engine="codex",
             dispatch_id=dispatch_id,
-            details={"head_sha": head_sha[:8], "base_ref": base_ref},
+            details={"head_sha": head_sha[:8], "base_ref": base_ref,
+                     "model": resolved_model, "effort": resolved_effort},
         )
 
 
@@ -13917,8 +14019,7 @@ def main(
             new launches only; HARVEST, stale reconciliation, and occupancy
             stay global. Empty means no list. Mutually exclusive with
             ``target``.
-        impl_engine: Engine for implementation dispatch (``"claude"`` or
-            ``"claude-ds"``).
+        impl_engine: Engine for implementation dispatch (Claude, DeepSeek or Codex).
         model: Implementer model. A resolved blank omits ``--model`` so the
             ``claude`` CLI resolves it (project settings outrank user settings
             there), and means ``deepseek-v4-pro[1m]`` for claude-ds (which has
@@ -13940,8 +14041,8 @@ def main(
         loop: When True, run ticks in-process until interrupted or quiescent.
         effort: Implementer effort (``CLAUDE_CODE_EFFORT_LEVEL``). A resolved
             blank sets nothing on claude and means ``max`` on claude-ds.
-        fix_effort: Fixer effort. A resolved blank inherits ``effort`` on any
-            fixer engine.
+        fix_effort: Fixer effort. An unset level inherits the implementer
+            setting within the Claude family or within Codex.
 
     Returns:
         Process exit code: 0 = full tick completed, 1 = reconcile failed
@@ -14094,6 +14195,7 @@ def _run_single_tick_locked(
     fix_model: str = "",
     effort: str = "",
     fix_effort: str = "",
+    invocation: InvocationSettings | None = None,
     count_quiescent_heartbeat: bool = True,
     unattended: bool = False,
     quiescent_stop_after: int | None = None,
@@ -14101,13 +14203,11 @@ def _run_single_tick_locked(
 ) -> TickOutcome:
     """Run one tick while the caller owns the tick mutex.
 
-    Every engine-route and permission argument is the typed CLI flag, and
-    empty means none was typed. Resolution happens here rather than in
-    ``main`` so a ``--loop`` run picks up a config change on its next tick —
-    and only here: the configuration this startup gate validates is the one
-    the whole tick runs on.
+    Resolve live policy on each tick. The first tick selects the model
+    and effort for each role for the lifetime of this invocation.
 
     Args:
+        invocation: Native loop choices, or None for a fresh one-shot.
         parsed_target: Parsed target tuple, or ``None`` for a full scan.
         impl_engine: ``--impl-engine`` flag.
         model: ``--model`` flag.
@@ -14210,6 +14310,20 @@ def _run_single_tick_locked(
                 reason=warning,
             )
     config_errors = list(config.errors)
+    if not config_errors:
+        invocation = invocation or InvocationSettings()
+        try:
+            config = invocation.apply(TRUSTED_HEAD_REPO, config)
+        except ValueError as exc:
+            config_errors.append(str(exc))
+        else:
+            if tick_log is not None:
+                tick_log.roles = invocation.roles
+                tick_log.log(
+                    pr=None, phase="startup", stage="", action="role_settings",
+                    reason="Model and effort selected for this invocation",
+                    details={"routes": role_preview(invocation.roles)},
+                )
     if config.scan_repos is not None and not any(
         pipeline.same_repository(TRUSTED_HEAD_REPO, repo) for repo in config.scan_repos
     ):
@@ -14228,10 +14342,7 @@ def _run_single_tick_locked(
         print(tick_state.format_line(), file=sys.stderr)
         sys.stderr.flush()
         return TickOutcome(3)
-    # From here on the resolved values are the ones the engines run under: the
-    # flag if one was typed, else the operator's configured value. Every
-    # tuning value is read from this one validated configuration, never
-    # resolved again later in the tick.
+    # Apply this tick's validated policy alongside the invocation's choices.
     permission_mode = config.permission_mode
 
     # The identity this tick reviews under is the one just resolved and
@@ -14833,16 +14944,15 @@ def _run_loop_locked(
 ) -> int:
     """Run until interrupted, the target is terminal, or the scope is quiescent.
 
-    The flags are forwarded unresolved (empty means none was typed): each
-    tick resolves the operator's config for itself, so a config edit mid-loop
-    takes effect on the next tick rather than at loop start. The cadence after
-    a tick is paced from the configuration that tick validated.
+    Forward the original flags on every tick. Only model and effort are
+    retained. Trust, permissions, cadence and other policy stay live.
 
     ``quiescent_stop_after`` pins the stop count for tests; ``None`` uses the
     tick's validated ``loop_quiescent_stop_after``. ``only`` is the parsed
     ``--only`` list; each tick expands it again, and its stop is reported as
     list exhaustion rather than full-queue quiescence.
     """
+    invocation = InvocationSettings()
     stop_event = threading.Event()
     old_sigint = signal.getsignal(signal.SIGINT)
     old_sigterm = signal.getsignal(signal.SIGTERM)
@@ -14880,6 +14990,7 @@ def _run_loop_locked(
                 review_model, review_effort, permission_mode,
                 fix_engine=fix_engine, fix_model=fix_model,
                 effort=effort, fix_effort=fix_effort,
+                invocation=invocation,
                 count_quiescent_heartbeat=after_heartbeat,
                 unattended=True,
                 quiescent_stop_after=quiescent_stop_after,
@@ -15564,14 +15675,7 @@ def _cmd_config(argv: list[str]) -> int:
         )
     values: dict[str, object] = {
         "operator_login": config.login,
-        "routes": {
-            stage: {"engine": engine, "model": model, "effort": effort,
-                    "cooldown_domain": _engine_quota_domain(engine)}
-            for stage, engine, model, effort in (
-                ("implement", config.impl_engine, config.model, config.effort),
-                ("fix", config.fix_engine, config.fix_model, config.fix_effort),
-            )
-        },
+        "routes": role_preview(resolve_role_settings(config, quiet=True)),
     }
     for key in (
         "max_in_flight", "max_iterations", "implementer_timeout_seconds",

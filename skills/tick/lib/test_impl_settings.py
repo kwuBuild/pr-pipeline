@@ -94,3 +94,76 @@ def test_impl_settings_cli_requires_a_value(flag, suffix):
     args = [flag + "="] if suffix == ["="] else [flag, *suffix]
     with pytest.raises(SystemExit):
         tick.parse_cli_args(args)
+
+
+def test_blank_role_settings_continue_to_lower_layers(config_path):
+    settings = {
+        "impl_model": "sonnet", "impl_effort": "high", "fix_model": "opus",
+        "fix_effort": "low", "review_model": "gpt-pinned", "review_effort": "medium",
+    }
+    config_path.write_text(
+        '[defaults]\nbase_ref="main"\n' +
+        ''.join(f'{key}="{value}"\n' for key, value in settings.items()) +
+        '[repos."owner/name"]\nbase_ref=""\n' +
+        ''.join(f'{key}="  "\n' for key in settings)
+    )
+    config = pipeline.resolve_config("owner/name", cli_overrides={"model": "", "review_effort": "high"})
+    assert not config.errors and config.base_ref == ""
+    assert dict(config.requested_routes) == {
+        "impl_engine": "claude", "fix_engine": "",
+        **{key: settings[key] for key in pipeline.WRITE_ROUTE_KEYS if key in settings},
+    }
+    assert (config.review_model, config.review_effort) == ("gpt-pinned", "high")
+    assert dict(config.route_sources) == {**dict.fromkeys(settings, "defaults"), "review_effort": "cli"}
+
+
+def test_switch_engine_never_reuses_previous_provider_models(config_path):
+    config_path.write_text(
+        '[defaults]\nimpl_engine="claude"\nmodel="sonnet"\nfix_model="opus"\n'
+        '[repos."owner/name"]\nimpl_engine="codex"\n'
+    )
+    config = pipeline.resolve_config("owner/name")
+    assert not config.errors
+    assert (config.model, config.fix_model) == ("", "")
+    assert dict(config.requested_routes)["fix_model"] == ""
+    pinned = pipeline.resolve_config("owner/name", cli_overrides={"model": "gpt-new"})
+    assert (pinned.model, pinned.fix_model) == ("gpt-new", "gpt-new")
+    other = pipeline.resolve_config("else/where", cli_overrides={"fix_engine": "claude-ds"})
+    assert (other.model, other.fix_model) == ("sonnet", "")
+
+
+@pytest.mark.parametrize("source", ["repository", "defaults", "defaults-below-blank"])
+@pytest.mark.parametrize("engine_key, model_key, evidence, field", [
+    ("fix_engine", "fix_model", "probed_fix_engine", "fix_model"),
+    ("impl_engine", "fix_model", "probed_fix_engine", "fix_model"),
+    ("impl_engine", "model", "probed_impl_engine", "model"),
+])
+def test_configured_model_keeps_its_probed_engine_across_default_changes(
+    config_path, source, engine_key, model_key, evidence, field,
+):
+    repo = "owner/name"
+    setting = f'{model_key}=" opus "\n'
+    shared = "" if source == "repository" else setting
+    local = setting if source == "repository" else ""
+    if source == "defaults-below-blank":
+        local = f'{model_key}="  "\n'
+    original = (
+        f'[defaults]\n{engine_key}="claude"\n{shared}[repos."{repo}"]\n{local}'
+        f'{evidence}="claude"\nprobed_{field}="opus"\n'
+    )
+    config_path.write_text(original)
+    current = pipeline.resolve_config(repo)
+    assert not current.errors and getattr(current, field) == "opus"
+
+    switched = original.replace('"claude"', '"codex"', 1)
+    config_path.write_text(switched)
+    stale = pipeline.resolve_config(repo)
+    key = "impl_model" if field == "model" else "fix_model"
+    assert pipeline.config_error_settings(stale, repo) == [key]
+    assert stale.tuning_errors and not stale.probe_metadata_errors
+
+    replacement = pipeline.resolve_config(repo, cli_overrides={model_key: "gpt-new"})
+    assert not replacement.errors and getattr(replacement, field) == "gpt-new"
+    config_path.write_text(switched.replace('" opus "', '"gpt-new"'))
+    edited = pipeline.resolve_config(repo)
+    assert not edited.errors and getattr(edited, field) == "gpt-new"

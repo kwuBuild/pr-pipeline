@@ -709,6 +709,8 @@ def test_documented_usage_query_deduplicates_attempts_and_joins_provenance(
         reason="",
         engine="codex",
         dispatch_id="no-result",
+        details={"model": None, "model_source": "provider_default",
+                 "effort": "low", "effort_source": "repository"},
     )
     log.log(
         pr=9,
@@ -755,3 +757,5 @@ def test_documented_usage_query_deduplicates_attempts_and_joins_provenance(
     missing = next(row for row in rows if row["pr"] == 8)
     assert missing["usage"]["status"] == "unavailable"
     assert missing["model"] is None
+    assert missing["model_source"] == "provider_default"
+    assert (missing["effort"], missing["effort_source"]) == ("low", "repository")

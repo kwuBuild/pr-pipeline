@@ -170,6 +170,90 @@ def test_setup_writes_exact_measured_stage_routes(monkeypatch, tmp_path):
             permission_mode="dontAsk", base_ref="main")
 
 
+@pytest.mark.parametrize("masked", [
+    (), ("fix_model",), ("fix_effort",), ("impl_effort",), ("fix_model", "fix_effort"),
+])
+def test_legacy_probe_must_match_both_writers_after_merge(masked):
+    """Old blank fields masked shared defaults when the probe ran."""
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    defaults = dict(impl_model="sonnet", impl_effort="high", fix_model="opus", fix_effort="low")
+    blanks = dict.fromkeys(masked, "")
+    path.write_text(setup_flow.dump_toml({"defaults": defaults, "repos": {REPO: blanks}}))
+    original = path.read_bytes()
+    requested = dict(defaults, impl_engine="claude", fix_engine="")
+    requested.update(blanks)
+    measured = dict(
+        impl_engine="claude", model="sonnet", effort=requested["impl_effort"],
+        fix_engine="claude", fix_model=requested["fix_model"] or "sonnet",
+        fix_effort=requested["fix_effort"] or requested["impl_effort"],
+    )
+    record = setup_flow.probe_record_path(REPO)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps(dict(
+        impl_engine="claude", model="sonnet", verify_tools=[], outcome=setup_flow.PASS,
+        requested_routes=requested, routes=measured,
+    )))
+    args = dict(login="operator-a", verify_tools=[], permission_mode="auto", base_ref="main")
+    if masked:
+        for dry_run in (True, False):
+            with pytest.raises(setup_flow.SetupRefused, match="rerun the probe"):
+                setup_flow.write_config(REPO, dry_run=dry_run, **args)
+            assert path.read_bytes() == original and not path.with_suffix(".toml.bak").exists()
+        # A previous release may already have saved these settings. Even
+        # the unchanged-file path must refuse to certify the old probe.
+        _, _, merged, _ = setup_flow.plan_config(REPO, **args)
+        path.write_text(setup_flow.dump_toml(merged))
+        with pytest.raises(setup_flow.SetupRefused, match="rerun the probe"):
+            setup_flow.write_config(REPO, dry_run=False, **args)
+    else:
+        assert setup_flow.write_config(REPO, dry_run=False, **args)["changed"]
+        assert not setup_flow.write_config(REPO, dry_run=False, **args)["changed"]
+
+
+@pytest.mark.parametrize("fixed_engine", [False, True])
+def test_single_stage_write_cannot_switch_the_engine_of_a_stored_fixer_model(
+    monkeypatch, fixed_engine,
+):
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = f'[repos."{REPO}"]\nimpl_engine="claude-ds"\nfix_model="deepseek-v4-flash"\n'
+    if fixed_engine:
+        original += 'fix_engine="claude-ds"\n'
+    path.write_text(original)
+    monkeypatch.setattr(setup_flow, "_read_probe_record", lambda repo: {
+        "impl_engine": "claude", "model": "sonnet", "verify_tools": [], "outcome": setup_flow.PASS,
+    })
+    args = dict(login="operator-a", verify_tools=[], permission_mode="auto", base_ref="main", dry_run=False)
+    if fixed_engine:
+        setup_flow.write_config(REPO, **args)
+        config = pipeline.resolve_config(REPO)
+        assert (config.impl_engine, config.fix_engine, config.fix_model) == (
+            "claude", "claude-ds", "deepseek-v4-flash",
+        )
+    else:
+        with pytest.raises(setup_flow.SetupRefused, match="fix_model"):
+            setup_flow.write_config(REPO, **args)
+        assert path.read_text() == original
+
+
+def test_legacy_two_stage_probe_keeps_deepseek_default_effort(monkeypatch):
+    """The old record spelled the adapter's max effort as an empty string."""
+    requested = dict.fromkeys(pipeline.WRITE_ROUTE_KEYS, "")
+    requested["impl_engine"] = "claude-ds"
+    model = pipeline.CLAUDE_DS_DEFAULT_MODEL
+    measured = dict(impl_engine="claude-ds", model=model, effort="",
+                    fix_engine="claude-ds", fix_model=model, fix_effort="")
+    monkeypatch.setattr(setup_flow, "_read_probe_record", lambda repo: {
+        "impl_engine": "claude-ds", "model": model, "verify_tools": [],
+        "outcome": setup_flow.PASS, "requested_routes": requested, "routes": measured,
+    })
+    setup_flow.write_config(REPO, login="operator-a", verify_tools=[], permission_mode="auto",
+                            base_ref="main", dry_run=False)
+    roles = tick.resolve_role_settings(pipeline.resolve_config(REPO))
+    assert roles["implement"].effort == roles["fix"].effort == "max"
+
+
 @pytest.mark.parametrize("requested", [
     None,
     {"impl_engine": "codex", "impl_model": "gpt-5.5", "impl_effort": "xhigh",
@@ -1330,6 +1414,18 @@ def test_route_probe_setup_writes_only_changed_effort_and_fixer_keys(doubles):
     config = pipeline.resolve_config(REPO)
     assert (config.effort, config.fix_engine, config.fix_model) == ("low", "claude", "opus")
 
+    # The fixer still inherits its engine. A shared switch must stop the
+    # next probe before either stage runs with this repository's old model.
+    changed = tomllib.loads(path.read_text())
+    changed["defaults"]["fix_engine"] = "codex"
+    path.write_text(setup_flow.dump_toml(changed))
+    previous = setup_flow.probe_record_path(REPO).read_bytes()
+    calls = claude_calls(doubles)
+    refused = run_setup_public("probe", REPO)
+    assert refused.returncode == 1 and "fix_model" in refused.stderr
+    assert claude_calls(doubles) == calls
+    assert setup_flow.probe_record_path(REPO).read_bytes() == previous
+
 
 @pytest.mark.parametrize("legacy_record", [False, True])
 def test_impl_settings_setup_writes_dontask_after_early_inconclusive_default_model_probe(
@@ -1387,10 +1483,11 @@ def test_impl_settings_setup_compares_effective_route_models(
         probed_route=probed, repo_configured=True, verify_tools=(),
         permission_mode="auto", engine_settings="", errors=(),
     )
-    errors = setup_flow._resolved_errors(config, REPO, (), "auto", "", probed)
+    measured = {"impl_engine": probed[0], "model": probed[1]}
+    errors = setup_flow._resolved_errors(config, REPO, (), "auto", "", measured)
     assert (errors == []) is accepted, errors
     tampered = dataclasses.replace(config, probed_route=(probed[0], "tampered"))
-    assert setup_flow._resolved_errors(tampered, REPO, (), "auto", "", probed)
+    assert setup_flow._resolved_errors(tampered, REPO, (), "auto", "", measured)
 
 
 def test_impl_settings_setup_rejects_conflicting_alias_before_later_repetition(doubles):
@@ -1406,6 +1503,150 @@ def test_impl_settings_setup_equivalent_whitespace_aliases_use_normalized_model(
     assert all(call["argv"][call["argv"].index("--model") + 1] == "sonnet" for call in calls)
     result = run_setup_public("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_setup_previews_and_preserves_role_layers(doubles, override):
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '[defaults]\nmodel="sonnet"\neffort="medium"\nfix_model="haiku"\n'
+        'fix_effort="low"\nreview_model="gpt-pinned"\nreview_effort="high"\n'
+        '[repos."owner/widget"]\neffort="high"\nfix_effort=""\nreview_model=""\n'
+    )
+    flags = ["--review-effort", "xhigh"] if override else []
+    result = run_setup_public("probe", REPO, *flags)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert set(report["stages"]) == {"implement", "fix"}
+    roles = report["role_preview"]
+    assert (roles["implement"]["model"], roles["implement"]["model_source"]) == ("sonnet", "defaults")
+    assert roles["implement"]["effort_source"] == "repository"
+    assert (roles["fix"]["model"], roles["fix"]["effort"]) == ("haiku", "low")
+    assert roles["review"]["model"] == "gpt-pinned"
+    assert roles["review"]["effort_source"] == ("cli" if override else "defaults")
+    result = run_setup_public("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
+    assert result.returncode == 0, result.stderr
+    section = tomllib.loads(path.read_text())["repos"][REPO]
+    assert not {"impl_model", "fix_model", "effort"} & set(section)
+    assert section["impl_effort"] == "high" and section["fix_effort"] == section["review_model"] == ""
+    assert section.get("review_effort") == ("xhigh" if override else None)
+    preview = json.loads(run_setup_public("inspect", REPO).stdout)["role_preview"]
+    assert preview["review"]["effort_source"] == ("repository" if override else "defaults")
+    assert preview["review"]["effort"] == ("xhigh" if override else "high")
+    with path.open("rb") as config:
+        assert tomllib.load(config)["defaults"]["model"] == "sonnet"
+
+
+def test_setup_switch_uses_codex_defaults_without_persisting_them(doubles, tmp_path, monkeypatch):
+    isolated_codex_path(tmp_path, doubles, monkeypatch)
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[defaults]\nimpl_engine="claude"\nmodel="sonnet"\n')
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        'model="gpt-writer"\nmodel_reasoning_effort="medium"\nnotify=["private-hook"]')
+    probe = run_setup_public("probe", REPO, "--impl-engine", "codex", "--review-model", "gpt-review")
+    assert probe.returncode == 0, probe.stderr
+    assert "private-hook" not in probe.stdout
+    report = json.loads(probe.stdout)
+    for stage in ("implement", "fix"):
+        argv = report["stages"][stage]["argv"]
+        assert argv[argv.index("--model") + 1] == "gpt-writer"
+        assert 'model_reasoning_effort="medium"' in argv
+    assert report["role_preview"]["review"]["model_source"] == "cli"
+    result = run_setup_public("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
+    assert result.returncode == 0, result.stderr
+    section = tomllib.loads(path.read_text())["repos"][REPO]
+    assert section["review_model"] == "gpt-review" and "review_effort" not in section
+    assert section["probed_model"] == section["probed_fix_model"] == "gpt-writer"
+    assert not section.get("impl_model") and "impl_effort" not in section
+
+
+@pytest.mark.parametrize("flag,value", [("--review-model", "bad model"), ("--review-effort", 'hi"gh')])
+def test_setup_refuses_invalid_reviewer_settings_before_probe(doubles, flag, value):
+    probe = run_setup_public("probe", REPO, flag, value)
+    assert probe.returncode == 1 and flag[2:].replace("-", "_") in probe.stderr
+    assert not doubles["claude_log"].exists()
+
+
+def test_setup_ignores_blank_role_flags_and_rejects_stale_measurements(doubles):
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[defaults]\nimpl_effort="high"\nfix_model="sonnet"\n'
+                    '[repos."owner/widget"]\nreview_model="gpt-pinned"\nreview_effort="medium"\n')
+    flags = [arg for key in pipeline.ROLE_SETTINGS for arg in ("--" + key.replace("_", "-"), "")]
+    probe = run_setup_public("probe", REPO, *flags)
+    assert probe.returncode == 0, probe.stderr
+    report = json.loads(probe.stdout)
+    assert report["role_preview"]["review"]["model"] == "gpt-pinned"
+    assert report["role_preview"]["implement"]["effort"] == "high"
+    assert report["route_overrides"] == {}
+    write = ("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
+    assert run_setup_public(*write).returncode == 0
+    before = path.read_text().replace('fix_model = "sonnet"', 'fix_model = "opus"')
+    path.write_text(before)
+    refused = run_setup_public(*write)
+    assert refused.returncode == 1 and "rerun the probe" in refused.stderr
+    assert path.read_text() == before
+
+
+def test_setup_preserves_shared_fixer_evidence_after_engine_edit(doubles, tmp_path, monkeypatch):
+    isolated_codex_path(tmp_path, doubles, monkeypatch)
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[defaults]\nfix_engine="claude"\nfix_model="opus"\n')
+    write = ("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
+    assert run_setup_public("probe", REPO).returncode == 0
+    assert run_setup_public(*write).returncode == 0
+    saved = tomllib.loads(path.read_text())
+    section = saved["repos"][REPO]
+    assert "fix_model" not in section and "fix_engine" not in section
+    assert (section["probed_fix_engine"], section["probed_fix_model"]) == ("claude", "opus")
+
+    saved["defaults"]["fix_engine"] = "codex"
+    path.write_text(setup_flow.dump_toml(saved))
+    record = setup_flow.probe_record_path(REPO)
+    previous = record.read_bytes()
+    calls = doubles["claude_log"].read_bytes()
+    refused = run_setup_public("probe", REPO)
+    assert refused.returncode == 1 and "fix_model" in refused.stderr
+    assert record.read_bytes() == previous and doubles["claude_log"].read_bytes() == calls
+
+    probe = run_setup_public("probe", REPO, "--fix-model", "gpt-new")
+    assert probe.returncode == 0, probe.stderr
+    assert json.loads(probe.stdout)["routes"]["fix_model"] == "gpt-new"
+    assert run_setup_public(*write).returncode == 0
+    config = pipeline.resolve_config(REPO)
+    assert not config.errors and config.probed_fix_route == ("codex", "gpt-new")
+
+
+def test_single_stage_write_cannot_erase_conflicting_shared_fixer_evidence(monkeypatch):
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = (
+        '[defaults]\nfix_engine="codex"\nfix_model="opus"\n'
+        f'[repos."{REPO}"]\nfix_model=""\nprobed_fix_engine="claude"\nprobed_fix_model="opus"\n'
+    )
+    path.write_text(original)
+    monkeypatch.setattr(setup_flow, "_read_probe_record", lambda repo: {
+        "impl_engine": "claude", "model": "sonnet", "verify_tools": [], "outcome": setup_flow.PASS,
+    })
+    with pytest.raises(setup_flow.SetupRefused, match="fix_model"):
+        setup_flow.write_config(REPO, login="operator-a", verify_tools=[], permission_mode="auto",
+                                base_ref="main", dry_run=False)
+    assert path.read_text() == original
+
+
+def test_setup_refuses_to_rebind_stored_model_to_new_engine(doubles, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-key")
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = '[repos."owner/widget"]\nimpl_model="sonnet"\n'
+    path.write_text(original)
+    probe = run_setup_public("probe", REPO, "--impl-engine", "claude-ds")
+    assert probe.returncode == 1 and "impl_model" in probe.stderr
+    assert not doubles["claude_log"].exists() and path.read_text() == original
 
 
 # --- Helpers ---

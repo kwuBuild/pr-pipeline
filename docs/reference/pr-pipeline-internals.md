@@ -33,12 +33,23 @@ and finding references through the existing authenticated comment history.
 | Process group | `start_new_session=True` | `start_new_session=True` | `start_new_session=True` on the wrapper; it calls `os.setpgrp()` only when it does not already lead its group ([`engine_wrapper.run_engine`][engine_wrapper]) |
 
 The Claude-specific permission, tool, model, and effort rows describe the default routes.
+Model and effort defaults apply when all applicable layers leave the field blank.
 Codex writers use `tick._launch_write_engine` → `tick._launch_codex_engine` →
 `codex_write_wrapper.py`; their authoritative policy, skill lifecycle, and
 transport are documented in [Optional Codex write stages](../../skills/tick/README.md#optional-codex-write-stages).
 Both adapters inherit `_engine_env()`. The reviewer remains isolated.
 
 ## 2. Model and reasoning effort
+
+`pipeline._resolve_routes` selects compatible settings and records their
+source layers. `tick.resolve_role_settings` completes all three roles from
+one read of the two allowed Codex preferences when needed. Setup, the
+[standalone preview](../../skills/status/CONFIG.md) and dispatch use the
+same resolution. `_run_loop_locked` owns one `InvocationSettings` instance.
+Each `_run_single_tick_locked` validates the live configuration and applies
+the initial choices before HARVEST. A target or engine mismatch refuses
+startup. A one-shot tick gets its own instance. See
+[invocation lifetime and migration](../../skills/tick/README.md#deadlines-stall-limits-routing-and-cadence).
 
 ### Implementer
 
@@ -77,12 +88,12 @@ effort, and inheritance rules are in the
 
 The fixer has its own route: `fix_engine` and `fix_model` (flags `--fix-engine`
 and `--fix-model`). A blank `fix_engine` runs the fixer on the implementer's
-engine. A blank `fix_model` inherits the implementer's `impl_model` only while the
+engine. If no layer supplies `fix_model`, the fixer inherits `impl_model` only while the
 fixer runs on the implementer's engine, because a model id names one provider's
-model; on another engine it is that engine's default. `pipeline.resolve_config`
-resolves the route, `tick._run_tick_body` passes it to `dispatch_fixers`, and
-model resolution happens at [`tick._dispatch_one_fixer`][tick]. Both write stages
-use `_launch_write_engine` to select the native adapter and inherit `_engine_env()`.
+model. On another engine the destination supplies the default.
+`tick._run_tick_body` passes the invocation's choices to `dispatch_fixers`.
+Both write stages use `_launch_write_engine` to select the native adapter
+and inherit `_engine_env()`.
 
 ### Reviewer
 
@@ -102,8 +113,9 @@ longer supported; use --profile <name> with <name>.config.toml`), and profiles v
 layer only when `--profile` is passed on the command line — which the pipeline
 never does. Top-level config is therefore the operator's effective default.
 
-`resolve_reviewer_model_settings` performs the resolution and the dispatch
-forwards the result as `--model <m>` and `-c 'model_reasoning_effort="<e>"'`.
+`resolve_reviewer_model_settings` validates the selected values at dispatch.
+It uses the same Codex defaults for direct callers such as preflight.
+Dispatch forwards the result as `--model <m>` and `-c 'model_reasoning_effort="<e>"'`.
 
 The reviewer cannot inherit the config the way the claude engines inherit their
 environment. It runs under `env -i` isolation with `HOME`/`CODEX_HOME` pointed
@@ -127,9 +139,9 @@ resolver is the single point all entry paths funnel through:
 - model → its own argv element, so `/` and `:` in provider-qualified ids are
   fine, but a leading dash is not: codex would read it as an option
 
-A rejected value is reported on stderr and falls through to the next source. A
-missing, malformed, or wrong-typed config falls back to the pins rather than
-aborting the dispatch or letting Codex use its own built-in defaults.
+Invalid pipeline settings stop startup. The controller names a rejected
+Codex key on stderr without printing its value. Missing, malformed or
+wrongly typed Codex settings fall back to the reviewer pins.
 
 Each reviewer dispatch logs the resolved pair (`action=model_resolved`), so a
 review's provenance survives a later edit to the operator config.
@@ -838,13 +850,18 @@ marker written before stall limits were recorded is judged by the shipped
 limits it was dispatched under.
 
 `probed_route` and `probed_fix_route` come from separate repository-local
-engine/model pairs. Setup writes both with the requested routes. The tick logs
-`startup_route_unprobed` for a changed writer or missing Codex stage measurement.
+engine/model pairs. Setup checks both effective writer routes, including
+effort, against the two-stage record before it saves the pairs.
+`pipeline.resolve_config` rejects a model from the repository or shared
+defaults when the stage's measurement pairs it with a different engine.
+The tick logs `startup_route_unprobed` for other route changes or a missing
+Codex stage measurement.
 The permission compatibility check runs before either writer can dispatch.
 See the [route metadata contract](../../skills/tick/README.md#deadlines-stall-limits-routing-and-cadence)
 for validation and older configurations.
 
-Exactly two files are read, both through `_read_toml`:
+`pipeline.resolve_config` reads two files through `_read_toml`. The separate
+[provider lookup](#2-model-and-reasoning-effort) supplies no policy.
 
 1. the install's `skills/tick/config.toml` — the read-only shipped floor,
    which rejects operator `[operator]`, `[repos.*]`, and `[scan]` tables
@@ -863,8 +880,8 @@ error and reads no operator file at all. `main` chdirs to the repository root
 process resolve its identity from one file and its policy from another.
 
 Layers, later overriding earlier: floor → `[defaults]` → `[repos."owner/name"]`
-→ environment (`PIPELINE_TRUSTED_AUTHOR`) → CLI overrides. Presence decides, not
-truthiness, so `verify_tools = []` for one repository beats a non-empty default —
+→ environment (`PIPELINE_TRUSTED_AUTHOR`) → CLI overrides. Model and effort
+skip empty strings. Other keys use presence, so `verify_tools = []` for one repository beats a non-empty default —
 lists replace wholesale rather than merging, because an operator who cannot
 *narrow* a grant per target cannot use a permission list properly.
 

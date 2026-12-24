@@ -5869,8 +5869,8 @@ def test_reviewer_rejected_value_is_reported(
     resolve_reviewer_model_settings(config_path=str(config))
 
     err = capsys.readouterr().err
-    assert "model_reasoning_effort" in err and "hi gh" in err, (
-        f"expected a diagnostic naming the rejected key and value, got {err!r}"
+    assert "model_reasoning_effort" in err and "hi gh" not in err, (
+        f"expected a diagnostic naming only the rejected key, got {err!r}"
     )
 
 
