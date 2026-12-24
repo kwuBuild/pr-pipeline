@@ -1063,6 +1063,38 @@ usable without Python, and then keep the planning labels; classification or
 GitHub read failures render as unavailable, never as no parked or planning
 items. Status remains read-only.
 
+## Offline loop test boundary
+
+The [loop smoke tests](../../skills/tick/lib/test_smoke_loop.py) start the
+production controller in a separate Git repository. The tick resolves the main
+checkout before it reads markers, so a temporary subdirectory of an existing
+checkout would share that checkout's state. The fixture supplies its own home,
+operator configuration and local refs. Executables first on `PATH` intercept
+GitHub requests, remote fetches, engine calls and notifications. Git still
+creates real worktrees. Only the fixture records label edits and comments.
+The [guard](../../skills/tick/lib/smoke/guard.py) checks issue and PR list
+and view arguments. The GitHub shim returns only the requested fields, so
+an omitted field cannot supply evidence for a stop decision. The guard also
+checks the GraphQL query, flags and target for each history, discussion or
+label pickup read. Only PR #7 in `example/loop` and its discussion node are available in
+the guarded fixture. Each history response contains only the requested
+`comments` or `reviews` connection. A wrong target fails the test even if
+the controller handles the failed read and continues.
+
+The tick owns the mutex, watcher, process groups, cadence and harvest.
+The [reviewer shim](../../skills/tick/lib/smoke/reviewer.py) writes to the
+temporary output path. [`engine_wrapper.run_engine`][engine_wrapper] validates
+the report and publishes the result and dispatch-bound completion atomically
+in sequence. Writer fixtures emit stream events and require process death for
+harvest. See the [run command and diagnostics](../../skills/tick/DEBUG.md#offline-loop-smoke-tests).
+
+[Issue #19](https://github.com/kwuBuild/pr-pipeline/issues/19) tracks release
+validation separately. Its L2 cycle uses stub engines against a scratch GitHub
+repository. The offline tests establish controller behavior only. Plugin
+installation, live GitHub behavior, operating system isolation and real engine
+permissions or skill reads require separate evidence, including L3 real-engine
+runs.
+
 ## Source references
 
 Cite the owning file and searchable symbol, not a source line number. These

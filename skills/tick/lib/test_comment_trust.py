@@ -12,6 +12,7 @@ from conftest import PICKUP_SHIM, legacy_review, seed_managed_pr
 import pipeline
 import tick
 from conftest import comment_pages
+from test_review_reports import wait_for_engine_result
 from test_verification_cli import offline_tick  # noqa: F401
 
 @pytest.fixture
@@ -629,6 +630,7 @@ def test_cli_consumed_approved_comment_does_not_resume_after_silent_hold(comment
     # A silent path (e.g. the resultless attempt cap) holds the PR again and
     # posts no comment, so the approved comment is still the newest input.
     wt = root / ".claude" / "worktrees" / "pr-12"
+    wait_for_engine_result(wt)
     subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=root,
                    check=True, capture_output=True)
     data = json.loads(state.read_text())
@@ -818,7 +820,6 @@ def test_cli_approved_reply_cannot_exceed_configured_round_cap(comment_cli, labe
         report = revision_for(marker["review_handoff"], dispatch_id=marker["dispatch_id"],
                               pinned_head=marker["head_sha"], published_head=marker["head_sha"],
                               outcome=pipeline.SENTINEL_NEEDS_HUMAN_DECISION)
-        from test_review_reports import wait_for_engine_result
         wait_for_engine_result(marker_path.parent)
         marker_path.with_name("result.json").write_text(json.dumps({
             "type": "result", "is_error": False, "claude_exit_status": 0,
