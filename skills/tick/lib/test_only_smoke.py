@@ -25,6 +25,7 @@ import pytest
 
 from conftest import PICKUP_SHIM
 from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM
+from test_smoke_loop import write_peer
 
 
 TICK_SH = str(Path(__file__).parents[1] / "tick.sh")
@@ -51,9 +52,7 @@ def only_repo(tmp_path):
     bin_dir.mkdir()
     for name, source in (("gh", GH_SHIM), ("git", GIT_SHIM), ("claude", ENGINE_SHIM),
                          ("codex", VERSION_SHIM), ("osascript", "")):
-        executable = bin_dir / name
-        executable.write_text(f"#!{sys.executable}\n" + source)
-        executable.chmod(0o755)
+        write_peer(bin_dir / name, source)
     home = tmp_path / "home"
     home.mkdir()
     config = home / "operator.toml"

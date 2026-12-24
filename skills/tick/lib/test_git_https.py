@@ -13,7 +13,7 @@ import tick
 from test_review_reports import (  # noqa: F401
     REPORT_GH_SHIM, install_reviewer_shim, report, wait_for_artifact,
 )
-from test_smoke_loop import ENGINE_SHIM, GH_SHIM, cadence_lines, make_loop_repo, wait_for
+from test_smoke_loop import ENGINE_SHIM, GH_SHIM, cadence_lines, make_loop_repo, wait_for, write_peer
 
 
 @pytest.fixture
@@ -329,7 +329,7 @@ def local_transport(repo, env):
     subprocess.run([git, "push", str(server), "main", "main:fix"], cwd=repo, check=True, capture_output=True)
     bin_dir = Path(env["PATH"].split(os.pathsep)[0])
     (bin_dir / "git").unlink()  # Real Git for the probe, fetches and pushes.
-    (bin_dir / "gh").write_text(f"#!{sys.executable}\n" + '''
+    write_peer(bin_dir / "gh", '''
 import sys
 if sys.argv[1:3] == ["auth", "git-credential"]:
     print("username=fixture")

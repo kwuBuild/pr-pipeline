@@ -83,6 +83,12 @@ or implementation-plan document only when scope or sequencing needs one.
   make it pass, then refactor. Add coverage for affected subprocess, GitHub, and
   filesystem boundaries; green helper tests alone do not prove runtime behavior.
   Doc/spec-only edits do not need an invented failing behavior test.
+- When only the input changes (Markdown layout, field format, flag spelling),
+  test the function that handles it directly. Keep one or two end-to-end cases
+  to prove the CLI reaches that function and applies its result. Add an end-to-end
+  variant for a distinct state transition or boundary outcome, including a crash,
+  retry, hold, permission decision or lost race, unless an existing end-to-end
+  test already proves that outcome.
 - Run affected checks during iteration and required final verification before
   handoff. After checks pass, rerun for relevant edits, failures, or unresolved
   concerns; do not broaden testing without a concrete reason.
@@ -106,9 +112,10 @@ python3.13 -m venv .venv && .venv/bin/pip install pytest
 .venv/bin/python -m pytest skills/ -q
 ```
 
-The full suite takes about 19 minutes when it runs serially, because many tests
-run the real `tick.sh` against subprocess shims. When `pytest-xdist` is
-available, add `-n auto` to run it in parallel (about 5 minutes on 10 cores).
+Many tests run the real `tick.sh` against subprocess shims. When `pytest-xdist`
+is available, add `-n auto` to run the suite in parallel. On an idle 16-vCPU
+Linux host with Python 3.13 and 10 workers, the full suite took about 5 minutes
+of wall time and 30 minutes of total CPU time. Shared hosts can take longer.
 pytest-xdist is an optional test tool, not a runtime dependency:
 
 ```bash

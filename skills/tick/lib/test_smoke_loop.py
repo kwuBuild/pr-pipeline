@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -546,6 +547,36 @@ def test_real_queue_nudge_does_not_satisfy_one_heartbeat_limit(loop_repo):
 # --- Helpers ---
 
 
+def write_peer(path, code):
+    if path.name == "git":
+        git = shutil.which("git")
+        assert git
+        offline = path.with_name("git-offline")
+        write_git_shim(path, git, offline)
+        path = offline
+        code = f"git = {git!r}\n" + code
+    # The Git and GitHub shims use only the standard library. Skip site
+    # discovery on every invocation, leaving engine and tick startup alone.
+    flags = " -S" if path.name in {"git-offline", "gh"} else ""
+    path.write_text(f"#!{sys.executable}{flags}\n" + code)
+    path.chmod(0o755)
+
+
+def write_git_shim(shim, git, offline):
+    """Forward local commands without starting Python for every Git read."""
+    # Git options can precede the command. Match the same whole arguments as
+    # the remote shim, including when a worker has a scrubbed environment.
+    shim.write_text(f'''#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        fetch|push|ls-remote) exec {shlex.quote(str(offline))} "$@" ;;
+    esac
+done
+exec {shlex.quote(git)} "$@"
+''')
+    shim.chmod(0o755)
+
+
 def make_loop_repo(tmp_path):
     """Return a consumer checkout and an explicit shim-only environment."""
     repo = tmp_path / "consumer"
@@ -568,9 +599,7 @@ def make_loop_repo(tmp_path):
     bin_dir.mkdir()
     for name, source in (("gh", GH_SHIM), ("git", GIT_SHIM), ("claude", ENGINE_SHIM),
                          ("codex", VERSION_SHIM), ("osascript", "")):
-        executable = bin_dir / name
-        executable.write_text(f"#!{sys.executable}\n" + source)
-        executable.chmod(0o755)
+        write_peer(bin_dir / name, source)
     home = tmp_path / "home"
     home.mkdir()
     config = home / "operator.toml"
@@ -660,9 +689,7 @@ def wait_for(predicate, proc, stderr, timeout):
 
 GIT_SHIM = '''
 import os, sys
-from pathlib import Path
 args = sys.argv[1:]
-git = os.environ["LOOP_TEST_GIT"]
 if args == ["ls-remote", "--exit-code", "origin", "HEAD"]:
     print(os.environ.get("LOOP_TEST_SHA", "a" * 40) + "\\tHEAD")
     sys.exit(0)
@@ -680,6 +707,7 @@ if "push" in args or "ls-remote" in args:
             sys.exit(1)
     subprocess.run([git, *args], check=True)
     if "push" in args:
+        from pathlib import Path
         root = Path(os.environ["LOOP_TEST_ROOT"])
         head, ref = args[-1].split(":")
         (root / "published-head").write_text(head)
@@ -688,7 +716,7 @@ if "push" in args or "ls-remote" in args:
         if (root / "interrupt-push").exists():
             os.kill(os.getppid(), 9)
     sys.exit(0)
-os.execv(git, [git, *args])
+raise AssertionError(args)
 '''
 
 VERSION_SHIM = '''

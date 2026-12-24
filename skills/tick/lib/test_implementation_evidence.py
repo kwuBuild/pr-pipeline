@@ -1,4 +1,4 @@
-"""Implementation evidence notices through the operator's harvest command."""
+"""Implementation evidence formats and notice updates during harvest."""
 
 import json
 from pathlib import Path
@@ -25,21 +25,20 @@ def evidence():
     )
 
 
-@pytest.fixture(params=["fields", "exemption", "heading", "inline-values"])
-def hidden_coverage(request, evidence):
-    exemption = "Definition of done: n/a — documentation only\n"
-    if request.param == "heading":
-        return "<!--\n## Test coverage\n" + exemption + "-->\n"
-    if request.param == "inline-values":
-        return "## Test coverage\n" + "\n".join(
-            label + ": <!--" + value + "-->"
-            for label, value in (line.split(":", 1) for line in evidence.splitlines())
-        ) + "\n"
-    content = evidence if request.param == "fields" else exemption
-    return "## Test coverage\n<!--\n" + content + "-->\n"
+@pytest.mark.parametrize("form", ["fields", "exemption", "heading", "inline-values"])
+def test_hidden_evidence_requires_notice_on_creation_and_refresh(evidence, form):
+    hidden_coverage = hidden_section(evidence, form)
+    summary = "## Summary\nCloses #7\n\n"
+    body = summary + hidden_coverage
+    initial = tick._with_implementation_evidence_notice(summary)
+    published = tick._with_implementation_evidence_notice(body)
+    assert published.count("Implementation evidence missing:") == 1
+    assert published.endswith(body)
+    assert tick._with_implementation_evidence_notice(initial + hidden_coverage) == published
 
 
-def test_cli_hidden_evidence_cannot_suppress_notice(offline_tick, hidden_coverage):
+def test_cli_hidden_evidence_cannot_suppress_notice(offline_tick, evidence):
+    hidden_coverage = hidden_section(evidence, "heading")
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
     body = "## Summary\nCloses #7\n\n" + hidden_coverage
@@ -51,7 +50,8 @@ def test_cli_hidden_evidence_cannot_suppress_notice(offline_tick, hidden_coverag
     assert live["pr_labels"] == ["ai:implemented"]
 
 
-def test_cli_hidden_repair_keeps_notice_on_retry(offline_tick, hidden_coverage):
+def test_cli_hidden_repair_keeps_notice_on_retry(offline_tick, evidence):
+    hidden_coverage = hidden_section(evidence, "inline-values")
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
     (wt / ".pr-body.md").write_text("fix: missing evidence\n\n## Summary\nCloses #7\n")
@@ -100,28 +100,16 @@ def test_cli_missing_implementation_evidence_is_visible(offline_tick, source):
     "plain", "fenced", "bullets", "bold", "exemption",
     "fenced-comments", "indented-comments", "list-fenced-comments",
 ])
+def test_complete_evidence_needs_no_notice(evidence, form):
+    body = evidence_report(evidence, form)
+    assert tick._with_implementation_evidence_notice(body) == body
+
+
+@pytest.mark.parametrize("form", ["plain", "exemption"])
 def test_cli_complete_evidence_has_no_notice(offline_tick, evidence, form):
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
-    if form == "fenced":
-        evidence = "```text\n" + evidence + "```\n"
-    elif form == "bullets":
-        evidence = "\n".join("- " + line for line in evidence.splitlines())
-    elif form == "bold":
-        evidence = "\n".join("**" + line.replace(":", ":**", 1) for line in evidence.splitlines())
-    elif form == "exemption":
-        evidence = "Definition of done: n/a — documentation wording only.\n"
-    elif form.endswith("comments"):
-        evidence = "<!--\n" + evidence + "-->\n"
-        if form == "indented-comments":
-            evidence = "\n" + "\n".join("    " + line for line in evidence.splitlines()) + "\n"
-        elif form == "list-fenced-comments":
-            evidence = "- ```text\n" + "\n".join(
-                "  " + line for line in evidence.splitlines()
-            ) + "\n  ```\n"
-        else:
-            evidence = "```text\n" + evidence + "```\n"
-    body = "## Summary\nCloses #7\n\n  ## TEST COVERAGE ###\n" + evidence
+    body = evidence_report(evidence, form)
     (wt / ".pr-body.md").write_text("fix: authored proof\n\n" + body)
     run_tick(root, env)
     live = json.loads(state.read_text())
@@ -314,6 +302,41 @@ def test_notice_is_included_in_publication_size_limit(tmp_path):
 
 
 # --- Helpers ---
+
+
+def hidden_section(evidence, form):
+    exemption = "Definition of done: n/a — documentation only\n"
+    if form == "heading":
+        return "<!--\n## Test coverage\n" + exemption + "-->\n"
+    if form == "inline-values":
+        return "## Test coverage\n" + "\n".join(
+            label + ": <!--" + value + "-->"
+            for label, value in (line.split(":", 1) for line in evidence.splitlines())
+        ) + "\n"
+    content = evidence if form == "fields" else exemption
+    return "## Test coverage\n<!--\n" + content + "-->\n"
+
+
+def evidence_report(evidence, form):
+    if form == "fenced":
+        evidence = "```text\n" + evidence + "```\n"
+    elif form == "bullets":
+        evidence = "\n".join("- " + line for line in evidence.splitlines())
+    elif form == "bold":
+        evidence = "\n".join("**" + line.replace(":", ":**", 1) for line in evidence.splitlines())
+    elif form == "exemption":
+        evidence = "Definition of done: n/a — documentation wording only.\n"
+    elif form.endswith("comments"):
+        evidence = "<!--\n" + evidence + "-->\n"
+        if form == "indented-comments":
+            evidence = "\n" + "\n".join("    " + line for line in evidence.splitlines()) + "\n"
+        elif form == "list-fenced-comments":
+            evidence = "- ```text\n" + "\n".join(
+                "  " + line for line in evidence.splitlines()
+            ) + "\n  ```\n"
+        else:
+            evidence = "```text\n" + evidence + "```\n"
+    return "## Summary\nCloses #7\n\n  ## TEST COVERAGE ###\n" + evidence
 
 
 def inject_github_faults(env):
