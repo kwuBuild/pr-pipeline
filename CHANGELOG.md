@@ -10,10 +10,23 @@ Each entry lists the changes users notice and any step that users must do
 after they update. Versions follow [Semantic Versioning](https://semver.org/).
 Before 1.0.0, a minor version can contain breaking changes.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-24
+
+Mission Control, optional Codex writers, planning labels, and one verified
+commit for each pull request. This release needs manual steps: read
+**Upgrade steps** below before you update.
 
 ### Added
 
+- Mission Control: `pr-pipeline monitor` serves a read-only local page with
+  open work, engines, decisions, and alarms. It uses no model tokens. It moves
+  to a newer installed version on the same port. See the
+  [Mission Control guide](skills/status/MONITOR.md).
+- Codex can implement, fix, or do both. Set `impl_engine` or `fix_engine` to
+  `"codex"`, or pass `--impl-engine` or `--fix-engine`. Claude stays the
+  default. Setup probes both writers. Read the
+  [Codex write-stage contract](skills/tick/README.md#optional-codex-write-stages)
+  first.
 - The label vocabulary includes three planning labels: `ai:goal`,
   `ai:proposed`, and `ai:planned`. Setup provisions them. The status
   dashboard lists items that carry one under **PLANNING ITEMS**, not as parked
@@ -21,9 +34,52 @@ Before 1.0.0, a minor version can contain breaking changes.
   when the tick harvests work that it already holds, its label convergence
   removes a planning label as it removes any other `ai:` label except the
   stage's target.
+- `pr-pipeline adopt pr:N` lets the owner authorize the pipeline to rewrite the
+  branch of a pull request that it did not publish.
+- Configuration key `git_transport` selects `"https"` (the default) or `"ssh"`
+  for the tick's own Git commands.
+- Configuration keys `impl_model` and `impl_effort`, and the flags
+  `--impl-model` and `--impl-effort`, name the implementer settings. `model`,
+  `effort`, `--model`, and `--effort` still work as aliases. One table cannot
+  contain both names with different values.
+- `pr-pipeline tick config --json` prints the settings that a new run would
+  use, and the source of each model and effort.
+- The status dashboard has two new sections. **LOOP PROCESS** shows whether the
+  recorded loop is running. **HANDED-OFF ISSUES** lists each open issue without
+  an `ai:` label that has an open closing pull request, with that pull
+  request's label.
+- [JSON snapshots](skills/status/SNAPSHOT.md) report engine progress and tick
+  evidence for scripts and dashboards.
+- `pr-pipeline events` reports review rounds, finding counts, confirmed
+  requeues, results published under a hold, and delayed fixer pushes. With
+  `--milestones --cursor PATH`, `--wait EXIT_FILE` returns once for each batch
+  of milestones, so an assistant such as Codex can report them in the chat that
+  started the loop.
+- `pr-pipeline preflight --sandbox-only` checks the Linux reviewer sandbox
+  without a login or a model call. On a trusted target,
+  `PR_PIPELINE_REVIEW_AUTO_APPROVAL=1` lets Codex approve review commands that
+  run outside the sandbox. Read the
+  [limits](skills/tick/README.md#automatic-approval-for-review-commands) first.
 
 ### Changed
 
+- Each pull request keeps one current commit. The writer commits locally. The
+  tick verifies the commit and pushes it. Each fix replaces the previous commit
+  with an exact `--force-with-lease`. The pull request discussion keeps the
+  revision history. The tick starts a fixer only on a branch that it published
+  or that the owner adopted. A push from outside the pipeline needs a new
+  adoption. Reviews need no adoption. If GitHub still shows the old head after
+  a push, the tick keeps the result and checks again.
+- A reviewer or fixer starts only when the operator's login added the pickup
+  label (`ai:implemented`, `ai:revised`, or `ai:changes-requested`). The tick
+  checks this at admission and again before launch.
+- The tick uses HTTPS with the GitHub CLI login for its Git commands, also when
+  the saved remote uses SSH. It checks Git read access at startup and exits 3
+  if the check fails. It does not change your saved remotes.
+- A blank model or effort setting no longer cancels a value from `[defaults]`.
+  The tick continues to the next layer. A native loop keeps the models and
+  efforts that it selected at startup until you restart it. Setup and the tick
+  refuse to use a writer's last probed model with a different engine.
 - The tick never picks up an issue or a pull request that carries a planning
   label, whatever other labels it carries. An approval that stops halfway,
   with `ai:planned` and `ai:available` on one issue, no longer starts an
@@ -38,12 +94,35 @@ Before 1.0.0, a minor version can contain breaking changes.
   whether a new blocker or major is an earlier omission, a regression or an
   incomplete fix. A fixer proves a repair on related failing cases and valid
   controls. Report formats, iteration limits and approval rules do not change.
+- Each review covers the complete current pull request, not only the last fix.
+- Reviewers and fixers receive discussion only from the operator and
+  `approved_reviewers`. If a comment changes while the tick reads it, the tick
+  starts no engine and tries again later.
 - Reviewers now publish the same advisory output-recency heartbeat as
   implementers and fixers. Status and stall notifications use the resolved
   stall threshold and startup grace. Heartbeat write failures do not change
   review completion, and no raw event content is stored.
 - The shipped `review_timeout_seconds` increases from 1200 to 3600 seconds.
   Explicit operator deadlines remain unchanged.
+- When a pull request reaches `ai:max-iterations`, the tick posts a comment with
+  the count, the limit, and how to continue.
+- `definition-of-done` asks for evidence that links each requirement to
+  observed behavior at the reviewed commit.
+
+### Fixed
+
+- Reviews run on Linux. In 0.3.0, every dispatched review failed there before
+  Codex started.
+- A correct fixer report no longer goes to `ai:needs-human-decision` because
+  the agent wrote text before it. Claude fixers return the report as structured
+  output.
+- On macOS, the tick no longer loses track of a running engine because of a
+  rounded process start time.
+- A fixer that reaches a provider limit starts the provider cooldown, so queued
+  writers wait.
+- Background writers no longer send "needs input" alerts to the terminal pane
+  that started the loop. Custom hooks can check
+  `PR_PIPELINE_BACKGROUND_WRITER=1`.
 
 ### Removed
 
@@ -55,73 +134,101 @@ Before 1.0.0, a minor version can contain breaking changes.
   `status.sh` lists it under parked items. An `--only` list no longer counts
   it as settled. Beside a pickup label, `ai:blocked` does not stop dispatch.
 
-### Migration
+### Upgrade steps
 
-- Remove `ai:blocked` from each repository before you start the upgraded loop
-  (planning design §4). Do the steps in this order:
-  1. List the open issues and pull requests that carry `ai:blocked`, for
-     example with `gh issue list --label ai:blocked --state open` and
-     `gh pr list --label ai:blocked --state open`. Do this first: after the
-     upgrade, `ai:blocked` holds nothing. To release an item, remove
-     `ai:blocked`. To keep it held, add `ai:needs-human-decision`, then remove
-     `ai:blocked` in a second command. If this stops halfway, the item keeps a
-     hold, or it has none and the next tick can start one engine run on it. A
-     held pull request with a newer operator or approved-reviewer input
-     resumes: `tick` reads the input as the answer and starts a fixer.
-  2. Stop the loop.
-  3. Upgrade the plugin.
-  4. Delete the label: `gh label delete ai:blocked`. Do this only after step 1,
-     because the deletion removes the label from every item at once.
-  5. Start the loop.
+Do these steps in order. Do steps 4 to 9 before you start the tick again, in
+one-shot or loop mode.
 
-- Startup now requires `engine_stall_seconds` to be less than each of
-  `implementer_timeout_seconds`, `fixer_timeout_seconds`, and
-  `review_timeout_seconds`. Existing configurations with a review deadline at
-  or below the stall threshold now fail startup with both keys and values in
-  the error. For example, `engine_stall_seconds = 1800` with an explicit
-  `review_timeout_seconds = 1200` is incompatible. Raise the configured review
-  deadline or lower the stall threshold (which must remain greater than 600).
-  Startup does not change either explicit value or disable reviewer stalls.
-- After the upgrade and before you start the loop, provision the labels again
-  on each target repository. Run
-  `~/.claude/pr-pipeline/bin/pr-pipeline labels provision` from the target
-  checkout, or run `/pr-pipeline:setup` for it. Each tick checks the
-  vocabulary at startup. While `ai:goal`, `ai:proposed`, or `ai:planned` is
-  missing, every tick exits 3 with `startup_labels_invalid` and names the
-  missing labels. Provisioning creates only the missing labels and keeps
-  existing ones unchanged.
-- Before you repair any label or run the tick again, in one-shot or loop
-  mode, find the planning-label items that an earlier release dispatched. A
-  planning label does not hold such an item. Harvest can set the next
-  label, remove the planning label and dispatch the next engine in the
-  same tick. The labels do not show which items these are, because dispatch
-  writes the dispatch marker before it changes the label. So an item under
-  pipeline custody can still carry its pickup label, such as `ai:available` or
-  `ai:changes-requested`. For each item under **PLANNING ITEMS**, whatever its
-  other labels are, look for `.claude/worktrees/issue-<N>/dispatch.json` or
-  `.claude/worktrees/pr-<N>/dispatch.json` on each machine and checkout that
-  runs the tick for the repository.
-  - If a marker exists and the operator did not mean that work to run, add
-    `ai:needs-human-decision` and change no other label on the item. The hold
-    stops the workflow: the tick does not advance the stage or remove the
-    planning label. It does not stop an engine that is already running. That
-    engine continues until it exits or until the tick stops it at its
-    dispatch deadline. The hold cannot undo an earlier push.
-  - If an item has an in-flight label (`ai:implementing`, `ai:reviewing`, or
-    `ai:fixing`) and no machine has its marker, confirm with the person who
-    picked it up by hand. The tick leaves a markerless in-flight item alone.
+1. **Move every `ai:blocked` hold.** Do this before the update, because
+   `ai:blocked` holds nothing after it. In each repository, list the items with
+   `gh issue list --label ai:blocked --state open` and
+   `gh pr list --label ai:blocked --state open`. To release an item, remove
+   `ai:blocked`. To keep it held, add `ai:needs-human-decision`, then remove
+   `ai:blocked` in a second command. If this stops halfway, the item keeps a
+   hold, or it has none and the next tick can start one engine run on it. A
+   held pull request with a newer operator or approved-reviewer input
+   resumes: `tick` reads the input as the answer and starts a fixer.
+2. **Stop the loop.** If you can, let running engines finish and let 0.3.0
+   harvest them first. An engine that 0.3.0 started keeps its old publication
+   rules after the update.
+3. **Update the plugin and restart Claude Code.** A running process keeps the
+   0.3.0 code.
+4. **Refresh the launcher.** Run `skills/tick/install-launcher.sh` from the new
+   install. The 0.3.0 launcher rejects `monitor` and `adopt`. This step does not
+   change your configuration.
+5. **Check the configuration.** Run `pr-pipeline tick config --json` from each
+   target checkout, and compare the result with what you expect.
+   - Startup now requires `engine_stall_seconds` to be less than each of
+     `implementer_timeout_seconds`, `fixer_timeout_seconds`, and
+     `review_timeout_seconds`. Existing configurations with a review deadline
+     at or below the stall threshold now fail startup with both keys and values
+     in the error. For example, `engine_stall_seconds = 1800` with an explicit
+     `review_timeout_seconds = 1200` is incompatible. Raise the configured
+     review deadline or lower the stall threshold (which must remain greater
+     than 600). Startup does not change either explicit value or disable
+     reviewer stalls.
+   - If a blank model or effort in a repository section cancelled a
+     `[defaults]` value, the default now applies. Move that default into the
+     repository sections that need it, or set an explicit value.
+   - The tick's Git commands now use the GitHub CLI login. Check it with
+     `gh auth status --hostname github.com`. To use SSH instead, set
+     `git_transport = "ssh"`. SSH mode stops if `GIT_SSH_COMMAND`, `GIT_SSH`,
+     or `core.sshCommand` is set.
+   - `gh` must be authenticated as the configured operator. Otherwise the tick
+     refuses the labels that it added itself.
+6. **Update the labels.** On each target repository, run
+   `~/.claude/pr-pipeline/bin/pr-pipeline labels provision` from the target
+   checkout, or run `/pr-pipeline:setup` for it. Each tick checks the
+   vocabulary at startup. While `ai:goal`, `ai:proposed`, or `ai:planned` is
+   missing, every tick exits 3 with `startup_labels_invalid` and names the
+   missing labels. Provisioning creates only the missing labels and keeps
+   existing ones unchanged. Then delete the old label with
+   `gh label delete ai:blocked`. Do this only after step 1, because the
+   deletion removes the label from every item at once.
+7. **Check items that carry a planning label.** Find the ones that an earlier
+   release dispatched before you repair any label. A planning label does not
+   hold such an item. Harvest can set the next label, remove the planning label
+   and dispatch the next engine in the same tick. The labels do not show which
+   items these are, because dispatch writes the dispatch marker before it
+   changes the label. So an item under pipeline custody can still carry its
+   pickup label, such as `ai:available` or `ai:changes-requested`. For each item
+   under **PLANNING ITEMS**, whatever its other labels are, look for
+   `.claude/worktrees/issue-<N>/dispatch.json` or
+   `.claude/worktrees/pr-<N>/dispatch.json` on each machine and checkout that
+   runs the tick for the repository.
+   - If a marker exists and the operator did not mean that work to run, add
+     `ai:needs-human-decision` and change no other label on the item. The hold
+     stops the workflow: the tick does not advance the stage or remove the
+     planning label. It does not stop an engine that is already running. That
+     engine continues until it exits or until the tick stops it at its
+     dispatch deadline. The hold cannot undo an earlier push.
+   - If an item has an in-flight label (`ai:implementing`, `ai:reviewing`, or
+     `ai:fixing`) and no machine has its marker, confirm with the person who
+     picked it up by hand. The tick leaves a markerless in-flight item alone.
+   - An issue that carries a planning label and `ai:available` is no longer
+     dispatched. After the check above, repair each one that no machine holds
+     under a marker, by its planning label, as the
+     [PR guidelines](docs/guides/pr-guidelines.md#which-label-wins) describe.
+     On a Goal, keep `ai:goal` and remove `ai:available`. Remove `ai:planned`
+     only to start an approved issue, and decide on a draft's approval before
+     you remove `ai:proposed`.
 
-  The
-  [PR guidelines](docs/guides/pr-guidelines.md#check-custody-before-a-planning-label-repair)
-  give the full check.
-- An issue that carries a planning label and `ai:available` is no longer
-  dispatched. The status dashboard's **PLANNING ITEMS** section shows each such
-  item with all of its labels. After the check above, repair each one that no
-  machine holds under a marker, by its planning label, as the
-  [PR guidelines](docs/guides/pr-guidelines.md#which-label-wins) describe. On
-  a Goal, keep `ai:goal` and remove `ai:available`. Remove `ai:planned` only to
-  start an approved issue, and decide on a draft's approval before you remove
-  `ai:proposed`.
+   The
+   [PR guidelines](docs/guides/pr-guidelines.md#check-custody-before-a-planning-label-repair)
+   give the full check.
+8. **Adopt open pull requests that still need fixes.** 0.3.0 kept no ownership
+   record, so the fixer cannot rewrite a pull request that 0.3.0 opened, or one
+   that you opened. The tick moves such a pull request to
+   `ai:needs-human-decision` and names the command. To prevent this, check
+   each branch and run `pr-pipeline adopt pr:N` from the target checkout while
+   no tick or loop runs. Also adopt a pull request that comes from an
+   implementer that 0.3.0 started. If someone other than the operator added the
+   pickup label, remove the label and add it again as the operator.
+9. **On Linux, run `pr-pipeline preflight`.** It now detects a host that blocks
+   the reviewer sandbox. The tick does not run it for you.
+10. **Start the loop.** Optional: rerun `/pr-pipeline:setup` for each repository
+    to test and record the route of both writers. Do this before you use a Codex
+    writer. Without it, the tick only warns that the route is not tested.
 
 ## [0.3.0] - 2026-11-15
 
