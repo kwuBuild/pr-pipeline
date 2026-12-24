@@ -474,13 +474,9 @@ DEFINITION_OF_DONE_SKILL = pipeline.DEFINITION_OF_DONE_SKILL
 FIXER_SKILLS: tuple[str, ...] = (REVISION_HYGIENE_SKILL, DEFINITION_OF_DONE_SKILL)
 IMPLEMENTER_SKILLS: tuple[str, ...] = (DEFINITION_OF_DONE_SKILL,)
 
-# Ceiling on each governing document injected into a fixer prompt (the PR body,
-# and the linked issue contract as a whole). The documents are engine- and
-# human-authored with no size contract of their own, so the prompt states one.
-# Generous against the largest pair observed in practice (a body at
-# 12989 characters, its issue contract at 10414), and a cut is announced in the
-# text rather than silently swallowing a requirement.
-FIXER_CONTEXT_BUDGET = 20000
+# Inline limit in UTF-8 bytes per reviewer or fixer prompt value.
+# _write_pr_discussion supplies larger values in full through worktree files.
+FIXER_CONTEXT_BUDGET = 20_000
 
 _RESET_HINT_RE = re.compile(
     r"\bresets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)"
@@ -7763,9 +7759,8 @@ class PRBodyProvenance(NamedTuple):
             replacement must declare the same one outside code blocks.
         closes: Every closure :func:`_declared_closures` found in it. The
             replacement must declare exactly the same set.
-        truncated: Whether the inline PR-body excerpt was cut short. This
-            conservative replacement guard remains in place even when the
-            complete body is also supplied in the discussion file.
+        truncated: Whether dispatch supplied only part of the PR body.
+            Older dispatches could cut the copy supplied to the fixer.
     """
 
     digest: str
@@ -7824,8 +7819,8 @@ def _pr_body_provenance(body: str, *, truncated: bool) -> PRBodyProvenance | Non
     off for that PR.
 
     Args:
-        body: The PR body dispatch read, complete rather than bounded.
-        truncated: Whether the copy substituted into the prompt was cut short.
+        body: The complete PR body dispatch read.
+        truncated: Whether the fixer received only part of that body.
 
     Returns:
         The provenance, or ``None`` when the body declares no ``Closes #N``
@@ -12867,73 +12862,8 @@ def dispatch_fixers(
         )
 
 
-def _bounded_context(text: str, *, budget: int = FIXER_CONTEXT_BUDGET) -> str:
-    """Cap one injected document, announcing the cut in the text itself.
-
-    A silent truncation of a contract reads to the engine as a contract that
-    stops — the requirement past the cut looks absent rather than unread, which
-    is the failure the injection exists to prevent.
-
-    Args:
-        text: The document to bound.
-        budget: Maximum characters to keep.
-
-    Returns:
-        ``text`` unchanged when it fits, else its prefix plus a stated cut.
-    """
-    if len(text) <= budget:
-        return text
-    return (
-        f"{text[:budget]}\n\n[Truncated at {budget} characters. Treat anything "
-        "past this point as unread, not as absent.]"
-    )
-
-
-def _split_context_budget(lengths: Sequence[int], budget: int) -> list[int]:
-    """Divide one context budget across documents so none can starve another.
-
-    A single cap over the joined documents is spent in reading order, so one
-    oversized document consumes the whole budget and every later one disappears
-    — heading included. That is strictly worse than a cut: a cut says "unread"
-    about text whose start the engine can still see, while a dropped document
-    leaves no trace that it was ever linked, and the truncation notice cannot
-    name what it lost.
-
-    The split is shortest-first with the unused remainder rolled forward, so a
-    short document donates its slack instead of reserving an even share it
-    cannot spend. One short contract beside one long one therefore leaves the
-    long one nearly the whole budget, which a flat ``budget // n`` would have
-    taken away for nothing.
-
-    Args:
-        lengths: Character length of each document, in the order they render.
-        budget: Total characters available across all of them.
-
-    Returns:
-        One allowance per document, positionally aligned with ``lengths``.
-    """
-    allowances = [0] * len(lengths)
-    remaining = budget
-    shortest_first = sorted(range(len(lengths)), key=lambda index: lengths[index])
-    for rank, index in enumerate(shortest_first):
-        allowance = remaining // (len(lengths) - rank)
-        allowances[index] = allowance
-        remaining -= min(lengths[index], allowance)
-    return allowances
-
-
 class FixerPRContext(NamedTuple):
-    """The governing PR context one fixer dispatch reads before it spends.
-
-    Attributes:
-        body_block: The PR body, bounded for substitution into the prompt.
-        contract_block: Every linked issue's contract, bounded and headed.
-        body_provenance: What the harvest needs pinned about the *unbounded*
-            body to judge a replacement for it, or ``None`` when the body pins
-            nothing (see :func:`_pr_body_provenance`). Derived from the whole
-            body rather than the copy the engine was shown, because it has to
-            fingerprint what GitHub holds.
-    """
+    """Complete governing inputs and the snapshot used to check a replacement."""
 
     body_block: str
     contract_block: str
@@ -12941,44 +12871,24 @@ class FixerPRContext(NamedTuple):
 
 
 def _fixer_pr_context(discussion: dict) -> FixerPRContext:
-    """Render bounded excerpts and pin the full body from the same eligible view."""
+    """Preserve each nonempty body verbatim, including Markdown whitespace."""
     body = discussion["pr"]["body"]
-    contracts = [
-        (issue["repository"], issue["number"], issue["title"], issue["body"].strip())
-        for issue in discussion["issues"]
-    ]
-
-    # Every linked issue keeps its heading and an allowance of its own. The
-    # heading sits outside the allowance because it is what tells the engine the
-    # contract exists: a fixer can act on "issue #8 is here and cut short", and
-    # cannot act on an issue #8 that renders as nothing at all.
-    allowances = _split_context_budget(
-        [len(requirements) for _, _, _, requirements in contracts],
-        FIXER_CONTEXT_BUDGET,
-    )
-    blocks = [
-        f"### Issue {repository}#{number} — {title}\n\n"
-        f"{_bounded_context(requirements, budget=allowance) or '(this issue has an empty body)'}"
-        for (repository, number, title, requirements), allowance in zip(
-            contracts, allowances, strict=True,
+    blocks = []
+    for issue in discussion["issues"]:
+        requirements = issue["body"]
+        blocks.append(
+            f"### Issue {issue['repository']}#{issue['number']} — {issue['title']}\n\n"
+            + (requirements if requirements.strip() else "(this issue has an empty body)")
         )
-    ]
 
-    body_block = body.strip() or "(this PR has an empty body)"
     contract_block = "\n\n".join(blocks) or (
         "(GitHub reports no issue this PR closes, so there is no linked "
         "contract to re-read)"
     )
-    bounded_body = _bounded_context(body_block)
     return FixerPRContext(
-        body_block=bounded_body,
+        body_block=body if body.strip() else "(this PR has an empty body)",
         contract_block=contract_block,
-        # Pinned against the whole body and the *bounded* one together: the
-        # digest and closure contract describe what GitHub holds, and the
-        # truncation flag retains the existing guard on a shortened excerpt.
-        body_provenance=_pr_body_provenance(
-            body, truncated=bounded_body != body_block,
-        ),
+        body_provenance=_pr_body_provenance(body, truncated=False),
     )
 
 

@@ -207,28 +207,32 @@ the original timestamps. `tick._ordered_fixer_inputs` merges a separate list
 by publication time for selection and replay.
 
 Only after the records agree does `discussion_context.worker_view` prepare
-the discussion for excerpts, files and prompts. It binds governing sources to their
+the discussion for files and prompts. It binds governing sources to their
 qualified identities and the operator, checks the latest rename separately
 and projects eligible records and metadata. `pipeline.DiscussionPolicy`
 uses the resolved operator and reviewer list for both roles, fixer selection
 and pinned re-review input. Hold release and round counting still use complete
 controller history and stricter marker rules.
 
-`tick._write_pr_discussion` writes the complete eligible discussion into an ignored,
-uniquely named directory inside the stage worktree before launch. Large selected
-reports also move to files. A failed required read or write retains the pickup
-label for retry without launching. Existing scratch cleanup owns these files.
-`tick._fixer_pr_context` renders the bounded fixer excerpts and pins existing
-body provenance; review/report selection remains a separate authority path.
+`tick._fixer_pr_context` supplies the full PR body and joins the complete
+issue contracts under their qualified headings. Before launch,
+`tick._write_pr_discussion` writes the eligible discussion to an ignored,
+uniquely named directory in the stage worktree. It writes each prompt value
+over `FIXER_CONTEXT_BUDGET` UTF-8 bytes to a separate file there. A failed
+required read or write retains the pickup label for retry without launching.
+Existing scratch cleanup owns these files. Review and report selection
+remain separate.
 The [governing-context contract](../../skills/tick/README.md#governing-context-the-fixer-is-handed)
 owns the source, ordering, pagination, file, authority and retry rules.
 
-The same dispatch read also pins the marker's `pr_body` provenance block — the
-body's digest, the closure contract it declares, and whether its inline excerpt
-was truncated — which is what lets the fixer hand a **replacement PR body** back. It
-is instructed to leave `gh` writes to the controller: after its final local commit it writes `.pr-body-revision.md` in its
+When the PR declares a primary issue, dispatch pins its body digest and
+closure contract in the marker's `pr_body` block with `truncated: false`.
+`tick._fixer_body_revision` still withholds a **replacement PR body** if an
+older marker records `truncated: true` for a partial copy.
+
+After its final local commit the fixer can write `.pr-body-revision.md` in its
 worktree root under a two-line envelope (`pr-body-revision: <dispatch_id>`, then
-`pr-body-revision-head: <candidate OID>`), and the harvest checks the envelope, the
+`pr-body-revision-head: <candidate OID>`). The controller checks the envelope, the
 shared [PR report contract](../../skills/tick/lib/prompts/pr-body-contract.md)
 and the live body against the pinned digest. A missing or fenced primary
 reference receives a marked controller header using the pinned issue, while

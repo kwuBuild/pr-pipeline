@@ -1159,7 +1159,10 @@ def test_fixer_cli_uses_pinned_protocol_and_full_finding_snapshot(tmp_path, orig
 def test_real_fixer_launch_pins_protocol_through_adapter_and_reviewer_handoff(report_repo, original, report, engine):
     root, env = report_repo
     prepare_fixer(root, env, original, engine=engine)
-    (root / "live-body").write_text(STALE_PR_BODY)
+    # Revise a line beyond the inline limit using this dispatch's own marker.
+    body = REVISED_PR_BODY + "\n## Additional context\n\n" + "Evidence line.\n" * 1500 + "Stale tail."
+    replacement = body.replace("Stale tail.", "Updated tail.")
+    (root / "live-body").write_text(body)
     followup = dict(report, verdict="ready_for_human", findings=[])
     if engine == "codex":
         # Reuse the same authored report via the Codex final-message adapter.
@@ -1189,7 +1192,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "outpu
     assert authored["dispatch_id"] == marker["dispatch_id"]
     assert not (root / "published-head").exists()
     (worktree / ".pr-body-revision.md").write_text(fixer_revision_file(
-        REVISED_PR_BODY, dispatch_id=marker["dispatch_id"], head=authored["published_head"]))
+        replacement, dispatch_id=marker["dispatch_id"], head=authored["published_head"]))
     install_reviewer_shim(root, env, followup)
     assert marker["engine"] == engine
     assert marker["review_handoff"] == pipeline.review_reports.handoff(original)
@@ -1197,7 +1200,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "outpu
     run_report_tick(root, env)
     published = json.loads((root / "reports.json").read_text())
     assert (root / "published-head").read_text() == authored["published_head"]
-    assert (root / "live-body").read_text().strip() == REVISED_PR_BODY.strip()
+    assert (root / "live-body").read_text().strip() == replacement
+    assert marker["pr_body"]["truncated"] is False
     assert len(published) == 2
     assert "complete evidence " * 300 in published[-1]
     wait_for_artifact(root / "reviewer-argv.json")

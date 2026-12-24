@@ -39,8 +39,8 @@ pytestmark = pytest.mark.usefixtures("managed_fixer_target")
 def existing_dispatch_sources(monkeypatch):
     """Adapt the older launch fixtures at the acquisition boundary.
 
-    These tests focus on custody, grants, report selection and bounded prompt
-    excerpts. test_discussion_context and test_fixer_context exercise the real
+    These tests focus on custody, grants, report selection and prompt inputs.
+    test_discussion_context and test_fixer_context exercise the real
     acquisition with paginated GraphQL payloads and subprocess CLI shims.
     """
     import tick
@@ -4586,107 +4586,36 @@ def test_dispatch_one_fixer_retains_custody_on_a_malformed_pr_payload(
     relabel_mock.assert_not_called()
 
 
-def test_dispatch_one_fixer_prompt_announces_a_truncated_context(
-    tmp_path: Path,
-) -> None:
-    """An oversized document must be cut visibly, not silently.
+def test_dispatch_one_fixer_supplies_the_full_long_body_by_file(tmp_path: Path) -> None:
+    body = "## Summary\nCloses #7\n\n" + "Evidence line.\n" * 1500 + "Final detail.  \n"
+    prompt = render_fixer_prompt(tmp_path, pr_body=body)
 
-    A contract that just stops reads as a contract with fewer requirements —
-    which is the same defect as not injecting it at all, with a receipt.
-    """
-    import tick  # type: ignore[import-untyped]
+    worktree = tmp_path / "worktrees/pr-42"
+    raw = (worktree / "prompt.txt").read_text()
+    assert "Read the full pr_body from" in raw
+    assert "Evidence line." not in raw
+    assert body in prompt
+    assert json.loads((worktree / "dispatch.json").read_text())["pr_body"]["truncated"] is False
 
-    oversized = "## Summary\n" + ("requirement line\n" * 4000)
-    assert len(oversized) > tick.FIXER_CONTEXT_BUDGET
 
-    prompt = render_fixer_prompt(tmp_path, pr_body=oversized)
+def test_dispatch_one_fixer_supplies_every_linked_contract_by_file(tmp_path: Path) -> None:
+    """A long issue must keep its tail and leave every later issue intact."""
+    first = "First requirement.\n" * 1200 + "First tail.\n"
+    last = "    Indented example.\n" * 1000 + "Last tail."
+    prompt = render_fixer_prompt(tmp_path, issues=[
+        {"number": 7, "title": "First", "body": first},
+        {"number": 8, "title": "Short", "body": "One line."},
+        {"number": 9, "title": "Last", "body": last},
+    ])
 
+    raw = (tmp_path / "worktrees/pr-42/prompt.txt").read_text()
+    assert "Read the full issue_contract from" in raw
+    assert "First requirement." not in raw and "Indented example." not in raw
     assert (
-        f"[Truncated at {tick.FIXER_CONTEXT_BUDGET} characters. Treat anything "
-        "past this point as unread, not as absent.]"
-    ) in prompt, f"an oversized PR body was cut without saying so: {prompt[:2000]}"
-
-
-def test_dispatch_one_fixer_prompt_represents_every_linked_issue(
-    tmp_path: Path,
-) -> None:
-    """An oversized early contract must not erase a later one.
-
-    Every linked issue lands in one substitution, so a single cap over the
-    joined block spends the whole budget on the first contract and drops the
-    rest — heading included. That failure is worse than truncation: a cut says
-    "unread" about text the engine can see the start of, while a dropped issue
-    leaves no trace that a second contract was ever linked, and a fixer cannot
-    satisfy a requirement it was never told exists.
-
-    The budget still has to hold, so the oversized contract is cut rather than
-    admitted whole.
-    """
-    import tick  # type: ignore[import-untyped]
-
-    prompt = render_fixer_prompt(
-        tmp_path,
-        issues=[
-            {
-                "number": 7,
-                "title": "feat: the oversized first contract",
-                "body": "F" * (tick.FIXER_CONTEXT_BUDGET * 2),
-            },
-            {
-                "number": 8,
-                "title": "fix: the contract that must survive",
-                "body": "## Scope\n1. SECOND-CONTRACT-REQUIREMENT holds.\n",
-            },
-        ],
-    )
-
-    assert "### Issue test-owner/test-repo#8 — fix: the contract that must survive" in prompt, (
-        "a later linked issue lost its heading, so the fixer cannot tell the "
-        f"contract exists at all: {prompt[-2000:]}"
-    )
-    assert "SECOND-CONTRACT-REQUIREMENT" in prompt, (
-        f"a later linked issue's requirements were dropped: {prompt[-2000:]}"
-    )
-    assert "### Issue test-owner/test-repo#7 — feat: the oversized first contract" in prompt, (
-        "the first contract lost its heading to the fair-share split"
-    )
-    assert prompt.count("F") <= tick.FIXER_CONTEXT_BUDGET, (
-        "the oversized contract was admitted whole, so the fix bought room by "
-        "dropping the budget rather than by sharing it"
-    )
-
-
-def test_dispatch_one_fixer_prompt_lets_a_short_contract_donate_its_share(
-    tmp_path: Path,
-) -> None:
-    """Reserving an even share would cut a contract that had room to spare.
-
-    A flat ``budget // n`` fixes the starvation but pays for it everywhere else:
-    the ordinary two-issue PR, where one contract is a paragraph, would halve
-    the long one for nothing. The short contract keeps only what it uses and the
-    remainder rolls forward, so guaranteeing the second issue a place costs the
-    first almost nothing.
-    """
-    import tick  # type: ignore[import-untyped]
-
-    prompt = render_fixer_prompt(
-        tmp_path,
-        issues=[
-            {
-                "number": 7,
-                "title": "feat: the long contract",
-                "body": "F" * (tick.FIXER_CONTEXT_BUDGET * 2),
-            },
-            {"number": 8, "title": "fix: a one-line contract", "body": "One line."},
-        ],
-    )
-
-    assert "One line." in prompt, "the short contract was cut to fund the long one"
-    assert prompt.count("F") > tick.FIXER_CONTEXT_BUDGET * 9 // 10, (
-        "a one-line contract reserved a share it cannot spend, so the long "
-        f"contract lost most of the budget to it: kept {prompt.count('F')} of "
-        f"{tick.FIXER_CONTEXT_BUDGET}"
-    )
+        f"### Issue test-owner/test-repo#7 — First\n\n{first}\n\n"
+        "### Issue test-owner/test-repo#8 — Short\n\nOne line.\n\n"
+        f"### Issue test-owner/test-repo#9 — Last\n\n{last}"
+    ) in prompt
 
 
 def test_fixer_prompt_allows_reasoned_no_change_without_a_push(tmp_path: Path) -> None:
@@ -6726,7 +6655,7 @@ def render_fixer_prompt(
     popen.assert_called_once()
     worktree = wt_root / f"pr-{pr_number}"
     prompt = (worktree / "prompt.txt").read_text()
-    # Consume the referenced excerpt/report files as the prompt requires. Full
+    # Consume the referenced prompt files as the prompt requires. Full
     # discussion-file consumption is proved separately through real engines.
     for source in worktree.glob(".pr-pipeline-context-*/*.json"):
         if source.name == "discussion.json":

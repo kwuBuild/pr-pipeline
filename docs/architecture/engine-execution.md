@@ -297,9 +297,9 @@ control field and the evidence required by that stage before publication.
   with pinned finding references and report/comment digests
 - Fresh PR and governing issue bodies and complete eligible discussion under the
   [governing-context contract](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
-  Full text lives in ignored worktree files; inline excerpts retain the existing
-  budget. The PR-body provenance block still pins the raw body's digest, declared
-  closures and whether its inline excerpt was truncated
+  The controller supplies large prompt values in full through ignored worktree
+  files. When it can pin the primary issue, the PR-body provenance block records
+  the body's digest, declared closures and `truncated: false`
 - The filename, the dispatch-bound stamp line, and the head-stamp prefix for an
   optional replacement PR body (see the PR-body revision contract below)
 - The full staged diff, base SHA and original PR head for comparison
@@ -346,9 +346,9 @@ shape as the implementer's `.pr-body.md`:
   unreadable live body withholds the replacement outright, because judging the
   candidate on its sections would publish "malformed body" about a body that is
   fine.
-- A revision is withheld when the PR-body excerpt was truncated. This remains
-  a conservative publication guard even though the full source is now available
-  in the discussion file; this change does not relax replacement authority.
+- Harvest withholds a revision when `pr_body.truncated` is true. An older
+  dispatch could give the fixer only part of the body, leaving it unable to
+  account for the rest in a replacement.
 - The closure contract comes from the body, not from `closingIssuesReferences`:
   the replacement must open `## Summary` with the same `Closes #N` and declare
   exactly the same set of closing directives anywhere in the body. Merging acts
