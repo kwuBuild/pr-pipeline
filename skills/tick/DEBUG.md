@@ -45,9 +45,9 @@ loop smoke scenarios remain in issue #34.
 10. **Targeted ticks do not mutate unrelated work** — admission still counts
     every engine this machine launched, but HARVEST, stale-label reconciliation, and
     DISPATCH side effects remain scoped to the requested issue or PR. An `--only`
-    list is different by design: it bounds new launches only, and HARVEST,
-    stale reconciliation, and occupancy stay global, so unlisted engines are
-    still harvested and relabeled.
+    list bounds new launches. HARVEST, stale reconciliation and occupancy
+    stay global, so the tick still harvests and relabels unlisted engines.
+    Both modes skip [Goal closure](README.md#goal-closure).
 11. **Successful reads still validate shape** — authoritative admission queries
     must return lists of positive integer item numbers. A malformed exit-zero
     response skips dispatch exactly like a transport failure.

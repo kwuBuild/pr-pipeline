@@ -171,12 +171,10 @@ _CARVE_OUT_CLOSER = "#pipeline-label-authority)"
 # tick cannot read a result from it — which is the whole of what stays silent.
 _ORDERING_SCOPE = "reports an engine result, or fires before one was launched"
 
-# The tick's entire publishing surface. Only these two functions may run
-# `gh <entity> comment`: reviews and limit notices use authenticated PR
-# history for replay. Everything else goes through the receipted helper
-# under one of the kinds below. Every other route to a terminal label is silent.
+# Reviews and limit notices use PR history for replay. Goal closure uses
+# issue history. The remaining posts use one of the local receipts below.
 _PUBLISH_HELPER = "_post_harvest_comment"
-_COMMENT_POSTING_FUNCTIONS = frozenset({"_post_review_comment", _PUBLISH_HELPER})
+_COMMENT_POSTING_FUNCTIONS = frozenset({"_post_review_comment", "_close_goal", _PUBLISH_HELPER})
 _PUBLISHED_COMMENT_KINDS = frozenset({
     "_FIX_COMMENT_KIND",  # implementer escalate, fixer recheck/escalate
     "_CAP_COMMENT_KIND",  # attempt cap
@@ -301,10 +299,15 @@ class _OrderingSurface(NamedTuple):
 # it. Each surface stated the rule independently, which is how they drifted
 # apart: correcting one leaves the other two teaching the superseded version.
 # They live in one table so the whole-file checks and the section slice cannot
-# disagree about which documents are ordering surfaces. The operator README
-# states the bound without symbol names on purpose — its reader is an operator,
-# not someone reading `tick.py`.
+# disagree about which documents are ordering surfaces.
 _ORDERING_SURFACES: tuple[_OrderingSurface, ...] = (
+    _OrderingSurface(
+        name="control-plane.md",
+        path=REPO_ROOT / "docs/architecture/control-plane.md",
+        section_start="## Publication ordering",
+        section_end="## Publication durability",
+        names_members=True,
+    ),
     _OrderingSurface(
         name="README.md",
         path=README,
@@ -1093,8 +1096,8 @@ def test_publication_ordering_docs_define_the_silent_set_by_complement() -> None
         )
 
 
-def test_tick_publishes_from_only_two_places() -> None:
-    """``gh <entity> comment`` may only be reached from the two documented sites.
+def test_tick_publishes_only_from_documented_sites() -> None:
+    """``gh <entity> comment`` may only be reached from the documented sites.
 
     This is the executable half of
     :func:`test_publication_ordering_docs_define_the_silent_set_by_complement`.
@@ -1120,9 +1123,9 @@ def test_publication_ordering_docs_state_the_ast_derived_publishing_bound() -> N
     """The cardinality the surfaces state must come from ``tick.py``, not a count.
 
     The complement rule is only worth what its bound is worth, and each surface
-    spells that bound out in prose ("exactly two functions run ``gh … comment``").
+    spells that bound out in prose ("exactly three functions run ``gh … comment``").
     Nothing tied that number to the source. Growing the publishing set fails
-    :func:`test_tick_publishes_from_only_two_places`, whose fix is to widen
+    :func:`test_tick_publishes_only_from_documented_sites`, whose fix is to widen
     ``_COMMENT_POSTING_FUNCTIONS`` — and once widened, all three surfaces go
     green again while still claiming a bound the source no longer has. So the
     phrase is derived from the AST here, and a widened bound cannot be resolved
@@ -1133,9 +1136,8 @@ def test_publication_ordering_docs_state_the_ast_derived_publishing_bound() -> N
     functions elsewhere for unrelated reasons, and a whole-file scan reads those
     mentions as the ordering surface naming its publishing set.
 
-    Which surfaces carry the names is declared, not inferred. The internals
-    reference names the symbols; the operator README states the bound without
-    them. Inferring it from what a surface happens to name is what let a rename of
+    Which surfaces carry the names is declared, not inferred.
+    Inferring it from what a surface happens to name is what let a rename of
     *every* posting function pass: the docs named none of the new symbols, so a
     "names none" surface was read as a surface that never names them. Declaring
     the bearers makes the stale document the failure it is.

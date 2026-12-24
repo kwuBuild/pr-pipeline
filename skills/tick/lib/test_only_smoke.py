@@ -463,6 +463,8 @@ with (root / "calls.jsonl").open("a") as log:
     log.write(json.dumps(["gh", *a]) + "\\n")
 state_path = root / "items.json"
 state = json.loads(state_path.read_text())
+goal_path = root / "goals.json"
+goals = json.loads(goal_path.read_text()) if goal_path.exists() else {}
 
 def item(kind, number):
     labels = state.get(f"{kind}:{number}")
@@ -480,6 +482,73 @@ if a == ["--version"]:
     print("gh version 2.75.0"); sys.exit(0)
 elif a[0] == "api" and "/labels?" in a[1]:
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]
+elif a[:2] == ["api", "graphql"] and any("subIssues(" in arg for arg in a):
+    variables = dict(arg.split("=", 1) for arg in a if "=" in arg)
+    assert a[2:4] == ["--hostname", "github.com"]
+    assert variables["owner"] == "example" and variables["name"] == "loop"
+    query = variables["query"]
+    assert "labels(first: 100)" in query and "subIssuesSummary { total }" in query
+    if "number" in variables:
+        assert "issue(number: $number)" in query and "totalCount" in query
+        issue = goals[variables["number"]]
+        issue.update(issue.get("onRead", {}))
+        comments = issue["comments"]
+        selected = {"totalCount": comments["totalCount"]}
+        if "comments(last: 1)" in query:
+            selected["nodes"] = comments["nodes"][-1:]
+        else:
+            assert "comments(first: 1)" in query
+        payload = {"issue": {**issue, "comments": selected}}
+    else:
+        if os.environ.get("FAIL_GOAL") == "scan":
+            sys.exit(1)
+        assert variables["login"] == "test-owner"
+        assert "createdBy: $login" in query and "states: [OPEN]" in query
+        nodes = [g for g in goals.values() if g["state"] == "OPEN"]
+        start = int(variables.get("cursor", 0))
+        payload = {"issues": {"nodes": nodes[start:start+100], "totalCount": len(nodes),
+                              "pageInfo": {"hasNextPage": start+100 < len(nodes),
+                                           "endCursor": str(start+100)}}}
+    result = {"data": {"repository": payload}}
+    if "receipt" in variables:
+        assert "node(id: $receipt)" in query and "... on IssueComment" in query
+        result["data"]["node"] = next((c for c in comments["nodes"]
+                                       if c["id"] == variables["receipt"]), None)
+elif a[:2] == ["api", "graphql"] and any("updateIssueComment(" in arg for arg in a):
+    variables = dict(arg.split("=", 1) for arg in a if "=" in arg)
+    assert a[2:4] == ["--hostname", "github.com"]
+    assert "updateIssueComment(input: {id: $id, body: $body})" in variables["query"]
+    [(issue, comment)] = [(g, c) for g in goals.values() for c in g["comments"]["nodes"]
+                          if c["id"] == variables["id"]]
+    assert comment["viewerDidAuthor"] is True
+    if os.environ.get("FAIL_GOAL") == "edit":
+        sys.exit(1)
+    comment["body"] = variables["body"]
+    issue.update(issue.get("afterEdit", {}))
+    goal_path.write_text(json.dumps(goals))
+    if os.environ.get("FAIL_GOAL") == "edit-response":
+        sys.exit(1)
+    result = {"data": {"updateIssueComment": {"issueComment": comment}}}
+elif a[:2] == ["api", "graphql"] and any("viewerDidAuthor" in arg for arg in a):
+    issue = next(g for g in goals.values() if "id=" + g["id"] in a)
+    result = {"data": {"node": {"comments": issue["comments"]}}}
+elif a[:2] in (["issue", "comment"], ["issue", "close"]) and a[2] in goals:
+    issue = goals[a[2]]
+    if a[1] == "comment":
+        comments = issue["comments"]
+        comments["totalCount"] += 1
+        comments["pageInfo"]["endCursor"] = "end"
+        comments["nodes"].append({"id": f"IC_{a[2]}_{comments['totalCount']}",
+                                  "viewerDidAuthor": True, "body": a[a.index("--body") + 1]})
+        issue.update(issue.get("afterComment", {}))
+    else:
+        if os.environ.get("FAIL_GOAL") == "close":
+            sys.exit(1)
+        issue["state"] = "CLOSED"
+    goal_path.write_text(json.dumps(goals))
+    if os.environ.get("FAIL_GOAL") == "comment-response":
+        sys.exit(1)
+    sys.exit(0)
 elif a[:2] in (["issue", "list"], ["pr", "list"]):
     label = a[a.index("--label") + 1]
     result = [item(a[0], int(key.split(":")[1])) for key, labels in sorted(state.items())

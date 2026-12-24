@@ -459,7 +459,7 @@ the ambiguous-marker path leaves one on disk by definition, where a mid-retry
 harvest may be counting into the same file, and clearing would reset that budget
 and delay its own cap-based cleanup of the scratch just retained.
 
-What publishes is bounded; what stays silent is its complement. Exactly two
+What publishes is bounded; what stays silent is its complement. Exactly three
 functions run `gh <entity> comment`. `_post_review_comment` publishes verdicts
 and separate review-limit notices. Reviewer harvest checks the round token
 before posting the verdict. Both reviewer harvest and fixer admission check
@@ -468,13 +468,15 @@ the reviewer dispatch or selected fixer source, plus the observed count and
 limit. A retry can recover a missing notice after the review already landed.
 The [operator guide](../../skills/tick/README.md#escalation-publication-coverage)
 describes both retry bounds. The second publisher is
-`_post_harvest_comment` (everything else, under `fix-comment`, `cap-escalation`,
-`transient-escalation`, or `dispatch-escalation`). **Every other terminal
+`_post_harvest_comment` (engine outcomes and escalations under `fix-comment`,
+`cap-escalation`, `transient-escalation`, or `dispatch-escalation`).
+`_close_goal` posts or corrects the [sub-issue list](#goal-closure) before closing the issue.
+**Every other terminal
 transition publishes nothing.** The silent set is stated this way round because
 enumerating it failed three times (counted as four, then six, then hand-named as
 four, each an undercount): it is large, spans reconcile, harvest, and dispatch,
-and was maintained by hand in three documents. The publishing side is two call
-sites, pinned by `test_tick_publishes_from_only_two_places`; the escalating side
+and was maintained by hand in three documents. The publishing sites are
+pinned by `test_tick_publishes_only_from_documented_sites`. The escalating side
 is a census pinned by
 `test_every_needs_human_transition_is_a_recorded_decision`, so a new route to the
 hold label fails until someone records whether it explains itself. That census
@@ -1083,6 +1085,41 @@ pipeline-state rows then omit the planning labels. The raw label sections remain
 usable without Python, and then keep the planning labels; classification or
 GitHub read failures render as unavailable, never as no parked or planning
 items. Status remains read-only.
+
+### Goal closure
+
+`tick._run_tick_body` calls `_close_completed_goals` at the start of full-queue
+DISPATCH, before engine selection. It has no role in admission or cadence.
+The [operator guide](../../skills/tick/README.md#goal-closure) describes the
+decision and scope.
+
+1. `_goal_queue` reads open issues by the configured login in GraphQL pages of
+   100. It checks the total and unique issue numbers before any write can
+   move the page boundaries. Each issue includes up to 100 labels and 100
+   sub-issues. `_closed_goal_children` checks the author, state, holds and
+   both connections. The unique repository-qualified sub-issues must match
+   both `totalCount` and `subIssuesSummary.total`. A partial list cannot
+   establish completion. Only `state` determines whether a child is closed.
+2. `_close_goal` builds a sorted list of repository-qualified references.
+   It reads all comment pages through `discussion_context.pages`.
+   `_goal_receipt` looks for the first line `<!-- pr-pipeline:goal-close -->`
+   on a comment by the authenticated account. With no such comment, the tick
+   posts the list with `gh issue comment`. Multiple matches, a missing list
+   or text outside the generated format stop the attempt.
+3. On retry the tick compares the marked body with the current list. If the
+   list differs, it rereads the original comment by node ID and checks that
+   its author and body still match the history. It uses `updateIssueComment`
+   to correct that ID and verifies the returned ID, author and body.
+4. Before each write the tick rereads the Goal and checks its identity,
+   eligibility, child set and expected comment count. The read before
+   `gh issue close --reason completed` also verifies the authenticated list
+   in the newest comment for a fresh post or at the original ID for a retry.
+   No write changes a label.
+
+A failed check or write logs `goal_close_failed`. The next full tick reads
+the open Goal again and can reuse a post or edit that landed before the
+process stopped. This requires the same GitHub account and a visible marker.
+A change between the last read and a write can still race that write.
 
 ## Source references
 

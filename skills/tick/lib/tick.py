@@ -3612,7 +3612,7 @@ class TickLog:
         Args:
             pr: PR/issue number, or ``None`` for summary entries.
             phase: ``"harvest"`` or ``"dispatch"``.
-            stage: ``"review"``, ``"implement"``, or ``"fix"``.
+            stage: ``"review"``, ``"implement"``, ``"fix"``, or ``"goal"``.
             action: The reconcile/harvest/dispatch action taken.
             reason: Human-readable explanation.
             engine: The engine value (``"claude"``, ``"claude-ds"``,
@@ -11730,6 +11730,228 @@ def _dispatch_one_reviewer(
         )
 
 
+# --- Full-queue Goal closure ---
+
+
+_GOAL_FIELDS = """
+    id number state author { login }
+    labels(first: 100) { totalCount pageInfo { hasNextPage } nodes { name } }
+    subIssuesSummary { total }
+    subIssues(first: 100) {
+        totalCount pageInfo { hasNextPage }
+        nodes { number state repository { nameWithOwner } }
+    }
+"""
+_GOAL_QUEUE_QUERY = """query(
+    $owner: String!, $name: String!, $login: String!, $cursor: String
+) {
+    repository(owner: $owner, name: $name) {
+        issues(first: 100, after: $cursor, filterBy: {createdBy: $login, states: [OPEN]}) {
+            totalCount pageInfo { hasNextPage endCursor }
+            nodes { %s }
+        }
+    }
+}""" % _GOAL_FIELDS
+_GOAL_RECHECK = """
+    repository(owner: $owner, name: $name) {
+        issue(number: $number) {
+            %s
+            comments(last: 1) { totalCount nodes { id body viewerDidAuthor } }
+        }
+    }
+""" % _GOAL_FIELDS
+_GOAL_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+    %s
+}""" % _GOAL_RECHECK
+_GOAL_RECEIPT_QUERY = """query($owner: String!, $name: String!, $number: Int!, $receipt: ID!) {
+    %s
+    node(id: $receipt) { ... on IssueComment { id body viewerDidAuthor } }
+}""" % _GOAL_RECHECK
+_UPDATE_GOAL_COMMENT = """mutation($id: ID!, $body: String!) {
+    updateIssueComment(input: {id: $id, body: $body}) {
+        issueComment { id body viewerDidAuthor }
+    }
+}"""
+_GOAL_COMMENT_MARKER = "<!-- pr-pipeline:goal-close -->"
+_GOAL_COMMENT_HEADER = _GOAL_COMMENT_MARKER + "\nAll sub-issues are closed.\n\n"
+
+
+def _goal_queue() -> list[dict]:
+    """Finish the bounded scan before closing anything that could move a page."""
+    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
+    variables: dict[str, object] = dict(owner=owner, name=name, login=TRUSTED_REVIEW_AUTHOR)
+    issues: dict[int, dict] = {}
+    total = None
+    while True:
+        data = discussion_context.request(gh_json, _GOAL_QUEUE_QUERY, variables, "Goal queue")
+        page = data["repository"]["issues"]
+        nodes, info, count = page["nodes"], page["pageInfo"], page["totalCount"]
+        if (type(count) is not int or count < 0 or (total is not None and count != total)
+                or not isinstance(nodes, list) or len(nodes) > 100):
+            raise ValueError("invalid or changing Goal queue")
+        total = count
+        for issue in nodes:
+            number = issue["number"]
+            if not _is_positive_int(number) or number in issues:
+                raise ValueError("invalid or duplicate issue number")
+            issues[number] = issue
+        if len(issues) == total and info["hasNextPage"] is False:
+            return list(issues.values())
+        cursor = info["endCursor"]
+        if (len(issues) >= total or len(nodes) != 100 or info["hasNextPage"] is not True
+                or not isinstance(cursor, str) or not cursor or cursor == variables.get("cursor")):
+            raise ValueError("incomplete Goal queue")
+        variables["cursor"] = cursor
+
+
+def _goal_nodes(connection: dict) -> list[dict]:
+    """Reject partial nested connections, including a truncated hold label."""
+    nodes, count = connection["nodes"], connection["totalCount"]
+    if (not isinstance(nodes, list) or type(count) is not int or len(nodes) != count
+            or count > 100 or connection["pageInfo"]["hasNextPage"] is not False):
+        raise ValueError("incomplete Goal connection")
+    return nodes
+
+
+def _closed_goal_children(issue: dict) -> list[str]:
+    """Return qualified references only for a complete, unheld Goal."""
+    if issue["state"] != "OPEN" or not pipeline.trusted_issue_candidate(
+        issue, trusted_author=TRUSTED_REVIEW_AUTHOR,
+    ):
+        return []
+    labels = [node["name"] for node in _goal_nodes(issue["labels"])]
+    if (not all(isinstance(label, str) and label for label in labels)
+            or len(set(labels)) != len(labels)):
+        raise ValueError("invalid Goal labels")
+    if pipeline.HOLD_LABELS.intersection(labels):
+        return []
+    # Nonempty membership establishes a Goal even without ai:goal. A label
+    # alone can never justify closing an empty container.
+    children = _goal_nodes(issue["subIssues"])
+    total = issue["subIssuesSummary"]["total"]
+    if type(total) is not int or total != len(children):
+        raise ValueError("incomplete sub-issue list")
+    seen = {(TRUSTED_HEAD_REPO.lower(), issue["number"])}
+    refs = []
+    for child in children:
+        if child["state"] != "CLOSED":
+            return []
+        repo = discussion_context.repository_name(child["repository"]["nameWithOwner"])
+        number = child["number"]
+        if not _is_positive_int(number) or (repo.lower(), number) in seen:
+            raise ValueError("invalid or duplicate sub-issue")
+        seen.add((repo.lower(), number))
+        refs.append(f"{repo}#{number}")
+    return sorted(refs)
+
+
+def _goal_receipt(comments: list[dict]) -> dict | None:
+    """Only a single controller list can be reused or safely edited in place."""
+    receipt = None
+    for comment in comments:
+        if type(comment["viewerDidAuthor"]) is not bool or not isinstance(comment["body"], str):
+            raise ValueError("invalid Goal comment")
+        first_line = comment["body"].partition("\n")[0].rstrip("\r")
+        if not comment["viewerDidAuthor"] or first_line != _GOAL_COMMENT_MARKER:
+            continue
+        text = comment["body"].replace("\r\n", "\n")
+        if receipt is not None or not text.startswith(_GOAL_COMMENT_HEADER):
+            raise ValueError("ambiguous or edited Goal comment")
+        for line in text.removeprefix(_GOAL_COMMENT_HEADER).split("\n"):
+            match = re.fullmatch(r"- ([^#]+)#[1-9][0-9]*", line)
+            if not match:
+                raise ValueError("unrecognized Goal list")
+            discussion_context.repository_name(match[1])
+        receipt = comment
+    return receipt
+
+
+def _check_goal_comment(comment: dict, expected_id: str | None, expected_body: str) -> None:
+    """A new post must have an identity. A retry must retain the original one."""
+    identity = comment["id"]
+    if (not isinstance(identity, str) or not identity
+            or (expected_id is not None and identity != expected_id)
+            or comment["viewerDidAuthor"] is not True or comment["body"] != expected_body):
+        raise ValueError("Goal comment changed or unconfirmed")
+
+
+def _close_goal(issue: dict, children: list[str]) -> None:
+    """Reconcile the marked list with live membership before closing the Goal."""
+    number, identity = issue["number"], issue["id"]
+    if not isinstance(identity, str) or not identity:
+        raise ValueError("missing Goal identity")
+    comments = discussion_context.pages(
+        gh_json, identity, "Issue", "comments", "id body viewerDidAuthor",
+    )
+    receipt = _goal_receipt(comments)
+    body = _GOAL_COMMENT_HEADER + "\n".join(f"- {ref}" for ref in children)
+
+    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
+    variables: dict[str, object] = dict(owner=owner, name=name, number=number)
+    receipt_id = receipt["id"] if receipt is not None else None
+    query = _GOAL_QUERY
+    if receipt_id is not None:
+        variables["receipt"] = receipt_id
+        query = _GOAL_RECEIPT_QUERY
+
+    def recheck(expected_comments: int, expected_body: str | None) -> None:
+        data = discussion_context.request(gh_json, query, variables, "Goal")
+        current = data["repository"]["issue"]
+        count = current["comments"]["totalCount"]
+        if (current["id"] != identity or not _is_positive_int(current["number"])
+                or current["number"] != number or _closed_goal_children(current) != children
+                or type(count) is not int or count != expected_comments):
+            raise ValueError("Goal or discussion changed")
+        if expected_body is None:
+            return
+        # A fresh post is last. A retry may have later, unrelated replies.
+        if receipt_id is None:
+            [comment] = current["comments"]["nodes"]
+        else:
+            comment = data["node"]
+        _check_goal_comment(comment, receipt_id, expected_body)
+
+    if receipt is None:
+        recheck(len(comments), None)
+        gh("issue", "comment", str(number), "--body", body)
+        recheck(len(comments) + 1, body)
+    else:
+        recheck(len(comments), receipt["body"])
+        if receipt["body"].replace("\r\n", "\n") != body:
+            data = discussion_context.request(
+                gh_json, _UPDATE_GOAL_COMMENT, dict(id=receipt_id, body=body), "Goal comment",
+            )
+            _check_goal_comment(data["updateIssueComment"]["issueComment"], receipt_id, body)
+            recheck(len(comments), body)
+    gh("issue", "close", str(number), "--reason", "completed")
+
+
+def _close_completed_goals(tick_log: TickLog | None) -> None:
+    """A failed Goal read or write waits for another full tick without pacing it."""
+    errors = (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError)
+    try:
+        issues = _goal_queue()
+    except errors:
+        if tick_log:
+            tick_log.log(pr=None, phase="dispatch", stage="goal", action="goal_close_failed",
+                         reason="could not read the open issue queue")
+        return
+    for issue in issues:
+        try:
+            children = _closed_goal_children(issue)
+            if not children:
+                continue
+            _close_goal(issue, children)
+        except errors:
+            if tick_log:
+                tick_log.log(pr=issue["number"], phase="dispatch", stage="goal",
+                             action="goal_close_failed", reason="Goal changed or GitHub read/write failed")
+        else:
+            if tick_log:
+                tick_log.log(pr=issue["number"], phase="dispatch", stage="goal",
+                             action="goal_closed", reason="all sub-issues closed")
+
+
 def _log_filtered_issue_count(available: list[object], tick_log: TickLog) -> None:
     """Surface excluded issues using one bounded number-only read.
 
@@ -13926,8 +14148,8 @@ def main(
     Args:
         target: Optional targeting argument (``"pr:N"``, ``"#N"``).
         only: Optional ordered dispatch list (``"#598,pr:660"``). It bounds
-            new launches only; HARVEST, stale reconciliation, and occupancy
-            stay global. Empty means no list. Mutually exclusive with
+            new launches and skips Goal closure. HARVEST, stale reconciliation,
+            and occupancy stay global. Empty means no list. Mutually exclusive with
             ``target``.
         impl_engine: Engine for implementation dispatch (Claude, DeepSeek or Codex).
         model: Implementer model. A resolved blank omits ``--model`` so the
@@ -16426,8 +16648,8 @@ def _run_tick_body(
     Extracted from ``main()`` so the try/except wrapper in ``main()``
     catches unexpected exceptions without catching intentional early returns.
 
-    ``only`` bounds new launches alone. HARVEST, stale-label reconciliation,
-    and occupancy stay global, so engines outside the list are still reaped
+    ``only`` bounds new launches and skips Goal closure. HARVEST, stale-label
+    reconciliation and occupancy stay global, so unlisted engines are still reaped
     and free their admission slots. The list is expanded once, after that
     custody work, and the same :class:`OnlyScope` feeds all three dispatchers
     and the cadence report. If the expansion read fails, the tick has
@@ -16718,6 +16940,8 @@ def _run_tick_body(
         authoritative_in_flight = None
 
     if authoritative_in_flight is not None:
+        if parsed_target is None and only is None:
+            _close_completed_goals(tick_log)
         dispatch_items = only_scope.items if only_scope is not None else None
         # All three stages admit against the one cap startup validated, over
         # this machine's dispatch markers
@@ -17062,8 +17286,8 @@ def parse_cli_args(argv: list[str]) -> CliArgs:
         target = arg
         i += 1
 
-    # A positional target scopes HARVEST as well as DISPATCH; --only scopes
-    # new launches alone. Accepting both would leave the harvest scope to
+    # Both modes skip Goal closure. Only a positional target scopes HARVEST
+    # as well as DISPATCH. Accepting both would leave the harvest scope to
     # whichever one a reader noticed, so neither wins.
     if values["only"] and target is not None:
         print(
