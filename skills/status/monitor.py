@@ -5,6 +5,7 @@ import argparse
 from collections import deque
 import errno
 from functools import partial
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -13,6 +14,7 @@ import platform
 import re
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -21,13 +23,14 @@ import time
 HERE = Path(__file__).resolve().parent
 TICK = HERE.parent / "tick"
 LIB = TICK / "lib"
+INSTALL = TICK.parents[1]
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(LIB))
 from pipeline import (
     ENTITY_PICKUP_LABELS, ENTITY_STAGE_LABELS, LABEL_AVAILABLE, LABEL_MAX_ITERATIONS, LABEL_NEEDS_HUMAN,
     LABEL_READY_FOR_HUMAN, LABEL_REVISED, PLANNING_LABELS, STAGE_IN_FLIGHT_LABELS, STAGE_PICKUP_LABELS)
-from status_evidence import decode_artifact
+from status_evidence import decode_artifact, timestamp
 
 PY = [sys.executable, "-B"]
 READ_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
@@ -37,6 +40,7 @@ READ_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeEr
 # Keep each individual local read below the 15-second stale threshold.
 # A slow poll never overlaps its successor.
 LOCAL_DEADLINE = 12
+UPDATE_INTERVAL = 180
 GITHUB_MAX_AGE = 180
 OPERATOR_SOURCE = "Operator configuration"
 
@@ -68,10 +72,6 @@ def require(condition):
         raise ValueError("Invalid observation")
 
 
-def timestamp(value):
-    return type(value) in (float, int) and 0 <= value < 253402300800
-
-
 def version(data):
     require(type(data["schema_version"]) is int and data["schema_version"] == 1)
 
@@ -79,24 +79,163 @@ def version(data):
 def snapshot(data):
     version(data)
     require(timestamp(data["observed_at"]))
-    require(data["source_health"]["status"] in
-            ("ok", "absent", "empty", "degraded", "pending", "unreadable"))
+    health = data["source_health"]
+    require(health["status"] in ("ok", "absent", "empty", "degraded", "pending", "unreadable"))
+    require(health.get("error") is None or isinstance(health["error"], str))
     json.dumps(data, allow_nan=False)
     return data
 
 
-def tick_snapshot(root, run):
-    data = snapshot(json.loads(run(
-        [*PY, LIB / "pipeline.py", "dispatch-scope", "--log-dir", root / ".tick-log", "--json"])))
+def validate_scope(scope, *, recorded):
+    require(isinstance(scope, dict))
+    require(scope.get("mode") in (None, "full", "target", "only"))
+    # A damaged tick can retain a partial selection. GitHub expansion
+    # needs a list of targets when a loop record supplies the scope.
+    fields = ("targets",) if recorded else ("targets", "items")
+    if not recorded:
+        require(scope.get("resolution") is None or isinstance(scope["resolution"], str))
+    for field in fields:
+        tokens = scope.get(field, [])
+        if recorded or tokens is not None:
+            require(isinstance(tokens, list) and all(isinstance(t, str) for t in tokens))
+
+
+def validate_health(health, fields):
+    require(isinstance(health, dict) and all(isinstance(health.get(key), str) for key in fields))
+
+
+def validate_loop(value):
+    version(value)
+    require(value["state"] in ("running", "not_running", "unknown", "unavailable"))
+    validate_health(value["source_health"], ("record", "process"))
+    require(isinstance(value["reason"], str))
+    require(value["record_present"] is None or type(value["record_present"]) is bool)
+    if value["state"] != "unavailable":
+        require(value["record_present"] is True)
+    record = value.get("record")
+    if record is not None:
+        require(isinstance(record, dict))
+        validate_scope(record.get("scope"), recorded=True)
+
+
+def engine_snapshot(data):
+    require(isinstance(data["engines"], list))
+    for row in data["engines"]:
+        require(isinstance(row, dict) and isinstance(row.get("name"), str))
+        validate_health(row.get("source_health"), ("marker", "marker_mtime", "heartbeat", "completion", "result"))
+        require(isinstance(row.get("label"), str))
+        for key in ("classification", "identity", "stage", "engine", "dispatch_id", "progress_source"):
+            require(row.get(key) is None or isinstance(row[key], str))
+        for key in ("observed_at", "marker_mtime", "start_time", "deadline", "progress_at"):
+            require(row.get(key) is None or timestamp(row[key]))
+        for key in ("progress_age_seconds", "effective_threshold_seconds"):
+            require(row.get(key) is None or type(row[key]) in (int, float))
+    validate_loop(data["loop_process"])
+    return data
+
+
+def tick_snapshot(data):
     require(isinstance(data["tick_state"], dict) and data["evidence_state"] in
             (None, "active", "ended", "STALE"))
-    require(isinstance(data["coverage"], dict))
+    require(data["tick_state"].get("status") in (None, "ok", "FAILED", "PARTIAL"))
+    require(isinstance(data["coverage"], dict) and type(data["coverage"].get("complete")) is bool)
+    if data.get("scope") is not None:
+        validate_scope(data["scope"], recorded=False)
+    for key in ("loop_stop", "cadence"):
+        stop = data.get(key)
+        if stop is not None:
+            require(isinstance(stop, dict) and (stop.get("reason") is None or isinstance(stop["reason"], str)))
+    for key in ("tick_started_at", "tick_completed_at", "next_wake_at", "last_completed_tick_at",
+                "last_successful_tick_completion_at"):
+        require(data.get(key) is None or timestamp(data[key]))
+    for key in ("source_log", "completion_source_log"):
+        require(data.get(key) is None or isinstance(data[key], str))
     health = data["source_health"]
     if health["status"] == "degraded":
-        require(data["source_log"] is None or isinstance(data["source_log"], str))
+        require("source_log" in data)
         for field, kind in (("unreadable_logs", dict), ("malformed_records", dict), ("pending_logs", list)):
             require(isinstance(health[field], kind) and all(isinstance(name, str) for name in health[field]))
     return data
+
+
+class SnapshotReader:
+    """One worker owns the pipes and makes at most one outstanding request."""
+
+    def __init__(self, stop, args, validate):
+        self.stop = stop
+        self.args = [*PY, *args, "--json-lines"]
+        self.validate = validate
+        self.proc = None
+
+    def read(self):
+        try:
+            return self.decode(self.request())
+        except READ_ERRORS:
+            self.close()
+            raise
+
+    def decode(self, reply):
+        return self.validate(snapshot(json.loads(reply)))
+
+    def spawn(self, *, new_session):
+        return subprocess.Popen(self.args, bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=new_session)
+
+    def probe(self):
+        # Stay in the launcher's process group so its deadline covers both
+        # requests, shutdown and any descendants. EOF must not flush a reply.
+        deadline = time.monotonic() + LOCAL_DEADLINE
+        with self.spawn(new_session=False) as proc:
+            for _ in range(2):
+                self.decode(self.exchange(proc, deadline))
+            extra, _ = proc.communicate()
+            require(not extra and proc.returncode == 0)
+
+    def request(self):
+        deadline = time.monotonic() + LOCAL_DEADLINE
+        if self.proc is None:
+            self.proc = self.spawn(new_session=True)
+        return self.exchange(self.proc, deadline)
+
+    def exchange(self, proc, deadline):
+        proc.stdin.write(b"\n")
+        # A partial line can stall just as easily as a silent child. Never
+        # block on readline, and include startup in the request deadline.
+        reply = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while not self.stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(self.args, LOCAL_DEADLINE)
+                if selector.select(min(remaining, 0.1)):
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise BrokenPipeError
+                    reply.extend(chunk)
+                    if b"\n" in chunk:
+                        require(reply.count(b"\n") == 1 and reply.endswith(b"\n"))
+                        return reply
+        raise InterruptedError
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            # A dead leader may still have descendants holding the pipes.
+            with proc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def snapshot_readers(stop, root):
+    return {
+        "Engines": SnapshotReader(stop, [LIB / "tick.py", "engine-progress", "--wt-root", root],
+                                  engine_snapshot),
+        "Tick": SnapshotReader(stop, [LIB / "pipeline.py", "dispatch-scope", "--log-dir",
+                                      root / ".tick-log"], tick_snapshot),
+    }
 
 
 def observations(root):
@@ -366,35 +505,34 @@ class Collector:
         self.run = partial(command, stop=stop)
         self.lock = threading.Lock()
         self.workers = []
+        self.helpers = {}
         self.first_scan = threading.Event()
         self.values = {}
         self.sources = {}
         self.host = platform.node()
 
-    def start(self):
+    def resolve(self):
+        self.repo = self.run(["bash", TICK / "resolve-target.sh"]).splitlines()[0]
+        common = self.run(["git", "rev-parse", "--git-common-dir"]).strip()
+        self.root = Path(common).resolve().parent / ".claude/worktrees"
+
+    def start(self, github_after=0):
+        self.github_after = github_after
         try:
-            self.repo = self.run(["bash", TICK / "resolve-target.sh"]).splitlines()[0]
-            common = self.run(["git", "rev-parse", "--git-common-dir"]).strip()
-            self.root = Path(common).resolve().parent / ".claude/worktrees"
+            self.resolve()
         except READ_ERRORS as exc:
             self.target_error = (exc.stderr.decode(errors="replace").strip()
                                  if isinstance(exc, subprocess.CalledProcessError) else type(exc).__name__)
             return
-        self.poll("Engines", self.engines)
-        self.poll("Tick", lambda: tick_snapshot(self.root, self.run))
+        self.helpers = snapshot_readers(self.stop, self.root)
+        for name, helper in self.helpers.items():
+            self.poll(name, helper.read)
         self.poll("Records", lambda: observations(self.root))
         self.poll("Vocabulary", self.vocabulary)
-        self.poll("GitHub", lambda: github(self), 60)
+        self.poll("GitHub", lambda: github(self), 60, not_before=github_after)
         self.history = History(self.repo)
         self.follower = None
         self.worker(lambda: follow(self))
-
-    def engines(self):
-        data = snapshot(json.loads(self.run(
-            [*PY, LIB / "tick.py", "engine-progress", "--wt-root", self.root, "--json"])))
-        require(isinstance(data["engines"], list) and all(
-            isinstance(row["name"], str) for row in data["engines"]))
-        return data
 
     def vocabulary(self):
         labels = json.loads(self.run([*PY, LIB / "labels.py", "vocabulary"]))
@@ -417,15 +555,22 @@ class Collector:
         else:
             source.update(status="ok", error=None, at=value["labels_at"])
 
-    def poll(self, name, read, interval=5):
+    def poll(self, name, read, interval=5, *, not_before=0):
         self.sources[name] = dict(at=None, status="loading", error=None)
 
         def work():
+            if not_before:
+                self.stop.wait(max(0, not_before - time.monotonic()))
             delay = interval
+            retry = 1
             while not self.stop.is_set():
                 started = time.monotonic()
+                if name == "GitHub":
+                    # Preserve the minimum interval even if exec interrupts the read.
+                    self.github_after = started + interval
                 try:
                     value = read()
+                    retry = 1
                     health = value.get("source_health", {}) if isinstance(value, dict) else {}
                     status = health.get("status", "ok")
                     if isinstance(value, dict) and value.get("errors"):
@@ -440,6 +585,8 @@ class Collector:
                             if name == "GitHub":
                                 self.record_operator_health(value)
                         self.values[name] = value
+                    if name == "Vocabulary":
+                        return  # Immutable for the lifetime of this install.
                     delay = min(delay * 2, 900) if name == "GitHub" and value["errors"] else interval
                 except READ_ERRORS as exc:
                     error = type(exc).__name__
@@ -449,9 +596,16 @@ class Collector:
                             error = "GitHub rate limit"
                     with self.lock:
                         self.sources[name].update(status="failed", error=error, observed=None)
-                if name == "Engines":
-                    self.first_scan.set()
+                    if name in self.helpers:
+                        delay = retry
+                        retry = min(30, retry * 2)
+                        started = time.monotonic()
+                finally:
+                    if name == "Engines":
+                        self.first_scan.set()
                 elapsed = time.monotonic() - started
+                if name == "GitHub" and not self.stop.is_set():
+                    self.github_after = time.monotonic() + delay
                 self.stop.wait(delay if name == "GitHub" else max(0, delay - elapsed))
 
         self.worker(work)
@@ -468,6 +622,8 @@ class Collector:
             reader, incomplete = self.history.reader, self.history.incomplete
         now = time.time()
         for name, info in sources.items():
+            if name == "Vocabulary":
+                continue
             limit = GITHUB_MAX_AGE if name in ("GitHub", OPERATOR_SOURCE) else 15
             if info["at"] is not None and now - info["at"] > limit:
                 info["stale"] = True
@@ -499,6 +655,8 @@ class Collector:
         deadline = time.monotonic() + 2
         for thread in reversed(self.workers):
             thread.join(timeout=max(0, deadline - time.monotonic()))
+        for helper in self.helpers.values():
+            helper.close()
 
 
 FOLLOW = ["bash", TICK / "pr-pipeline.sh", "events", "--json", "--follow", "--snapshots"]
@@ -909,11 +1067,7 @@ def attention(events):
 
 def process_evidence(value):
     try:
-        version(value)
-        require(value["state"] in ("running", "not_running", "unknown", "unavailable"))
-        require(isinstance(value["source_health"], dict) and isinstance(value["reason"], str))
-        if value["state"] != "unavailable":
-            require(value["record_present"] is True)
+        validate_loop(value)
         return value
     except READ_ERRORS:
         return dict(state="unavailable", record_present=None, reason="classifier_unavailable")
@@ -1042,7 +1196,63 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def listen(port):
+def release(value):
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value))
+    return tuple(map(int, value.split(".")))
+
+
+def check_install(current, candidate, page):
+    """Run inside the enabled install, in the launcher's bounded process group."""
+    if release(candidate) > release(current):
+        require(b"__MONITOR_PAGE_ID__" in page)
+        # Exercise local dependencies before the running monitor stops. Keep
+        # these probes in this group so one timeout also kills their children.
+        probe = Collector(threading.Event())
+        probe.run = partial(subprocess.check_output, text=True)
+        probe.resolve()
+        probe.vocabulary()
+        for helper in snapshot_readers(probe.stop, probe.root).values():
+            helper.probe()
+        subprocess.check_output([*FOLLOW, "--help"], env=dict(os.environ, PR_PIPELINE_HOME=str(INSTALL)))
+    print(json.dumps(dict(version=candidate, python=sys.executable, script=str(HERE / "monitor.py"))))
+
+
+class Updates:
+    def __init__(self, current):
+        self.current = current
+        self.error = None
+        self.restart = None
+
+    def watch(self, collector):
+        # The installed launcher survives removal of this version's cache.
+        launcher = Path.home() / ".claude/pr-pipeline/bin/pr-pipeline"
+        while not collector.stop.wait(UPDATE_INTERVAL):
+            try:
+                candidate = json.loads(collector.run(
+                    [launcher, "monitor", "--check-update", self.current]))
+                if release(candidate["version"]) > release(self.current):
+                    python, script = Path(candidate["python"]), Path(candidate["script"])
+                    require(python.is_absolute() and python.is_file() and os.access(python, os.X_OK))
+                    require(script.is_absolute() and script.is_file() and os.access(script, os.R_OK))
+                    self.restart = [python, "-B", script]
+                    return
+                self.error = None
+            except READ_ERRORS:
+                self.error = f"Plugin update check failed. Mission Control is still running version {self.current}."
+
+
+def listen(port, listener):
+    if listener is not None:
+        # Inherit the bound port across exec, including a port selected by --port 0.
+        sock = socket.socket(fileno=listener)
+        sock.set_inheritable(False)
+        require(sock.getsockname() == ("127.0.0.1", port)
+                and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+        server = ThreadingHTTPServer(sock.getsockname(), Handler, bind_and_activate=False)
+        server.socket.close()
+        server.socket = sock
+        server.server_port = port
+        return server
     try:
         return ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except OSError as exc:
@@ -1054,24 +1264,53 @@ def listen(port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765, help="Local port (0 selects a free port)")
+    parser.add_argument("--listener", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--github-after", type=float, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--check-update", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
+    page = HERE.joinpath("monitor.html").read_bytes()
+    try:
+        current = json.loads((INSTALL / ".claude-plugin/plugin.json").read_bytes())["version"]
+        release(current)
+    except READ_ERRORS:
+        current = "unknown"
+    if args.check_update is not None:
+        check_install(args.check_update, current, page)
+        return
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    with listen(args.port) as server:
-        server.page = HERE.joinpath("monitor.html").read_bytes()
-        collector = Collector(stop)
-        collector.start()
-        server.state = collector.state
+    with listen(args.port, args.listener) as server:
+        page_id = hashlib.sha256(page).hexdigest()
+        server.page = page.replace(b"__MONITOR_PAGE_ID__", page_id.encode())
         server.timeout = 0.2
-        print(f"http://127.0.0.1:{server.server_port}", flush=True)
-        try:
-            while not stop.is_set():
-                server.handle_request()
-        finally:
-            collector.close()
+        updates = Updates(current)
+        while not stop.is_set():
+            collector = Collector(threading.Event())
+            collector.start(args.github_after)
+            if "PR_PIPELINE_HOME" not in os.environ:
+                collector.worker(lambda: updates.watch(collector))
+            server.state = lambda: dict(collector.state(), plugin_version=current, page_id=page_id,
+                                        update_error=updates.error)
+            print(f"http://127.0.0.1:{server.server_port}", flush=True)
+            try:
+                while not stop.is_set() and not updates.restart:
+                    server.handle_request()
+            finally:
+                collector.close()
+            if not stop.is_set() and updates.restart:
+                args.github_after = collector.github_after
+                server.socket.set_inheritable(True)
+                try:
+                    os.execv(updates.restart[0], [*updates.restart, "--port", str(server.server_port),
+                                                  "--listener", str(server.fileno()),
+                                                  "--github-after", str(args.github_after)])
+                except OSError:
+                    server.socket.set_inheritable(False)
+                    updates.restart = None
+                    updates.error = f"Plugin restart failed. Mission Control is still running version {current}."
 
 
 if __name__ == "__main__":

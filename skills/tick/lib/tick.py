@@ -79,7 +79,7 @@ import publication
 import reviewer_observability
 import reviewer_sandbox
 from pipeline import resolve_target
-from status_evidence import decode_artifact, entry_present, observe_envelope
+from status_evidence import decode_artifact, entry_present, observe_envelope, timestamp
 
 # --- Repo anchoring (must precede the constants that derive from it) ---
 
@@ -15506,6 +15506,8 @@ def _valid_snapshot_marker(name: str, marker: dict[str, Any]) -> bool:
         return False  # Unhashable JSON fields or unrepresentable numbers.
     prefix = "issue" if marker["stage"] == "implement" else "pr"
     return (name == f"{prefix}-{marker['pr_number']}"
+            and timestamp(marker["deadline"])
+            and ("start_time" not in marker or timestamp(marker["start_time"]))
             and all(marker.get(key, 0) <= 2**31 - 1 for key in ("pid", "pgid"))
             # Bound the inputs before adding grace. Two parseable integers
             # can otherwise produce a threshold too large to encode as JSON.
@@ -15524,12 +15526,17 @@ def _engine_snapshot_row(read: _MarkerRead, now: float) -> dict[str, Any]:
     health = {"marker": status, "marker_mtime": "ok" if mtime is not None else "unreadable",
               "heartbeat": "not_checked",
               "completion": "not_checked", "result": "not_checked"}
+    if mtime is not None and not timestamp(mtime):
+        health["marker_mtime"] = "malformed"
+        mtime = None
     state = identity = progress = None
     if marker is not None:
         state, identity, _ = _classify_marker(
             wt_dir, marker, result_file=_stage_result_file(marker["stage"]), health=health,
         )
         progress = _engine_progress(wt_dir, marker, health=health)
+        if progress and progress.source == "heartbeat" and not timestamp(progress.at):
+            health["heartbeat"] = "malformed"
     clock_known = health["heartbeat"] in ("ok", "absent")
     if not clock_known:
         # Keep harvest's verdict but never export a failed stat as startup silence.
@@ -15592,6 +15599,8 @@ def _cmd_engine_progress(argv: list[str]) -> int:
     Returns:
         Process exit code: 0 on success, 2 when ``--wt-root`` is missing.
     """
+    if len(argv) == 3 and argv[0] == "--wt-root" and argv[2] == "--json-lines":
+        return pipeline.serve_snapshots(lambda: engine_progress_snapshot(argv[1]))
     as_json = "--json" in argv
     if as_json:
         argv = argv.copy()

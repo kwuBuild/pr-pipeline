@@ -63,7 +63,7 @@ import native_skills
 import review_reports
 import fixer_reports
 from fixer_reports import valid_write_transport
-from status_evidence import decode_tick_record, entry_present, summary_fields
+from status_evidence import decode_tick_record, entry_present, summary_fields, timestamp
 
 
 @dataclass(frozen=True)
@@ -6882,7 +6882,9 @@ def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
     return {
         "schema_version": 1, "observed_at": now, "source_health": health,
         "scope": scope, "source_log": source, "evidence_state": state,
-        "tick_started_at": started, "tick_completed_at": completed, "next_wake_at": due,
+        "tick_started_at": started, "tick_completed_at": completed,
+        # A valid interval can put the calculated wake beyond the calendar.
+        "next_wake_at": due if timestamp(due) else None,
         "loop_stop": loop_stop,
         "last_completed_tick_at": last_completed, "completion_source_log": completion_source,
         **latest,
@@ -6893,7 +6895,18 @@ def dispatch_scope_snapshot(log_dir: str, *, now: float) -> dict[str, object]:
     }
 
 
+def serve_snapshots(read: Callable[[], object]) -> int:
+    """Mission Control requests one fresh snapshot per blank line until EOF."""
+    for line in sys.stdin:
+        if line != "\n":
+            return 2
+        print(json.dumps(read(), allow_nan=False), flush=True)
+    return 0
+
+
 def _cmd_dispatch_scope(args: argparse.Namespace) -> int:
+    if args.json_lines:
+        return serve_snapshots(lambda: dispatch_scope_snapshot(args.log_dir, now=time.time()))
     if args.json:
         print(json.dumps(dispatch_scope_snapshot(args.log_dir, now=time.time()), allow_nan=False))
     else:
@@ -7184,6 +7197,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_scope.add_argument("--log-dir", required=True, help="Directory for tick logs")
     p_scope.add_argument("--json", action="store_true", help="Emit the versioned tick snapshot")
+    p_scope.add_argument("--json-lines", action="store_true", help=argparse.SUPPRESS)
     p_scope.set_defaults(func=_cmd_dispatch_scope)
 
     args = parser.parse_args(argv)

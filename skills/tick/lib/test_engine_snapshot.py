@@ -344,6 +344,57 @@ def test_ambiguous_marker_cannot_supply_identity_or_silence(tmp_path, marker, mo
     assert tick.engine_progress_report(str(tmp_path)) == [("pr-7", "STALLED-5m")]
 
 
+@pytest.mark.parametrize("field", ["start_time", "deadline"])
+@pytest.mark.parametrize("value", [-0.5, 253402300800, 10**13])
+def test_invalid_marker_clock_cannot_supply_identity_or_silence(tmp_path, marker, monkeypatch, field, value):
+    probe = mock.Mock(return_value=1000)
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", probe)
+    marker[field] = value
+    read = tick._MarkerRead(str(tmp_path / "pr-7"), marker, "ok", 1.5)
+    row = tick._engine_snapshot_row(read, 1300)
+    assert row["source_health"]["marker"] == "malformed"
+    assert row["marker_mtime"] == 1.5 and row["label"] == "?"
+    assert row["deadline"] is row["start_time"] is row["progress_at"] is None
+    assert row["identity"] is row["classification"] is None
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["marker_mtime", "heartbeat"])
+def test_invalid_file_clock_preserves_independent_observations(tmp_path, marker, monkeypatch, source):
+    monkeypatch.setattr(tick.time, "time", lambda: 1300)
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
+    worktree = tmp_path / "pr-7"
+    worktree.mkdir()
+    path = worktree / "dispatch.json"
+    path.write_text(json.dumps(marker))
+    if source == "heartbeat":
+        path = worktree / "heartbeat"
+        path.touch()
+    os.utime(path, (-1, -1))
+    snapshot = tick.engine_progress_snapshot(str(tmp_path))
+    row, = snapshot["engines"]
+    assert snapshot["source_health"]["status"] == "degraded"
+    assert row["source_health"][source] == "malformed"
+    assert row["source_health"]["marker"] == "ok" and row["identity"] == "matched"
+    assert row["classification"] == "live"
+    if source == "marker_mtime":
+        assert row["marker_mtime"] is None and row["progress_at"] == 1000
+    else:
+        assert row["marker_mtime"] is not None and row["label"] == "?"
+        assert row["progress_at"] is row["progress_age_seconds"] is row["progress_source"] is None
+
+
+def test_snapshot_clock_limits_preserve_fractional_times_and_long_durations(tmp_path, marker, monkeypatch):
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 0)
+    marker.update(start_time=0, deadline=253402300799.5, stall_seconds=10**13)
+    read = tick._MarkerRead(str(tmp_path / "pr-7"), marker, "ok", 0)
+    row = tick._engine_snapshot_row(read, 1300)
+    assert row["source_health"]["marker"] == row["source_health"]["marker_mtime"] == "ok"
+    assert row["start_time"] == row["marker_mtime"] == row["progress_at"] == 0
+    assert row["deadline"] == marker["deadline"]
+    assert row["effective_threshold_seconds"] == 10**13 + 120
+
+
 @pytest.mark.parametrize("key", ["stall_seconds", "stall_startup_grace_seconds"])
 def test_extreme_threshold_cannot_prevent_other_engine_observations(
     tmp_path, marker, monkeypatch, capsys, key,

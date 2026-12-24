@@ -214,6 +214,17 @@ def test_partial_stopping_cadence_never_advertises_a_wake(tmp_path, field, inval
     assert f"log evidence {banner}:" in pipeline.dispatch_scope_report(str(tmp_path), now=120)
 
 
+@pytest.mark.parametrize("interval,wake", [(1, 253402300799.5), (2, None), (10**13, None)])
+def test_snapshot_bounds_only_the_absolute_wake_time(tmp_path, interval, wake):
+    completed = 253402300798.5
+    append(tmp_path, "tick-a.jsonl", record(completed, "tick_complete", tick_state={"status": "ok"},
+                                           cadence={"stop": False, "next_wake_seconds": interval}))
+    snapshot = pipeline.dispatch_scope_snapshot(str(tmp_path), now=completed)
+    assert snapshot["next_wake_at"] == wake
+    assert snapshot["cadence"]["next_wake_seconds"] == interval
+    assert snapshot["last_successful_tick_completion_at"] == completed
+
+
 def test_scope_storage_health_distinguishes_absence_empty_and_scan_failure(tmp_path, monkeypatch):
     logs = tmp_path / "logs"
     result = pipeline.dispatch_scope_snapshot(str(logs), now=42)
