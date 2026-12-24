@@ -30,6 +30,7 @@ bands to avoid the 300-second prompt-cache boundary.
 | State at end of tick | Next wake |
 |---|---|
 | Target scopes terminal or closed | stop immediately; [target completion rules](../../skills/tick/README.md#target-completion-and-cadence) |
+| [Pending fixer confirmation](../../skills/tick/README.md#delayed-fixer-confirmation) | Cap the active wait at 30s during the first minute, then use the active poll |
 | ≥1 engine in-flight (live dispatch, no result) | `min(nearest actionable deadline, 270s)` — cache-warm |
 | No engine in-flight, actionable queue non-empty | ~270s |
 | At `max_in_flight` with work in-flight | ~270s (harvest to free a slot) |
@@ -648,7 +649,14 @@ candidate commit. Both use `Publisher.publish` to check the target, branch
 policy and original lease, record the candidate and verify the remote
 update. A rewrite also requires matching ownership and
 [fixer custody](../../skills/tick/README.md#rewrite-authority-and-recovery).
-A confirmed fix advances ownership to its new head. Recovery cannot repeat
+A confirmed fix advances ownership to its new head. If Git confirms the
+candidate while the same PR still shows its original head, `Publisher.check_pr`
+records the first observation in the published receipt. Before each
+metadata write it verifies the exact Git ref and managed head again,
+even when GitHub reports the candidate. A refusal blocks further writes
+including a retry-limit escalation. For a stale head alone, harvest retains the
+result and [queues confirmation](../../skills/tick/README.md#delayed-fixer-confirmation)
+without counting a failed attempt or a running engine. Recovery cannot repeat
 a prepared rewrite if the remote no longer has the candidate. A restored
 head can mean another actor reversed an accepted update.
 

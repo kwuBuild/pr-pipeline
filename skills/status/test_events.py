@@ -150,6 +150,7 @@ def test_events_text_is_readable_and_does_not_claim_intended_actions_succeeded(c
     ("loop_only_stop", {}, "stopped"),
     ("loop_target_stop", {}, "stopped"),
     ("kill_failed", {}, "attention"),
+    ("fixer_confirmation_blocked", {}, "attention"),
     ("escalation_comment_retry", {}, "attention"),
     ("corrupt_marker_escalate", {}, "attention"),
     ("startup_failed", {}, "startup_failure"),
@@ -354,6 +355,21 @@ def test_events_held_escalation_publication_is_one_attention_event(consumer):
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert [e["event"] for e in events] == ["attention"]
     assert events[0]["message"].startswith("needs attention: escalation not yet published")
+
+
+def test_fixer_confirmation_milestones_survive_cursor_restart_without_repeating(consumer):
+    repo, _ = consumer
+    cursor = mark(consumer)
+    for index, (action, message) in enumerate([
+        ("fixer_confirmation_delayed", "Git confirmed the push"),
+        ("fixer_confirmation_recovered", "GitHub confirmed the published head"),
+    ]):
+        record = row(action, stage="fix", number=7, dispatch_id="fix-7", ts=index + 1)
+        append(repo, "tick-001.jsonl", record)
+        event = json.loads(run_events(consumer, "--milestones", "--cursor", cursor, "--json").stdout)
+        assert event["event"] == action and message in event["message"]
+        append(repo, "tick-002.jsonl", record)
+        assert run_events(consumer, "--milestones", "--cursor", cursor, "--json").stdout == ""
 
 
 def test_events_milestones_report_records_written_after_the_mark(consumer):

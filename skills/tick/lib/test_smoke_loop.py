@@ -707,8 +707,11 @@ if "push" in args or "ls-remote" in args:
             sys.exit(1)
     subprocess.run([git, *args], check=True)
     if "push" in args:
+        import json
         from pathlib import Path
         root = Path(os.environ["LOOP_TEST_ROOT"])
+        with (root / "pushes.jsonl").open("a") as log:
+            log.write(json.dumps(args) + "\\n")
         head, ref = args[-1].split(":")
         (root / "published-head").write_text(head)
         if ref == "refs/heads/fix":
@@ -790,10 +793,18 @@ item = {"number": 7, "title": "Loop fixture", "body": "Fixture contract",
         "headRepository": {"name": "loop", "nameWithOwner": "example/loop"},
         "closingIssuesReferences": [], "closedByPullRequestsReferences": [], "statusCheckRollup": [],
         "comments": [{"body": os.environ["LOOP_TEST_REVIEW_BODY"]}]}
-if (root / "published-head").exists():
-    item["headRefOid"] = (root / "published-head").read_text()
 if (root / "live-body").exists():
     item["body"] = (root / "live-body").read_text()
+if (root / "published-head").exists():
+    item["headRefOid"] = (root / "published-head").read_text()
+    if a[:2] == ["pr", "view"] and "--json" in a and "headRefOid" in a[a.index("--json") + 1]:
+        if os.environ.get("LOOP_TEST_INVALID_CONFIRMATION") and "headRepositoryOwner" in a[a.index("--json") + 1]:
+            print("{")
+            sys.exit(0)
+        if (root / "confirm-once").exists() and "headRepositoryOwner" in a[a.index("--json") + 1]:
+            (root / "confirm-once").unlink()
+        else:
+            item.update(json.loads(os.environ.get("LOOP_TEST_POST_PUSH_PR", "{}")))
 result = None
 if a == ["--version"]:
     print("gh version 2.75.0"); sys.exit(0)

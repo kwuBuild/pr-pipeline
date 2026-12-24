@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
@@ -21,10 +22,12 @@ def binding(marker: dict) -> dict:
             if key not in {"state", "pid", "pgid", "start_time"}}
 
 
-def read(path: Path) -> object:
+def read(path: Path, *, missing: object = None) -> object:
     try:
         return pipeline.review_reports.loads(path.read_text())
-    except (FileNotFoundError, ValueError, RecursionError):
+    except FileNotFoundError:
+        return missing
+    except (ValueError, RecursionError):
         return None
 
 
@@ -136,6 +139,19 @@ class Held(Refused):
     """A human hold or another workflow stage takes precedence over harvest."""
 
 
+class ConfirmationBlocked(Refused):
+    """Fixer publication authority is unavailable. Retain the completed result."""
+
+
+class ConfirmationPending(Exception):
+    """Git has the published fix but the same PR still shows its original head."""
+
+    def __init__(self, publisher: Publisher):
+        self.marker = publisher.marker
+        self.since = publisher.state["stale_since"]
+        self.candidate = publisher.state["candidate"]
+
+
 def fixer_custody(labels: set[str] | list[str]) -> bool:
     """A fixer can still own either side of pickup or a partial handoff."""
     owned = {pipeline.LABEL_FIXING, pipeline.LABEL_CHANGES_REQUESTED}
@@ -158,8 +174,25 @@ class Publisher:
         self.branch = marker["publication"]["branch"]
         self.ref = "refs/heads/" + self.branch
         self.path = dispatch_path(root, marker)
-        state = read(self.path)
+        missing = object()
+        state = read(self.path, missing=missing)
+        # A controlled fix can resume only with a dispatch-bound record.
+        # Unknown state cannot rule out a push that already succeeded.
+        unconfirmed = (isinstance(state, dict) and state.get("status") in ("pending", "prepared")
+                       and "stale_since" not in state)
+        if (marker["publication"]["repo"] != target.repo
+                or marker["publication"]["remote"] != target.remote
+                or self.branch == marker["base_ref"] or self.branch == "main"
+                or (self.create and self.branch != f"agent/issue-{self.number}")):
+            error = Refused if self.create or unconfirmed else ConfirmationBlocked
+            raise error("Dispatch repository, remote or destination branch is unsafe or changed.")
         fields = {"dispatch", "status", "candidate"}
+        if (not self.create and isinstance(state, dict) and state.get("status") == "published"
+                and "stale_since" in state):
+            fields.add("stale_since")
+            since = state["stale_since"]
+            if type(since) is not int or not 0 <= since <= 253402300799:
+                raise ConfirmationBlocked("Invalid first stale read in the publication record.")
         if self.create and isinstance(state, dict) and state.get("status") == "published":
             fields.add("handoff_pr")
             # An older published receipt cannot rule out a lost create response.
@@ -171,13 +204,14 @@ class Publisher:
                 or set(state) != fields
                 or state["status"] not in ("pending", "prepared", "published")
                 or (state["status"] == "pending" and state["candidate"] != "")):
+            if not self.create:
+                if state is not missing and not unconfirmed:
+                    raise ConfirmationBlocked("Invalid controller publication record.")
+                # Preserve the owner decision for an interrupted push
+                # only when Git and the managed PR still agree.
+                self._check_fixer_refusal(allow_interrupted=True)
             raise Refused("Missing or inconsistent controller publication record.")
         self.state = state
-        if (marker["publication"]["repo"] != target.repo
-                or marker["publication"]["remote"] != target.remote
-                or self.branch == marker["base_ref"] or self.branch == "main"
-                or (self.create and self.branch != f"agent/issue-{self.number}")):
-            raise Refused("Dispatch repository, remote or destination branch is unsafe or changed.")
 
     def _checkpoint(self, status: str, candidate: str) -> None:
         self.state.update(status=status, candidate=candidate)
@@ -227,8 +261,7 @@ class Publisher:
             raise Held("Publication stopped by a human hold.")
         return item, set(labels)
 
-    def check_pr(self, number: int, head: str, *, with_body: bool = False) -> tuple[dict, set[str]]:
-        """Return one verified snapshot, including the body when guarding a description edit."""
+    def _pr_identity(self, number: int, *, with_body: bool = False) -> tuple[dict, set[str]]:
         fields = ",number,headRefName,headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner"
         item, labels = self._open("pr", number, fields + (",body" if with_body else ""))
         if not self.create and not fixer_custody(labels):
@@ -239,9 +272,51 @@ class Publisher:
                 or not isinstance(owner, dict) or not isinstance(repo, dict)
                 or not pipeline.same_repository(f"{owner.get('login')}/{repo.get('name')}", self.target.repo)
                 or item.get("headRefName") != self.branch
-                or item.get("baseRefName") != self.marker["base_ref"]
-                or item.get("headRefOid") != head):
-            raise Refused("PR number, repository, branch, base or head differs from the publication contract.")
+                or item.get("baseRefName") != self.marker["base_ref"]):
+            raise Refused("PR number, repository, branch or base differs from the publication contract.")
+        return item, labels
+
+    def _check_fixer_refusal(self, *, allow_interrupted: bool = False) -> None:
+        """Require independent authority for a refusal without a matching receipt."""
+        try:
+            self._verify_target()
+            item, _ = self._pr_identity(self.number)
+            head = self._remote(self.ref)
+            if not head or item.get("headRefOid") != head:
+                raise Refused("Git and GitHub disagree.")
+            if head != self.original and not (
+                allow_interrupted and head == self.git("-C", self.work, "rev-parse", "HEAD")
+            ):
+                raise Refused("Unexpected remote head.")
+            require_owner(self.root, self._ownership(self.number, self.original))
+        except Held:
+            raise
+        except (ValueError, subprocess.CalledProcessError, OSError) as exc:
+            raise ConfirmationBlocked("Cannot verify the PR for a publication refusal.") from exc
+
+    def check_pr(self, number: int, head: str, *, with_body: bool = False,
+                 confirming: bool = False) -> tuple[dict, set[str]]:
+        """Verify the PR and, for published fixes, the ref and current managed head."""
+        item, labels = self._pr_identity(number, with_body=with_body)
+        live_head = item.get("headRefOid")
+        if not self.create and self.state["status"] == "published":
+            if number != self.number or not self.published(head) or live_head not in (self.original, head):
+                raise Refused("PR head or identity differs from the published fix.")
+            # A matching GitHub snapshot can itself lag a competing Git update.
+            self._verify_target()
+            if self._remote(self.ref) != head:
+                raise Refused("Git no longer confirms the published fix.")
+            # Only confirmation may advance the original owner. Later writes
+            # require the candidate even if GitHub regresses to the old head.
+            expected = self.original if confirming else head
+            require_owner(self.root, self._ownership(number, expected), confirmed_head=head)
+            if live_head == self.original:
+                if "stale_since" not in self.state:
+                    self.state["stale_since"] = int(time.time())
+                    write(self.path, self.state)
+                raise ConfirmationPending(self)
+        elif live_head != head:
+            raise Refused("PR head differs from the publication contract.")
         return item, labels
 
     def _ownership(self, number: int, head: str) -> dict:
@@ -337,15 +412,26 @@ class Publisher:
             raise Refused("Published head differs from the intended revision.")
         self._checkpoint("published", candidate)
 
+    def published(self, candidate: str) -> bool:
+        return self.state["status"] == "published" and self.state["candidate"] == candidate
+
+    def check_fixer_replay(self, candidate: str | None) -> None:
+        """A changed or invalid result cannot turn a published fix into an escalation."""
+        if self.state["status"] != "published" or (candidate and self.published(candidate)):
+            return
+        if not candidate or "stale_since" in self.state:
+            raise ConfirmationBlocked("Fixer result no longer matches the published candidate.")
+        # A conflicting receipt before the first push still needs an owner
+        # decision when both Git and the managed PR remain at the original.
+        self._check_fixer_refusal()
+        raise Refused("Publication receipt names another candidate.")
+
     def confirm_pr(self, number: int, candidate: str) -> set[str]:
         """Bind ownership to the verified PR and return its current workflow labels."""
-        if (self.state["status"] != "published" or self.state["candidate"] != candidate
-                or (not self.create and number != self.number)):
+        if not self.published(candidate) or (not self.create and number != self.number):
             raise Refused("No matching publication receipt for this PR.")
-        _, labels = self.check_pr(number, candidate)
+        _, labels = self.check_pr(number, candidate, confirming=True)
         if self.create:
             self.bind_pr(number)
-        else:
-            require_owner(self.root, self._ownership(number, self.original), confirmed_head=candidate)
         write(owner_path(self.root, number), self._ownership(number, candidate))
         return labels
