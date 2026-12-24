@@ -632,6 +632,39 @@ with `engine_result_summary` (Claude) or `reviewer_skill_observation` (Codex).
 No observation means use is unknown; it is not proof of missing guidance. Inspect
 the normal result/envelope for failures. See [skill observations](README.md#skill-observations).
 
+## Delayed fixer confirmation
+
+If a finished fix remains at `ai:fixing`, inspect the tick log and
+`.claude/worktrees/.tick-state/publication/fix-N.json` in the target checkout.
+
+1. Match the receipt's dispatch ID to `.claude/worktrees/pr-N/dispatch.json`.
+   Compare the `published` candidate with the local commit, exact Git ref
+   and open PR. Replace the number, remote, branch and repository below
+   with those in the dispatch.
+
+   ```bash
+   git -C .claude/worktrees/pr-42 rev-parse HEAD
+   git ls-remote --refs origin refs/heads/fix
+   gh pr view 42 --repo OWNER/REPO --json state,labels,headRefName,headRefOid,baseRefName,headRepositoryOwner,headRepository,isCrossRepository
+   ```
+2. If Git has the candidate and only the PR head is stale, leave the label,
+   worktree, result, ownership and receipt intact. Keep the loop running or
+   restart the same tick. The [confirmation window](README.md#delayed-fixer-confirmation)
+   starts at `stale_since`. After a minute, `fixer_confirmation_delayed`
+   explains the wait. Do not push or launch a replacement fixer.
+3. On `fixer_confirmation_recovered`, check for `revision_handoff` to verify
+   that the report and label transition also succeeded. On
+   `fixer_confirmation_blocked`, check the recorded reason. If the receipt
+   or local commit is unreadable, restore access before retrying. Keep the
+   original result and receipt. Ask the owner to investigate missing or
+   inconsistent evidence.
+4. A later check can stop the handoff even after confirmation. Inspect the
+   live description and comments for writes that already landed. Compare
+   `pr-N.json` beside the receipt with the candidate. After confirmation
+   the managed head must match it. Ask the owner to resolve a different
+   head, destination or ownership record. Respect a hold or transfer to
+   another stage.
+
 ## Fixer input escalations and resumed holds
 
 The selection rule is in
@@ -804,8 +837,9 @@ jq -c 'select(.phase=="dispatch" and (.action=="skip" or .action=="launch_refuse
   marker's `pr_body` provenance block (`digest`, `summary_closes`, `closes`,
   `truncated` — all four or the block is corrupt), re-reads labels/head/body
   immediately before the write, and applies it with `gh pr edit --body-file`
-  before the `ai:revised` relabel. A hold, head, or body change seen at that
-  re-read logs `pr_body_revision_withheld` and defers the whole harvest. Body
+  before the `ai:revised` relabel. A hold stops the handoff. A changed head
+  or body defers the edit. Check `pr_body_revision_withheld` and the
+  [fixer confirmation events](#delayed-fixer-confirmation). Body
   staged under `.claude/worktrees/.receipts/`, never the worktree. Max body
   length `tick._PR_BODY_MAX_CHARS=65536`, enforced against both the character
   count and the UTF-8 byte length; the classifier reads at most

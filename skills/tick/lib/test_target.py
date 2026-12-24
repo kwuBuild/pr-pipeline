@@ -473,6 +473,7 @@ else:
     "empty-what", "empty-why", "revoked", "unprepared", "malformed", "restored-head",
     "interrupted-rollback", "revoked-before-push", "different-owner",
     "label-removed", "already-revised", "other-review", "pickup",
+    "stale-time", "stale-before-push", "stale-owner", "stale-race", "confirm-race", "invalid-json",
 ])
 def test_publication_requires_dispatch_authority_and_exact_receipt(repository, monkeypatch, fault):
     import publication
@@ -519,6 +520,8 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
         ownership.unlink()
     if fault == "malformed":
         path.write_text("{}")
+    if fault == "invalid-json":
+        path.write_text("{")
     if fault == "unexpected-field":
         publication.write(path, {**publication.read(path), "unexpected": True})
     if fault == "missing-owner-on-retry":
@@ -533,6 +536,11 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
         monkeypatch.setattr(tick, "TARGET_REMOTE", "other")
     if fault == "bad-receipt":
         publication.write(path, {**publication.read(path), "status": "published", "candidate": other})
+    if fault == "stale-time":
+        publication.write(path, {**publication.read(path), "status": "published",
+                                 "candidate": candidate, "stale_since": True})
+    if fault == "stale-before-push":
+        publication.write(path, {**publication.read(path), "stale_since": 1})
     if fault == "stale-base":
         git(bare, "update-ref", "refs/heads/main", other)
     if fault == "unrelated-head":
@@ -559,6 +567,13 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
         head = git(bare, "rev-parse", "feature")
         if fault == "stale-pr" and pushes:
             head = other  # Git accepted the commit, but the live PR disagrees.
+        if pushes and fault in {"stale-race", "confirm-race"}:
+            git(bare, "update-ref", "refs/heads/feature", other)
+            if fault == "stale-race":
+                head = base
+        if pushes and fault == "stale-owner":
+            ownership.unlink()
+            head = base
         if args[:2] == ("repo", "view"):
             return {"defaultBranchRef": {"name": "feature" if fault == "default" else "main"}}
         if args[0] == "api":
@@ -606,16 +621,20 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
                 publish()
             assert git(bare, "rev-parse", "feature") == base and len(pushes) == 1
     else:
-        with pytest.raises(publication.Refused):
+        error = (publication.ConfirmationBlocked
+                 if fault in {"malformed", "bad-record", "invalid-json", "stale-time", "stale-before-push"}
+                 else publication.Refused)
+        with pytest.raises(error):
             publish()
         if fault == "different-owner":
             assert publication.read(ownership) == {**expected, "head": other}
         if fault == "missing-owner-on-retry":
             assert not ownership.exists()
-        assert len(pushes) == int(fault in {"lease-race", "push-denied", "stale-pr"})
-        previous = other if fault in {"lease-race", "unrelated-head"} else base
+        assert len(pushes) == int(fault in {"lease-race", "push-denied", "stale-pr", "stale-owner",
+                                            "stale-race", "confirm-race"})
+        previous = other if fault in {"lease-race", "unrelated-head", "stale-race", "confirm-race"} else base
         assert git(bare, "rev-parse", "feature") == (
-            candidate if fault in {"unprepared", "missing-owner-on-retry", "stale-pr"} else previous)
+            candidate if fault in {"unprepared", "missing-owner-on-retry", "stale-pr", "stale-owner"} else previous)
 
 
 @pytest.mark.parametrize("advance_during", [0, 1], ids=["implement", "fix"])

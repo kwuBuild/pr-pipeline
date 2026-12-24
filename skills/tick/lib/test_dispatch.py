@@ -96,7 +96,7 @@ def isolate_reviewer_config(tmp_path_factory: pytest.TempPathFactory):
 def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
     """Target #462 scopes implementation to the issue and review/fix to PR 551."""
     import pipeline
-    from tick import _run_tick_body  # type: ignore[import-untyped]
+    from tick import _FixerConfirmations, _run_tick_body  # type: ignore[import-untyped]
 
     authoritative = [
         pipeline.InFlightRef(kind="issue", number=999, label="ai:implementing"),
@@ -133,7 +133,8 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
     }
     hr.assert_called_once_with(None, ("pr", 551), max_iterations=5)
     hi.assert_called_once_with(None, ("issue", 462), **cooldown)
-    hf.assert_called_once_with(None, ("pr", 551), **cooldown)
+    hf.assert_called_once_with(None, ("pr", 551), confirmations=mock.ANY, **cooldown)
+    assert isinstance(hf.call_args.kwargs["confirmations"], _FixerConfirmations)
     assert dr.call_args.kwargs == {
         "tick_log": None,
         "target": ("pr", 551),

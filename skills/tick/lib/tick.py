@@ -8909,6 +8909,18 @@ def _comment_already_posted(
     )
 
 
+def _blocked_fixer_confirmation(marker: dict, tick_log: TickLog | None, error: Exception) -> str:
+    """Keep the published result without spending a failed side-effect attempt."""
+    if tick_log:
+        tick_log.log(
+            pr=marker["pr_number"], phase="harvest", stage="fix", engine=marker["engine"],
+            dispatch_id=marker["dispatch_id"], action="fixer_confirmation_blocked",
+            reason=str(error) if isinstance(error, publication.Refused)
+            else "Cannot read or record publication authority.",
+        )
+    return "blocked"
+
+
 def _pr_body_snapshot(
     number: int, head: str, publisher: publication.Publisher | None,
 ) -> tuple[dict, set[str]]:
@@ -8942,8 +8954,8 @@ def _pr_body_write_authority(
     point-read happened before ``result.json`` was even parsed. GitHub offers no
     conditional write for a PR body — the REST guidance is explicit that
     conditional requests do not apply to unsafe methods — so this cannot be a
-    compare-and-swap. What it can do is shrink the unguarded window from a whole
-    harvest to one API call, and refuse outright on anything it does see.
+    compare-and-swap. Even the final Git and ownership checks for a published
+    fix can race a later change to the live body.
 
     A hold is the reason this is not merely a race-narrowing device.
     ``pr-guidelines.md`` gives a human the right to stop a dispatched run at any
@@ -8972,13 +8984,16 @@ def _pr_body_write_authority(
     Returns:
         ``"clear"`` to proceed, or the reason not to: ``"held"`` (a human hold
         arrived), ``"drifted"`` (head, body, or expected labels changed),
-        or ``"unreadable"`` (the authority could not be established).
+        ``"unreadable"`` (the authority could not be established), or
+        ``"blocked"`` (a published fix lost authority and must retain custody).
     """
+    read_error = None
     try:
         live, labels = _pr_body_snapshot(number, expected_head, publisher)
     except publication.Held:
         return "held"
-    except (subprocess.CalledProcessError, OSError, ValueError):
+    except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+        read_error = exc
         live, labels = {}, set()
     expected_digest = (
         _pr_body_digest(_normalized_pr_body(expected_body))
@@ -9018,6 +9033,11 @@ def _pr_body_write_authority(
             action="pr_body_revision_withheld",
             reason=verdict,
             dispatch_id=dispatch_id,
+        )
+    if (verdict in {"unreadable", "drifted"} and stage == "fix"
+            and publisher and publisher.published(expected_head)):
+        return _blocked_fixer_confirmation(
+            publisher.marker, tick_log, read_error or publication.Refused(f"PR description {verdict} before edit."),
         )
     return verdict
 
@@ -9430,6 +9450,7 @@ def writer_publication(root: str, work: str, marker: dict) -> publication.Publis
 
 def _fixer_publication_authority(
     number: int, expected_head: str, publisher: publication.Publisher | None = None,
+    tick_log: TickLog | None = None,
 ) -> str:
     """Point-read the head and workflow custody before a new-report mutation."""
     if publisher:
@@ -9437,7 +9458,9 @@ def _fixer_publication_authority(
             publisher.check_pr(number, expected_head)
         except publication.Held:
             return "held"
-        except (ValueError, subprocess.CalledProcessError, OSError):
+        except (ValueError, subprocess.CalledProcessError, OSError) as exc:
+            if publisher.published(expected_head):
+                return _blocked_fixer_confirmation(publisher.marker, tick_log, exc)
             return "unreadable"
         return "clear"
     try:
@@ -9452,6 +9475,45 @@ def _fixer_publication_authority(
     if snapshot.get("state") != "OPEN" or snapshot.get("headRefOid") != expected_head:
         return "drifted"
     return "clear"
+
+
+_FIXER_CONFIRMATION_WINDOW = 60
+_FIXER_CONFIRMATION_POLL = 30
+
+
+class _FixerConfirmations:
+    """Keep the earliest pending check for this tick, independent of engine slots."""
+
+    def __init__(self) -> None:
+        self.pending = False
+        self.retry_by: int | None = None
+
+    def observe(self, pending: publication.ConfirmationPending, tick_log: TickLog | None) -> None:
+        self.pending = True
+        now = int(time.time())
+        end = pending.since + _FIXER_CONFIRMATION_WINDOW
+        if now < end:
+            deadline = min(now + _FIXER_CONFIRMATION_POLL, end)
+            if self.retry_by is None or deadline < self.retry_by:
+                self.retry_by = deadline
+        if tick_log:
+            marker = pending.marker
+            tick_log.log(
+                pr=marker["pr_number"], phase="harvest", stage="fix", engine=marker["engine"],
+                dispatch_id=marker["dispatch_id"],
+                action="fixer_confirmation_delayed" if now >= end else "fixer_confirmation_pending",
+                reason="Git confirmed the push. GitHub still shows the original PR head.",
+                details={"stale_since": pending.since, "candidate": pending.candidate},
+            )
+
+    def pace(self, cadence: pipeline.CadenceSettings) -> pipeline.CadenceSettings:
+        if not self.pending:
+            return cadence
+        # Preserve a shorter configured poll or an earlier live-engine deadline.
+        poll = min(cadence["short_poll_seconds"], cadence["max_poll_seconds"])
+        if self.retry_by is not None:
+            poll = min(poll, max(1, self.retry_by - int(time.time())))
+        return {**cadence, "short_poll_seconds": poll, "max_poll_seconds": poll}
 
 
 def _harvest_one_fixer(
@@ -9554,8 +9616,19 @@ def _harvest_one_fixer(
             publication_error=error,
         )
 
+    # Establish replay custody before reading a replacement's local HEAD
+    # or interpreting the result. Either can fail or change between ticks.
     publisher = None
+    refusal = ""
     try:
+        if "publication" in marker:
+            try:
+                publisher = writer_publication(wt_root, wt_dir, marker)
+            except (publication.Held, publication.ConfirmationBlocked):
+                raise
+            except publication.Refused as exc:
+                refusal = str(exc)
+
         # A controlled writer's replacement describes its local commit.
         # Publication below verifies that exact commit before any edit.
         body_head = current_head
@@ -9567,27 +9640,47 @@ def _harvest_one_fixer(
             verification_unconfigured=verification_unconfigured,
         )
         harvest_result = decide()
-        if "candidate" in harvest_result:
-            candidate = harvest_result["candidate"]
-            try:
+        candidate = harvest_result.get("candidate")
+        try:
+            if publisher:
+                publisher.check_fixer_replay(candidate)
+            if candidate is None or refusal:
+                # Preserve the engine's own failure report if there is no
+                # candidate. A publication refusal applies only to a proposal.
+                if candidate is not None:
+                    harvest_result = decide(error=refusal)
+                publisher = None
+            else:
+                assert publisher is not None
                 if revision_state == "ready" and body_head != candidate:
                     raise publication.Refused("The PR description and verified commit have different heads.")
-                publisher = writer_publication(wt_root, wt_dir, marker)
                 if harvest_result["sentinel"] == pipeline.SENTINEL_NO_CHANGES:
                     publisher.unchanged()
                 else:
+                    if publisher.published(candidate) and current_head not in (pinned_head, candidate):
+                        raise publication.Refused("PR head changed outside the published fix.")
                     publisher.publish(candidate)
                     publisher.confirm_pr(n, candidate)
-            except publication.Held:
-                return
-            except publication.Refused as exc:
-                publisher = None
-                harvest_result = decide(error=str(exc))
-            else:
                 current_head = candidate
                 harvest_result.update(label=pipeline.LABEL_REVISED, post_comment=True,
                                       comment_body=harvest_result["rendered_report"])
-    except Exception:
+        except (publication.Held, publication.ConfirmationBlocked):
+            raise
+        except publication.Refused as exc:
+            if publisher and candidate and publisher.published(candidate):
+                raise
+            harvest_result = decide(error=str(exc))
+            publisher = None
+    except publication.ConfirmationPending:
+        raise  # The same wait can also surface at any pre-write check below.
+    except publication.Held:
+        return
+    except Exception as exc:
+        # Only a known pre-publication failure can use the attempt cap here.
+        # A failed receipt read leaves the publisher unassigned.
+        if "publication" in marker and (publisher is None or publisher.state["status"] == "published"):
+            _blocked_fixer_confirmation(marker, tick_log, exc)
+            return
         _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
                               attempts, tick_log, _FIXER_CONFIG.stage)
         return
@@ -9638,6 +9731,20 @@ def _harvest_one_fixer(
         if harvest_result.get("post_comment") is True else ""
     )
 
+    def authority() -> str:
+        return _fixer_publication_authority(n, current_head, publisher, tick_log)
+
+    def failed_harvest(*, label_edit: bool = False) -> None:
+        # A failed write may itself race a transfer or a competing push.
+        # The cap can publish a comment and label, so it needs authority too.
+        if publisher and publisher.published(current_head):
+            if authority() != "clear":
+                return
+        elif label_edit and publisher and authority() == "held":
+            return  # A no-change fix can also lose custody during a label edit.
+        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
+                              attempts, tick_log, _FIXER_CONFIG.stage)
+
     archive_dir = ""
     if "report_protocol_version" in marker:
         rendered = str(harvest_result.get("rendered_report") or fixer_body)
@@ -9653,8 +9760,7 @@ def _harvest_one_fixer(
                 "outcome": harvest_action, "published_head": current_head,
             }))
         except (OSError, UnicodeError):
-            _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
-                                  attempts, tick_log, _FIXER_CONFIG.stage)
+            failed_harvest()
             return
         archive_dir = _archive_harvest_evidence(
             wt_root=wt_root, wt_dir=wt_dir, kind="pr", number=n, dispatch_id=dispatch_id,
@@ -9666,8 +9772,7 @@ def _harvest_one_fixer(
             _copy_evidence_file(wt_dir, archive_dir, name)
             for name in ("fix-rendered.md", "fix-manifest.json")
         ):
-            _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
-                                  attempts, tick_log, _FIXER_CONFIG.stage)
+            failed_harvest()
             return
 
     if os.path.lexists(os.path.join(wt_dir, _PR_BODY_REVISION_FILE)):
@@ -9684,10 +9789,7 @@ def _harvest_one_fixer(
                 tick_log.log(pr=n, phase="harvest", stage="fix",
                              action="pr_metadata_retry", reason=str(exc),
                              dispatch_id=dispatch_id)
-            _bound_failed_harvest(
-                n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir, attempts,
-                tick_log, _FIXER_CONFIG.stage,
-            )
+            failed_harvest()
             return
 
     if revision_state and tick_log:
@@ -9701,11 +9803,10 @@ def _harvest_one_fixer(
         )
 
     if "report_protocol_version" in marker:
-        authority = _fixer_publication_authority(n, current_head, publisher)
-        if authority != "clear":
-            if authority != "held":
-                _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
-                                      attempts, tick_log, _FIXER_CONFIG.stage)
+        verdict = authority()
+        if verdict != "clear":
+            if verdict not in {"held", "blocked"}:
+                failed_harvest()
             return
 
     if harvest_action == "escalate":
@@ -9765,13 +9866,10 @@ def _harvest_one_fixer(
     ):
         # Never publish a successful revision without its durable warning.
         # Missing/conflicting/oversized body evidence retains custody for retry.
-        _bound_failed_harvest(
-            n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir, attempts,
-            tick_log, _FIXER_CONFIG.stage,
-        )
+        failed_harvest()
         return
     if harvest_action == "recheck" and revision_state in {"ready", "warning-only"}:
-        authority = _pr_body_write_authority(
+        verdict = _pr_body_write_authority(
             number=n,
             expected_head=current_head,
             publisher=publisher,
@@ -9781,7 +9879,7 @@ def _harvest_one_fixer(
             dispatch_id=dispatch_id,
             tick_log=tick_log,
         )
-        if authority != "clear":
+        if verdict != "clear":
             # The comment this harvest rendered says the body was replaced, so
             # nothing about this run may be published now that it was not. Every
             # input is durable — marker, scratch, candidate, label — and the
@@ -9789,15 +9887,9 @@ def _harvest_one_fixer(
             # hold gate in reconcile for ``held``, a fresh classification (and
             # so a truthful ``conflict``) for ``drifted``.
             #
-            # ``held`` deliberately does not bump the attempt counter. The
-            # counter escalates to ``ai:needs-human-decision`` at its cap, and
-            # escalating onto a human's own hold is precisely the move a hold
-            # revokes.
-            if authority != "held":
-                _bound_failed_harvest(
-                    n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir, attempts,
-                    tick_log, _FIXER_CONFIG.stage,
-                )
+            # A hold or lost publication authority also forbids cap escalation.
+            if verdict not in {"held", "blocked"}:
+                failed_harvest()
             return
         # A failed edit retains the label and the scratch, the same bound the
         # failed comment post below takes.
@@ -9808,10 +9900,7 @@ def _harvest_one_fixer(
             dispatch_id=dispatch_id,
             tick_log=tick_log,
         ):
-            _bound_failed_harvest(
-                n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir, attempts,
-                tick_log, _FIXER_CONFIG.stage,
-            )
+            failed_harvest()
             return
 
     # Record the run on the PR before any label moves. The label is the only
@@ -9820,7 +9909,7 @@ def _harvest_one_fixer(
     # with no stated reason — precisely the audit gap this comment closes. A
     # failed post therefore blocks the relabel and retains custody, matching
     # reviewer harvest semantics.
-    if "report_protocol_version" in marker and _fixer_publication_authority(n, current_head, publisher) != "clear":
+    if "report_protocol_version" in marker and authority() != "clear":
         return
     if fixer_body:
         if not _post_harvest_comment(
@@ -9832,43 +9921,36 @@ def _harvest_one_fixer(
             kind=_FIX_COMMENT_KIND,
             target_label=harvest_label,
         ):
-            _bound_failed_harvest(
-                n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir, attempts,
-                tick_log, _FIXER_CONFIG.stage,
-            )
+            failed_harvest()
             return
 
-    skip_cleanup = False
-
     if harvest_action == "recheck":
-        if "report_protocol_version" in marker and _fixer_publication_authority(n, current_head, publisher) != "clear":
+        if "report_protocol_version" in marker and authority() != "clear":
             return
         if not _converge_pipeline_labels(
             "pr", n, harvest_label,
             tick_log=tick_log, phase="harvest", stage=_FIXER_CONFIG.stage,
         ):
-            if publisher and _fixer_publication_authority(n, current_head, publisher) == "held":
-                return  # Do not count a transfer of custody as a failed label edit.
-            skip_cleanup = True
-        else:
-            if attempts is not None and not archive_dir:
-                attempts.clear(n)
-            # The iteration cache is advisory. Round accounting also
-            # considers approved input reservations.
-            iter_dir = os.path.join(wt_root, ".iter")
-            iter_file = os.path.join(iter_dir, f"pr-{n}")
+            failed_harvest(label_edit=True)
+            return
+        if attempts is not None and not archive_dir:
+            attempts.clear(n)
+        # The iteration cache is advisory. Round accounting also
+        # considers approved input reservations.
+        iter_dir = os.path.join(wt_root, ".iter")
+        iter_file = os.path.join(iter_dir, f"pr-{n}")
+        try:
+            current_iter = 0
             try:
-                current_iter = 0
-                try:
-                    with open(iter_file) as fh:
-                        current_iter = int(fh.read().strip())
-                except (OSError, ValueError):
-                    pass
-                os.makedirs(iter_dir, exist_ok=True)
-                with open(iter_file, "w") as fh:
-                    fh.write(str(current_iter + 1))
-            except OSError:
-                pass  # non-fatal: iteration cache is advisory
+                with open(iter_file) as fh:
+                    current_iter = int(fh.read().strip())
+            except (OSError, ValueError):
+                pass
+            os.makedirs(iter_dir, exist_ok=True)
+            with open(iter_file, "w") as fh:
+                fh.write(str(current_iter + 1))
+        except OSError:
+            pass  # non-fatal: iteration cache is advisory
 
     elif harvest_action == "retry":
         if not _handle_transient_engine_result(
@@ -9891,13 +9973,11 @@ def _harvest_one_fixer(
         ):
             return
 
-    if skip_cleanup:
-        _bound_failed_harvest(
-            n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir, attempts,
-            tick_log, _FIXER_CONFIG.stage,
-        )
-        return
     if harvest_action == "recheck" and tick_log:
+        if publisher and "stale_since" in publisher.state:
+            tick_log.log(pr=n, phase="harvest", stage="fix", engine=engine,
+                         dispatch_id=dispatch_id, action="fixer_confirmation_recovered",
+                         reason="GitHub confirmed the published head.")
         tick_log.log(
             pr=n, phase="harvest", stage="fix", action="revision_handoff",
             reason="revision handed off after publication and label convergence",
@@ -9939,6 +10019,7 @@ def harvest_fixers(
     target: tuple[str, int] | None = None,
     *,
     wt_root: str | None = None,
+    confirmations: _FixerConfirmations | None = None,
     transient_cooldown_seconds: int = DEFAULT_TRANSIENT_COOLDOWN_SECONDS,
     transient_cooldown_reset_buffer_seconds: int = (
         TRANSIENT_COOLDOWN_RESET_BUFFER_SECONDS
@@ -9951,6 +10032,7 @@ def harvest_fixers(
         target: Optional ``(type, number)`` to restrict to a single item.
         wt_root: Worktree root directory, or ``None`` to resolve
             :data:`WT_ROOT` at call time.
+        confirmations: Pending PR confirmation checks for this tick's cadence.
         transient_cooldown_seconds: Provider cooldown after a transient
             result that names no reset time. The tick passes its validated
             value; the default serves direct callers.
@@ -9964,6 +10046,8 @@ def harvest_fixers(
     if wt_root is None:
         wt_root = WT_ROOT
     attempts = Attempts(wt_root, _FIXER_CONFIG.attempts_key_prefix)
+    if confirmations is None:
+        confirmations = _FixerConfirmations()
     try:
         decisions, enum_ok = reconcile_engine(
             _FIXER_CONFIG, tick_log, target,
@@ -9980,13 +10064,16 @@ def harvest_fixers(
     for decision in decisions:
         action = str(decision.get("action", ""))
         if action in ("harvest", "report_missing"):
-            _harvest_one_fixer(
-                decision, wt_root, tick_log, attempts,
-                transient_cooldown_seconds=transient_cooldown_seconds,
-                transient_cooldown_reset_buffer_seconds=(
-                    transient_cooldown_reset_buffer_seconds
-                ),
-            )
+            try:
+                _harvest_one_fixer(
+                    decision, wt_root, tick_log, attempts,
+                    transient_cooldown_seconds=transient_cooldown_seconds,
+                    transient_cooldown_reset_buffer_seconds=(
+                        transient_cooldown_reset_buffer_seconds
+                    ),
+                )
+            except publication.ConfirmationPending as pending:
+                confirmations.observe(pending, tick_log)
 
     return enum_ok and transition_ok
 
@@ -16437,8 +16524,9 @@ def _run_tick_body(
             tuning.transient_cooldown_reset_buffer_seconds
         ),
     )
+    confirmations = _FixerConfirmations()
     fixers_ok = harvest_fixers(
-        tick_log, stage_targets["fixer"],
+        tick_log, stage_targets["fixer"], confirmations=confirmations,
         transient_cooldown_seconds=tuning.transient_cooldown_seconds,
         transient_cooldown_reset_buffer_seconds=(
             tuning.transient_cooldown_reset_buffer_seconds
@@ -16536,7 +16624,7 @@ def _run_tick_body(
             has_actionable_queue=None,
             at_capacity=None,
             scope_description=unobserved_scope,
-            **cadence,
+            **confirmations.pace(cadence),
         )
         _write_quiescent_counter(0, counter_scope)
         _log_tick_summary(
@@ -16569,7 +16657,7 @@ def _run_tick_body(
             decision = pipeline.compute_next_wake(
                 in_flight_count=None, has_actionable_queue=None, at_capacity=None,
                 scope_description=unobserved_scope,
-                **cadence,
+                **confirmations.pace(cadence),
             )
             _write_quiescent_counter(0, counter_scope)
             _log_tick_summary(
@@ -16667,7 +16755,7 @@ def _run_tick_body(
             has_actionable_queue=None,
             at_capacity=None,
             scope_description=unobserved_scope,
-            **cadence,
+            **confirmations.pace(cadence),
         )
         _write_quiescent_counter(0, counter_scope)
         _log_tick_summary(
@@ -16689,6 +16777,10 @@ def _run_tick_body(
     in_flight_count, has_queue, held_items = _compute_post_dispatch_state(
         parsed_target, target_state=target_state, only_state=only_state,
     )
+    # A pending harvest is actionable without a running engine. A later
+    # terminal target observation still takes precedence over that work.
+    if confirmations.pending and has_queue is False and not (target_state and target_state.terminal):
+        has_queue = True
     tick_state = pipeline.derive_tick_state(
         status="PARTIAL" if guidance_blocked else "ok",
         in_flight_count=in_flight_count,
@@ -16718,7 +16810,7 @@ def _run_tick_body(
         target_state=target_state,
         scope_description=only_state.description if only_state is not None else None,
         scope_settled=only_state is not None and only_state.terminal,
-        **cadence,
+        **confirmations.pace(cadence),
     )
 
     _log_tick_summary(

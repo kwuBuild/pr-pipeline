@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pipeline
@@ -14,7 +15,7 @@ import pytest
 
 from conftest import REVISED_PR_BODY, STALE_PR_BODY, fixer_revision_file, legacy_writer_marker, publication_remote
 
-from test_smoke_loop import loop_repo  # noqa: F401
+from test_smoke_loop import loop_repo, tick_log_text, write_peer  # noqa: F401
 from test_review_reports import (  # noqa: F401
     comment, install_reviewer_shim, report, report_repo, run_report_tick,
     wait_for_artifact, wait_for_engine_result,
@@ -773,6 +774,231 @@ def test_adopt_refuses_unsafe_or_unverified_pr_without_replacing_owner(report_re
     assert not (root / "published-head").exists()
 
 
+@pytest.mark.parametrize("polls,late", [
+    ([(0, 30)], False), ([(0, 30), (30, 30)], False),
+    ([(0, 30), (55, 5), (60, 270), (330, 270)], False),
+    pytest.param([(0, 30), (55, 5)], True, id="stale-before-comment"),
+])
+def test_stale_pr_head_waits_for_confirmation_across_ticks(report_repo, original, report, polls, late):
+    root, env = report_repo
+    prepare_fixer(root, env, original)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    marker = json.loads((work / "dispatch.json").read_text())
+    owner = owner_path(root)
+    receipt = owner.parent / "fix-7.json"
+    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    env["LOOP_TEST_POST_PUSH_PR"] = json.dumps({"headRefOid": marker["head_sha"]})
+    # Freeze only the controller's wall clock across fresh tick processes.
+    start = int(time.time())
+    (root.parent / "sitecustomize.py").write_text(
+        'import os, sys, time\nif sys.argv[0].endswith("tick.py"):\n'
+        '    time.time = lambda: int(os.environ["TICK_NOW"])\n')
+    for elapsed, wake in polls:
+        if late:
+            # The first snapshot agrees, then the pre-write read goes stale.
+            (root / "confirm-once").touch()
+        tick = run_report_tick(root, dict(env, PYTHONPATH=str(root.parent), TICK_NOW=str(start + elapsed)))
+        assert f"tick-cadence: next_wake={wake} stop=false" in tick.stderr
+        assert "in_flight=0 queue=true quiescent=false" in tick.stderr
+        assert (root / "label").read_text() == pipeline.LABEL_FIXING
+        assert json.loads((root / "reports.json").read_text()) == [original]
+        expected = (root / "published-head").read_text() if late else marker["head_sha"]
+        assert json.loads(owner.read_text())["head"] == expected
+        assert json.loads(receipt.read_text())["status"] == "published"
+        assert json.loads(receipt.read_text())["stale_since"] == start
+        assert not (work.parent / "7-attempts").exists()
+        assert (work / "result.json").exists()
+        assert not (root / "reviewer-argv.json").exists()
+
+    del env["LOOP_TEST_POST_PUSH_PR"]
+    run_report_tick(root, dict(env, PYTHONPATH=str(root.parent), TICK_NOW=str(start + elapsed + wake)))
+    candidate = (root / "published-head").read_text()
+    assert json.loads(owner.read_text())["head"] == candidate
+    [push] = [json.loads(line) for line in (root / "pushes.jsonl").read_text().splitlines()]
+    assert "--force-with-lease=refs/heads/fix:" + marker["head_sha"] in push
+    assert (root / "fixer-launches").read_text() == "1"
+    history = json.loads((root / "reports.json").read_text())
+    assert len(history) == 2 and "re-review requested" in history[1]
+    comments = [comment(text) for text in history]
+    fix_round, summary = pipeline.latest_fixer_context(comments, trusted_author="test-owner")
+    assert fix_round == "changed:" + pipeline.review_reports.digest(marker["dispatch_id"])
+    assert pipeline.fixer_original_review(comments, summary, trusted_author="test-owner") == original
+    wait_for_artifact(work / "completion.json")
+    entries = [json.loads(line) for line in tick_log_text(root).splitlines() if line]
+    [handoff] = [e for e in entries if e["action"] == "revision_handoff"]
+    summaries = [e for e in entries if e["action"] == "engine_result_summary" and e["stage"] == "fix"]
+    assert len(summaries) == (len(polls) + 1 if late else 1)
+    assert handoff["dispatch_id"] == marker["dispatch_id"]
+    assert handoff["details"]["head_sha"] == candidate
+    for entry in summaries:
+        assert entry["dispatch_id"] == marker["dispatch_id"]
+        assert entry["details"]["harvest_action"] == "recheck"
+        assert entry["details"]["usage"]["output_tokens"] == 19
+    events = subprocess.run(["bash", str(Path(__file__).parents[2] / "status/events.sh"), "--json", "pr:7"],
+                            cwd=root, env=env, text=True, capture_output=True, check=True, timeout=30)
+    observed = [json.loads(line) for line in events.stdout.splitlines()]
+    fixes = [event for event in observed if event["dispatch_id"] == marker["dispatch_id"]]
+    assert sum(e["details"]["output_tokens"] for e in fixes if e["event"] == "result") == 19
+    assert [e["event"] for e in fixes if e["event"].startswith("fixer_confirmation_")] == (
+        (["fixer_confirmation_delayed"] if elapsed >= 60 else []) + ["fixer_confirmation_recovered"])
+
+
+@pytest.mark.parametrize("change", ["git", "pr", "repo", "unreadable", "hold", "invalid-json", "invalid-time"])
+def test_stale_pr_retry_requires_current_authority(report_repo, original, change):
+    root, env = report_repo
+    prepare_fixer(root, env, original)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    owner = owner_path(root)
+    before = owner.read_bytes()
+    stale = {"headRefOid": env["LOOP_TEST_SHA"]}
+    env["LOOP_TEST_POST_PUSH_PR"] = json.dumps(stale)
+    run_report_tick(root, env)
+    assert (root / "label").read_text() == pipeline.LABEL_FIXING
+    if change == "git":
+        subprocess.run([env["LOOP_TEST_GIT"], "update-ref", "refs/heads/fix", competing_commit(root, env)],
+                       cwd=env["LOOP_TEST_REMOTE"], check=True)
+    elif change == "pr":
+        stale["headRefOid"] = "c" * 40
+    elif change == "repo":
+        stale["headRepositoryOwner"] = {"login": "elsewhere"}
+    elif change == "unreadable":
+        stale["labels"] = None
+    elif change == "invalid-json":
+        env["LOOP_TEST_INVALID_CONFIRMATION"] = "1"
+    elif change == "invalid-time":
+        path = owner.parent / "fix-7.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "stale_since": True}))
+    else:
+        stale["labels"] = [{"name": pipeline.LABEL_NEEDS_HUMAN}]
+    env["LOOP_TEST_POST_PUSH_PR"] = json.dumps(stale)
+    tick = run_report_tick(root, env)
+    assert "next_wake=30 " not in tick.stderr
+    assert owner.read_bytes() == before
+    assert json.loads((root / "reports.json").read_text()) == [original]
+    assert (root / "label").read_text() == pipeline.LABEL_FIXING
+    assert len((root / "pushes.jsonl").read_text().splitlines()) == 1
+    assert not (work.parent / "7-attempts").exists()
+    assert (work / "result.json").exists()
+    assert not (root / "reviewer-argv.json").exists()
+
+
+@pytest.mark.parametrize("fault", [
+    "receipt-read", "head-read", "receipt-below-cap", "missing", "binding", "result", "candidate",
+])
+def test_published_fixer_requires_authority_before_replay(report_repo, original, report, fault):
+    root, env = report_repo
+    work, owner, receipt, candidate = publish_stale_fix(root, env, original, report)
+    prior = 1 if fault == "receipt-below-cap" else pipeline.MAX_DISPATCH_ATTEMPTS
+    attempts = work.parent / "7-attempts"
+    attempts.write_text(str(prior))
+    result = work / "result.json"
+    if fault in {"receipt-read", "receipt-below-cap", "missing"}:
+        receipt.rename(receipt.with_suffix(".saved"))
+        if fault != "missing":
+            receipt.mkdir()  # A real read error even when the tests run as root.
+        if fault == "receipt-below-cap":
+            (work / ".pr-body-revision.md").unlink()
+    elif fault == "head-read":
+        git = Path(env["PATH"].split(os.pathsep)[0]) / "git"
+        git.write_text('''#!/bin/sh
+if [ "$1" = -C ] && [ "${2##*/}" = pr-7 ] && [ "$3 $4" = "rev-parse HEAD" ]; then
+    touch "$LOOP_TEST_ROOT/failed-head-read"
+    exit 1
+fi
+''' + git.read_text())
+    elif fault == "binding":
+        state = json.loads(receipt.read_text())
+        state["dispatch"]["dispatch_id"] = "other"
+        receipt.write_text(json.dumps(state))
+    elif fault == "result":
+        result.write_text("{}")
+    else:
+        payload = json.loads(result.read_bytes())
+        payload["structured_output"]["published_head"] = "d" * 40
+        result.write_text(json.dumps(payload))
+
+    before = {path: path.read_bytes() for path in (owner, work / "dispatch.json", result, receipt)
+              if path.is_file()}
+    other = competing_commit(root, env)
+    subprocess.run([env["LOOP_TEST_GIT"], "update-ref", "refs/heads/fix", other, candidate],
+                   cwd=env["LOOP_TEST_REMOTE"], check=True)
+    tick = run_report_tick(root, dict(env, LOOP_TEST_POST_PUSH_PR=json.dumps({"headRefOid": env["LOOP_TEST_SHA"]})))
+    if fault == "head-read":
+        assert (root / "failed-head-read").exists()
+    assert (root / "label").read_text() == pipeline.LABEL_FIXING
+    assert attempts.read_text() == str(prior)
+    assert not (work.parent / ".terminal/pr-7.json").exists()
+    assert all(path.read_bytes() == data for path, data in before.items())
+    if fault == "missing":
+        assert not receipt.exists()
+    elif receipt not in before:
+        assert receipt.is_dir()
+    assert (root / "live-body").read_text() == STALE_PR_BODY
+    assert json.loads((root / "reports.json").read_text()) == [original]
+    assert len((root / "pushes.jsonl").read_text().splitlines()) == 1
+    assert (root / "fixer-launches").read_text() == "1"
+    assert not (root / "reviewer-argv.json").exists()
+    assert "next_wake=30 " not in tick.stderr
+    assert tick_log_text(root).count('"fixer_confirmation_blocked"') == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "git", "revoked", "rolled-back", "head", "repo", "read", "body", "edited", "failed-comment", "failed-label",
+])
+def test_published_fixer_rechecks_authority_after_confirmation(report_repo, original, report, fault):
+    root, env = report_repo
+    work, owner, receipt, candidate = publish_stale_fix(root, env, original, report)
+    body = root / "live-body"
+    source = (work / "result.json").read_bytes()
+    published = receipt.read_bytes()
+
+    # Earlier genuine write failures can leave the counter at its limit.
+    attempts = work.parent / "7-attempts"
+    attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+    if fault == "git":
+        env["LOOP_TEST_OTHER"] = competing_commit(root, env)
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    write_peer(gh, LATE_PUBLICATION_FAULT + gh.read_text())
+    tick = run_report_tick(root, dict(env, FAULT=fault, CANDIDATE=candidate, OLD_BODY=STALE_PR_BODY))
+    assert (root / "fault-injected").exists()
+    assert (root / "label").read_text() == pipeline.LABEL_FIXING
+    assert body.read_text().strip() == (
+        REVISED_PR_BODY if fault in {"revoked", "rolled-back", "failed-comment", "failed-label"} else STALE_PR_BODY
+    ).strip()
+    history = json.loads((root / "reports.json").read_text())
+    assert history[0] == original
+    assert len(history) == (2 if fault in {"rolled-back", "failed-label"} else 1)
+    assert attempts.read_text() == str(pipeline.MAX_DISPATCH_ATTEMPTS)
+    assert not (work.parent / ".terminal/pr-7.json").exists()
+    assert (work / "result.json").read_bytes() == source
+    assert receipt.read_bytes() == published
+    assert len((root / "pushes.jsonl").read_text().splitlines()) == 1
+    assert not (root / "reviewer-argv.json").exists()
+    assert "next_wake=30 " not in tick.stderr
+    actions = [json.loads(line)["action"] for line in tick_log_text(root).splitlines() if line]
+    assert actions.count("fixer_confirmation_blocked") == 1
+    assert "revision_handoff" not in actions and "fixer_confirmation_recovered" not in actions
+
+
+def test_published_fixer_still_bounds_failed_writes_with_current_authority(report_repo, original):
+    root, env = report_repo
+    prepare_fixer(root, env, original)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    run_report_tick(root, dict(env, LOOP_TEST_POST_PUSH_PR=json.dumps({"headRefOid": env["LOOP_TEST_SHA"]})))
+    (work.parent / "7-attempts").write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+    (root / "fail-comment").touch()
+    run_report_tick(root, env)
+    assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+    assert "escalation_comment_failed" in tick_log_text(root)
+    assert not (work / "dispatch.json").exists()
+
+
 @pytest.mark.parametrize("damage", ["none", "wrong-dispatch", "missing"])
 def test_interrupted_push_resumes_from_remote_without_repeating_the_update(report_repo, original, report, damage):
     root, env = report_repo
@@ -991,6 +1217,76 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "outpu
 # --- Helpers ---
 
 
+# Inject only after confirm_pr has advanced the real owner record to the candidate.
+LATE_PUBLICATION_FAULT = '''
+import json, os, subprocess, sys
+from pathlib import Path
+root = Path(os.environ["LOOP_TEST_ROOT"])
+owner = root / ".claude/worktrees/.tick-state/publication/pr-7.json"
+fault = os.environ.get("FAULT")
+args = sys.argv[1:]
+if fault == "failed-comment" and args[:2] == ["pr", "comment"] and owner.exists():
+    owner.unlink()
+    (root / "fault-injected").touch()
+    sys.exit(1)
+if fault == "failed-label" and args[:2] == ["pr", "edit"] and "--add-label" in args:
+    (root / "failed-edit").touch()
+    sys.exit(1)
+if (fault and args[:2] == ["pr", "view"] and "--json" in args
+        and "headRepositoryOwner" in args[args.index("--json") + 1]
+        and owner.exists() and json.loads(owner.read_text())["head"] == os.environ["CANDIDATE"]):
+    body_guard = "body" in args[args.index("--json") + 1].split(",")
+    if fault == "git" and body_guard:
+        subprocess.run([os.environ["LOOP_TEST_GIT"], "update-ref", "refs/heads/fix", os.environ["LOOP_TEST_OTHER"]],
+                       cwd=os.environ["LOOP_TEST_REMOTE"], check=True)
+    elif fault == "revoked" and (root / "live-body").read_text() != os.environ["OLD_BODY"]:
+        owner.unlink()
+    elif fault == "rolled-back" and len(json.loads((root / "reports.json").read_text())) > 1:
+        owner.write_text(json.dumps({**json.loads(owner.read_text()), "head": os.environ["LOOP_TEST_SHA"]}))
+    elif fault == "head":
+        os.environ["LOOP_TEST_POST_PUSH_PR"] = json.dumps({"headRefOid": "c" * 40})
+    elif fault == "repo" and body_guard:
+        os.environ["LOOP_TEST_POST_PUSH_PR"] = json.dumps({"headRepositoryOwner": {"login": "other"}})
+    elif fault in {"body", "edited"} and body_guard:
+        os.environ["LOOP_TEST_POST_PUSH_PR"] = json.dumps({"body": None if fault == "body" else "owner edit"})
+    elif fault == "read" or (fault == "failed-label" and (root / "failed-edit").exists()):
+        os.environ["LOOP_TEST_INVALID_CONFIRMATION"] = "1"
+    else:
+        fault = None
+    if fault:
+        (root / "fault-injected").touch()
+'''
+
+
+def publish_stale_fix(root, env, original, report):
+    prepare_fixer(root, env, original)
+    (root / "live-body").write_text(STALE_PR_BODY)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    source = (work / "result.json").read_bytes()
+    result = json.loads(source)["structured_output"]
+    candidate = result["published_head"]
+    (work / ".pr-body-revision.md").write_text(fixer_revision_file(
+        REVISED_PR_BODY, dispatch_id=result["dispatch_id"], head=candidate))
+    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    run_report_tick(root, dict(env, LOOP_TEST_POST_PUSH_PR=json.dumps({"headRefOid": env["LOOP_TEST_SHA"]})))
+    owner = owner_path(root)
+    receipt = owner.parent / "fix-7.json"
+    assert (work / "result.json").read_bytes() == source
+    assert "stale_since" in json.loads(receipt.read_text())
+    assert json.loads(owner.read_text())["head"] == env["LOOP_TEST_SHA"]
+    return work, owner, receipt, candidate
+
+
+def competing_commit(root, env):
+    git = env["LOOP_TEST_GIT"]
+    tree = subprocess.check_output([git, "rev-parse", "HEAD^{tree}"], cwd=root, text=True).strip()
+    return subprocess.check_output([git, "-c", "user.name=Other", "-c", "user.email=o@example.invalid",
+                                    "commit-tree", tree, "-m", "competitor"],
+                                   cwd=env["LOOP_TEST_REMOTE"], text=True).strip()
+
+
 def review_at(report, base, head, ref=""):
     return pipeline.harvest_review(
         review=json.dumps(report), comments="[]", pinned_base=base, current_base=base,
@@ -1097,7 +1393,8 @@ elif case == "head-mismatch":
 elif case == "oversize":
     report["additional_context"] = "界" * 21000
 raw = "FIXES_PUSHED_RECHECK_NEEDED" if case == "bare" else json.dumps(report)
-event = {{"type": "result", "subtype": "success", "is_error": False, "result": raw}}
+event = {{"type": "result", "subtype": "success", "is_error": False, "result": raw,
+         "usage": {{"output_tokens": 19}}}}
 if schema_bound and case not in ("bare", "structured-missing"):
     # The shape a live `claude -p --output-format stream-json --json-schema`
     # run emits: prose text, a StructuredOutput tool call, then a result

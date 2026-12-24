@@ -31,7 +31,12 @@ STARTUP_FAILURES = {
     "startup_labels_invalid", "startup_repo_unconfigured", "startup_target_invalid",
     "startup_target_unconfigured",
 }
+FIXER_CONFIRMATIONS = {
+    "fixer_confirmation_delayed": "Git confirmed the push. GitHub PR head confirmation is delayed.",
+    "fixer_confirmation_recovered": "GitHub confirmed the published head.",
+}
 KINDS = {
+    **{action: action for action in FIXER_CONFIRMATIONS},
     "launch": "launch", "model_resolved": "_model", "engine_result_summary": "result",
     "reviewer_skill_observation": "result", "pr_handoff": "pr_handoff",
     "review_handoff": "review_handoff", "revision_handoff": "revision_handoff",
@@ -45,12 +50,14 @@ KINDS = {
     "kill_failed": "attention", "escalation_comment_retry": "attention",
     "corrupt_marker_escalate": "attention", "terminal_label_failed": "attention",
     "label_convergence_unverified": "attention",
+    "fixer_confirmation_blocked": "attention",
     "tick_crash": "crash",
     **{action: "startup_failure" for action in STARTUP_FAILURES},
 }
 RECOVERIES = {"requeued", "held_result_published"}
 # --milestones emits only these kinds, and ends after a loop-ending kind.
 MILESTONES = {
+    *FIXER_CONFIRMATIONS,
     "launch", "terminal", "held_result_published", "attention", "stalled",
     "stopped", "startup_failure", "crash",
 }
@@ -61,8 +68,10 @@ ATTENTION = {
     "corrupt_marker_escalate": "corrupt dispatch marker",
     "terminal_label_failed": "terminal label not applied",
     "label_convergence_unverified": "terminal label not confirmed",
+    "fixer_confirmation_blocked": "cannot verify the published fix",
 }
 ATTEMPT_EVENTS = RECOVERIES | {
+    *FIXER_CONFIRMATIONS,
     "launch", "result", "pr_handoff", "review_handoff", "revision_handoff", "retry", "stalled",
 }
 EPISODE_ENDS = RECOVERIES | {"launch", "pr_handoff", "review_handoff", "revision_handoff", "terminal"}
@@ -154,6 +163,10 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
     if kind in {"launch", "_model"}:
         data = {"model": optional_text(details.get("model")), "effort": optional_text(details.get("effort"))}
         message = f"{actor} launched" if kind == "launch" else "model resolved"
+    elif kind in FIXER_CONFIRMATIONS:
+        if stage != "fix":
+            raise ValueError("malformed fixer confirmation identity")
+        message = FIXER_CONFIRMATIONS[kind]
     elif kind == "result":
         usage = details.get("usage")
         if not isinstance(usage, dict):

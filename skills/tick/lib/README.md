@@ -217,7 +217,7 @@ tick-state: status=ok in_flight=2 queue=true quiescent=false held=0
 |---|---|---|
 | `status` | `ok` / `FAILED` / `PARTIAL` | Tick exit status. `FAILED` = reconcile failed (dispatch skipped). `PARTIAL` = reconcile OK but authoritative label read failed (dispatch skipped). |
 | `in_flight` | integer / `unknown` | Count of *supervisable* engines in flight — this machine's dispatch markers, minus held slots. A shared `ai:` label with no local marker is not counted. `unknown` on failed/partial paths where the count could not be determined. |
-| `queue` | `true` / `false` / `unknown` | Whether any item carries a dispatch-eligible label (`ai:available`, `ai:implemented`, `ai:revised`, `ai:changes-requested`). `unknown` on failed/partial paths. |
+| `queue` | `true` / `false` / `unknown` | Whether dispatch has eligible work or harvest has a [pending fixer confirmation](../README.md#delayed-fixer-confirmation). `unknown` when the queue cannot be read. |
 | `quiescent` | `true` / `false` / `unknown` | `true` when `in_flight=0` AND `queue=false` (every tracked item is terminal, no live dispatch). `unknown` whenever either input is unknown. |
 | `held` | integer / `unknown` | Count of occupied items excluded from `in_flight` because GitHub carries `ai:needs-human-decision` **and** the pipeline has no pending action on them (see the skill README's "Held engines"). A held engine that is still live, or one the pipeline can still terminate, is *not* excluded. They all still hold admission slots. The labels—not a local receipt—are the durable authority for *workflow* custody and include closed/merged items. |
 

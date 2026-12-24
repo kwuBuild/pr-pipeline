@@ -675,7 +675,8 @@ failures.
 The actionable-queue probe reads only resolved stage scopes, using
 `pipeline.resolve_pickup_eligibility` and the
 [PR label actor gate](#admission-gate-who-added-the-pr-label) just as dispatch
-does. In-flight count and
+does. A [pending fixer confirmation](#delayed-fixer-confirmation) also keeps
+work queued until the target is terminal. In-flight count and
 admission capacity remain global. Thus `tick-state` can report an unrelated
 engine in flight while `tick-cadence` reports that the requested target stopped.
 
@@ -757,7 +758,8 @@ differs from the positional target, which fails closed before HARVEST; that
 path is unchanged.
 
 **Completion and quiet counter.** A list has two stops. Both require a quiet
-tick: no listed item is dispatchable and this machine owns no engine.
+tick. No listed item is dispatchable and this machine has no engine or
+[pending fixer confirmation](#delayed-fixer-confirmation).
 
 1. **Settled stop.** On a quiet tick where every listed and expanded item is
    settled, the cadence reports `next_wake=0 stop=true` at once. It does not
@@ -780,9 +782,9 @@ tick: no listed item is dispatchable and this machine owns no engine.
 
 Both stops share these rules:
 
-- The list's queue value is tri-state: `true` when any listed or expanded item
-  is dispatchable, `false` when every item is proven non-dispatchable or
-  closed, and `unknown` when any read or payload cannot be trusted. Unknown
+- The list's queue value is tri-state. It is `true` for a dispatchable listed
+  or expanded item or a pending local fixer confirmation. It is `false` when
+  neither applies and `unknown` when any read or payload cannot be trusted. Unknown
   stays on the short poll, resets the list's streak, and cannot prove a
   settled list.
 - Occupancy stays global. While this machine owns any engine, listed or not,
@@ -827,14 +829,15 @@ one-shot ticks do not. Status reports that identity separately from tick logs.
 | State at end of tick | Next wake (shipped default) |
 |---|---|
 | Target scopes terminal or closed | stop immediately; see [target completion](#target-completion-and-cadence) |
+| [Pending fixer confirmation](#delayed-fixer-confirmation) | Cap the active wait at 30s during the first minute, then use the active poll |
 | ≥1 engine in-flight, deadline > 0 | `min(nearest deadline, loop_max_poll_seconds)` (270s) cache-warm poll |
 | ≥1 engine in-flight, deadline lapsed mid-scan | 1s — immediate retry to harvest/escalate |
 | No engine in-flight, queue non-empty | `loop_short_poll_seconds` (270s) cache-warm poll |
 | At `max_in_flight`, saturated | `loop_short_poll_seconds` (270s) |
 | Quiescent (no supervisable engines or actionable work) | `loop_heartbeat_seconds` (1800s) heartbeat |
 | Full queue quiescent for `loop_quiescent_stop_after` (3) consecutive heartbeats | stop + notify |
-| `--only` list settled, no local engine | stop immediately + notify (`loop_only_stop`); see [dispatch list](#dispatch-list---only) |
-| `--only` list drained but not settled, no local engine, for `loop_quiescent_stop_after` (3) heartbeats | stop + notify (`loop_only_stop`); see [dispatch list](#dispatch-list---only) |
+| `--only` list settled, no local engine or pending confirmation | stop immediately + notify (`loop_only_stop`); see [dispatch list](#dispatch-list---only) |
+| `--only` list drained but not settled, no local engine or pending confirmation, for `loop_quiescent_stop_after` (3) heartbeats | stop + notify (`loop_only_stop`); see [dispatch list](#dispatch-list---only) |
 
 The intervals are [operator configuration](#deadlines-stall-limits-routing-and-cadence).
 Both loop paths — the one-shot `tick-cadence:` line and `--loop` — pace from the
@@ -1845,6 +1848,48 @@ before redispatching. Dispatches already in flight at upgrade keep their
 original engine permissions and completion checks. They cannot acquire
 controller rewrite authority retroactively.
 
+##### Delayed fixer confirmation
+
+Git can confirm a push while GitHub still shows the original PR head.
+The controller records the first such read as `stale_since` (Unix seconds)
+in the published `fix-N.json` receipt. The timestamp stays with the dispatch
+as history. The completed result stays in the worktree until handoff.
+Each tick checks the exact Git ref, ownership, open PR number, repository,
+branches and fixer labels again. Only the original PR head qualifies for
+this wait. A stale read before a metadata write uses the same window,
+even if a previous read already confirmed the candidate.
+
+For the first minute, each tick schedules another check within 30 seconds
+or at the end of the minute, whichever comes first. If the delay continues,
+the controller reports it and polls at the shorter of the configured short
+and maximum intervals (270 seconds by default). Earlier deadlines still
+apply. The native loop continues other work. The optional harness `/loop`
+has a 60-second minimum wake.
+
+Waiting consumes no failure attempts and starts no fixer. Even after a
+restart, the controller keeps the original dispatch and lease. When both
+heads match the candidate, it advances ownership and resumes the handoff.
+Before editing the description, posting the report or requesting review,
+the controller checks the PR, exact Git ref and ownership again. At each
+write, the managed head must already match the candidate. A successful
+handoff reports recovery once per dispatch.
+
+On replay, harvest reads the publication record before checking the local
+commit or preparing a description edit. An unreadable record, a failed
+local Git check on a published fix or a result that no longer matches the
+delayed fix stops the handoff. The controller retains the evidence and
+leaves the attempt counter unchanged. A missing record can also follow
+an interrupted push. Before reporting that refusal, the controller checks
+the original ownership and requires the open PR and Git to agree on the
+original or local head. A missing record can never authorize a push or review.
+
+The same protection applies if a check fails after confirmation. A hold or
+transfer takes precedence. Otherwise `fixer_confirmation_blocked` explains
+the refusal. Loss of authority cannot trigger a cap escalation, even if
+earlier failures exhausted the attempt counter. A failed write still counts
+when the controller can verify authority again. Follow the
+[recovery guidance](DEBUG.md#delayed-fixer-confirmation).
+
 ### Prompt-bound skills (`skill_unresolved`)
 
 The fixer binds `review-response-hygiene` and `definition-of-done` through the
@@ -2115,15 +2160,13 @@ result, and a head or body that moved since classification means the candidate w
 judged against something else. Any of the three abandons the whole harvest for
 this tick — no body, no comment, no relabel — and the scratch, marker, candidate,
 and label are all retained so the next tick re-derives the outcome from what it
-finds then. A hold does not count as a failed attempt: the attempt counter
-escalates to `ai:needs-human-decision` at its cap, and escalating onto a human's
-own hold is exactly what the hold revokes.
+finds then. A hold does not count as a failed attempt. After a
+[published fix](#delayed-fixer-confirmation), a changed or unreadable
+description at this check also leaves the attempt counter unchanged.
 
-That last read narrows the unguarded window to a single API call; it does not
-close it. GitHub's REST API offers no conditional (compare-and-swap) write for a
-PR body — conditional requests do not apply to unsafe methods — so a human edit
-landing inside that one call is still overwritten. The pipeline's claim is
-"narrowed and fail-closed on anything observable", not "atomic".
+GitHub reads, Git checks and the edit are separate operations. GitHub
+offers no conditional (compare-and-swap) write for a PR body. An edit
+that lands after the last body read can still be overwritten.
 
 The edit lands before the fix comment, and therefore before `ai:revised` — the
 label that invites the next reviewer must never arrive over a handoff the
@@ -2269,6 +2312,7 @@ it does not judge the correctness of a rationale or grant independent approval.
 | All expected findings have evidence-backed no-change dispositions, verification passed, and pinned head is unchanged | Publish the complete report and request independent re-review without a commit. |
 | Human-decision outcome, including unresolved findings, unavailable verification or partial pushes | Publish the complete explanation and take `ai:needs-human-decision`. |
 | Missing, duplicate or unknown references; malformed/incomplete report; contradictory outcome/head; oversized comment | Archive complete source and validation reason, publish a concise human-decision notice and hold. Never rerun implementation to repair prose. |
+| Published fix awaiting confirmation or lacking current authority | Retain custody and follow the [confirmation rules](#delayed-fixer-confirmation). |
 | Archive, comment, body-update or label failure | Retain source, marker and attempts; retry publication under the existing bounded custody rules. |
 
 Successful outcomes retain the existing required-check and verification-waiver
@@ -2864,7 +2908,9 @@ milestones once without `--follow` if no ending event was seen.
 | `launch` | `launch` | Engine started for the item, with stage and model |
 | `terminal` | `notify_terminal_label` | Item and confirmed label. Include the logged reason for `ai:needs-human-decision` or the round count and limit for `ai:max-iterations`, when available. Give the next action and latest review link. Sum reported cost and duration from the item's `result` events in `events --json` or say they are unknown. |
 | `held_result_published` | `held_result_published` | The tick published the held result and finalized its archive. Report the stage and outcome when available. The watch continues. |
-| `attention` | `kill_failed`, `escalation_comment_retry`, `corrupt_marker_escalate`, `terminal_label_failed`, terminal-target `label_convergence_unverified` | An action failed, its outcome is unconfirmed, or custody was retained. The [event feed contract](../status/EVENTS.md#events-and-confirmation) defines terminal targets and episode rules. An unreadable confirmation says "terminal label not confirmed"; the remote label may already have changed |
+| `fixer_confirmation_delayed` | `fixer_confirmation_delayed` | Git confirmed the push. GitHub still shows the original PR head after one minute. |
+| `fixer_confirmation_recovered` | `fixer_confirmation_recovered` | GitHub confirmed the published commit and the controller completed the re-review handoff. |
+| `attention` | `kill_failed`, `escalation_comment_retry`, `corrupt_marker_escalate`, `terminal_label_failed`, `fixer_confirmation_blocked`, terminal-target `label_convergence_unverified` | An action failed, its outcome is unconfirmed, or custody was retained. The [event feed contract](../status/EVENTS.md#events-and-confirmation) defines terminal targets and episode rules. An unreadable confirmation says "terminal label not confirmed"; the remote label may already have changed |
 | `stalled` | `engine_stalled` | Item stalled, with `progress_age_seconds` and `seconds_to_deadline` |
 | `startup_failure`, `crash` | `startup_*` failures, `tick_crash` | Loop needs attention |
 | `stopped` | `loop_only_stop`, `loop_target_stop`, `loop_quiescent_stop` | Run finished, with the stop reason |
