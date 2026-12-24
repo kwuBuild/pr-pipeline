@@ -376,6 +376,34 @@ def test_untrusted_governing_source_retains_pickup(discussion_repo, stage, fault
     assert_no_excluded_text(repo)
 
 
+@pytest.mark.parametrize("stage", ["review", "fix"])
+def test_worker_arguments_match_preview_and_launch_sources(discussion_repo, stage):
+    repo, env = discussion_repo
+    env.update(LOOP_TEST_STAGE=stage, CODEX_HOME=env["HOME"])
+    (repo / "label").write_text("ai:implemented" if stage == "review" else "ai:changes-requested")
+    Path(env["CODEX_HOME"], "config.toml").write_text(
+        'model="gpt-user"\nmodel_reasoning_effort="medium"\nnotify=["private-hook"]\n')
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write('review_model="gpt-pinned"\nimpl_model="sonnet"\nfix_effort="low"\n')
+    run_launch(repo, env, ("config", "--json"))
+    role = json.loads((repo / "launch.stdout").read_text())["config"]["routes"][stage]
+    run_launch(repo, env)
+    proof = await_proof(repo / ".claude/worktrees/pr-7")
+    argv = proof["argv"]
+    assert argv[argv.index("--model") + 1] == role["model"]
+    if stage == "review":
+        assert f'model_reasoning_effort="{role["effort"]}"' in argv
+    else:
+        assert proof["effort"] == role["effort"]
+    events = [json.loads(line) for path in (repo / ".claude/worktrees/.tick-log").glob("*.jsonl")
+              for line in path.read_text().splitlines()]
+    [event] = [e for e in events if e["action"] == "launch"]
+    assert event["engine"] == role["engine"]
+    assert "private-hook" not in json.dumps(event) and "launch context" not in json.dumps(event)
+    for key in ("model", "effort", "model_source", "effort_source"):
+        assert event["details"][key] == role[key]
+
+
 # --- Helpers ---
 
 
@@ -413,6 +441,7 @@ if '--version' in sys.argv:
 review = Path(sys.argv[0]).name == 'codex'
 prompt = next(arg for arg in sys.argv if 'Review PR #' in arg) if review else sys.stdin.read()
 proof = {'prompt': prompt, 'argv': sys.argv[1:], 'error': '',
+         'effort': os.getenv('CLAUDE_CODE_EFFORT_LEVEL'),
          'github_env': [name for name in os.environ if name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR')]}
 try:
     path = re.search(r'Read the complete launch context in `([^`]+)`', prompt).group(1)

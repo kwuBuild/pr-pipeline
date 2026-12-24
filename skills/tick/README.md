@@ -279,9 +279,9 @@ max_in_flight = 5
 base_ref     = "master"
 verify_tools = ["<that repo's test command> *"]
 impl_engine  = "claude"       # editable routing defaults, initially set by setup
-model        = ""
-effort       = "high"         # implementer CLAUDE_CODE_EFFORT_LEVEL; "" = no override
-fix_effort   = "medium"       # fixer effort; "" inherits effort
+impl_model   = ""             # continue to defaults
+impl_effort  = "high"
+fix_effort   = "medium"
 probed_impl_engine = "claude" # setup evidence: refresh through setup
 probed_model       = ""
 ```
@@ -308,7 +308,7 @@ bash /absolute/path/to/pr-pipeline/skills/tick/tick.sh config --json
 
 Both commands reach `tick.py config --json`. The command resolves the target
 from local Git remotes and calls the existing configuration resolver. It emits
-only operator login, implement/fix routes and their cooldown domains, and the
+only operator login, all three routes with setting sources and cooldown domains, and the
 documented limits. It takes no tick lock, writes no state or import caches,
 and starts no tick, loop or engine. Invalid configuration exits 3 with a
 structured error that identifies settings without rejected values or raw
@@ -317,9 +317,10 @@ fields, exit statuses, and consumer rules.
 
 The result describes **this standalone invocation**: the packaged floor,
 operator defaults, repository overrides and supported process environment,
-with no CLI route overrides. An existing loop can retain different route flags
-or a different `PIPELINE_TRUSTED_AUTHOR`. Consumers must not use this export
-alone to assert that loop's operator identity, author eligibility, or per-item
+with no CLI route overrides. An existing loop can retain different model and
+effort selections or a different `PIPELINE_TRUSTED_AUTHOR`. Read its `role_settings`
+tick log entry for the choices it applied and `launch` for a worker it started.
+Consumers must not use this export alone to assert that loop's operator identity, author eligibility, or per-item
 cooldown domain. Those claims need a separately scoped tick-owned snapshot tied
 to the loop invocation. This command does not add that snapshot or remove the
 Phase 1 limitations in #120.
@@ -473,6 +474,8 @@ These keys tune paid engine lifetimes, review effort, engine routes, and loop
 activity. Each one can be set in `[defaults]` and overridden in
 `[repos."owner/name"]`, like every other per-target key. The packaged
 [`config.toml`](config.toml) ships today's values and documents each key.
+The model and effort fallbacks in the table apply only after all layers
+have been checked for a usable setting.
 
 | Key | Unit | Default | Accepted values | Read by |
 |---|---|---|---|---|
@@ -497,12 +500,25 @@ activity. Each one can be set in `[defaults]` and overridden in
 | `transient_cooldown_seconds` | seconds | 3600 | integer ≥ 60 | provider cooldown after a transient result that names no reset time |
 | `transient_cooldown_reset_buffer_seconds` | seconds | 300 | integer ≥ 0 | margin added to a reset time the provider names |
 
-Precedence is the same as for every key: explicit CLI flags, then
-`[repos."owner/name"]`, then `[defaults]`, then the packaged floor. Only the
-route keys have flags: `--impl-engine`, `--impl-model`, `--fix-engine`,
-`--fix-model`, `--impl-effort`, `--fix-effort`, `--review-model`, and
-`--review-effort`. A typed flag is
-validated like a config value.
+For each model and effort independently, use the first applicable value from
+the CLI, `[repos."owner/name"]`, `[defaults]` and the packaged floor. Missing,
+empty and whitespace-only settings continue to the next layer. An engine
+switch skips models from layers that used a different provider. A fixer
+without its own setting then inherits a compatible implementer setting.
+Models require the same engine. Effort can cross between Claude and
+Claude with DeepSeek, or stay within Codex. Provider defaults come last.
+
+**Migrating an explicit blank.** If `fix_effort = ""` previously cancelled a
+`[defaults]` value of `"low"`, the fixer now uses `low`. To keep following the
+implementer, move that default into just the repository sections that need
+it. To select a specific level, set it in the repository. Apply the same
+rule to all six model and effort keys. Other blanks, including `fix_engine`,
+`engine_settings` and `base_ref`, keep their meanings. Existing targets need
+no profile or rewrite. Check `tick config --json` before restarting.
+
+The route flags are `--impl-engine`, `--impl-model`, `--fix-engine`,
+`--fix-model`, `--impl-effort`, `--fix-effort`, `--review-model` and
+`--review-effort`. The resolver validates flags like configuration values.
 
 `model` and `effort` remain compatibility aliases for `impl_model` and
 `impl_effort`. Each layer normalizes aliases before precedence is applied:
@@ -524,45 +540,56 @@ The optional harness `/loop` prompt schedules each one-shot tick through
 `loop_heartbeat_seconds` above 3600 wakes after 3600 seconds, so the quiescent
 stop comes sooner than the configured interval implies. `--loop` has no clamp.
 
-The tick resolves the configuration once, at the startup gate, before HARVEST.
-Every stage and both loop paths read that one validated configuration, so a
-config edit made during a tick takes effect at the next tick. An edit that
-makes one of these keys invalid mid-tick changes nothing in that tick; the next
-tick refuses it at startup. Each engine's
-deadline and stall limits are recorded in its `dispatch.json` at dispatch:
-reconciliation, the stall watcher, and the status dashboard read them from
-there, so a later edit does not move them for an engine already running.
+**Invocation lifetime.** At startup the tick selects all six values and
+records the [setting sources](../status/CONFIG.md#success) in the tick log
+under `role_settings`. A native `--loop` reuses those choices for every
+launch. A new one-shot tick, including each harness `/loop` iteration,
+selects again. Restart the native loop to adopt changed preferences.
+The controller validates configuration on every tick. Invalid settings or
+a changed target or effective writer engine stop the loop before HARVEST
+with exit 3. Trust, holds, permission checks, provider cooldowns, deadlines
+and cadence remain live. Dispatch records each worker's deadline and stall
+limits in `dispatch.json`. Reconciliation, the stall watcher and the status
+dashboard use those limits for the lifetime of that worker.
 
-`/pr-pipeline:setup` sets `impl_engine` and `impl_model` in the repository's section,
-so the tick runs the measured route without flags. In the same atomic config
-write, it records the measured engine/model for each stage in
-`probed_impl_engine` / `probed_model` and `probed_fix_engine` / `probed_fix_model`.
-Setup keeps the requested model separate from the measured model: a blank
-`impl_model` stays blank, while `probed_model` records the effective model.
-An explicit setup `--impl-effort` is recorded as `impl_effort`; omission keeps
-the existing setting or its inheritance. Setup does not resolve and pin fixer
-settings. Old probe records remain readable; their recorded `model` retains
-its prior meaning. Setup writes canonical names in the selected repository
-section and preserves other sections.
+Each `launch` entry gives the values the controller supplied and their
+`model_source` and `effort_source`. A `provider_default` is unobserved and
+can change between launches. To reproduce a choice, configure it explicitly.
+A launch entry cannot confirm which model a provider ultimately used.
+
+**Setup and probe evidence.** Setup previews all three roles and probes only
+the two writers. The probe record keeps explicit `route_overrides`, writer
+`requested_routes` before inheritance, and the effective writer `routes`.
+`write-config` saves the implementer engine and explicit choices in the
+selected repository. Omitted models and efforts keep their existing layer.
+The selected section uses canonical keys. Before reporting success, even on
+a dry run or an unchanged file, setup compares the merged engine, model and
+effort for each writer with its measurement. If a blank in an older two-stage
+record now exposes a different default, rerun the probe. Single-stage records
+cover only the implementer engine and model. Setup also checks that saving
+such a record would keep a stored fixer model on its original engine.
+
+In the same atomic write, setup saves `probed_impl_engine` / `probed_model`
+and `probed_fix_engine` / `probed_fix_model`. An empty recorded model means
+the controller left it to the provider.
 Each pair belongs to the repository section. Both keys in a recorded pair must
 be valid together. A partial or malformed pair stops startup with exit 3.
 Rerun setup to refresh the measurements. Setup's probe does not refuse on that
 pair, because a passing probe and `write-config` replace it; an invalid route
 or a Codex policy conflict still stops the probe before it measures anything.
 
-Setup writes `impl_model` as requested, not as it resolved. It writes
-`impl_effort`, `fix_engine`, `fix_model` and `fix_effort` as requested, but
-only when the request differs from what the configuration already resolves
-to; an unchanged key keeps its layer, so setup does not pin a `[defaults]`
-value into the repository section. The probe record keeps both
-`requested_routes` (configuration and flags, before fixer inheritance) and
-`routes` (the effective stage routes it measured). A blank fixer key therefore
-stays an inheritance rule after setup, so a later `--impl-model`,
-`--impl-effort` or `--impl-engine` override still reaches the fixer; an
-explicit fixer key stays pinned. `write-config` refuses a record whose request does not resolve to the
-measured routes, including a record without `requested_routes`; rerun the probe.
+If a writer still selects its last probed model from the repository or
+`[defaults]` but its engine has changed, setup refuses to probe and the
+tick exits 3 before dispatch. For example, changing only `[defaults].fix_engine`
+leaves the shared `fix_model` in use when the repository omits it or leaves
+it blank. Update the shared model or supply a compatible `--impl-model` or
+`--fix-model` when you probe again.
 
-When an engine or model differs from its stage's recorded probe, the tick logs
+Setup also requires a replacement when saving an engine flag would assign an existing
+repository model to a different engine. A tick-only engine flag can skip a
+model from an incompatible lower layer without changing the saved settings.
+
+For other engine or model changes, the tick logs
 `startup_route_unprobed` and names the affected writer. A Codex writer with
 no recorded probe also triggers this advisory, including a fixer selected
 after an older setup. Rerun setup to measure the selected routes. Incompatible
@@ -1188,15 +1215,13 @@ nor a wedged cap caused by a human holding an engine can go unexplained.
 Selects `claude` (default), `claude-ds` (DeepSeek via Claude), or opt-in `codex`.
 See [Optional Codex write stages](#optional-codex-write-stages) for its policy. The fixer runs on the implementer's route unless
 `fix_engine`/`--fix-engine` names its own engine; `fix_model`/`--fix-model`
-names its model. A blank fixer model inherits the implementer's model only while
+names its model. A fixer without a configured model inherits the implementer's model only while
 the fixer runs on the implementer's engine, because a model id names one
 provider's model. The reviewer always uses `codex`.
 
-Each flag has a config key of the same name (`impl_engine`, `fix_engine`,
-`fix_model`), so a repository's route needs no flags on every tick; setup
-writes the probed implementer route there. A flag overrides the configuration
-for one run, and the tick reports at startup when that run's implementer route
-differs from the probed one (see [Configuration](#deadlines-stall-limits-routing-and-cadence)).
+Each flag has a config key of the same name and applies to one invocation.
+See [Configuration](#deadlines-stall-limits-routing-and-cadence) for the
+engine compatibility checks and the `startup_route_unprobed` advisory.
 
 ### Model override (`--impl-model`)
 
@@ -1229,8 +1254,8 @@ Sets the effort level that the implementer and the fixer receive as
 `CLAUDE_CODE_EFFORT_LEVEL` on Claude routes or `model_reasoning_effort` on
 Codex (config keys `impl_effort` and `fix_effort`). Claude accepts `low`,
 `medium`, `high`, `xhigh`, and `max`; Codex accepts the first four. Any other
-value stops the tick at startup with an error that names the key. A blank
-`fix_effort` inherits `impl_effort` within the Claude family or within Codex.
+value stops the tick at startup with an error that names the key. If no layer
+sets `fix_effort`, it inherits `impl_effort` within the Claude family or within Codex.
 Crossing that boundary uses the destination default. A model id is specific
 to one provider, which is why `fix_model` inherits only on the same engine.
 
@@ -1285,8 +1310,8 @@ may reach it. A missing, malformed, or wrong-typed config falls back to the
 pins rather than aborting the dispatch or silently handing the review to
 codex's own built-in defaults.
 
-Each dispatch logs the values it resolved (`action=model_resolved`) so a
-review's provenance survives a later config edit.
+The reviewer logs the invocation choices before launch (`model_resolved`)
+and again on a successful launch (`launch`).
 
 ### Expressive reviewer reports
 
@@ -1449,11 +1474,15 @@ closed. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are optional.
 Set `impl_engine = "codex"` or `fix_engine = "codex"` in the target's operator
 configuration, or pass the corresponding flags to `tick`. Claude remains the
 default. One-shot, native loop, positional targets, and `--only` use the same
-route resolver. A blank fixer engine inherits the implementer. A blank fixer
-model inherits only when both engines match. A blank fixer effort inherits
-within the Claude family or within Codex; crossing that boundary uses the
-destination default. Codex accepts `low`, `medium`, `high`, and `xhigh`; `max`
-is rejected. Blank Codex model/effort values leave resolution to Codex settings.
+route resolver. A blank fixer engine inherits the implementer. After checking
+all layers, the fixer inherits a missing model only when both engines match.
+It inherits missing effort within the Claude family or within Codex. Crossing
+that boundary uses the destination default. Codex accepts `low`, `medium`, `high`, and `xhigh`. `max`
+is rejected. For unset values the controller reads the same top-level Codex
+settings as the reviewer once per invocation. It forwards a usable model and
+supported writer effort as explicit arguments. If either is unavailable, the
+writer leaves that choice to Codex. The reviewer's pinned fallbacks apply
+only to review.
 
 The writer runs `codex exec --json --color never --approve-for-me`, with the
 prompt on stdin and the controller-created worktree as cwd. The permission
@@ -1612,9 +1641,9 @@ the value to the repository section even when blank, so a nonblank
 
 Accepting `--permission-mode auto` proves nothing, and neither does a run that
 merely starts: `auto` depends on the provider, model, and account, and a
-classifier denial is not an approval. Setup therefore measures the route the
-tick will use (`impl_engine`, `impl_model`) for each repository, and `write-config`
-records routing defaults and separate probe evidence in the repository's
+classifier denial is not an approval. Setup therefore probes each writer
+route for the repository. `write-config` records explicit choices and separate
+probe evidence in the repository's
 section (see [the route metadata contract](#deadlines-stall-limits-routing-and-cadence)):
 
 1. Compose the allowlist an implementer launches with: the engine base grants,
@@ -3084,18 +3113,20 @@ jq -s '
   | select(any(.action != "model_resolved")) | sort_by(.ts) as $rows
   | ($rows | map(select(.details.usage?))
      | max_by([({unavailable: 0, partial: 1, complete: 2}[.details.usage.status] // 0), .ts])) as $evidence
-  | ($rows | map(select(.details.model? != null)) | last | .details) as $route
+  | ($rows | map(select(.action == "launch" or .action == "model_resolved") | .details)
+     | add) as $route
   | {pr: $rows[0].pr, stage: $rows[0].stage, dispatch_id: $rows[0].dispatch_id,
      engine: ($rows | map(select(.engine != "")) | last | .engine),
-     model: $route.model, effort: $route.effort,
+     model: $route.model, model_source: $route.model_source,
+     effort: $route.effort, effort_source: $route.effort_source,
      reported_models: $evidence.details.reported_models,
      engine_reported_turns: $evidence.details.num_turns,
      usage: ($evidence.details.usage // {status: "unavailable", input_tokens: null, cached_input_tokens: null, output_tokens: null})}
 ' "$LOG_DIR"/tick-*.jsonl
 ```
 
-`model`/`effort` are dispatch-supplied settings when recorded; an inherited
-Claude default is `null`. `reported_models` lists bounded model identifiers
+`model` and `effort` are dispatch-supplied settings. A provider default
+has a `null` value and a `provider_default` source in new logs. `reported_models` lists bounded model identifiers
 actually present in Claude's terminal `modelUsage`, which may include more than
 the primary model. Missing provenance stays `null`, including when its dispatch
 log has expired. `engine_reported_turns` is Claude's `num_turns`, not a model/API

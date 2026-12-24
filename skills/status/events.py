@@ -31,6 +31,10 @@ STARTUP_FAILURES = {
     "startup_labels_invalid", "startup_repo_unconfigured", "startup_target_invalid",
     "startup_target_unconfigured",
 }
+SETTING_SOURCES = (
+    "cli", "repository", "defaults", "packaged", "implementer",
+    "codex_config", "pipeline_fallback", "provider_default",
+)
 FIXER_CONFIRMATIONS = {
     "fixer_confirmation_delayed": "Git confirmed the push. GitHub PR head confirmation is delayed.",
     "fixer_confirmation_recovered": "GitHub confirmed the published head.",
@@ -162,6 +166,9 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
     actor = {"implement": "implementer", "review": "reviewer", "fix": "fixer"}.get(stage, "engine")
     if kind in {"launch", "_model"}:
         data = {"model": optional_text(details.get("model")), "effort": optional_text(details.get("effort"))}
+        for field in ("model_source", "effort_source"):
+            if details.get(field) in SETTING_SOURCES:
+                data[field] = details[field]
         message = f"{actor} launched" if kind == "launch" else "model resolved"
     elif kind in FIXER_CONFIRMATIONS:
         if stage != "fix":
@@ -667,8 +674,12 @@ def render(event: dict[str, Any]) -> str:
     if event["engine"]:
         extras.append(event["engine"])
     data = event["details"]
-    if data.get("model"):
-        extras.append(data["model"])
+    for field in ("model", "effort"):
+        source = data.get(field + "_source")
+        if source == "provider_default":
+            extras.append(f"{field} provider default (may change)")
+        elif value := data.get(field):
+            extras.append(f"{field} {value} ({source})" if source else value)
     if (event["event"] == "terminal" and data.get("rounds") is not None
             and data.get("max_iterations") is not None):
         extras.append(f"round {data['rounds']}/{data['max_iterations']}")

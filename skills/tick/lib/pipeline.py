@@ -279,6 +279,7 @@ TRANSIENT_COOLDOWN_RESET_BUFFER_SECONDS = 5 * 60
 ENGINE_ROUTES = ("claude", "claude-ds", "codex")
 CODEX_EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
 CLAUDE_DS_DEFAULT_MODEL = "deepseek-v4-pro[1m]"
+CLAUDE_DS_DEFAULT_EFFORT = "max"
 
 # A model id is its own argv element, so quoting cannot leak into an expression
 # and provider-qualified ids (openai/gpt-5.1-codex, qwen3:30b) are fine. What
@@ -2614,6 +2615,8 @@ class ResolvedConfig:
             :data:`WRITE_ROUTE_KEYS`. A blank fixer value stays blank, so a
             writer of configuration (setup) keeps it an inheritance rule rather
             than pinning the route it resolves to today.
+        route_sources: Source layer for each configured model or effort,
+            before inheritance and provider defaults.
         probed_route: The repository's ``(probed_impl_engine, probed_model)``
             setup evidence, independent of routing defaults and CLI flags.
             ``None`` for older setups without evidence or invalid metadata
@@ -2668,6 +2671,7 @@ class ResolvedConfig:
     effort: str = ""
     fix_effort: str = ""
     requested_routes: tuple[tuple[str, str], ...] = ()
+    route_sources: tuple[tuple[str, str], ...] = ()
     probed_route: tuple[str, str] | None = None
     probed_fix_route: tuple[str, str] | None = None
     loop_short_poll_seconds: int = LOOP_SHORT_POLL_SECONDS
@@ -3350,17 +3354,34 @@ def resolve_config(
         if problem:
             tuning_errors.append(problem)
     tuning_errors.extend(_stall_bound_problems(ints))
-    routes, route_problems = _resolve_routes(layers)
+    route_sources: dict[str, str] = {}
+    routes, route_problems = _resolve_routes(layers, sources=route_sources)
     tuning_errors.extend(route_problems)
     if "codex" in (routes["impl_engine"], routes["fix_engine"]):
         problem = codex_policy_problem(permission_mode, engine_settings)
         if problem:
             tuning_errors.append(problem)
-    requested_routes = requested_write_routes(layers, routes)
+    requested_routes = requested_write_routes(layers, routes, route_sources)
     probed_route, probe_problems = _resolve_probed_route(repo_section, repo)
     probed_fix_route, fix_probe_problems = _resolve_probed_route(repo_section, repo, _FIX_PROBE_KEYS)
     probe_metadata_errors = (*probe_problems, *fix_probe_problems)
     tuning_errors.extend(probe_metadata_errors)
+    # An engine edit can rebind a model even within the same layer. Check
+    # configured models against the last probe before setup can replace it.
+    # CLI choices are explicit and a fixer inheriting the implementer's
+    # model has no separate model setting to check.
+    for key, engine, model, probed in (
+        ("impl_model", routes["impl_engine"], routes["model"], probed_route),
+        ("fix_model", routes["fix_engine"], routes["fix_model"], probed_fix_route),
+    ):
+        source = route_sources.get(key)
+        if (source and source != "cli" and probed is not None
+                and engine != probed[0] and model == probed[1]):
+            label = f'[repos."{repo}"]' if source == "repository" else "[defaults]"
+            tuning_errors.append(
+                f"{label} {key}: engine changed from {probed[0]} to {engine}; "
+                "select a compatible model and probe again"
+            )
     errors.extend(tuning_errors)
 
     login, problem, warning = _resolve_login(packaged, declared["operator"])
@@ -3395,6 +3416,7 @@ def resolve_config(
         effort=routes["effort"],
         fix_effort=routes["fix_effort"],
         requested_routes=tuple(requested_routes.items()),
+        route_sources=tuple(route_sources.items()),
         probed_route=probed_route,
         probed_fix_route=probed_fix_route,
         login=login,
@@ -3617,38 +3639,27 @@ WRITE_ROUTE_KEYS = ("impl_engine", "impl_model", "impl_effort", "fix_engine", "f
 # implementer fields keep their legacy names (``model``, ``effort``).
 ROUTE_FIELDS = {"impl_engine": "impl_engine", "impl_model": "model", "impl_effort": "effort",
                 "fix_engine": "fix_engine", "fix_model": "fix_model", "fix_effort": "fix_effort"}
-_INHERITING_ROUTE_KEYS = ("fix_engine", "fix_model", "fix_effort")
+ROLE_SETTINGS = ("impl_model", "impl_effort", "fix_model", "fix_effort", "review_model", "review_effort")
 
 
 def requested_write_routes(
     layers: Sequence[tuple[str, Mapping[str, object]]], routes: Mapping[str, str],
+    sources: Mapping[str, str],
 ) -> dict[str, str]:
-    """Return the write-stage route keys as configured, before inheritance.
-
-    Implementer keys have no inheritance, so their resolved value is the
-    request. A fixer key keeps the declared value, and an absent or blank one
-    stays ``""``: blank is a continuing rule that follows the implementer route
-    resolved on each run, not a request for today's implementer route.
-
-    Args:
-        layers: ``(label, table)`` pairs, lowest precedence first.
-        routes: The result of :func:`_resolve_routes` for the same layers.
-
-    Returns:
-        A value for every key in :data:`WRITE_ROUTE_KEYS`. Meaningful only when
-        the route resolution reported no problems.
-    """
-    requested = {key: routes[ROUTE_FIELDS[key]] for key in WRITE_ROUTE_KEYS
-                 if key not in _INHERITING_ROUTE_KEYS}
-    for key in _INHERITING_ROUTE_KEYS:
-        picked = _pick(layers, key)
-        value = picked[1] if picked is not None else ""
-        requested[key] = value.strip() if isinstance(value, str) else ""
-    return {key: requested[key] for key in WRITE_ROUTE_KEYS}
+    """Keep the winning settings but leave inherited fixer fields unpinned."""
+    requested = {key: routes[field] for key, field in ROUTE_FIELDS.items()}
+    picked = _pick(layers, "fix_engine")
+    if not picked or not isinstance(picked[1], str) or not picked[1].strip():
+        requested["fix_engine"] = ""
+    for key in ("fix_model", "fix_effort"):
+        if key not in sources:
+            requested[key] = ""
+    return requested
 
 
 def _resolve_routes(
     layers: Sequence[tuple[str, Mapping[str, object]]],
+    *, sources: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Resolve the implementer, fixer and reviewer engine routes.
 
@@ -3656,14 +3667,16 @@ def _resolve_routes(
     engine launch, so none has a conservative reading: a malformed one is an
     error naming the key, never a different engine or model.
 
-    A blank fixer key inherits the implementer's. The fixer model inherits only
-    while the fixer runs on the implementer's engine: a model id names one
+    Blank model and effort settings fall through to lower layers. If no
+    fixer value remains, the fixer can inherit from the implementer. Models
+    inherit only on the same engine. A model id names one
     provider's model, and handing it to another provider fails at launch.
     Effort inherits between Claude routes, or within Codex. Crossing the
     Codex/Claude boundary uses the destination engine's default effort.
 
     Args:
         layers: ``(label, table)`` pairs, lowest precedence first.
+        sources: Optional output for the layers supplying role settings.
 
     Returns:
         ``(routes, problems)``, where ``routes`` holds every
@@ -3673,13 +3686,26 @@ def _resolve_routes(
     normalized_layers = []
     for label, table in layers:
         normalized, alias_problems = normalize_impl_aliases(table, label)
+        # Only model and effort treat whitespace as omission. Keep all other
+        # empty values (including fix_engine) and invalid types for validation.
+        for key in ROLE_SETTINGS:
+            if isinstance(normalized.get(key), str) and not normalized[key].strip():
+                del normalized[key]
         normalized_layers.append((label, normalized))
         problems.extend(alias_problems)
 
     def resolve(key: str, default: str, valid: Callable[[str], bool],
                 blank_means: str = "") -> str:
+        picked = _pick(normalized_layers, key)
+        if sources is not None and picked and key in ROLE_SETTINGS:
+            label = picked[0]
+            sources[key] = {
+                "the command line": "cli",
+                "[defaults]": "defaults",
+                "the packaged floor [defaults]": "packaged",
+            }.get(label, "repository")
         value, problem = _resolve_string(
-            _pick(normalized_layers, key), key, default, valid, blank_means=blank_means,
+            picked, key, default, valid, blank_means=blank_means,
         )
         if problem:
             problems.append(problem)
@@ -3692,10 +3718,23 @@ def _resolve_routes(
         return ENGINE_MODEL_RE.fullmatch(value) is not None
 
     impl_engine = resolve("impl_engine", ENGINE_ROUTES[0], is_engine)
-    model = resolve("impl_model", "", is_model, "the engine's default model")
     fix_engine = resolve(
         "fix_engine", "", is_engine, "the implementer's engine",
     ) or impl_engine
+    # A model belongs to the provider active in its own layer. An engine
+    # override must not send a lower layer's id to a different provider.
+    layer_impl, layer_fix = ENGINE_ROUTES[0], ""
+    for _, table in normalized_layers:
+        if isinstance(table.get("impl_engine"), str):
+            layer_impl = table["impl_engine"].strip()
+        if isinstance(table.get("fix_engine"), str):
+            layer_fix = table["fix_engine"].strip()
+        if layer_impl != impl_engine:
+            table.pop("impl_model", None)
+        if (layer_fix or layer_impl) != fix_engine:
+            table.pop("fix_model", None)
+
+    model = resolve("impl_model", "", is_model, "the engine's default model")
     fix_model = resolve("fix_model", "", is_model, "the implementer's model")
     if not fix_model and fix_engine == impl_engine:
         fix_model = model

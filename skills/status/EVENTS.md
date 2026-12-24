@@ -183,7 +183,7 @@ rules as a fresh read of the retained logs.
 
 | Event | Meaning | `details` fields |
 | --- | --- | --- |
-| `launch` | Controller launched a stage engine. | `model`, `effort` |
+| `launch` | Controller launched a stage engine. | `model`, `effort`, and when recorded, `model_source` and `effort_source` |
 | `result` | Engine result/usage observation; not confirmation of an external transition. | `reported_cost`, `duration_ms`, `usage_status`, `proposed_action`, `input_tokens`, `cached_input_tokens`, `output_tokens` |
 | `pr_handoff` | PR creation or rediscovery, PR label handoff, and issue custody convergence succeeded. | `issue_number`, `pr_number`, `created` |
 | `review_handoff` | Review comment publication, if required, and label convergence succeeded. An outcome can also discard a stale review. | `label`, `outcome`, `head_sha`, `rounds`, `max_iterations`, `finding_counts` |
@@ -216,6 +216,10 @@ Both kinds extend version 1. The reader uses the recorded entity when present
 and otherwise uses the stage. An unavailable dispatch ID or detail is null.
 The milestone watch skips `requeued` and `retry`. A held result can be the last
 delivery for an item, so it wakes the watch and the watch keeps following.
+
+Launch fields describe the controller's selections. The reader accepts only
+[known sources](CONFIG.md#success). A `provider_default` leaves its value
+unknown and can change between launches. Older events may lack sources.
 
 Reviewer launch model/effort are joined from a matching retained
 `model_resolved` record when absent on the launch record. Model resolution alone

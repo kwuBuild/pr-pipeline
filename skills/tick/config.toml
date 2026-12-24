@@ -185,19 +185,23 @@ max_iterations = 5
 # Explicit CLI flags (--impl-engine, --impl-model, --fix-engine, --fix-model,
 # --impl-effort, --fix-effort, --review-model, --review-effort) override these
 # for one run. A malformed value is a startup error naming the key.
+# A blank model or effort skips that layer. To stop applying a shared
+# default, move it into the repository sections that need it. A native loop
+# retains its six choices. Restart it to pick up new preferences.
 
 # Implementer engine: "claude", "claude-ds", or opt-in "codex".
-# /pr-pipeline:setup writes the route defaults (impl_engine and impl_model)
-# and separate probe metadata
+# /pr-pipeline:setup writes the implementer engine, explicit choices
+# and separate writer probe metadata
 # (probed_impl_engine/probed_model and probed_fix_engine/probed_fix_model) into the repository's own section.
-# Editing a default or passing a flag does not rewrite that evidence: the tick
-# reports at startup when the route it runs differs. See README "Deadlines,
-# stall limits, routing and cadence" for the metadata contract.
+# If the engine changes, setup and tick reject the last probed model from
+# either the repository or shared defaults. Choose a compatible replacement
+# before probing again. See "Deadlines, stall limits, routing and cadence"
+# in the README for the metadata contract.
 impl_engine = "claude"
 
-# Implementer --impl-model. Blank: claude resolves the operator's own default,
-# codex resolves its own configured default, and claude-ds uses
-# deepseek-v4-pro[1m].
+# With no applicable model, Claude chooses its own default. The tick reads
+# top-level Codex model and effort once and leaves unknown writer settings
+# to Codex. The claude-ds fallback is deepseek-v4-pro[1m].
 impl_model = ""
 # Compatibility aliases model/effort are normalized within each layer.
 # Do not set conflicting aliases in one table; equivalent strings are accepted.

@@ -871,9 +871,14 @@ jq -c 'select(.phase=="dispatch" and (.action=="skip" or .action=="launch_refuse
   (`[[defaults]]`, `[[scan]]`) and a relative `$PR_PIPELINE_CONFIG` /
   `$CLAUDE_CONFIG_DIR` are errors too. Grep the tick log for `startup_config_`
   when a setting looks ignored
-- `startup_route_unprobed` names a writer whose engine or model differs from its
-  setup record, or a Codex writer with no measurement for that stage. Rerun
-  setup to refresh both stage records. A Codex permission conflict stops the tick.
+- If `startup_config_invalid` names `impl_model` or `fix_model` after an
+  engine change, check the repository and `[defaults]`. A blank repository
+  model can still select a shared default that setup probed on the previous
+  engine. Choose a [compatible replacement](README.md#deadlines-stall-limits-routing-and-cadence)
+  before running setup again.
+- `startup_route_unprobed` reports other changes to a writer's engine or
+  model, or a Codex writer with no measurement for that stage. Rerun setup
+  to refresh both stage records. A Codex permission conflict stops the tick.
 - Reviewer Codex floor: `codex-cli 0.142.5`
 
 ## Reviewer report failures

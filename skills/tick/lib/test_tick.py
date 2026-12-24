@@ -10060,12 +10060,8 @@ def test_main_claude_ds_no_model_uses_deepseek_default(
 
     di.assert_called_once()
     di_kwargs = di.call_args[1]
-    # model="" (sentinel) reaches dispatch_implementers; resolution to
-    # "deepseek-v4-pro[1m]" happens in _dispatch_one_implementer.
-    assert di_kwargs["model"] == "", (
-        f"Expected model='' (sentinel) in dispatch_implementers, "
-        f"got {di_kwargs.get('model')!r}"
-    )
+    # Resolve at invocation startup, before dispatch can read other settings.
+    assert (di_kwargs["model"], di_kwargs["effort"]) == ("deepseek-v4-pro[1m]", "max")
 
 
 def test_main_passes_model_to_dispatch_implementers_and_fixers(
@@ -20264,7 +20260,7 @@ def test_main_runs_every_stage_on_the_validated_configuration(
     fixer = stages["dispatch_fixers"].call_args.kwargs
     assert (fixer["impl_engine"], fixer["model"], fixer["timeout_seconds"],
             fixer["stall_seconds"], fixer["stall_startup_grace_seconds"]) == (
-        "claude-ds", "", 5400, 900, 60)
+        "claude-ds", "deepseek-v4-pro[1m]", 5400, 900, 60)
     # The post-dispatch state reports a queue: the configured short poll.
     assert "tick-cadence: next_wake=120 stop=false" in stderr.getvalue()
 
@@ -20393,6 +20389,49 @@ def test_main_reports_an_implementer_route_setup_did_not_probe(
     actions = [e["action"] for e in read_tick_log_entries(Path(tick.TICK_LOG_DIR))]
     assert ("differs from the route /pr-pipeline:setup probed" in output) is reported
     assert actions.count("startup_route_unprobed") == int(reported)
+
+
+def test_loop_holds_role_settings_across_live_policy_edits(monkeypatch, tmp_path):
+    import tick
+
+    cfg = write_tuned_config(monkeypatch, tmp_path, (
+        'impl_model="sonnet"\nimpl_effort="low"\nfix_model="opus"\n'
+        'review_model="gpt-pinned"\nverify_tools=["make test"]\n'
+    ))
+    home = tmp_path / "codex"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    prefs = home / "config.toml"
+    prefs.write_text('model_reasoning_effort="medium"\nnotify=["private-hook"]')
+    waits = []
+
+    def next_tick(*_):
+        waits.append(True)
+        prefs.write_text('model_reasoning_effort="high"')
+        cfg.write_text(cfg.read_text().replace("sonnet", "haiku").replace("opus", "sonnet")
+                       .replace("low", "max").replace("test-owner\"", "next-owner\"") +
+                       'permission_mode="dontAsk"\nmax_in_flight=2\n')
+        return len(waits) == 2, True
+
+    monkeypatch.setattr(tick, "_wait_next_tick", next_tick)
+    monkeypatch.setattr(tick, "_start_wake_watcher", lambda *_: None)
+    with tick_stage_mocks(tmp_path) as stages:
+        assert tick._run_loop_locked(None, "", "") == 0
+    reviewers = [call.kwargs for call in stages["dispatch_reviewers"].call_args_list]
+    assert [r["trusted_author"] for r in reviewers] == ["test-owner", "next-owner"]
+    assert [(r["review_model"], r["review_effort"]) for r in reviewers] == [("gpt-pinned", "medium")] * 2
+    for stage, model in (("dispatch_implementers", "sonnet"), ("dispatch_fixers", "opus")):
+        calls = [call.kwargs for call in stages[stage].call_args_list]
+        assert [(c["model"], c["effort"]) for c in calls] == [(model, "low")] * 2
+        assert [c["permission_mode"] for c in calls] == ["auto", "dontAsk"]
+        assert calls[1]["max_in_flight"] == 2
+    entries = [json.loads(line) for path in Path(tick.TICK_LOG_DIR).glob("*.jsonl")
+               for line in path.read_text().splitlines()]
+    reports = [e["details"]["routes"] for e in entries if e["action"] == "role_settings"]
+    assert len(reports) == 2 and reports[0] == reports[1]
+    assert set(reports[0]) == {"implement", "fix", "review"}
+    assert reports[0]["review"]["effort_source"] == "codex_config"
+    assert "private-hook" not in json.dumps(reports)
 
 
 def test_loop_paces_from_the_configuration_its_tick_validated(monkeypatch, tmp_path):
