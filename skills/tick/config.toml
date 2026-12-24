@@ -145,6 +145,15 @@ git_transport = "https"
 # Blank omits the flag. Setup's probe launches with the same value.
 engine_settings = ""
 
+# Direct GitHub access by worker tools. "report" launches with the access that
+# docs/architecture/security.md, "Worker access to GitHub", describes: the
+# controller filters the discussion it supplies, but a worker can still read
+# GitHub itself. "isolated" launches a route only with current evidence from
+# `setup.sh access owner/name` that its tools cannot. Dispatch holds any other
+# route, before spend, and names the missing capability. The Codex writer has no
+# isolated route. "isolated" requires a blank engine_settings.
+worker_access = "report"
+
 # The admission cap: the most engines (implementer, reviewer and fixer combined)
 # that a tick keeps running at once for this target checkout. It counts this
 # checkout's own dispatch markers, so it bounds local spend; it is not shared

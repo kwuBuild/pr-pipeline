@@ -79,6 +79,7 @@ import process_control
 import publication
 import reviewer_observability
 import reviewer_sandbox
+import worker_access
 from pipeline import resolve_target
 from status_evidence import decode_artifact, entry_present, observe_envelope, timestamp
 
@@ -823,18 +824,31 @@ def _resolve_engine(
         raise RuntimeError(
             "claude-ds requires DEEPSEEK_API_KEY or DEEPSEEK_API_KEYPATH"
         )
-    resolved_model = pipeline.effective_engine_model("claude-ds", model)
     extra: dict[str, str] = {
-        "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+        **_provider_settings("claude-ds", model),
         "ANTHROPIC_AUTH_TOKEN": token,
+        "CLAUDE_CODE_EFFORT_LEVEL": effort or pipeline.CLAUDE_DS_DEFAULT_EFFORT,
+    }
+    return ("claude", extra)
+
+
+def _provider_settings(engine: str, model: str) -> dict[str, str]:
+    """Return the nonsecret variables that route an engine to its provider.
+
+    The access gate and setup identify the route with these, so they need no
+    provider login.
+    """
+    if engine != "claude-ds":
+        return {}
+    resolved_model = pipeline.effective_engine_model("claude-ds", model)
+    return {
+        "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
         "ANTHROPIC_MODEL": resolved_model,
         "ANTHROPIC_DEFAULT_OPUS_MODEL": resolved_model,
         "ANTHROPIC_DEFAULT_SONNET_MODEL": resolved_model,
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-flash",
         "CLAUDE_CODE_SUBAGENT_MODEL": resolved_model,
-        "CLAUDE_CODE_EFFORT_LEVEL": effort or pipeline.CLAUDE_DS_DEFAULT_EFFORT,
     }
-    return ("claude", extra)
 
 
 # Reviewer model settings. The reviewer runs under env -i isolation (HOME and
@@ -1265,6 +1279,7 @@ def claude_engine_argv(
     settings: str = "",
     skill_plugin: str = "",
     json_schema: str = "",
+    isolated: bool = False,
 ) -> list[str]:
     """Return the headless Claude argv every implementer and fixer runs.
 
@@ -1289,6 +1304,11 @@ def claude_engine_argv(
         json_schema: ``--json-schema`` value; empty omits the flag. Only the
             fixer passes one (``fixer_reports.schema()``): Claude Code then
             returns the report in the result's ``structured_output``.
+        isolated: Bound the tools with :func:`worker_access.claude_args`,
+            which supplies its own ``--settings``; ``settings`` must be empty.
+
+    Raises:
+        ValueError: When ``isolated`` is combined with ``settings``.
 
     Returns:
         The argv, without the stream wrapper dispatch places in front of it.
@@ -1302,6 +1322,10 @@ def claude_engine_argv(
     ]
     if model:
         argv += ["--model", model]
+    if isolated:
+        if settings:
+            raise ValueError("isolated worker access requires a blank engine_settings")
+        argv += worker_access.claude_args(pipeline.INSTALL_SKILLS_ROOT.resolve())
     if settings:
         argv += ["--settings", settings]
     if skill_plugin:
@@ -1309,6 +1333,237 @@ def claude_engine_argv(
     if json_schema:
         argv += ["--json-schema", json_schema]
     return argv
+
+
+def claude_writer_argv(
+    engine_bin: str, *, permission_mode: str, verify_tools: tuple[str, ...] | None,
+    model: str = "", settings: str = "", skills: Sequence[str] = (),
+    json_schema: str = "", isolated: bool = False,
+) -> list[str]:
+    """Compose one writer's argv from its grants and bound skills.
+
+    Launch, the access gate and the access probe share this definition, so the
+    evidence describes the arguments that run.
+
+    Raises:
+        OSError, ValueError: When the installed skills cannot be bound.
+    """
+    skill_plugin = ""
+    allowed = _engine_allowed_tools(verify_tools)
+    if skills:
+        skill_plugin = native_skills.claude_plugin(pipeline.INSTALL_SKILLS_ROOT, skills)
+        allowed += " " + " ".join(
+            f"Skill({native_skills.CLAUDE_NAMESPACE}:{name})" for name in skills
+        )
+    return claude_engine_argv(
+        engine_bin, permission_mode=permission_mode, allowed_tools=allowed, model=model,
+        settings=settings, skill_plugin=skill_plugin, json_schema=json_schema, isolated=isolated,
+    )
+
+
+def _fix_report_schema() -> str:
+    return json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":"))
+
+
+def reviewer_engine_argv(
+    *, model: str, effort: str, prompt: str, auto_approval: bool = False, isolated: bool = False,
+) -> list[str]:
+    """Return the Codex reviewer argv, without the engine wrapper before it."""
+    return [
+        "codex", "exec",
+        "--json",
+        "--output-schema",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "review-schema.json"),
+        # Read-only sandbox instead of --dangerously-bypass-approvals-and-
+        # sandbox: `codex exec` is non-interactive by design, and a review
+        # only reads the worktree and emits JSON (the tick posts the comment
+        # at harvest), so the full bypass is unnecessary. Same mode the
+        # preflight probes.
+        "-s", "read-only",
+        "--ephemeral",
+        "--ignore-user-config",
+        # Block project-level execpolicy .rules from the PR head worktree —
+        # same vulnerability class as the CLAUDE.md/AGENTS.md policy gate.
+        "--ignore-rules",
+        # --ignore-user-config discards ~/.codex/config.toml, so model and
+        # effort must be passed explicitly or codex silently falls back to
+        # its built-in defaults. The tick reads the operator's config on the
+        # trusted side and forwards exactly these two values —
+        # resolve_reviewer_model_settings documents why nothing else from
+        # that file may cross into the reviewer.
+        *(reviewer_sandbox.AUTO_FLAGS if auto_approval else ()),
+        *(worker_access.reviewer_args() if isolated else ()),
+        "--model", model,
+        "-c", f'model_reasoning_effort="{effort}"',
+        prompt,
+    ]
+
+
+# Placeholder for the per-dispatch prompt, which is not part of the policy.
+_ACCESS_PROMPT = "access policy"
+
+
+def isolated_route(
+    stage: str, config: pipeline.ResolvedConfig, permission_mode: str,
+    *, widest_grants: bool = False,
+) -> tuple[list[str], str]:
+    """Return the isolated argv for a stage, or why the route has none.
+
+    Args:
+        stage: ``"implement"``, ``"fix"`` or ``"review"``.
+        config: The resolved configuration, including CLI route overrides.
+        permission_mode: The writer permission mode this tick runs.
+        widest_grants: Widen only the tool grants for the probe. Exercise the
+            sandbox under the same permission mode that dispatch will use.
+
+    Returns:
+        ``(argv, "")``, or ``([], reason)`` for a route with no enforcement.
+    """
+    if stage == "review":
+        if os.environ.get("PR_PIPELINE_REVIEW_AUTO_APPROVAL") == "1":
+            return [], ("shell_network is unavailable: PR_PIPELINE_REVIEW_AUTO_APPROVAL=1 lets "
+                        "approved reviewer commands leave the sandbox")
+        model, effort = resolve_reviewer_model_settings(
+            model_override=config.review_model, effort_override=config.review_effort,
+        )
+        return reviewer_engine_argv(
+            model=model, effort=effort, prompt=_ACCESS_PROMPT, isolated=True), ""
+    engine, model, skills = (
+        (config.impl_engine, config.model, IMPLEMENTER_SKILLS) if stage == "implement"
+        else (config.fix_engine, config.fix_model, FIXER_SKILLS)
+    )
+    if engine == "codex":
+        return [], ("shell_network is unavailable: the Codex writer needs --approve-for-me to "
+                    "commit, and approved commands can leave the sandbox")
+    try:
+        argv = claude_writer_argv(
+            "claude", permission_mode=permission_mode,
+            verify_tools=("Bash", "Glob", "Grep", "WebFetch") if widest_grants
+            else tuple(f"Bash({entry})" for entry in config.verify_tools),
+            model=pipeline.effective_engine_model(engine, model), skills=skills,
+            json_schema=_fix_report_schema() if stage == "fix" else "", isolated=True,
+        )
+    except (OSError, ValueError):
+        return [], "local_work is unavailable: the installed skills cannot be bound"
+    return argv, ""
+
+
+def isolated_provider(stage: str, config: pipeline.ResolvedConfig) -> dict[str, str]:
+    """Return the provider identity a stage launches with."""
+    engine, model = {
+        "implement": (config.impl_engine, config.model),
+        "fix": (config.fix_engine, config.fix_model),
+        "review": ("codex", ""),
+    }[stage]
+    return worker_access.provider_identity(
+        engine, {**_engine_env(), **_provider_settings(engine, model)})
+
+
+def _isolation_problem(
+    stage: str, config: pipeline.ResolvedConfig, permission_mode: str,
+) -> str:
+    """Return why a stage is not proven isolated, or ``""`` when it is."""
+    argv, reason = isolated_route(stage, config, permission_mode)
+    return reason or worker_access.problem(
+        TRUSTED_HEAD_REPO, stage, argv, isolated_provider(stage, config))
+
+
+@dataclasses.dataclass
+class LaunchAccess:
+    """The isolation one tick requires, and the launches it refused.
+
+    Dispatch reads the configuration again before each launch. ``required``
+    carries the value that startup validated, so a file that disappears, breaks
+    or changes during the tick cannot remove the requirement.
+    """
+
+    required: bool = False
+    refused: list[str] = dataclasses.field(default_factory=list)
+
+    def check(
+        self, stage: str, config: pipeline.ResolvedConfig, permission_mode: str,
+    ) -> tuple[bool, str]:
+        """Return whether one launch must be isolated, and why it cannot start.
+
+        Args:
+            stage: ``"implement"``, ``"fix"`` or ``"review"``.
+            config: The configuration read for this launch, with the engine
+                and model that this tick pinned.
+            permission_mode: The writer permission mode this tick runs.
+        """
+        errors = [e for e in config.errors if e not in config.tuning_errors]
+        if self.required and errors:
+            return True, ("this tick requires isolation and the configuration is no longer "
+                          "valid: " + "; ".join(errors))
+        if config.worker_access != worker_access.ISOLATED:
+            return self.required, (
+                'this tick requires isolation and the configuration no longer sets '
+                'worker_access = "isolated"; the next tick applies the new value'
+                if self.required else "")
+        return True, _isolation_problem(stage, config, permission_mode)
+
+    def refuse(
+        self, stage: str, number: int, reason: str, *, engine: str,
+        tick_log: TickLog | None, wt_dir: str = "",
+    ) -> None:
+        """Hold one item: remove its scratch, keep its label and report why."""
+        self.refused.append(stage)
+        if wt_dir:
+            cleanup_scratch(wt_dir)
+        print(f"tick: refusing {stage} launch for #{number}: {reason}", file=sys.stderr)
+        if tick_log:
+            tick_log.log(pr=number, phase="dispatch", stage=stage,
+                         action="worker_access_blocked", reason=reason, engine=engine)
+
+
+def _access_blocked_stages(
+    stage_targets: StageTargets, config: pipeline.ResolvedConfig, permission_mode: str,
+    tick_log: TickLog | None,
+) -> frozenset[str]:
+    """Hold every in-scope stage whose required isolation is not proven.
+
+    This runs before a worktree, label or engine exists, so a held stage costs
+    nothing and its items keep their eligible labels. The launchers repeat the
+    check for a change made after this point.
+    """
+    if config.worker_access != worker_access.ISOLATED:
+        if tick_log:
+            tick_log.log(
+                pr=None, phase="dispatch", stage="all", action="worker_access",
+                reason="not isolated: the controller filters the discussion it supplies; "
+                       "worker tools are not proven unable to read GitHub",
+            )
+        return frozenset()
+    blocked: dict[str, str] = {}
+    verified: list[str] = []
+    for stage, key, kind, _skills in _DISPATCH_STAGE_GUIDANCE:
+        target = stage_targets[key]
+        if target is not None and target[0] != kind:
+            continue
+        reason = _isolation_problem(stage, config, permission_mode)
+        if reason:
+            blocked[key] = reason
+        else:
+            verified.append(key)
+    if verified and tick_log:
+        tick_log.log(
+            pr=None, phase="dispatch", stage="all", action="worker_access",
+            reason=f"isolated: current probe evidence covers {', '.join(verified)}",
+        )
+    if blocked:
+        reason = (
+            'worker_access = "isolated" holds '
+            + "; ".join(f"{key}: {why}" for key, why in blocked.items())
+            + f" — run setup.sh access {TRUSTED_HEAD_REPO}"
+        )
+        print(f"tick: {reason}", file=sys.stderr)
+        if tick_log:
+            tick_log.log(
+                pr=None, phase="dispatch", stage="all", action="worker_access_blocked",
+                reason=reason, details={"blocked_stages": blocked},
+            )
+    return frozenset(blocked)
 
 
 def _launch_write_engine(*, engine_bin: str, effort: str = "", **kwargs) -> subprocess.Popen[bytes] | None:
@@ -1324,6 +1579,7 @@ def _launch_codex_engine(
     permission_mode: str = "auto", verify_tools: tuple[str, ...] | None = None,
     engine_settings: str = "", skills: Sequence[str] = (),
     fix_report_protocol_version: int | None = None,
+    isolation: tuple[str, str] | None = None,
 ) -> subprocess.Popen[bytes] | None:
     """Launch a writer with inherited auth and Codex's automatic approval review.
 
@@ -1332,6 +1588,8 @@ def _launch_codex_engine(
     Codex policy decides whether each command
     may execute. Denial must be reported, never retried with broader policy.
     """
+    if isolation:
+        raise worker_access.Refused("the Codex writer has no isolated route")
     handles = []
     try:
         problem = pipeline.codex_policy_problem(permission_mode, engine_settings)
@@ -1387,6 +1645,7 @@ def _launch_claude_engine(
     skills: Sequence[str] = (),
     fix_report_protocol_version: int | None = None,
     json_schema: str = "",
+    isolation: tuple[str, str] | None = None,
 ) -> subprocess.Popen[bytes] | None:
     """Launch headless ``claude -p`` with narrow pre-approved tool grants.
 
@@ -1420,6 +1679,9 @@ def _launch_claude_engine(
             ``--settings``; empty (the default) omits the flag.
         json_schema: The fixer report schema, passed as ``--json-schema``;
             empty (the default) omits the flag.
+        isolation: The stage and its configured engine route when
+            ``worker_access`` requires isolation; ``None`` (the default)
+            launches without it.
 
     Returns:
         The Popen handle, or ``None`` when target validation, prompt/result
@@ -1428,6 +1690,8 @@ def _launch_claude_engine(
     Raises:
         ValueError: When ``permission_mode`` is not one of the supported
             modes — the engine must never launch with an unknown mode.
+        worker_access.Refused: When ``isolation`` is set and current evidence
+            does not cover this exact argv and provider.
     """
     if permission_mode not in ("dontAsk", "auto"):
         raise ValueError(
@@ -1443,28 +1707,25 @@ def _launch_claude_engine(
         print(f"tick: refusing engine launch: target validation failed: {exc}", file=sys.stderr)
         return None
 
-    skill_plugin = ""
-    skill_grants = ""
-    if skills:
-        try:
-            skill_plugin = native_skills.claude_plugin(pipeline.INSTALL_SKILLS_ROOT, skills)
-            skill_grants = " " + " ".join(
-                f"Skill({native_skills.CLAUDE_NAMESPACE}:{name})" for name in skills
-            )
-        except (OSError, ValueError):
-            print("tick: refusing engine launch: native skill setup failed", file=sys.stderr)
-            return None
+    try:
+        engine_cmd = claude_writer_argv(
+            engine_bin, permission_mode=permission_mode, verify_tools=verify_tools,
+            model=model, settings=engine_settings, skills=skills, json_schema=json_schema,
+            isolated=isolation is not None,
+        )
+    except (OSError, ValueError):
+        print("tick: refusing engine launch: native skill setup failed", file=sys.stderr)
+        return None
+    if isolation:
+        stage, route = isolation
+        problem = worker_access.problem(
+            TRUSTED_HEAD_REPO, stage, engine_cmd, worker_access.provider_identity(route, env))
+        if problem:
+            raise worker_access.Refused(problem)
+        env = worker_access.isolated_env(env)
+        prompt += worker_access.CLAUDE_GUIDANCE
     prompt_path = os.path.join(wt_dir, "prompt.txt")
     stderr_path = os.path.join(wt_dir, "stderr.log")
-    engine_cmd = claude_engine_argv(
-        engine_bin,
-        permission_mode=permission_mode,
-        allowed_tools=_engine_allowed_tools(verify_tools) + skill_grants,
-        model=model,
-        settings=engine_settings,
-        skill_plugin=skill_plugin,
-        json_schema=json_schema,
-    )
     prompt_fh = result_fh = stderr_fh = None
     try:
         with open(prompt_path, "w") as fh:
@@ -10883,6 +11144,7 @@ def dispatch_reviewers(
     *,
     only: Sequence[tuple[str, int]] | None = None,
     approved_reviewers: Sequence[str] = (),
+    access: LaunchAccess | None = None,
 ) -> None:
     """Dispatch reviewer engines for PRs at ai:implemented / ai:revised.
 
@@ -11078,6 +11340,7 @@ def dispatch_reviewers(
             timeout_seconds=timeout_seconds,
             stall_seconds=stall_seconds,
             stall_startup_grace_seconds=stall_startup_grace_seconds,
+            access=access,
         )
 
         # Track this new engine in the in-flight set.
@@ -11183,6 +11446,7 @@ def _dispatch_one_reviewer(
     timeout_seconds: int = REVIEW_TIMEOUT,
     stall_seconds: int = ENGINE_STALL_SECONDS,
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
+    access: LaunchAccess | None = None,
 ) -> None:
     """Launch a single codex reviewer engine for one PR.
 
@@ -11210,6 +11474,8 @@ def _dispatch_one_reviewer(
             the marker, which reconciliation enforces.
         stall_seconds: Advisory output-silence limit recorded in both marker forms.
         stall_startup_grace_seconds: Extra silence allowed before first output.
+        access: The tick's isolation requirement. ``None`` applies only what
+            this launch reads from the configuration.
     """
     trusted_author = trusted_author or TRUSTED_REVIEW_AUTHOR
     wt_dir = os.path.abspath(os.path.join(WT_ROOT, f"pr-{pr_number}"))
@@ -11232,6 +11498,22 @@ def _dispatch_one_reviewer(
                 reason="existing dispatch marker retains custody",
                 engine="codex",
             )
+        return
+
+    # Resolve the model once. The operator's Codex configuration can change
+    # while this function prepares the checkout, and the access evidence covers
+    # only the model checked here.
+    resolved_model, resolved_effort = resolve_reviewer_model_settings(
+        model_override=review_model, effort_override=review_effort,
+    )
+    access = access or LaunchAccess()
+    config = dataclasses.replace(
+        pipeline.resolve_config(TRUSTED_HEAD_REPO),
+        review_model=resolved_model, review_effort=resolved_effort,
+    )
+    isolated, refusal = access.check("review", config, config.permission_mode)
+    if refusal:
+        access.refuse("review", pr_number, refusal, engine="codex", tick_log=tick_log)
         return
 
     # Resolve repo root for git operations.
@@ -11556,11 +11838,8 @@ def _dispatch_one_reviewer(
                          action="review_auto_approval", engine="codex", dispatch_id=dispatch_id,
                          reason="Approved commands may run outside the read-only sandbox.")
 
-    # The production tick passes both validated choices, so this check
-    # reads no preferences. Direct callers may still omit either field.
-    resolved_model, resolved_effort = resolve_reviewer_model_settings(
-        model_override=review_model, effort_override=review_effort,
-    )
+    # Record what this review actually runs with. The production tick passes
+    # both validated choices, and direct callers were resolved above.
     if tick_log:
         tick_log.log(
             pr=pr_number, phase="dispatch", stage="review",
@@ -11571,6 +11850,10 @@ def _dispatch_one_reviewer(
             details={"model": resolved_model, "effort": resolved_effort},
         )
 
+    reviewer_cmd = reviewer_engine_argv(
+        model=resolved_model, effort=resolved_effort, prompt=review_prompt,
+        auto_approval=auto_approval, isolated=isolated,
+    )
     engine_cmd = [
         sys.executable, engine_wrapper_py, "run",
         "--dispatch-id", dispatch_id,
@@ -11592,40 +11875,25 @@ def _dispatch_one_reviewer(
         *(["--fix-round", fix_round] if fix_round else []),
         "--head-sha", head_sha,
         "--pre-label", pre_label,
-        "--",
-        "codex", "exec",
-        "--json",
-        "--output-schema",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                     "..", "review-schema.json"),
-        # Read-only sandbox instead of --dangerously-bypass-approvals-and-
-        # sandbox: `codex exec` is non-interactive by design, and a review
-        # only reads the worktree and emits JSON (the tick posts the comment
-        # at harvest), so the full bypass is unnecessary. Same mode the
-        # preflight probes.
-        "-s", "read-only",
-        "--ephemeral",
-        "--ignore-user-config",
-        # Block project-level execpolicy .rules from the PR head worktree —
-        # same vulnerability class as the CLAUDE.md/AGENTS.md policy gate.
-        "--ignore-rules",
-        # --ignore-user-config discards ~/.codex/config.toml, so model and
-        # effort must be passed explicitly or codex silently falls back to
-        # its built-in defaults. The tick reads the operator's config on the
-        # trusted side and forwards exactly these two values —
-        # resolve_reviewer_model_settings documents why nothing else from
-        # that file may cross into the reviewer.
-        *(reviewer_sandbox.AUTO_FLAGS if auto_approval else ()),
-        "--model", resolved_model,
-        "-c", f'model_reasoning_effort="{resolved_effort}"',
-        review_prompt,
+        "--", *reviewer_cmd,
     ]
-
     if not _pr_launch_allowed(
         pr_number, stage="review", pre_label=pre_label, engine="codex",
         wt_dir=wt_dir, tick_log=tick_log,
     ):
         return
+
+    if isolated:
+        # Preparation and the check above can take long enough for a CLI upgrade
+        # or new managed policy. Nothing slow may run between this and the start.
+        # Check the command that is about to start, apart from its prompt.
+        refusal = worker_access.problem(
+            TRUSTED_HEAD_REPO, "review", [*reviewer_cmd[:-1], _ACCESS_PROMPT],
+            isolated_provider("review", config))
+        if refusal:
+            access.refuse("review", pr_number, refusal, engine="codex", tick_log=tick_log,
+                          wt_dir=wt_dir)
+            return
 
     stderr_fh = None
     try:
@@ -11803,6 +12071,7 @@ def dispatch_implementers(
     stall_seconds: int = ENGINE_STALL_SECONDS,
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
     only: Sequence[tuple[str, int]] | None = None,
+    access: LaunchAccess | None = None,
 ) -> None:
     """Dispatch implementer engines for issues at ai:available.
 
@@ -11987,6 +12256,7 @@ def dispatch_implementers(
             timeout_seconds=timeout_seconds,
             stall_seconds=stall_seconds,
             stall_startup_grace_seconds=stall_startup_grace_seconds,
+            access=access,
         )
         dispatched += 1
 
@@ -12121,6 +12391,7 @@ def _dispatch_one_implementer(
     timeout_seconds: int = IMPLEMENTER_TIMEOUT,
     stall_seconds: int = ENGINE_STALL_SECONDS,
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
+    access: LaunchAccess | None = None,
 ) -> None:
     """Launch a single implementer engine for one issue.
 
@@ -12149,6 +12420,8 @@ def _dispatch_one_implementer(
             dispatch marker for stall detection to read.
         stall_startup_grace_seconds: Extra silence allowed before the first
             output event, recorded beside ``stall_seconds``.
+        access: The tick's isolation requirement. ``None`` applies only what
+            this launch reads from the configuration.
     """
     wt_dir = os.path.join(WT_ROOT, f"issue-{issue_number}")
     dispatch_id = f"impl-{issue_number}-{int(time.time())}-publish-{uuid.uuid4().hex}"
@@ -12265,6 +12538,14 @@ def _dispatch_one_implementer(
         return
 
     config = pipeline.resolve_config(TRUSTED_HEAD_REPO)
+    access = access or LaunchAccess()
+    isolated, refusal = access.check(
+        "implement", dataclasses.replace(config, impl_engine=impl_engine, model=model),
+        permission_mode)
+    if refusal:
+        access.refuse("implement", issue_number, refusal, engine=impl_engine, tick_log=tick_log,
+                      wt_dir=wt_dir)
+        return
     dispatch_errors = _dispatch_config_errors(config, impl_engine, permission_mode)
     if dispatch_errors:
         _escalate_dispatch_setup_failure(
@@ -12369,19 +12650,25 @@ def _dispatch_one_implementer(
         )
         return
 
-    proc = _launch_write_engine(
-        engine_bin=engine_bin,
-        effort=effort,
-        prompt=prompt,
-        wt_dir=wt_dir,
-        result_path=result_path,
-        env={**_engine_env(), **engine_extra_env},
-        model=model,
-        permission_mode=permission_mode,
-        verify_tools=verify_tools,
-        engine_settings=config.engine_settings,
-        skills=IMPLEMENTER_SKILLS,
-    )
+    try:
+        proc = _launch_write_engine(
+            engine_bin=engine_bin,
+            effort=effort,
+            prompt=prompt,
+            wt_dir=wt_dir,
+            result_path=result_path,
+            env={**_engine_env(), **engine_extra_env},
+            model=model,
+            permission_mode=permission_mode,
+            verify_tools=verify_tools,
+            engine_settings=config.engine_settings,
+            isolation=("implement", impl_engine) if isolated else None,
+            skills=IMPLEMENTER_SKILLS,
+        )
+    except worker_access.Refused as exc:
+        access.refuse("implement", issue_number, str(exc), engine=impl_engine, tick_log=tick_log,
+                      wt_dir=wt_dir)
+        return
     if proc is None:
         # Launch failed — clean up and leave label unchanged.
         if impl_engine == "codex":
@@ -12781,6 +13068,7 @@ def dispatch_fixers(
     only: Sequence[tuple[str, int]] | None = None,
     approved_reviewers: Sequence[str] = (),
     max_iterations: int = pipeline.MAX_ITERATIONS,
+    access: LaunchAccess | None = None,
 ) -> None:
     """Dispatch fixer engines for PRs at ai:changes-requested.
 
@@ -12959,6 +13247,7 @@ def dispatch_fixers(
             stall_startup_grace_seconds=stall_startup_grace_seconds,
             approved_reviewers=approved_reviewers,
             max_iterations=max_iterations,
+            access=access,
         )
 
         # Track this new engine in the in-flight set.
@@ -13104,6 +13393,7 @@ def _dispatch_one_fixer(
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
     approved_reviewers: Sequence[str] = (),
     max_iterations: int = pipeline.MAX_ITERATIONS,
+    access: LaunchAccess | None = None,
 ) -> None:
     """Launch a single fixer engine for one PR.
 
@@ -13130,6 +13420,8 @@ def _dispatch_one_fixer(
             output event, recorded beside ``stall_seconds``.
         approved_reviewers: Logins whose comments and submitted reviews are fixer input,
             beside the implicit operator login.
+        access: The tick's isolation requirement. ``None`` applies only what
+            this launch reads from the configuration.
     """
     wt_dir = os.path.join(WT_ROOT, f"pr-{pr_number}")
     dispatch_id = f"fix-{pr_number}-{int(time.time())}-publish-{uuid.uuid4().hex}"
@@ -13353,6 +13645,14 @@ def _dispatch_one_fixer(
         return
 
     config = pipeline.resolve_config(TRUSTED_HEAD_REPO)
+    access = access or LaunchAccess()
+    isolated, refusal = access.check(
+        "fix", dataclasses.replace(config, fix_engine=impl_engine, fix_model=model),
+        permission_mode)
+    if refusal:
+        access.refuse("fix", pr_number, refusal, engine=impl_engine, tick_log=tick_log,
+                      wt_dir=wt_dir)
+        return
     dispatch_errors = _dispatch_config_errors(config, impl_engine, permission_mode)
     if dispatch_errors:
         _escalate_dispatch_setup_failure(
@@ -13540,22 +13840,27 @@ def _dispatch_one_fixer(
         return
 
     result_path = os.path.join(wt_dir, "result.json")
-    proc = _launch_write_engine(
-        engine_bin=engine_bin,
-        effort=effort,
-        prompt=prompt,
-        wt_dir=wt_dir,
-        result_path=result_path,
-        env={**_engine_env(), **engine_extra_env},
-        model=model,
-        permission_mode=permission_mode,
-        verify_tools=verify_tools,
-        engine_settings=config.engine_settings,
-        skills=FIXER_SKILLS,
-        fix_report_protocol_version=pipeline.fixer_reports.VERSION,
-        **({"json_schema": json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":"))}
-           if impl_engine != "codex" else {}),
-    )
+    try:
+        proc = _launch_write_engine(
+            engine_bin=engine_bin,
+            effort=effort,
+            prompt=prompt,
+            wt_dir=wt_dir,
+            result_path=result_path,
+            env={**_engine_env(), **engine_extra_env},
+            model=model,
+            permission_mode=permission_mode,
+            verify_tools=verify_tools,
+            engine_settings=config.engine_settings,
+            isolation=("fix", impl_engine) if isolated else None,
+            skills=FIXER_SKILLS,
+            fix_report_protocol_version=pipeline.fixer_reports.VERSION,
+            **({"json_schema": _fix_report_schema()} if impl_engine != "codex" else {}),
+        )
+    except worker_access.Refused as exc:
+        access.refuse("fix", pr_number, str(exc), engine=impl_engine, tick_log=tick_log,
+                      wt_dir=wt_dir)
+        return
     if proc is None:
         if impl_engine == "codex":
             _escalate_dispatch_setup_failure(
@@ -16798,6 +17103,15 @@ def _run_tick_body(
     # and its items keep their eligible labels. HARVEST and stale-label
     # recovery have already run above and do not read these docs.
     guidance_blocked = _guidance_blocked_stages(stage_targets, tick_log)
+    # The same hold applies when the operator requires isolation that current
+    # evidence does not establish.
+    access_blocked = (
+        _access_blocked_stages(stage_targets, config, permission_mode, tick_log)
+        if config is not None else frozenset()
+    )
+    blocked_stages = guidance_blocked | access_blocked
+    access = LaunchAccess(
+        required=config is not None and config.worker_access == worker_access.ISOLATED)
 
     authoritative_in_flight: list[pipeline.InFlightRef] | None = None
     try:
@@ -16811,7 +17125,7 @@ def _run_tick_body(
         dispatch_items = only_scope.items if only_scope is not None else None
         # All three stages admit against the one cap startup validated, over
         # this machine's dispatch markers
-        if "reviewer" not in guidance_blocked:
+        if "reviewer" not in blocked_stages:
             dispatch_reviewers(
                 tick_log=tick_log, target=stage_targets["reviewer"],
                 authoritative_in_flight=authoritative_in_flight,
@@ -16823,9 +17137,9 @@ def _run_tick_body(
                 timeout_seconds=tuning.review_timeout_seconds,
                 stall_seconds=tuning.engine_stall_seconds,
                 stall_startup_grace_seconds=tuning.engine_stall_startup_grace_seconds,
-                only=dispatch_items,
+                only=dispatch_items, access=access,
             )
-        if "implementer" not in guidance_blocked:
+        if "implementer" not in blocked_stages:
             dispatch_implementers(
                 tick_log=tick_log, target=stage_targets["implementer"],
                 authoritative_in_flight=authoritative_in_flight,
@@ -16837,9 +17151,9 @@ def _run_tick_body(
                 timeout_seconds=tuning.implementer_timeout_seconds,
                 stall_seconds=tuning.engine_stall_seconds,
                 stall_startup_grace_seconds=tuning.engine_stall_startup_grace_seconds,
-                only=dispatch_items,
+                only=dispatch_items, access=access,
             )
-        if "fixer" not in guidance_blocked:
+        if "fixer" not in blocked_stages:
             dispatch_fixers(
                 tick_log=tick_log, target=stage_targets["fixer"],
                 authoritative_in_flight=authoritative_in_flight,
@@ -16851,7 +17165,7 @@ def _run_tick_body(
                 timeout_seconds=tuning.fixer_timeout_seconds,
                 stall_seconds=tuning.engine_stall_seconds,
                 stall_startup_grace_seconds=tuning.engine_stall_startup_grace_seconds,
-                only=dispatch_items,
+                only=dispatch_items, access=access,
                 approved_reviewers=tuning.approved_reviewers,
                 max_iterations=tuning.max_iterations,
             )
@@ -16895,7 +17209,7 @@ def _run_tick_body(
     if confirmations.pending and has_queue is False and not (target_state and target_state.terminal):
         has_queue = True
     tick_state = pipeline.derive_tick_state(
-        status="PARTIAL" if guidance_blocked else "ok",
+        status="PARTIAL" if blocked_stages or access.refused else "ok",
         in_flight_count=in_flight_count,
         has_actionable_queue=has_queue,
         held_count=len(held_items) if in_flight_count is not None else None,
@@ -16930,11 +17244,14 @@ def _run_tick_body(
         tick_log, reconcile_ok, tick_state=tick_state, cadence=decision,
     )
     _print_summary(
-        tick_log, reconcile_ok, guidance_blocked=bool(guidance_blocked),
+        tick_log, reconcile_ok, blocked_reason=" and ".join(filter(None, (
+            "installed guidance unreadable" if guidance_blocked else "",
+            "worker isolation unproven" if access_blocked or access.refused else "",
+        ))),
         tick_state=tick_state, cadence=decision,
     )
 
-    return TickOutcome(2 if guidance_blocked else 0, decision, held_items)
+    return TickOutcome(2 if blocked_stages or access.refused else 0, decision, held_items)
 
 
 def _log_tick_summary(
@@ -16997,7 +17314,7 @@ def _print_summary(
     reconcile_ok: bool = True,
     *,
     dispatch_skipped: bool = False,
-    guidance_blocked: bool = False,
+    blocked_reason: str = "",
     skip_reason: str = "auth labels read failed",
     tick_state: pipeline.TickState | None = None,
     cadence: pipeline.CadenceDecision | None = None,
@@ -17007,8 +17324,8 @@ def _print_summary(
         status = "FAILED (dispatch skipped: reconcile failed)"
     elif dispatch_skipped:
         status = f"PARTIAL (dispatch skipped: {skip_reason})"
-    elif guidance_blocked:
-        status = "PARTIAL (dispatch blocked: installed guidance unreadable)"
+    elif blocked_reason:
+        status = f"PARTIAL (dispatch blocked: {blocked_reason})"
     else:
         status = "ok"
     print(f"Tick complete. Status: {status}", file=sys.stderr)

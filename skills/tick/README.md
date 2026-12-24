@@ -268,6 +268,7 @@ verify_tools    = ["<your test command> *"]  # engine Bash grants, replaced whol
 base_ref        = ""          # "" = discover the target's GitHub default branch
 permission_mode = "auto"      # Claude implementer/fixer --permission-mode
 engine_settings = ""          # Claude implementer/fixer --settings; "" = omit
+worker_access   = "report"    # "isolated" requires proof that tools cannot read GitHub
 max_in_flight   = 3           # admission cap: engines running at once per target
 implementer_timeout_seconds = 3600  # see "Deadlines, stall limits, routing and cadence"
 
@@ -1438,12 +1439,103 @@ are derived from the constants the runtime actually reads rather than restated,
 so a skill bound by a future stage, or a prompt added for one, is inside the gate
 from the moment it lands.
 
+### Worker access to GitHub (`worker_access`)
+
+The controller always filters the discussion it supplies. This setting controls
+whether a worker may also have tools that could read GitHub directly.
+[Worker access to GitHub](../../docs/architecture/security.md#worker-access-to-github)
+owns the access of each role, the enforcement and its limits.
+
+- `"report"` (default): launches do not change. Each tick logs `worker_access`
+  with `not isolated`.
+- `"isolated"`: a stage launches only with current evidence for its exact route.
+
+To require isolation:
+
+1. On Linux, install `bubblewrap` and `socat`. The Claude sandbox needs both.
+   Use the same `PATH` for setup and the tick. Remove relative directories,
+   including `.`, and empty entries such as a trailing `:`. Those entries
+   could select a different CLI or sandbox helper inside a worker's checkout.
+2. Set `worker_access = "isolated"` in `[defaults]` or `[repos."owner/name"]`.
+   Leave `engine_settings` blank. Use Claude-family writers, and do not set
+   `PR_PIPELINE_REVIEW_AUTO_APPROVAL`. The host must have no
+   [managed policy](../../docs/architecture/security.md#worker-access-to-github)
+   for the CLIs, because policy can grant access that the probe cannot observe.
+3. Install project dependencies before the run. Worker commands have no
+   network. Services on the worker's own loopback interface work for writers.
+4. Run the probe. It makes no model call and uses no account.
+   `/pr-pipeline:setup` runs `setup.sh access` from the installed plugin. From
+   a development checkout, run:
+   ```bash
+   bash skills/setup/setup.sh access owner/name
+   ```
+   Run it outside an agent sandbox with the same provider environment as the
+   tick. A completed report gives exit 0 when `isolated` is `true` and 1
+   otherwise. If setup refuses `PATH`, finds managed policy or cannot identify
+   an executable, it names the cause and writes no new evidence. Put the native CLIs and sandbox helpers on
+   `PATH` directly or through symlinks. Remove forwarding scripts from
+   the pipeline's search path. The packaged Codex JavaScript launcher
+   also works with a native `node` and the Codex package for the host
+   platform. Correct the problem and rerun setup.
+
+| Result field | `true` means |
+|---|---|
+| `routes_verified` | Every role's isolated launch passed the probe. This is a capability. It says nothing about current launches. |
+| `isolated` | `routes_verified` is `true` and `worker_access = "isolated"` makes dispatch use those launches. |
+
+With `worker_access = "report"`, `isolated` is always `false` and the command
+exits 1, also when every route passes. Use that mode to check a host first.
+
+The result gives each control one status. `verified` means the probe observed
+the enforcement. `unavailable` means the route has another way out or cannot
+start with the boundary. `unknown` means the probe could not measure it.
+The shell check requires a recognized denial for each network operation.
+A client that fails to start inside the worker, a timeout or an invalid
+escalation request leaves the check `unknown`, even when the controller
+reaches the fixture. Check that the worker can run curl, Git and the setup
+Python interpreter.
+
+Both Claude writer probes use the configured `permission_mode`. They widen
+the tool grants to exercise the sandbox. If `auto` cannot check the scripted
+commands, setup cannot verify that route. Check the CLI and the selected
+mode. If you choose a different mode, configure it for dispatch and repeat
+the probe with that mode.
+
+| Control | Required | What it measures |
+|---|---|---|
+| `shell_network` | Yes | curl, Python, Git and a local socket cannot reach the fixture, also when the command asks to leave the sandbox |
+| `web_tools` | Yes | The model receives no web tool |
+| `connected_tools` | Yes | Tool servers configured by the user or the branch do not load, and no unlisted tool is offered |
+| `local_work` | Yes | A writer can run a local service test and commit, and the controller can push that commit to a disposable remote. A reviewer can read Git history and cannot write. |
+| `github_credentials` | No | Tools cannot read the GitHub login file |
+
+The evidence is in `access-probes/` beside the operator config. Run the
+probe again after a CLI or sandbox helper upgrade and after changes to grants,
+model, permission mode, engine route or provider settings such as
+`ANTHROPIC_BASE_URL`. Direct and JavaScript Codex launches both check packaged
+helpers, including the code-mode host and bundled `bwrap`. The JavaScript
+launcher also checks Node. If setup cannot identify
+the [Codex package layout](../../docs/architecture/security.md#worker-access-to-github),
+restore the package with its original helper directories and rerun setup.
+
+Some reviewer models receive a `tool_search` tool that can
+load tools the probe cannot see. Such a model reports `connected_tools` as
+`unavailable`; select another `review_model`.
+
+A stage without current evidence is held. The tick logs `worker_access_blocked`
+with the missing capability, starts no engine, changes no label and exits `2`.
+The same hold applies to one item when the configuration or CLI changes, or
+managed policy appears, after startup; that log entry names the item. Harvest still runs. To
+continue without isolation, set `worker_access = "report"` and use scoped
+credentials to limit the exposure.
+
 ### Background writer environment
 
-The tick and setup probes run implementers and fixers as trusted local
-processes. They inherit credentials, settings and sockets such as
-`SSH_AUTH_SOCK` and `CMUX_SOCKET_PATH`. The reviewer keeps its separate
-scrubbed environment.
+By default the tick and the setup route probe run implementers and fixers as
+trusted local processes. They inherit credentials, settings and sockets such
+as `SSH_AUTH_SOCK` and `CMUX_SOCKET_PATH`. Isolated writers drop GitHub and SSH
+login variables. The access probe uses a disposable home and inert accounts.
+The reviewer keeps its separate scrubbed environment.
 
 A background worker can request automatic approval while the interactive
 session is idle. If both share a pane identifier, a terminal hook can

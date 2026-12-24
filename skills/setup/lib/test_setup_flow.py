@@ -24,6 +24,7 @@ import pytest
 
 import pipeline
 import setup_flow
+import worker_access  # noqa: E402
 import tick
 
 SETUP_PY = Path(setup_flow.__file__).resolve()
@@ -1647,6 +1648,114 @@ def test_setup_refuses_to_rebind_stored_model_to_new_engine(doubles, monkeypatch
     probe = run_setup_public("probe", REPO, "--impl-engine", "claude-ds")
     assert probe.returncode == 1 and "impl_model" in probe.stderr
     assert not doubles["claude_log"].exists() and path.read_text() == original
+
+
+@pytest.mark.parametrize("entry", ["bin", ""])
+def test_access_refuses_cwd_dependent_path_before_running_probes(doubles, entry):
+    env = {**os.environ, "PATH": entry + os.pathsep + os.environ["PATH"]}
+    result = subprocess.run(
+        ["bash", str(SETUP_PY.parents[1] / "setup.sh"), "access", REPO],
+        env=env, text=True, capture_output=True, timeout=30)
+    assert result.returncode == 1
+    assert "PATH" in result.stderr
+    assert not worker_access.record_path(REPO).exists()
+
+
+def test_access_measures_the_reviewer_command_it_fingerprinted(tmp_path, monkeypatch, doubles):
+    """An operator edit after fingerprinting must not select a new model or effort."""
+    shutil.copy(sys.executable, doubles["bin"] / "codex")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    settings = tmp_path / "config.toml"
+    settings.write_text('model = "first"\nmodel_reasoning_effort = "high"\n')
+    config = pipeline.resolve_config(REPO)
+    fingerprint = worker_access.fingerprint
+    measured = []
+
+    def fingerprint_then_edit(argv, provider):
+        digest = fingerprint(argv, provider)
+        settings.write_text('model = "second"\nmodel_reasoning_effort = "low"\n')
+        return digest
+
+    def measure(stage, engine, argv, *, guidance, provider):
+        measured.append(argv)
+        return {"status": worker_access.VERIFIED}
+
+    monkeypatch.setattr(worker_access, "fingerprint", fingerprint_then_edit)
+    monkeypatch.setattr(worker_access, "probe", measure)
+    report = setup_flow._access_route("review", config)
+    [argv] = measured
+    assert report["fingerprint"] == fingerprint(argv, {"route": "codex"})
+    assert argv[argv.index("--model") + 1] == "first"
+    assert 'model_reasoning_effort="high"' in argv
+
+
+@pytest.mark.parametrize("stage", ["implement", "fix"])
+@pytest.mark.parametrize("mode", ["auto", "dontAsk"])
+def test_access_widens_only_writer_grants(monkeypatch, stage, mode):
+    """The sandbox measurement must exercise the configured permission mode."""
+    config = dataclasses.replace(pipeline.resolve_config(REPO), permission_mode=mode)
+    recorded, measured = [], []
+
+    def fingerprint(argv, provider):
+        recorded.extend(argv)
+        return "identity"
+
+    def measure(stage, engine, argv, *, guidance, provider):
+        measured.extend(argv)
+        return {"status": worker_access.VERIFIED}
+
+    monkeypatch.setattr(worker_access, "fingerprint", fingerprint)
+    monkeypatch.setattr(worker_access, "probe", measure)
+    report = setup_flow._access_route(stage, config)
+    assert report["fingerprint"] == "identity"
+    assert recorded[recorded.index("--permission-mode") + 1] == mode
+    grants = recorded.index("--allowedTools") + 1
+    assert "WebFetch" in measured[grants] and measured[grants] != recorded[grants]
+    assert measured == [*recorded[:grants], measured[grants], *recorded[grants + 1:]]
+
+
+@pytest.mark.parametrize("mode", ["report", "isolated"])
+@pytest.mark.parametrize("writer", ["claude", "claude-ds", "codex"])
+def test_access_records_each_role_and_never_reports_the_codex_writer_as_isolated(
+    monkeypatch, capsys, writer, mode,
+):
+    """Setup probes three roles; only an enforced, verified setup is isolated."""
+    config = pipeline.operator_config_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f'[operator]\nlogin="me"\n[repos."owner/name"]\nimpl_engine="{writer}"\n'
+                      f'worker_access="{mode}"\n')
+    launched, identities = {}, []
+
+    def fake_probe(stage, engine, argv, *, guidance, provider):
+        launched[stage] = (engine, list(argv))
+        controls = {name: {"status": worker_access.VERIFIED, "detail": ""}
+                    for name in worker_access.REQUIRED_CONTROLS}
+        return {"stage": stage, "engine": engine, "controls": controls,
+                "status": worker_access.VERIFIED}
+
+    monkeypatch.setattr(worker_access, "probe", fake_probe)
+    monkeypatch.setattr(worker_access, "fingerprint",
+                        lambda argv, provider: identities.append(provider["route"]) or "identity")
+    code = setup_flow.main(["access", "owner/name"])
+    report = json.loads(capsys.readouterr().out)
+    assert set(launched) == {"implement", "fix", "review"}
+    assert report["worker_access"] == mode and "separate from isolation" in report["note"]
+    stored = json.loads(worker_access.record_path("owner/name").read_text())["routes"]
+    assert stored == report["routes"]
+    assert stored["review"]["status"] == worker_access.VERIFIED
+    assert report["routes_verified"] is (writer != "codex")
+    assert report["isolated"] is (writer != "codex" and mode == "isolated")
+    assert code == (0 if report["isolated"] else 1)
+    if writer != "codex":
+        assert sorted(identities) == sorted([writer, writer, "codex"])
+        assert stored["implement"]["route"] == writer
+        argv = launched["implement"][1]
+        assert "WebFetch" in argv[argv.index("--allowedTools") + 1]
+        assert "--restricted" in argv
+    else:
+        shell = stored["implement"]["controls"]["shell_network"]
+        assert shell["status"] == worker_access.UNAVAILABLE and "--approve-for-me" in shell["detail"]
+        assert "--approve-for-me" in launched["implement"][1]
 
 
 # --- Helpers ---

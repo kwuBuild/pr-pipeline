@@ -213,5 +213,6 @@ echo "UNVERIFIED(c): model-reported sandbox denial signal; no tool/OS proof avai
 echo "PREFLIGHT OK — binary/schema mechanism verified against $version ($CODEX_BIN)"
 echo "  Minimum version floor: $MIN_VERSION"
 echo "  Sandbox denial remains UNVERIFIED; the probe above is model-reported only."
+echo "  Preflight does not establish isolation from GitHub. Run 'setup.sh access owner/name' for that."
 echo "  Dispatch must launch this same build: verify_codex_bin resolves 'shutil.which'"
 echo "  and gates on MIN_CODEX_VERSION, so a missing or too-old codex stops dispatch."

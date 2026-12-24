@@ -148,7 +148,12 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
         "stall_seconds": 1800,
         "stall_startup_grace_seconds": 300,
         "only": None,
+        "access": dr.call_args.kwargs["access"],
     }
+    # One record of the isolation requirement reaches every dispatcher.
+    access = dr.call_args.kwargs["access"]
+    assert access.required is False
+    assert di.call_args.kwargs["access"] is access and df.call_args.kwargs["access"] is access
     assert di.call_args.kwargs["target"] == ("issue", 462)
     assert di.call_args.kwargs["authoritative_in_flight"] is authoritative
     assert df.call_args.kwargs["target"] == ("pr", 551)

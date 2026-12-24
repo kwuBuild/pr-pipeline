@@ -8,7 +8,7 @@ Setup writes exactly three things, all operator-owned and outside every target
 repository:
 
 - ``~/.claude/pr-pipeline/config.toml`` — the only writer of that file;
-- probe evidence beside it, under ``setup-probes/``;
+- probe evidence beside it, under ``setup-probes/`` and ``access-probes/``;
 - deny rules in the Claude user ``settings.json``, only when asked.
 
 It reads a target repository through the GitHub API, never through a checkout,
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime as dt
 import difflib
 import json
@@ -42,6 +43,7 @@ import labels  # noqa: E402
 import pipeline  # noqa: E402
 import tick  # noqa: E402
 import codex_write_wrapper  # noqa: E402
+import worker_access  # noqa: E402
 
 # --- The route probe ---
 
@@ -474,6 +476,75 @@ def _codex_probe(repo: str, *, model: str, effort: str, stage: str,
         if proc.returncode == 0 and not result["is_error"] and executed and verified and pushed != before:
             report.update(outcome=PASS, detail="Local worktree verification, commit and push passed; authenticated network push and controller lifecycle remain unproved.")
     return report
+
+
+def run_access_probes(repo: str) -> dict[str, object]:
+    """Measure and record each role's direct access for the configured routes.
+
+    The scripted probe makes no model call and uses no account, so it can run
+    again after every CLI upgrade or configuration change.
+
+    Raises:
+        SetupRefused: When the configuration names no usable route.
+    """
+    config = pipeline.resolve_config(repo)
+    if problems := [e for e in config.errors if e not in config.probe_metadata_errors]:
+        raise SetupRefused("; ".join(problems))
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        routes = dict(zip(ACCESS_STAGES, pool.map(
+            lambda stage: _access_route(stage, config), ACCESS_STAGES), strict=True))
+    path = worker_access.save(repo, routes)
+    verified = all(route["status"] == worker_access.VERIFIED for route in routes.values())
+    return {
+        "repo": repo, "worker_access": config.worker_access, "routes": routes,
+        "routes_verified": verified,
+        "isolated": verified and config.worker_access == worker_access.ISOLATED,
+        "record": str(path),
+        "note": (
+            "Filtered discussion input is separate from isolation. A route status and "
+            "routes_verified describe what the isolated launch can enforce. isolated is true "
+            'only when worker_access = "isolated" also makes dispatch use that launch. With '
+            '"report", workers keep the direct access described in the operator guide.'
+        ),
+    }
+
+
+ACCESS_STAGES = ("implement", "fix", "review")
+
+
+def _access_route(stage: str, config: pipeline.ResolvedConfig) -> dict[str, object]:
+    """Probe one role with its isolated launch, or show why it has none."""
+    guidance = pipeline.INSTALL_SKILLS_ROOT / "definition-of-done/references/why.md"
+    route = {"implement": config.impl_engine, "fix": config.fix_engine, "review": "codex"}[stage]
+    family = "codex" if route == "codex" else "claude"
+    provider = tick.isolated_provider(stage, config)
+    argv, unsupported = tick.isolated_route(stage, config, config.permission_mode)
+    if unsupported:
+        if stage == "review":
+            argv = tick.reviewer_engine_argv(
+                model="probe", effort="high", prompt="Access probe.", auto_approval=True)
+        elif family == "codex":
+            argv = codex_write_wrapper.engine_argv()
+        else:
+            raise SetupRefused(unsupported)
+        report = worker_access.probe(stage, family, argv, guidance=guidance, provider=provider)
+        controls = {**report["controls"], "shell_network": {
+            "status": worker_access.UNAVAILABLE, "detail": unsupported}}
+        return {**report, "route": route, "controls": controls, "fingerprint": "",
+                "status": worker_access.overall(controls)}
+    try:
+        identity = worker_access.fingerprint(argv, provider)
+    except (OSError, ValueError) as exc:
+        raise SetupRefused(f"{stage} route: {exc}") from exc
+    # Only writers need wider grants to exercise the sandbox. Resolving the
+    # reviewer again could read a different model from the operator's config.
+    if stage != "review":
+        argv, unsupported = tick.isolated_route(
+            stage, config, config.permission_mode, widest_grants=True)
+        if unsupported:
+            raise SetupRefused(unsupported)
+    report = worker_access.probe(stage, family, argv, guidance=guidance, provider=provider)
+    return {**report, "route": route, "fingerprint": identity}
 
 
 def _failure_text(exc: BaseException) -> str:
@@ -1302,6 +1373,9 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument("--review-effort", type=str.strip)
     probe.add_argument("--verify-tool", action="append", default=[])
     probe.add_argument("--engine-settings", default="")
+    access = commands.add_parser(
+        "access", help="measure whether worker tools can read GitHub directly")
+    access.add_argument("repo")
     write = commands.add_parser("write-config", help="record one repository")
     write.add_argument("repo")
     write.add_argument("--login", required=True)
@@ -1377,6 +1451,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         pipeline.atomic_write(str(record), json.dumps(report, indent=2) + "\n")
         _emit(report)
         return 0 if report["outcome"] == PASS else 1
+    if args.command == "access":
+        report = run_access_probes(args.repo)
+        _emit(report)
+        return 0 if report["isolated"] else 1
     if args.command == "write-config":
         _emit(write_config(
             args.repo, login=args.login, verify_tools=_checked_tools(args.verify_tool),

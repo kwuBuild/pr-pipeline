@@ -37,7 +37,14 @@ Model and effort defaults apply when all applicable layers leave the field blank
 Codex writers use `tick._launch_write_engine` → `tick._launch_codex_engine` →
 `codex_write_wrapper.py`; their authoritative policy, skill lifecycle, and
 transport are documented in [Optional Codex write stages](../../skills/tick/README.md#optional-codex-write-stages).
-Both adapters inherit `_engine_env()`. The reviewer remains isolated.
+Both adapters inherit `_engine_env()` by default. Isolated Claude writers
+also apply `worker_access.isolated_env`. The reviewer keeps its scrubbed environment.
+
+`tick.claude_writer_argv` and `tick.reviewer_engine_argv` compose the arguments
+for launch, for the `worker_access` gate and for `setup.sh access`. See
+[worker access](../architecture/security.md#worker-access-to-github).
+`tick.LaunchAccess` carries the tick's isolation requirement through the three
+dispatchers and records each launch that they refuse.
 
 ## 2. Model and reasoning effort
 
@@ -839,10 +846,12 @@ passes the validated startup configuration as a single
 | `impl_engine`, `impl_model`, `fix_engine`, `fix_model`, `impl_effort`, `fix_effort`, `review_model`, `review_effort` | the implementer, fixer, and reviewer dispatchers |
 | `loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`, `loop_quiescent_stop_after` | `pipeline.compute_next_wake` in the tick body, through `ResolvedConfig.cadence()`; `_run_loop_locked` consumes the returned `TickOutcome.cadence` unchanged |
 
-Dispatch still re-reads `verify_tools` and `engine_settings` before each launch
+Dispatch still re-reads `verify_tools`, `engine_settings` and `worker_access` before each launch
 (the #26 scope). That read refuses only on errors outside
 `ResolvedConfig.tuning_errors`, so an edit made mid-tick to a key read once at
 the gate cannot escalate an item; the next tick refuses it at startup.
+`worker_access` can only become stricter during a tick. When startup required
+isolation, an invalid or weaker read holds the item with its label unchanged.
 
 A mutex-refused invocation runs no tick; it resolves the configuration once,
 best effort, to pace its retry and uses the shipped cadence if that fails. A
@@ -921,7 +930,7 @@ Malformation splits two ways:
 - **Has a safe direction** (`allow_touching`) — resolves to the conservative
   reading and appends to `ResolvedConfig.warnings`. The tick logs
   `startup_config_warning` and runs.
-- **Has none** (`base_ref`, `permission_mode`, `engine_settings`,
+- **Has none** (`base_ref`, `permission_mode`, `engine_settings`, `worker_access`,
   `max_in_flight`, `[operator] login`, `approved_reviewers`, `verify_tools`, `checklist_paths`, `[scan] repos`, the
   engine routes, and every integer tuning key) — appends to
   `ResolvedConfig.errors`. The tick logs `startup_config_invalid` and exits 3,
