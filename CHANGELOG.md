@@ -33,6 +33,11 @@ Before 1.0.0, a minor version can contain breaking changes.
   `ai:ready-for-human`, or a pull request with `ai:available`. Earlier releases
   dispatched both. Dispatch and the loop's cadence apply the same rule, so such
   an item also does not keep the loop awake.
+- Reviewers and fixers now investigate the rule behind a finding. A review
+  groups cases that share one cause and one remedy, and a re-review states
+  whether a new blocker or major is an earlier omission, a regression or an
+  incomplete fix. A fixer proves a repair on related failing cases and valid
+  controls. Report formats, iteration limits and approval rules do not change.
 - Reviewers now publish the same advisory output-recency heartbeat as
   implementers and fixers. Status and stall notifications use the resolved
   stall threshold and startup grace. Heartbeat write failures do not change

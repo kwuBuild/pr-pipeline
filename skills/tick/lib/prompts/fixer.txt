@@ -58,6 +58,16 @@ record this tree, the source head {head_sha} and the full baseline status.
 Use the staged tree as the before-change version for this round.
 
 Assess every finding against the current code and governing requirements.
+Verify each finding independently before you accept its explanation or suggested
+fix. Follow "Investigate the Rule Behind a Finding" in the revision hygiene skill.
+Find the rule that the failure violates and the code that owns that rule. The
+cited example is one case of that rule. Check the related callers, modes, input
+combinations and failure outcomes, and repair the rule at its owner. Prove the
+repair with failing cases beyond the cited example and with valid controls that
+must keep working. Run the failing cases against the before-change version too.
+Use the target repository's own verification method. Findings can share one
+repair, but each must keep its exact reference and its own disposition. If the
+evidence does not support a finding, use the no-change or unresolved response.
 Distinguish a repair of the accepted contract from a replacement that changes
 invariants, ownership, durable authority or externally observable behavior.
 Replacing a design is allowed and is never escalated merely because it is a
