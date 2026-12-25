@@ -723,6 +723,33 @@ elif a[0] == "api" and "/labels?" in a[1]:
         while (root / "pause-startup").exists():
             time.sleep(0.02)
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]
+elif a[:2] == ["api", "graphql"] and any("query AvailableIssues" in arg or "blockedBy(" in arg for arg in a):
+    variables = dict(arg.split("=", 1) for arg in a if "=" in arg)
+    assert a[2:4] == ["--hostname", "github.com"]
+    assert variables["owner"] == "example" and variables["name"] == "loop"
+    query = variables["query"]
+    if "number" in variables:
+        for field in ("issue(number: $number)", "blockedBy(", "stateReason", "totalBlockedBy",
+                      "repository { nameWithOwner }", "LABELED_EVENT", "filteredCount",
+                      "closedByPullRequestsReferences(", "subIssuesSummary { total }"):
+            assert field in query
+        path = root / "pickup.json"
+        changes = json.loads(path.read_text()) if path.exists() else {}
+        number = variables["number"]
+        lease = root / ".claude/worktrees" / ("issue-" + number) / "dispatch.json"
+        if lease.exists() and json.loads(lease.read_text()).get("state") == "launching":
+            (root / "checked-lease").write_text(lease.read_text())
+            number_key = "launch:" + number
+        else:
+            number_key = number
+        result = issue_page(item("issue", int(number)), "example/loop",
+                            changes.get(number_key, changes.get(number, "ready")))
+    else:
+        assert variables["login"] == "test-owner" and variables["label"] == "ai:available"
+        assert "createdBy: $login" in query and "states: [OPEN]" in query and "labels: [$label]" in query
+        available = [item("issue", int(key.split(":")[1])) for key, labels in state.items()
+                     if key.startswith("issue:") and "ai:available" in labels]
+        result = available_page(available, variables.get("cursor", 0))
 elif a[:2] == ["api", "graphql"] and any("subIssues(" in arg for arg in a):
     variables = dict(arg.split("=", 1) for arg in a if "=" in arg)
     assert a[2:4] == ["--hostname", "github.com"]

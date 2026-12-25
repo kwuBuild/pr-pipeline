@@ -910,11 +910,11 @@ failures return their emitted warm retry decision.
 
 `trusted_issue_candidate` requires an exact operator login and refuses missing
 or mistyped authors. Global dispatch and cadence read only that author's
-issues using bounded `--author` queries. Targeted issue reads include `author`
-and apply the same predicate. Known other authors are non-actionable; unreadable
-authors keep cadence warm while remaining refused at dispatch. Neither case
-grants custody or changes an issue label. A separate bounded number-only query
-reports excluded issues in the dispatch log; it does not feed cadence.
+issues through the [paginated issue queue](#issue-dispatch). Targeted reads
+include `author` and apply the same predicate. Dispatch skips other authors
+and unreadable authors. Only unreadable authors keep cadence warm. Neither
+case grants custody or changes an issue label. A separate bounded number-only
+query reports excluded issues in the dispatch log without affecting cadence.
 
 `[operator] login` sits outside that layering deliberately: it is an identity,
 not a per-target setting, and a per-repository override would mean reviewing PRs
@@ -1050,7 +1050,6 @@ and reads `+00:99` as `+01:39`. Seven or more fraction digits refuse, because a
 with an older one. Supported times compare as instants. The verdict carries
 the actor for the refusal log. It sets `unreadable` when it refuses because an
 event could not be read; only the other refusals prove that an item is not work.
-Issue dispatch does not read label events yet (#155).
 
 `tick._pr_pickup` applies both rules to one PR. Reviewer and fixer admission,
 the final check before launch, and every cadence probe call it, so they agree on
@@ -1085,6 +1084,61 @@ pipeline-state rows then omit the planning labels. The raw label sections remain
 usable without Python, and then keep the planning labels; classification or
 GitHub read failures render as unavailable, never as no parked or planning
 items. Status remains read-only.
+
+### Issue dispatch
+
+`dispatch_implementers` and `_queue_page_has_dispatchable` use
+`_available_issues`. It requests all pages of open `ai:available` issues
+with GraphQL `createdBy` set to the operator login, newest first. It collects
+the queue before dispatch can change the page boundaries. A failed page,
+duplicate number or inconsistent total invalidates the scan. Dispatch skips
+the queue and an incomplete cadence scan cannot prove quiescence.
+
+`_issue_pickup` owns the issue decision for dispatch, full-queue cadence,
+`_observe_target_state` and `_observe_only_state`. Its live GraphQL read
+(`_read_issue_pickup`) combines issue identity, state, author, labels,
+sub-issue count and open closing PRs with the blockers and label events.
+The latter two connections advance independently. A completed connection
+must stay unchanged while the other finishes. The label-actor rule above uses
+the complete event list. The [operator guide](../../skills/tick/README.md#admission-gate-issue-authors)
+describes the exclusions.
+
+`pipeline.dependency_verdict` applies the
+[dependency table](../designs/2026/11/planning-and-dependencies.md#52-dependency-check).
+After the final page it compares distinct repository and issue-number pairs
+with both `blockedBy.totalCount` and `issueDependenciesSummary.totalBlockedBy`.
+The summary can reveal a hidden blocker even when every visible node is
+closed. An unknown verdict or unreadable pickup evidence raises `ValueError`
+at the decision boundary. Dispatch logs a refusal and cadence stays warm.
+
+Before writing the `launching` lease, `_dispatch_one_implementer` records the
+dispatch in `.claude/worktrees/.tick-state/publication/implement-N.json`.
+The controller holds the tick lock across these steps.
+
+1. The record starts at `checking`. Neither writer can start yet. The controller
+   repeats the live pickup check after it writes the lease.
+2. On acceptance, the controller verifies both files and atomically replaces
+   `checking` with `pending` before calling `_launch_write_engine`. If that write
+   fails, no writer starts. Only a successful launch and relabel add an
+   in-flight reference.
+3. On refusal, `_remove_unstarted_issue` checks the lease and removes the
+   worktree. A cleanup error logs `launch_cleanup_failed`. The external record
+   survives even if the filesystem stops accepting writes during the check.
+   The next dispatch for that issue replaces it.
+
+Before normal reconciliation, `_recover_unstarted_issue` retries removal for
+a valid implementer lease that exactly matches the `checking` record, including
+the dispatch ID. This also covers an interrupted final read. An I/O error
+reading the record defers recovery. A missing, malformed, mismatched or
+`pending` record cannot prove the engine never started. Normal custody rules
+then apply, including escalation for an ambiguous lease at `ai:available`.
+Neither the pickup verdict nor cleanup changes a label or charges an attempt.
+
+`_recover_unstarted_issue` and `_nearest_actionable_engine_deadline` share
+`_unstarted_issue_lease`. A surviving lease still occupies a slot. The deadline
+scan excludes its deadline only when the same lease in `issue-N` passes that
+check. If the record is unreadable or the lease changes during the scan, the
+scan keeps the observed deadline and continues checking other engines.
 
 ### Goal closure
 

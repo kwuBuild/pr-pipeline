@@ -1153,8 +1153,8 @@ def dispatch_real_implementer_marker(
 
     Only the boundaries the dashboard does not depend on are stubbed: git
     (no real worktree to create), the engine subprocess and its start-time
-    read, and the label write. Marker construction, deadline math, and the
-    atomic write are the production code.
+    read, live issue pickup and the label write. Marker construction,
+    deadline math and the atomic write are the production code.
     """
     wt_root = repo / ".claude/worktrees"
     wt_dir = wt_root / f"issue-{issue_number}"
@@ -1176,6 +1176,7 @@ def dispatch_real_implementer_marker(
         mock.patch.object(tick, "gh_json", return_value={
             "defaultBranchRef": {"name": "main"},
         }),
+        mock.patch.object(tick, "_issue_pickup", return_value=tick.Pickup(True)) as pickup,
         mock.patch.object(tick, "git", side_effect=fake_git),
         mock.patch.object(tick.pipeline, "validate_target_context"),
         mock.patch.object(tick, "relabel"),
@@ -1189,6 +1190,7 @@ def dispatch_real_implementer_marker(
             issue_title="status dashboard marker fixture",
             tick_log=None,
         )
+    pickup.assert_called_once_with(issue_number)
     return wt_dir / "dispatch.json"
 
 

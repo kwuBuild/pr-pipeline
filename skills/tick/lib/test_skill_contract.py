@@ -1399,6 +1399,7 @@ def test_relabel_uses_a_single_add_remove_mutation() -> None:
     assert "ai:ready-for-human" in call_args
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_writes_the_lease_before_it_relabels(tmp_path: Path) -> None:
     """Dispatch writes the local lease marker before applying the label.
 
@@ -1423,6 +1424,8 @@ def test_dispatch_writes_the_lease_before_it_relabels(tmp_path: Path) -> None:
     def record_write(path: str, data: str) -> None:
         if os.path.basename(path) == "dispatch.json":
             order.append("lease")
+        if os.path.basename(path) == "implement-77.json":
+            order.append(json.loads(data)["status"])
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(data)
 
@@ -1471,7 +1474,7 @@ def test_dispatch_writes_the_lease_before_it_relabels(tmp_path: Path) -> None:
                                             issue_body="Body",
                                         )
 
-    assert order == ["lease", "launch", "relabel"]
+    assert order == ["checking", "lease", "pending", "launch", "relabel"]
 
 
 def test_verify_codex_bin_prevents_below_minimum_reviewer_launch() -> None:
@@ -1541,31 +1544,23 @@ def test_main_honors_harvest_ordering() -> None:
 # --- Category C — structural invariants (subprocess call args) ---
 
 
-def test_dispatch_implementers_uses_comma_separated_json_fields() -> None:
-    """dispatch_implementers must query gh issue list --json number,title,author (comma-separated).
+def test_dispatch_implementers_requests_the_complete_operator_queue() -> None:
+    """The actual GraphQL command must filter by login, state and pickup label."""
+    import tick
+    from conftest import available_page
 
-    The gh CLI treats ``--json number title`` as two separate positional arguments
-    and rejects the call.  The correct form is ``--json number,title,author``.
-    """
-    from tick import dispatch_implementers  # type: ignore[import-untyped]
+    with mock.patch("tick.gh_json", return_value=available_page([])) as read:
+        tick.dispatch_implementers(authoritative_in_flight=[])
 
-    with mock.patch("tick.gh_json") as gh_json:
-        gh_json.return_value = []  # empty list → loop body never runs
-        dispatch_implementers(authoritative_in_flight=[])
-
-    # Find the issue list call and verify comma-separated fields.
-    found_call = False
-    for call in gh_json.call_args_list:
-        args: tuple[str, ...] = call[0]
-        if len(args) >= 2 and args[0] == "issue" and args[1] == "list":
-            found_call = True
-            for i, a in enumerate(args):
-                if a == "--json" and i + 1 < len(args):
-                    assert args[i + 1] == "number,title,author", (
-                        f"Expected '--json number,title,author' (single comma-separated string), "
-                        f"got '--json {args[i + 1]}'"
-                    )
-    assert found_call, "dispatch_implementers did not call gh_json for issue list"
+    args = read.call_args.args
+    assert args[:4] == ("api", "graphql", "--hostname", "github.com")
+    variables = dict(arg.split("=", 1) for arg in args if "=" in arg)
+    assert variables["login"] == tick.TRUSTED_REVIEW_AUTHOR
+    assert variables["label"] == "ai:available"
+    query = variables["query"]
+    assert "createdBy: $login, states: [OPEN], labels: [$label]" in query
+    assert "number title author { login }" in query
+    assert "after: $cursor" in query and "hasNextPage endCursor" in query
 
 
 @pytest.mark.real_gh_helper

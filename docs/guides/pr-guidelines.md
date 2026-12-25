@@ -515,16 +515,10 @@ work.
 When the issue carries `ai:goal` and another planning label, it is a Goal: use
 the `ai:goal` row. Before you remove `ai:planned` or `ai:proposed` to start an
 issue, check that the issue has no sub-issues. An issue with sub-issues is a
-Goal even without `ai:goal`, and `tick` does not refuse such a Goal until #155.
-
-Planning Phase 1 adds two more checks that need a GitHub read: a Goal is never
-dispatched even without `ai:goal` (an open issue with sub-issues), and a pickup
-label starts work only when the operator's login added it.
-`pipeline.resolve_pickup_label_actor` decides the second check from the label
-events. `tick` applies it to PRs at admission and again just before the engine
-starts ([label actor gate](../../skills/tick/README.md#admission-gate-who-added-the-pr-label)).
-#155 applies both checks to issues. Until then, `tick` reads no label events for
-an issue.
+Goal even without `ai:goal`. The [issue admission gate](../../skills/tick/README.md#admission-gate-issue-authors)
+refuses it. For both issues and [PRs](../../skills/tick/README.md#admission-gate-who-added-the-pr-label),
+`tick` checks who added the pickup label at admission and again just before
+the engine starts. Only the operator's login can authorize a start.
 
 #### Issue lifecycle
 

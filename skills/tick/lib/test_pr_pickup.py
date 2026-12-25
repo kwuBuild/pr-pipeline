@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 import tick
 
-from conftest import PICKUP_SHIM, TRUSTED_AUTHOR
+from conftest import PICKUP_SHIM, TRUSTED_AUTHOR, available_page
 from test_comment_trust import approve, comment, comment_cli  # noqa: F401
 from test_only_smoke import only_repo  # noqa: F401
 from test_review_reports import install_reviewer_shim
@@ -383,6 +383,8 @@ def serve(monkeypatch, labels, events, pages=None):
         pages = pickup_pages(7, labels, "", events=events)
 
     def read(*args, repo=None):
+        if "label=ai:available" in args:
+            return available_page([])
         if args[:2] == ("api", "graphql"):
             assert "LABELED_EVENT" in " ".join(args) and "--paginate" in args
             return pages

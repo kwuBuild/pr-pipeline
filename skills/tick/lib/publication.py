@@ -124,6 +124,21 @@ def check_branch(github: Callable, repo: str, branch: str, head: str) -> None:
         raise Refused("PR branch is protected or GitHub cannot confirm its protection and head.")
 
 
+def _issue_check_record(marker: dict) -> dict:
+    """Controller proof that this implementer has not crossed the launch gate."""
+    return {"dispatch": binding(marker), "status": "checking", "candidate": ""}
+
+
+def begin_issue_check(root: str, marker: dict) -> None:
+    write(dispatch_path(root, marker), _issue_check_record(marker))
+
+
+def matches_issue_check(root: str, marker: dict) -> bool:
+    """Only the exact controller record can distinguish an unstarted lease."""
+    canonical = pipeline.review_reports.canonical
+    return canonical(read(dispatch_path(root, marker))) == canonical(_issue_check_record(marker))
+
+
 def pin(root: str, marker: dict) -> None:
     """Store the immutable launch contract outside the writer worktree."""
     write(dispatch_path(root, marker), {

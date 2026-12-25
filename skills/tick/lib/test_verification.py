@@ -93,6 +93,7 @@ def implementer_handoff(tmp_path, monkeypatch):
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize("edit_after_lease", [False, True])
 @pytest.mark.usefixtures("managed_fixer_target")
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_pins_grants_warning_and_completion_requirement(tmp_path, monkeypatch, stage, configured, edit_after_lease):
     cfg = tmp_path / "operator.toml"
     cfg.write_text('[defaults]\nverify_tools = ' + ('["custom-check *"]' if configured else '[]'))

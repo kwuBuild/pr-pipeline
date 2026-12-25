@@ -169,15 +169,12 @@ requires additional controls. See [reviewer hardening](https://github.com/kwuBui
 
 **Issue-author admission.** Only issues authored by the configured operator can
 dispatch. `trusted_issue_candidate` fails closed on missing or mistyped authors
-before an issue body is read. Issue queue reads use a bounded server-side
-`--author` filter, including cadence reads; a page of other authors' issues
-cannot starve eligible work or prevent quiescence. Targeted issue reads apply
-the same predicate. Unknown author metadata keeps cadence warm while dispatch
-refuses it. Skipped issues receive no relabel or escalation. One additional
-bounded number-only read logs excluded issues, as a lower bound when truncated;
-when both pages truncate only zero is provable, and unreadable or detectably
-inconsistent reads produce no count. The validated operator identity stays
-fixed through the tick and its following cadence observation.
+before an issue body is read. Dispatch and cadence filter all queue pages by
+author on GitHub and apply the same trust check to scoped issues. The
+[issue admission gate](../../skills/tick/README.md#admission-gate-issue-authors)
+also requires the operator's own label event. Dispatch checks both conditions
+again before launch. The operator identity stays fixed through the tick and
+its cadence observation. An unreadable author keeps cadence warm.
 
 **PR label actor.** A reviewer or fixer starts only from a pickup label that the
 operator's login added, so triage access or a bot's write token cannot spend the

@@ -14,7 +14,7 @@ import pytest
 
 from test_review_reports import wait_for_engine_result
 from test_smoke_loop import GIT_SHIM, write_peer
-from conftest import legacy_writer_marker, publication_remote
+from conftest import PICKUP_SHIM, legacy_writer_marker, publication_remote
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ def offline_tick(tmp_path):
     write_peer(bin_dir / "git", GIT_SHIM)
     # The label read returns the installed vocabulary, so startup verification
     # passes for every label that pipeline.py defines.
-    write_peer(bin_dir / "gh", f"VOCABULARY = {sorted(pipeline.WORKFLOW_LABELS)!r}\n" + '''
+    write_peer(bin_dir / "gh", PICKUP_SHIM + f"VOCABULARY = {sorted(pipeline.WORKFLOW_LABELS)!r}\n" + '''
 import json, os, pathlib, sys
 args = sys.argv[1:]
 path = pathlib.Path(os.environ["OFFLINE_GITHUB"])
@@ -59,6 +59,10 @@ elif args[:2] == ["issue", "view"]:
     payload = issue
     if s.get("closed"):
         payload["state"] = "CLOSED"
+elif args[:2] == ["api", "graphql"] and "label=ai:available" in args:
+    payload = available_page([issue] if "ai:available" in s["labels"] else [])
+elif args[:2] == ["api", "graphql"] and any("blockedBy(" in arg for arg in args):
+    payload = issue_page(issue, "example/project", "closed" if s.get("closed") else "ready")
 elif args[:2] == ["issue", "list"]:
     label = args[args.index("--label") + 1] if "--label" in args else ""
     payload = [issue] if label in s["labels"] else []

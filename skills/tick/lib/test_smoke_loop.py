@@ -885,6 +885,12 @@ elif a[:2] == ["repo", "view"] and "defaultBranchRef" in a:
     result = {"defaultBranchRef": {"name": "main"}}
 elif a[:2] == ["api", "repos/example/loop/branches/fix"]:
     result = {"name": "fix", "protected": (root / "protected").exists(), "commit": {"sha": item["headRefOid"]}}
+elif a[:2] == ["api", "graphql"] and "label=ai:available" in a:
+    result = available_page([item] if kind == "issue" and "ai:available" in label.splitlines() else [])
+elif a[:2] == ["api", "graphql"] and any("blockedBy(" in arg for arg in a):
+    number = int(a[-1].split("=", 1)[1])
+    issue = item if number == 7 else json.loads((root / "target-items.json").read_text())["issue:%d" % number]
+    result = issue_page(issue, "example/loop")
 elif a[:2] == ["api", "graphql"] and any("LABELED_EVENT" in value for value in a):
     if (root / "fail-pickup").exists():
         sys.exit(1)

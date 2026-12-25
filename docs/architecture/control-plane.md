@@ -32,9 +32,8 @@ bands to avoid the 300-second prompt-cache boundary.
 |---|---|
 | Target scopes terminal or closed | stop immediately; [target completion rules](../../skills/tick/README.md#target-completion-and-cadence) |
 | [Pending fixer confirmation](../../skills/tick/README.md#delayed-fixer-confirmation) | Cap the active wait at 30s during the first minute, then use the active poll |
-| ≥1 engine in-flight (live dispatch, no result) | `min(nearest actionable deadline, 270s)` — cache-warm |
+| ≥1 in-flight slot, including at capacity | 270s, shortened by the nearest actionable deadline |
 | No engine in-flight, actionable queue non-empty | ~270s |
-| At `max_in_flight` with work in-flight | ~270s (harvest to free a slot) |
 | Quiescent: no supervisable engines or actionable work | ~1800s heartbeat |
 | Full queue quiescent for N consecutive heartbeats | stop + notify developer |
 
@@ -71,9 +70,10 @@ alone cannot nudge or release custody while a child in the recorded process
 group is alive. If that group outlives its deadline after wrapper identity is
 lost, the item escalates to a human while the marker and scratch retain custody
 and continues to occupy a concurrency slot until group death can be proved. Such
-a marker occupies a slot but no longer paces cadence: both cadence surfaces read
-one actionable-deadline scan that counts only `live`/`launching` markers under
-the same identity proof harvest and admission use. The same exclusion covers an
+a marker occupies a slot but no longer paces cadence. Both loop paths scan
+`live` and `launching` markers under the same identity checks as HARVEST and
+admission. They exclude the deadline of an [unstarted implementer](../reference/pr-pipeline-internals.md#issue-dispatch)
+while the controller can prove that launch was forbidden. They also exclude an
 identity-matched `hung` engine whose termination failed: retrying `EPERM` or an
 already-delivered `SIGKILL` at 1s cannot accelerate death, and the wake watcher
 nudges within 5s once both PID and group are gone. A fixed past deadline therefore
@@ -322,14 +322,16 @@ dispatch marker}` and folds the current label into a single tested decision
   before the read as a cheaper first layer — one list is shared by all three
   dispatchers and appended to on every launch, so it also carries what *this*
   tick already dispatched at an earlier stage — but the point-read is the one
-  that holds when GitHub's search index lags the label write. Both cadence
-  probes call the same predicate with no stage ("can *any* stage take this?"),
-  so a queue of held, in-flight, or ambiguously labelled items reads as
-  quiescent instead of keeping the loop awake over items dispatch will
-  never take. For a PR, dispatch and cadence also require that the operator's
-  login added the pickup label, and dispatch repeats the whole check just before
-  the engine starts
-  ([label actor gate](../../skills/tick/README.md#admission-gate-who-added-the-pr-label)). The implementer's PR-creation success path
+  that holds when GitHub's search index lags the label write. Cadence uses
+  the same eligibility rules. Held items, in-flight labels and ambiguous
+  pickup labels do not count as actionable work.
+  Dispatch and cadence also require that the operator added the
+  pickup label on [issues](../../skills/tick/README.md#admission-gate-issue-authors)
+  and [PRs](../../skills/tick/README.md#admission-gate-who-added-the-pr-label).
+  An issue cannot start if it has sub-issues, an open closing PR or a
+  blocker that is open or unreadable. Dispatch repeats these checks just
+  before launch.
+  The implementer's PR-creation success path
   converges its issue to no pipeline label through the same helper, so a
   partially applied dispatch transition (`ai:implementing` + `ai:available`)
   cannot leave the issue re-dispatchable after its PR exists. Any other sole label means the item has left pipeline custody — a human took over: the
@@ -779,11 +781,12 @@ one noticed on the dashboard. Three of those in a month is a real signal, and
 by then the log says what the receipt would actually have to prove. Until then,
 the correct posture is: act only on proof you hold, and surface the rest.
 
-Note that a *valid* marker is proof, and is still acted on. A `launching` lease
-seen at reconcile (the spawn crashed between starting the engine and publishing
-its PID) escalates to `ai:needs-human-decision`, because a paid engine may be
-alive and unkillable — money burning is a genuine call for the operator, not
-lost bookkeeping.
+A valid `launching` lease still in pipeline custody can mean the controller
+crashed between spawn and PID publication. That ambiguity escalates to
+`ai:needs-human-decision` because a paid engine may still be running.
+For an [implementer under the final pickup check](../reference/pr-pipeline-internals.md#issue-dispatch),
+an exact match with the controller's `checking` record proves that spawn was
+impossible. HARVEST can then retry local cleanup without changing a label.
 
 ## Risks and mitigations
 
