@@ -894,6 +894,40 @@ def _read_probe_record(repo: str) -> dict[str, object] | None:
     return record if isinstance(record, dict) else None
 
 
+def _read_existing(path: Path) -> str | None:
+    """Return the text of ``path``, or None only when the file does not exist.
+
+    Do not test ``path.exists()`` first. From Python 3.14 it returns False when
+    the check fails with any OS error, so a file that setup cannot read looks
+    absent and its content is lost when setup replaces it.
+
+    Raises:
+        OSError: When the file cannot be read.
+        UnicodeDecodeError: When the file is not UTF-8.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _back_up(path: Path) -> None:
+    """Copy ``path`` to ``<name>.bak``. Do nothing when the file does not exist.
+
+    Call this immediately before the replacement, whatever an earlier read
+    found: another process can create the file after that read.
+
+    Raises:
+        OSError: When the file cannot be checked or copied. Only ``path`` can be
+            absent: a backup path in a missing directory is a failed backup.
+    """
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return
+    shutil.copy2(path, path.with_name(path.name + ".bak"))
+
+
 def write_config(
     repo: str,
     *,
@@ -933,7 +967,7 @@ def write_config(
         raise SetupRefused(f"{path}: {exc}; edit the file by hand") from exc
     if tomllib.loads(text) != merged:
         raise SetupRefused(f"{path}: could not serialise the merged configuration")
-    old_text = path.read_text(encoding="utf-8") if path.exists() else ""
+    old_text = _read_existing(path) or ""
     diff = "".join(difflib.unified_diff(
         old_text.splitlines(keepends=True), text.splitlines(keepends=True),
         str(path), str(path),
@@ -952,8 +986,7 @@ def write_config(
             raise SetupRefused("the merged configuration is invalid: " + "; ".join(errors))
         if dry_run:
             return {"path": path_text, "changed": True, "diff": diff, "dry_run": True}
-        if path.exists():
-            shutil.copy2(path, path.with_name(path.name + ".bak"))
+        _back_up(path)
         os.replace(staged, path)
         staged = ""
     finally:
@@ -1206,15 +1239,14 @@ def install_deny_rules(path: Path) -> list[str]:
     """Add the missing deny rules to ``path``, preserving everything else.
 
     Raises:
-        SetupRefused: When the settings file is not a JSON object with a
-            list-valued ``permissions.deny``.
+        SetupRefused: When the settings file cannot be read, or is not a JSON
+            object with a list-valued ``permissions.deny``.
     """
-    data: object = {}
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise SetupRefused(f"{path}: {exc}; add the rules by hand") from exc
+    try:
+        old_text = _read_existing(path)
+        data: object = {} if old_text is None else json.loads(old_text)
+    except (OSError, ValueError) as exc:
+        raise SetupRefused(f"{path}: {exc}; add the rules by hand") from exc
     if not isinstance(data, dict):
         raise SetupRefused(f"{path}: expected a JSON object; add the rules by hand")
     permissions = data.setdefault("permissions", {})
@@ -1228,8 +1260,7 @@ def install_deny_rules(path: Path) -> list[str]:
         return []
     deny.extend(added)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        shutil.copy2(path, path.with_name(path.name + ".bak"))
+    _back_up(path)
     pipeline.atomic_write(str(path), json.dumps(data, indent=2) + "\n")
     return added
 

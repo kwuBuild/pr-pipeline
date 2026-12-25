@@ -9,6 +9,7 @@ probe directory rather than being claimed in the model's reply.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import os
 import re
@@ -1009,6 +1010,77 @@ def test_write_config_keeps_everything_else_the_operator_wrote(doubles) -> None:
     assert path.with_name("config.toml.bak").exists()
 
 
+def test_write_config_backs_up_the_config_when_the_existence_check_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, original = existing_config(monkeypatch)
+    report_missing(monkeypatch, path)
+
+    result = write_auto_config()
+
+    assert result["changed"] is True
+    # The existing section is context in the diff, not an added line.
+    assert '\n [repos."other/app"]\n' in str(result["diff"])
+    assert path.with_name("config.toml.bak").read_bytes() == original
+
+
+def test_write_config_stops_when_it_cannot_read_the_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, original = existing_config(monkeypatch)
+    fail_read(monkeypatch, path, OSError(errno.EIO, "read failed"))
+
+    with pytest.raises(OSError, match="read failed"):
+        write_auto_config()
+
+    assert path.read_bytes() == original
+
+
+def test_write_config_backs_up_a_config_that_appears_after_the_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, original = existing_config(monkeypatch)
+    fail_read(monkeypatch, path, FileNotFoundError(errno.ENOENT, "not there yet"))
+
+    write_auto_config()
+
+    assert path.with_name("config.toml.bak").read_bytes() == original
+
+
+def test_write_config_stops_when_the_backup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    path, original = existing_config(monkeypatch)
+    fail_copy(monkeypatch)
+
+    with pytest.raises(OSError, match="copy failed"):
+        write_auto_config()
+
+    assert path.read_bytes() == original
+
+
+def test_write_config_stops_when_the_backup_path_is_unusable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path, original = existing_config(monkeypatch)
+    path.with_name("config.toml.bak").symlink_to(tmp_path / "missing" / "backup")
+
+    with pytest.raises(FileNotFoundError):
+        write_auto_config()
+
+    assert path.read_bytes() == original
+
+
+def test_write_config_stops_when_it_cannot_check_for_a_backup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, original = existing_config(monkeypatch)
+    fail_stat(monkeypatch, path)
+
+    with pytest.raises(OSError, match="stat failed"):
+        write_auto_config()
+
+    assert path.read_bytes() == original
+
+
 def test_write_config_reports_a_repository_outside_the_scan_scope(doubles) -> None:
     path = pipeline.operator_config_path()
     path.parent.mkdir(parents=True)
@@ -1271,6 +1343,93 @@ def test_deny_rule_install_refuses_malformed_settings(isolate_operator_state: Pa
 
     assert result.returncode == 1
     assert settings.read_text() == "{not json"
+
+
+def test_deny_rule_install_keeps_settings_when_the_existence_check_fails(
+    isolate_operator_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = isolate_operator_state / "settings.json"
+    settings.parent.mkdir(parents=True)
+    original = json.dumps({"model": "opus", "permissions": {"allow": ["Bash(ls *)"]}})
+    settings.write_text(original)
+    report_missing(monkeypatch, settings)
+
+    added = setup_flow.install_deny_rules(settings)
+
+    data = json.loads(settings.read_text())
+    assert added == list(setup_flow.DESTRUCTIVE_GIT_DENY_RULES)
+    assert data["model"] == "opus"
+    assert data["permissions"]["allow"] == ["Bash(ls *)"]
+    assert settings.with_name("settings.json.bak").read_text() == original
+
+
+def test_deny_rule_install_refuses_settings_it_cannot_read(
+    isolate_operator_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = isolate_operator_state / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"model": "opus"}')
+    fail_read(monkeypatch, settings, OSError(errno.EIO, "read failed"))
+
+    with pytest.raises(setup_flow.SetupRefused, match="read failed; add the rules by hand"):
+        setup_flow.install_deny_rules(settings)
+
+    assert settings.read_bytes() == b'{"model": "opus"}'
+
+
+def test_deny_rule_install_backs_up_settings_that_appear_after_the_read(
+    isolate_operator_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = isolate_operator_state / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"model": "opus"}')
+    fail_read(monkeypatch, settings, FileNotFoundError(errno.ENOENT, "not there yet"))
+
+    setup_flow.install_deny_rules(settings)
+
+    assert settings.with_name("settings.json.bak").read_bytes() == b'{"model": "opus"}'
+
+
+def test_deny_rule_install_stops_when_the_backup_fails(
+    isolate_operator_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = isolate_operator_state / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"model": "opus"}')
+    fail_copy(monkeypatch)
+
+    with pytest.raises(OSError, match="copy failed"):
+        setup_flow.install_deny_rules(settings)
+
+    assert settings.read_bytes() == b'{"model": "opus"}'
+
+
+def test_deny_rule_install_stops_when_the_backup_path_is_unusable(
+    isolate_operator_state: Path, tmp_path: Path,
+) -> None:
+    settings = isolate_operator_state / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"model": "opus"}')
+    settings.with_name("settings.json.bak").symlink_to(tmp_path / "missing" / "backup")
+
+    result = run_setup("deny-rules", "--install")
+
+    assert result.returncode == 3
+    assert settings.read_bytes() == b'{"model": "opus"}'
+
+
+def test_deny_rule_install_stops_when_it_cannot_check_for_a_backup(
+    isolate_operator_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = isolate_operator_state / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"model": "opus"}')
+    fail_stat(monkeypatch, settings)
+
+    with pytest.raises(OSError, match="stat failed"):
+        setup_flow.install_deny_rules(settings)
+
+    assert settings.read_bytes() == b'{"model": "opus"}'
 
 
 def test_deny_rules_without_install_change_nothing(isolate_operator_state: Path) -> None:
@@ -1676,6 +1835,72 @@ def isolated_codex_path(tmp_path: Path, doubles: dict[str, Path],
     monkeypatch.setenv("PATH", f"{doubles['bin']}{os.pathsep}{tools}")
     monkeypatch.setenv("PR_PIPELINE_PYTHON", sys.executable)
     return tools
+
+
+def report_missing(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Make ``path.exists()`` report False for a file that is present.
+
+    Python 3.14 returns False when the check fails with any OS error. Earlier
+    versions raise most of those errors. Patch the answer, so the test proves
+    the same outcome on every supported version.
+    """
+    real_exists = Path.exists
+    monkeypatch.setattr(
+        Path, "exists",
+        lambda self, **kwargs: self != path and real_exists(self, **kwargs),
+    )
+
+
+def fail_read(monkeypatch: pytest.MonkeyPatch, path: Path, error: OSError) -> None:
+    """Make ``path.read_text()`` raise ``error`` while the file stays in place."""
+    real_read_text = Path.read_text
+
+    def read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self == path:
+            raise error
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def fail_stat(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Make ``path.stat()`` fail while the file stays in place and readable."""
+    real_stat = Path.stat
+
+    def stat(self: Path, **kwargs: bool) -> os.stat_result:
+        if self == path:
+            raise OSError(errno.EIO, "stat failed")
+        return real_stat(self, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+
+
+def fail_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    def copy2(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "copy failed")
+
+    monkeypatch.setattr(shutil, "copy2", copy2)
+
+
+def existing_config(monkeypatch: pytest.MonkeyPatch) -> tuple[Path, bytes]:
+    """Write an operator config for another repository, and a passing probe."""
+    path = pipeline.operator_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '[operator]\nlogin = "operator-a"\n\n[repos."other/app"]\nbase_ref = "master"\n',
+    )
+    monkeypatch.setattr(setup_flow, "_read_probe_record", lambda repo: {
+        "impl_engine": "claude", "model": "", "verify_tools": [],
+        "outcome": setup_flow.PASS,
+    })
+    return path, path.read_bytes()
+
+
+def write_auto_config() -> dict[str, object]:
+    return setup_flow.write_config(
+        REPO, login="operator-a", verify_tools=[], permission_mode="auto",
+        base_ref="main", dry_run=False,
+    )
 
 
 def set_route(monkeypatch: pytest.MonkeyPatch, **behaviour: str) -> None:
