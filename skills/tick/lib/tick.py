@@ -12450,14 +12450,20 @@ def dispatch_implementers(
                 )
             continue
 
-        # Fetch issue body for the implementer prompt.
+        # A successful read may return an empty body.
         try:
             issue_body = gh_text(
                 "issue", "view", str(n),
                 "--json", "body", "-q", ".body",
             )
-        except subprocess.CalledProcessError:
-            issue_body = ""
+        except (subprocess.CalledProcessError, OSError) as exc:
+            if tick_log:
+                tick_log.log(
+                    pr=n, phase="dispatch", stage="implement", action="skip",
+                    reason=f"issue body read failed ({type(exc).__name__})",
+                    engine=impl_engine,
+                )
+            continue
 
         # Launch
         launched = _dispatch_one_implementer(

@@ -263,7 +263,9 @@ The reviewer supplies a typed verdict in `review.json`, pinned by
 control field and the evidence required by that stage before publication.
 
 **Implementation prompt:**
-- Issue body and title (via `gh issue view`)
+- Issue number and title from the queue or a scoped lookup. The controller
+  [reads the body separately](../../skills/tick/README.md#admission-gate-issue-authors)
+  with `gh issue view` before it creates the worktree.
 - Relevant architecture doc sections (referenced in issue)
 - The target repo's governing instructions (inherited by the worktree), which
   also supply its verification commands. This repo's `CLAUDE.md` imports the
