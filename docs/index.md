@@ -37,6 +37,7 @@ from issue pickup to human review.
 - [PR guidelines](guides/pr-guidelines.md) cover issues, reviews and workflow labels.
 - [Commit guidelines](guides/commit-guidelines.md) explain how to prepare history.
 - [Release process](guides/release-process.md) covers versioning and validation.
+- [Independence ladder](../validation/README.md) checks an installed plugin on repositories other than this one.
 
 ## Explore design intent
 
