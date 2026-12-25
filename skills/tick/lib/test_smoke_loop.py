@@ -945,7 +945,7 @@ elif a[:2] == ["api", "graphql"]:
             record = attributed(payload["issues"].get(key, {}), "ISSUE:" + key)
         result = {"data": {"repository": {source_kind: record}}}
     else:
-        field = next(name for name in ("closingIssuesReferences", "reviewThreads", "reviews", "comments") if name + "(first:" in query)
+        field = next(name for name in ("closingIssuesReferences", "reviewThreads", "reviews", "comments", "userContentEdits") if name + "(first:" in query)
         identity = values["id"]
         if field == "closingIssuesReferences":
             pages = [payload["pr"].get(field)]
@@ -959,6 +959,8 @@ elif a[:2] == ["api", "graphql"]:
         result = {"data": {"node": {field: {"nodes": nodes,
             "totalCount": sum(len(p) for p in pages if isinstance(p, list)), "pageInfo": {
             "hasNextPage": index + 1 < len(pages), "endCursor": str(index + 1)}}}}}
+elif a[0] == "api" and any("/issues?state=open" in arg for arg in a):
+    result = [[]]
 elif a[0] == "api" and "/labels?" in a[1]:
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]
 elif a[:2] in (["issue", "list"], ["pr", "list"]):

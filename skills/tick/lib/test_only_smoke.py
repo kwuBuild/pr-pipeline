@@ -368,6 +368,58 @@ def test_expansion_failure_harvests_but_starts_no_engine(only_repo):
     assert items(repo)["issue:5"] == ["ai:implementing"]
 
 
+def test_history_conflict_drains_mixed_list_and_reports_once(loop_repo):
+    repo, env = loop_repo
+    env["LOOP_TEST_STAGE"] = "implement"
+    (repo / "label").write_text("ai:available")
+    pr = dict(scope_item(8, "ai:revised"), baseRefName="main", headRefOid=env["LOOP_TEST_SHA"],
+              headRepository={"nameWithOwner": "example/loop"}, isCrossRepository=False)
+    (repo / "target-items.json").write_text(json.dumps({"pr:8": pr}))
+    url = "https://github.com/example/loop/pull/8#issuecomment-99"
+    note = dict(id="C", url=url, body="Edited", author={"login": "test-owner"},
+                createdAt="2026-01-01T00:00:00Z", updatedAt="2026-01-02T00:00:00Z",
+                editor={"login": "test-owner"}, lastEditedAt="2026-01-02T00:00:00Z",
+                includesCreatedEdit=True)
+    context = {"pr": {"body": "PR", "closingIssuesReferences": []}, "issues": {},
+               "discussion": {"PR": {"comments": [[note]]}, "C": {"userContentEdits": [[]]}}}
+    path = repo / "context.json"
+    path.write_text(json.dumps(context))
+    cursor = mark(repo, env)
+    stderr = repo / "loop.stderr"
+    with stderr.open("w") as err:
+        proc = subprocess.Popen(["bash", TICK_SH, "--loop", "--only", "pr:8,#7"],
+                                cwd=repo, env=env, stdout=err, stderr=err)
+        try:
+            wait_for(lambda: cadence_lines(stderr) and (repo / "engine-started").exists(),
+                     proc, stderr, 90)
+            assert "stop=false" in cadence_lines(stderr)[0]
+            (repo / "engine-exit").touch()
+            wait_for(lambda: len(cadence_lines(stderr)) >= 2, proc, stderr, 90)
+            assert "stop=true" in cadence_lines(stderr)[-1], stderr.read_text()
+            assert proc.wait(timeout=20) == 0
+        finally:
+            (repo / "engine-exit").touch()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=20)
+    assert (repo / "label").read_text() == "ai:needs-human-decision"
+    assert not list((repo / ".claude/worktrees").glob("*/dispatch.json"))
+    watch = subprocess.check_output(["bash", EVENTS_SH, "--follow", "--milestones", "--cursor", cursor],
+                                    cwd=repo, env=env, text=True, timeout=30)
+    status = subprocess.check_output(["bash", Path(EVENTS_SH).with_name("status.sh")],
+                                     cwd=repo, env=env, text=True, timeout=30)
+    for output in (stderr.read_text(), watch, status):
+        assert output.count(url) == 1, output
+        assert "missing edit history" in output and "reconcile-comment pr:8" in output
+        assert "--original-file PATH" in output
+    # A previous conflict cannot turn a later GitHub failure into a stop.
+    context["discussion"]["C"]["userContentEdits"] = ["read-failure"]
+    path.write_text(json.dumps(context))
+    retry = run_tick(repo, env, "--only", "pr:8")
+    assert "stop=false" in retry.stderr and "state unknown" in retry.stderr
+    assert url not in retry.stderr
+
+
 def test_native_loop_stops_on_first_tick_when_listed_items_settle(only_repo):
     # Default quiet streak (3): a settled list must not wait for heartbeats.
     repo, env = only_repo

@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import re
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -12,7 +15,7 @@ from conftest import PICKUP_SHIM, legacy_review, seed_managed_pr
 import pipeline
 import tick
 from conftest import comment_pages
-from test_review_reports import wait_for_engine_result
+from test_review_reports import install_reviewer_shim, report, wait_for_artifact, wait_for_engine_result
 from test_verification_cli import offline_tick  # noqa: F401
 
 @pytest.fixture
@@ -33,7 +36,7 @@ def comment_cli(offline_tick):
         '"state": "OPEN", "body": s["body"], "headRefOid": s["head"]}',
         '"number": 12, "title": "Fix", "author": {"login": "operator"}, '
         '"state": "OPEN", "body": s["body"], "headRefOid": s["head"], '
-        '"headRefName": "fix", "baseRefName": "main", '
+        '"headRefName": s.get("head_ref", "fix"), "baseRefName": "main", '
         '"isCrossRepository": False, "headRepository": {"nameWithOwner": "example/project"}, '
         '"headRepositoryOwner": {"login": "example"}, '
         '"closingIssuesReferences": [], "comments": s["history"]}')
@@ -58,7 +61,13 @@ elif args[:2] == ["api", "graphql"]:
                 "lastEditedAt": None, "editor": None, "includesCreatedEdit": False,
                 "author": record.get("author"), "createdAt": "2026-10-11T12:00:00Z",
                 "updatedAt": "2026-10-11T12:00:00Z", **record}
-    if "query Source" in query:
+    if "userContentEdits(" in query:
+        assert "IssueComment" in query and "deletedAt" in query and "diff" in query
+        versions = s.get("versions", {}).get(values["id"], [])
+        payload = {"data": {"node": {"userContentEdits": {
+            "nodes": versions, "totalCount": len(versions),
+            "pageInfo": {"hasNextPage": False, "endCursor": "v" if versions else None}}}}}
+    elif "query Source" in query:
         kind = "pullRequest" if "pullRequest(number:" in query else "issue"
         record = {"title": "Fix", "body": s["body"], "author": {"login": "operator"},
                   "repository": {"nameWithOwner": values["owner"] + "/" + values["name"]},
@@ -77,6 +86,9 @@ elif args[:2] == ["api", "graphql"]:
             payload = {"data": {"node": {field: {"totalCount": len(entries), "nodes": nodes, "pageInfo": {
                 "hasNextPage": start + 100 < len(entries), "endCursor": str(start + 100)}}}}}
         else:
+            if s.pop("fail_once", False):
+                path.write_text(json.dumps(s))
+                raise SystemExit(1)
             if s.get("fail_history"): raise SystemExit(1)
             if field == "reviews" and s.get("fail_reviews"): raise SystemExit(1)
             chunks = [entries[i:i+100] for i in range(0, len(entries), 100)] or [[]]
@@ -98,6 +110,9 @@ elif args[:2] == ["api", "graphql"]:
                 payload[0]["data"]["repository"]["pullRequest"][field]["nodes"][0]["body"] += " changed"
 elif args[:2] == ["pr", "comment"]:
     s.setdefault("posted", []).append(pathlib.Path(args[args.index("--body-file") + 1]).read_text())
+    if "published_at" in s:
+        s["history"].append({"body": s["posted"][-1], "createdAt": s["published_at"],
+                             "author": {"login": "operator"}})
     path.write_text(json.dumps(s))
     print("https://github.com/example/project/pull/12#issuecomment-1"); raise SystemExit
 elif args[:2] == ["pr", "list"]:''')
@@ -191,6 +206,354 @@ def test_cli_unknown_history_retains_state_without_spend(comment_cli, failure, l
     assert "comment_history_refused" in "".join(p.read_text() for p in root.rglob("*.jsonl"))
 
 
+@pytest.mark.parametrize("label,fault,history", [
+    ("ai:implemented", "fetch", "record"),
+    ("ai:revised", "fetch", "offline"),
+    ("ai:revised", "fetch", "missing_pin"),
+    ("ai:changes-requested", "fetch", "record"),
+    ("ai:changes-requested", "ref", "gap"),
+    ("ai:changes-requested", "ref", "offline"),
+    ("ai:implemented", "marker", "record"),
+    ("ai:changes-requested", "marker", "offline"),
+    ("ai:revised", "fetch", "ordinary"),
+    ("ai:changes-requested", "ref", "ordinary"),
+    ("ai:changes-requested", "marker", "ordinary"),
+])
+def test_cli_dispatch_failure_checks_history_before_escalation(comment_cli, label, fault, history):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    note = edited_note("operator")
+    versions = note.pop("userContentEdits")
+    if history == "record":
+        versions[-1]["diff"] = legacy_review("Original findings")
+    if history == "gap":
+        versions[1]["diff"] = None
+    request = dict(comment("Please rebase", "operator"), id="C2", createdAt="2026-10-14T12:00:00Z")
+    data.update(pr_labels=[label], history=[note, request], versions={"C1": versions},
+                fail_history=history == "offline", published_at="2026-10-15T12:00:00Z")
+    if history == "missing_pin":
+        fix = pipeline.render_fix_comment(
+            action="recheck", label=label, sentinel=pipeline.SENTINEL_NO_CHANGES,
+            no_change_round="e" * 64, review_sha256="b" * 64)
+        data["history"].append(dict(comment(fix, "operator"), createdAt="2026-10-15T12:00:00Z"))
+    marker = root / ".claude/worktrees/pr-12/dispatch.json"
+    if fault == "fetch":
+        git = Path(env["PATH"].split(":")[0]) / "git-offline"
+        git.write_text(git.read_text().replace('if "fetch" in args:',
+            'if "fetch" in args and os.getenv("FAIL_FETCH"): sys.exit(1)\nif "fetch" in args:'))
+        env["FAIL_FETCH"] = "1"
+    elif fault == "ref":
+        data["head_ref"] = "bad..ref"
+    else:
+        marker.parent.mkdir(parents=True)
+        marker.write_text("{")
+    attempts = tick.Attempts(str(marker.parent.parent))
+    attempts.incr(12)
+    state.write_text(json.dumps(data))
+    result = run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    if fault == "marker":
+        assert marker.read_text() == "{"
+    else:
+        assert not marker.exists()
+    if history == "ordinary":
+        assert data["pr_labels"] == ["ai:needs-human-decision"]
+        assert len(data["posted"]) == 1
+        assert attempts.read(12) == int(fault == "marker")
+        return
+    assert data["pr_labels"] == [label] and not data.get("posted")
+    assert attempts.read(12) == 1
+    if history == "offline":
+        assert "retained for retry" in result.stderr and "stop=false" in result.stderr
+        return
+    if history == "missing_pin":
+        assert "pinned fixer input" in result.stderr and "stop=true" in result.stderr
+        return
+    assert note["url"] in result.stderr
+    token = re.search(r"reconcile-comment pr:12 ([0-9a-f]{64})", result.stderr)[1]
+    if label == "ai:changes-requested" and fault == "fetch":
+        run_comment_tick(root, env, args=["reconcile-comment", "pr:12", token, "--restore"])
+        del env["FAIL_FETCH"]
+        run_comment_tick(root, env)
+        assert json.loads(state.read_text())["pr_labels"] == ["ai:fixing"]
+        assert json.loads(marker.read_text())["review_sha256"] == hashlib.sha256(b"Please rebase").hexdigest()
+
+
+@pytest.mark.parametrize("existing", ["markerless", "stale"])
+def test_dispatch_refusal_preserves_previous_scratch(tmp_path, monkeypatch, existing):
+    wt = tmp_path / "pr-12"
+    wt.mkdir()
+    (wt / "stderr.log").write_text("Prior failure")
+    if existing == "stale":
+        (wt / "dispatch.json").write_text(json.dumps(dict(
+            stage="review", engine="codex", pr_number=12, deadline=1000,
+            pre_label="ai:implemented", base_ref="main", base_sha="b", head_sha="h",
+            dispatch_id="review-12", pid=99999999, pgid=99999999, start_time=1.0)))
+    monkeypatch.setattr(tick, "_read_comment_history", lambda *args, **kwargs: None)
+    assert tick._existing_marker_blocks_dispatch(
+        str(wt), entity="pr", number=12, stage="review", pre_label="ai:implemented")
+    assert (wt / "stderr.log").read_text() == "Prior failure"
+
+
+@pytest.mark.parametrize("lifecycle", ["OPEN", "MERGED"])
+def test_history_outage_does_not_prevent_runaway_termination(tmp_path, monkeypatch, lifecycle):
+    wt = tmp_path / "pr-12"
+    wt.mkdir()
+    (wt / "dispatch.json").write_text(json.dumps(dict(
+        stage="fix", engine="claude", pr_number=12, deadline=1000,
+        pre_label="ai:changes-requested", base_ref="main", base_sha="b", head_sha="h",
+        dispatch_id="fix-12", pid=99999999, pgid=99999999, start_time=1.0)))
+    events = []
+    monkeypatch.setattr(tick, "gh_text", lambda *args: lifecycle)
+    monkeypatch.setattr(tick, "gh_json", lambda *args: {"labels": [{"name": "ai:fixing"}]})
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1.0)
+    monkeypatch.setattr(tick.process_control, "terminate_process_group",
+                        lambda *args, **kwargs: events.append("kill") or True)
+    monkeypatch.setattr(tick, "_read_comment_history", lambda *args, **kwargs: events.append("read"))
+    monkeypatch.setattr(tick, "_converge_pipeline_labels", lambda *args, **kwargs: events.append("edit"))
+    decision = tick._reconcile_one(12, str(wt), tick._FIXER_CONFIG, None)
+    assert tick._execute_reconcile_actions([decision], tick._FIXER_CONFIG, str(tmp_path))
+    assert events == ["kill", "read"]
+    assert (wt / "dispatch.json").exists()
+
+
+@pytest.mark.parametrize("pickup,history,output", [
+    ("ai:implemented", "offline", "none"),
+    ("ai:revised", "record", "none"),
+    ("ai:changes-requested", "offline", "partial"),
+    ("ai:changes-requested", "record", "partial"),
+    ("ai:changes-requested", "offline", "none"),
+    ("ai:changes-requested", "record", "legacy"),
+    ("ai:implemented", "verified", "none"),
+])
+def test_cli_runaway_escalation_survives_history_refusal(comment_cli, pickup, history, output):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    fixing = pickup == pipeline.LABEL_CHANGES_REQUESTED
+    config = tick._FIXER_CONFIG if fixing else tick._REVIEWER_CONFIG
+    note = edited_note("operator")
+    versions = note.pop("userContentEdits")
+    versions[-1]["diff"] = legacy_review("Original findings")
+    data.update(pr_labels=[config.in_flight_label], fail_history=history == "offline",
+                history=[note] if history == "record" else [], versions={"C1": versions})
+    state.write_text(json.dumps(data))
+    wt = root / ".claude/worktrees/pr-12"
+    subprocess.run(["git", "worktree", "add", "--detach", str(wt), data["head"]],
+                   cwd=root, check=True, capture_output=True)
+    attempts = tick.Attempts(str(wt.parent))
+    attempts.incr(12)
+    if output == "partial":
+        (wt / "result.json").write_text("interrupted output")
+    # Give the CLI an isolated, expired process group. Reap the leader while
+    # the tick polls for group death, just as a separate launcher would.
+    worker = """import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import process_control
+print(process_control.get_process_start_time(os.getpid()), flush=True)
+time.sleep(60)
+"""
+    engine = subprocess.Popen([sys.executable, "-c", worker, str(Path(tick.__file__).parent)],
+                              cwd=wt, stdout=subprocess.PIPE, start_new_session=True)
+    reaper = threading.Thread(target=engine.wait)
+    reaper.start()
+    try:
+        marker = dict(stage=config.stage, engine="claude" if fixing else "codex",
+                      pr_number=12, deadline=1000, base_ref="main", base_sha=data["head"],
+                      head_sha=data["head"], pre_label=pickup, dispatch_id="overdue-12",
+                      pid=engine.pid, pgid=engine.pid, start_time=float(engine.stdout.readline()))
+        if output != "legacy":
+            marker.update(report_protocol_version=2, edit_snapshot="none")
+            if fixing:
+                handoff = pipeline.review_reports.comment_handoff("Please rebase")
+                marker.update(review_handoff=handoff, review_sha256=handoff["comment_sha256"])
+        assert pipeline.valid_marker(marker, expected_pr=12)
+        (wt / "dispatch.json").write_text(json.dumps(marker))
+        result = run_comment_tick(root, env)
+        assert engine.returncode == -signal.SIGTERM
+    finally:
+        engine.kill()
+        reaper.join()
+        engine.stdout.close()
+
+    if history != "verified":
+        data = json.loads(state.read_text())
+        assert data["pr_labels"] == [config.in_flight_label] and not data.get("posted")
+        assert attempts.read(12) == 1 and (wt / "dispatch.json").exists()
+        if history == "record":
+            token = re.search(r"reconcile-comment pr:12 ([0-9a-f]{64})", result.stderr)[1]
+            run_comment_tick(root, env, args=["reconcile-comment", "pr:12", token, "--restore"])
+        else:
+            data["fail_history"] = False
+            state.write_text(json.dumps(data))
+        run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+    assert not data.get("posted") and not list(root.rglob("engine-argv.json"))
+    assert attempts.read(12) == 0
+    run_comment_tick(root, env)
+    assert not wt.exists() and not json.loads(state.read_text()).get("posted")
+    if output == "partial":
+        archive = wt.parent / ".harvest-evidence/pr-12-overdue-12"
+        assert (archive / "result.json").read_text() == "interrupted output"
+
+
+@pytest.mark.parametrize("change", [
+    "retry", "new_dispatch", "lost_label", "closed", "held", "marker_swap", "live_group",
+    "dual_takeover", "damaged_completion",
+])
+def test_runaway_restart_checks_dispatch_and_workflow_custody(tmp_path, monkeypatch, change):
+    wt = tmp_path / "pr-12"
+    wt.mkdir()
+    config = tick._REVIEWER_CONFIG
+    marker = dict(stage="review", engine="codex", pr_number=12, deadline=1000,
+                  pre_label="ai:revised", base_ref="main", base_sha="b", head_sha="h",
+                  dispatch_id="overdue", pid=99999999, pgid=99999999, start_time=1.0)
+    path = wt / "dispatch.json"
+    path.write_text(json.dumps(marker))
+    labels = [marker["pre_label"]]  # Interrupted pickup, still in custody.
+    state = "OPEN"
+    monkeypatch.setattr(tick, "gh_text", lambda *args: state)
+    monkeypatch.setattr(tick, "gh_json", lambda *args: {
+        "state": state, "labels": [{"name": label} for label in labels]})
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1.0)
+    monkeypatch.setattr(tick, "_read_comment_history", lambda *args, **kwargs: [])
+    attempts = tick.Attempts(str(tmp_path))
+    attempts.incr(12)
+
+    def interrupt(*args, **kwargs):
+        raise InterruptedError("controller stopped after signalling")
+
+    monkeypatch.setattr(tick.process_control, "terminate_process_group", interrupt)
+    with pytest.raises(InterruptedError):
+        tick._reconcile_one(12, str(wt), config, None)
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: None)
+    if change == "new_dispatch":
+        path.write_text(json.dumps(dict(marker, dispatch_id="later")))
+        assert tick._reconcile_one(12, str(wt), config, None)["action"] == "revert"
+        return
+    if change == "live_group":
+        monkeypatch.setattr(tick.process_control, "pgid_is_alive", lambda pgid: True)
+        decision = tick._reconcile_one(12, str(wt), config, None)
+        assert decision["action"] == "escalate" and not decision["kill"]
+        assert path.exists()
+        return
+    if change == "dual_takeover":
+        labels[:] = ["ai:fixing", "ai:changes-requested"]
+        monkeypatch.setattr(tick, "gh", lambda *args: pytest.fail("overrode a later workflow"))
+        assert tick._reconcile_one(12, str(wt), config, None)["action"] == "cleanup"
+        return
+    if change == "damaged_completion":
+        (wt / "completion.json").write_bytes(b"\xff")
+        assert tick._reconcile_one(12, str(wt), config, None)["action"] == "escalate"
+        return
+
+    edits = []
+
+    def edit(*args):
+        edits.append(args)
+        if len(edits) == 1:
+            raise subprocess.CalledProcessError(1, args)
+        labels[:] = [pipeline.LABEL_NEEDS_HUMAN]
+
+    monkeypatch.setattr(tick, "gh", edit)
+    decision = tick._reconcile_one(12, str(wt), config, None)
+    if change == "lost_label":
+        labels[:] = ["ai:ready-for-human"]
+    elif change == "closed":
+        state = "CLOSED"
+    elif change == "held":
+        labels.append(pipeline.LABEL_NEEDS_HUMAN)
+    elif change == "marker_swap":
+        path.write_text(json.dumps(dict(marker, dispatch_id="later")))
+    assert not tick._execute_reconcile_actions([decision], config, str(tmp_path), attempts=attempts)
+    assert attempts.read(12) == 1 and path.exists()
+    if change != "retry":
+        assert not edits
+        return
+    assert tick._existing_marker_blocks_dispatch(
+        str(wt), entity="pr", number=12, stage="review", pre_label=marker["pre_label"])
+    decision = tick._reconcile_one(12, str(wt), config, None)
+    assert tick._execute_reconcile_actions([decision], config, str(tmp_path), attempts=attempts)
+    assert edits == [("pr", "edit", "12", "--add-label", pipeline.LABEL_NEEDS_HUMAN,
+                      "--remove-label", "ai:revised")] * 2
+    assert attempts.read(12) == 0
+
+
+def test_runaway_intent_must_be_durable_and_match_the_dispatch(tmp_path, monkeypatch):
+    wt = tmp_path / "pr-12"
+    wt.mkdir()
+    marker = dict(stage="fix", engine="claude", pr_number=12, deadline=1000,
+                  pre_label="ai:changes-requested", base_ref="main", base_sha="b", head_sha="h",
+                  dispatch_id="overdue", pid=99999999, pgid=99999999, start_time=1.0)
+    path = wt / "dispatch.json"
+    path.write_text(json.dumps(marker))
+    monkeypatch.setattr(tick, "gh_text", lambda *args: "OPEN")
+    monkeypatch.setattr(tick, "gh_json", lambda *args: {"labels": [{"name": "ai:fixing"}]})
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1.0)
+    killed = []
+    monkeypatch.setattr(tick.process_control, "terminate_process_group",
+                        lambda pgid, **kwargs: killed.append(pgid) or True)
+    with monkeypatch.context() as fault:
+        def disk_full(*args):
+            raise OSError("disk full")
+        fault.setattr(pipeline, "atomic_write", disk_full)
+        decision = tick._reconcile_one(12, str(wt), tick._FIXER_CONFIG, None)
+        assert decision["action"] == "leave" and not killed
+    assert tick._reconcile_one(12, str(wt), tick._FIXER_CONFIG, None)["action"] == "kill_escalate"
+    assert killed == [marker["pgid"]]
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: None)
+    (wt / "result.json").write_text("interrupted output")
+    path.write_text(json.dumps(dict(marker, head_sha="different")))
+    assert tick._reconcile_one(12, str(wt), tick._FIXER_CONFIG, None)["action"] == "leave"
+    path.write_text(json.dumps(marker))
+    receipt, = (tmp_path / ".tick-state/timeouts").glob("*.json")
+    receipt.write_text("{")
+    assert tick._reconcile_one(12, str(wt), tick._FIXER_CONFIG, None)["action"] == "leave"
+    assert tick._existing_marker_blocks_dispatch(str(wt))
+
+
+@pytest.mark.parametrize("state", ["launching", "live"])
+def test_unreadable_timeout_state_preserves_admission(tmp_path, monkeypatch, state):
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    wt = tmp_path / "pr-12"
+    wt.mkdir()
+    marker = dict(stage="review", engine="codex", pr_number=12, deadline=9999999999,
+                  pre_label="ai:implemented", base_ref="main", base_sha="b", head_sha="h",
+                  dispatch_id="review-12", state="launching")
+    if state == "live":
+        del marker["state"]
+        marker.update(pid=99999999, pgid=99999999, start_time=1.0)
+        monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1.0)
+    (wt / "dispatch.json").write_text(json.dumps(marker))
+    # A non-directory raises an I/O error even when the suite runs as root.
+    (tmp_path / ".tick-state").mkdir()
+    (tmp_path / ".tick-state/timeouts").touch()
+    states = tick._scan_marker_identities()
+    assert pipeline.in_flight_refs(tick._admission_states(states)) == {("pr", 12, "ai:reviewing")}
+    assert states[0][3] == state
+    assert tick._nearest_actionable_engine_deadline() == marker["deadline"]
+
+
+def test_history_hold_discounts_only_unsupervisable_pr_slots(tmp_path, monkeypatch):
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    wt = tmp_path / "pr-12"
+    wt.mkdir()
+    (wt / "dispatch.json").write_text(json.dumps(dict(
+        stage="review", engine="codex", pr_number=12, deadline=1000,
+        pre_label="ai:implemented", base_ref="main", base_sha="b", head_sha="h",
+        dispatch_id="review-12", state="launching")))
+    occupied = {("pr", 12, "ai:reviewing"), ("issue", 12, "ai:implementing")}
+    assert tick._nearest_actionable_engine_deadline() == 1000
+    token = tick._HISTORY.set(tick._HistoryObservation((), set(), held={12}))
+    try:
+        assert tick._nearest_actionable_engine_deadline() is None
+        assert tick._supervisable_occupancy(occupied, {}) == (
+            1, ("pr #12 ai:reviewing (comment history conflict)",))
+        assert tick._supervisable_occupancy(occupied, {}, frozenset({("pr", 12)})) == (2, ())
+    finally:
+        tick._HISTORY.reset(token)
+
+
 def test_cli_latest_forgery_cannot_replace_trusted_fixer_prompt(comment_cli):
     root, state, env = comment_cli
     data = json.loads(state.read_text())
@@ -263,7 +626,7 @@ def test_known_bot_comments_are_ignored_without_weakening_operator_identity():
     ) == 0
 
 @pytest.mark.parametrize("history_state", ["forged", "unknown", "failed_read",
-    "edited", "deletion_gap", "changing", "crlf"])
+    "edited", "deletion_gap", "changing", "crlf", "ordinary"])
 def test_cli_reviewer_harvest_authenticates_replay_and_preserves_unknown_history(
     comment_cli, history_state,
 ):
@@ -289,6 +652,9 @@ def test_cli_reviewer_harvest_authenticates_replay_and_preserves_unknown_history
         data["delete_between_pages"] = True
     elif history_state == "changing":
         data["replace_between_reads"] = True
+    elif history_state == "ordinary":
+        note = edited_note("operator")
+        data.update(history=[note], versions={"C1": note.pop("userContentEdits")})
     elif history_state == "crlf":
         data["history"] = [comment(review_body.replace("\n", "\r\n"), "operator")]
     state.write_text(json.dumps(data))
@@ -309,9 +675,9 @@ def test_cli_reviewer_harvest_authenticates_replay_and_preserves_unknown_history
     artifacts = {p.name: p.read_bytes() for p in wt.glob("*.json")}
     run_comment_tick(root, env)
     data = json.loads(state.read_text())
-    if history_state in ("forged", "crlf"):
+    if history_state in ("forged", "crlf", "ordinary"):
         assert data["pr_labels"] == ["ai:ready-for-human"]
-        assert data.get("posted", []) == ([review_body + "\n\n" + pipeline.review_reports.LEGACY_NOTE] if history_state == "forged" else [])
+        assert data.get("posted", []) == ([review_body + "\n\n" + pipeline.review_reports.LEGACY_NOTE] if history_state != "crlf" else [])
         assert not (wt / "dispatch.json").exists()
     else:
         assert data["pr_labels"] == ["ai:reviewing"]
@@ -320,6 +686,79 @@ def test_cli_reviewer_harvest_authenticates_replay_and_preserves_unknown_history
         run_comment_tick(root, env)
         assert {p.name: p.read_bytes() for p in wt.glob("*.json")} == artifacts
         assert not json.loads(state.read_text()).get("posted")
+
+
+@pytest.mark.parametrize("case,history", [
+    ("failed", "record"), ("failed", "offline"), ("failed", "ordinary"),
+    ("dual", "record"), ("held", "record"), ("closed", "record"),
+    ("stale_fixer", "record"), ("pickup", "offline"), ("launching", "record"),
+])
+def test_cli_failed_dispatch_keeps_custody_until_history_recovers(comment_cli, case, history):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    config = tick._FIXER_CONFIG if case == "stale_fixer" else tick._REVIEWER_CONFIG
+    labels = [config.pre_label if case == "pickup" else config.in_flight_label]
+    if case == "dual":
+        labels.append(config.pre_label)
+    if case == "held":
+        labels.append(pipeline.LABEL_NEEDS_HUMAN)
+    note = edited_note("operator")
+    versions = note.pop("userContentEdits")
+    if history == "record":
+        versions[-1]["diff"] = legacy_review("Original findings")
+    # A later review supersedes the ordinary note. It must not release
+    # the failure hold as a new approved request on this same tick.
+    review = dict(comment(legacy_review("Latest findings"), "operator"),
+                  id="C2", createdAt="2026-10-14T12:00:00Z")
+    data.update(pr_labels=labels, history=[note, review], versions={"C1": versions},
+                pr_state="CLOSED" if case == "closed" else "OPEN",
+                fail_once=case == "pickup", fail_history=case == "failed" and history == "offline")
+    state.write_text(json.dumps(data))
+    wt = root / ".claude/worktrees/pr-12"
+    subprocess.run(["git", "worktree", "add", "--detach", str(wt), data["head"]],
+                   cwd=root, check=True, capture_output=True)
+    marker = dict(stage=config.stage, pr_number=12, deadline=9999999999,
+                  base_ref="main", base_sha=data["head"], head_sha=data["head"],
+                  pre_label=config.pre_label, dispatch_id=f"{config.stage}-12-failed",
+                  pid=99999999, pgid=99999999, start_time=1.0,
+                  engine="codex" if config.stage == "review" else "claude")
+    if case == "launching":
+        marker["state"] = "launching"
+        for field in ("pid", "pgid", "start_time"):
+            del marker[field]
+    elif config.stage == "review" and case != "pickup":
+        marker.update(report_protocol_version=2, edit_snapshot="none")
+        (wt / "completion.json").write_text(json.dumps(dict(
+            dispatch_id=marker["dispatch_id"], wrapper_pid=marker["pid"], start_time=1.0,
+            exit_status=1, result_valid=False, error_class="engine_exit",
+            report_protocol_version=2, result_captured=False, validation_reason="nonzero exit")))
+    (wt / "dispatch.json").write_text(json.dumps(marker))
+    assert pipeline.valid_marker(marker, expected_pr=12)
+    attempts = tick.Attempts(str(wt.parent))
+    attempts.incr(12)
+    artifacts = {p.name: p.read_bytes() for p in wt.glob("*.json")}
+    archive = wt.parent / ".harvest-evidence" / f"pr-12-{marker['dispatch_id']}"
+    result = run_comment_tick(root, env, args=["--only", "pr:12"] if case == "launching" else None)
+    if history != "ordinary":
+        data = json.loads(state.read_text())
+        assert data["pr_labels"] == labels and not data.get("posted")
+        assert attempts.read(12) == 1 and not archive.exists()
+        assert {p.name: p.read_bytes() for p in wt.glob("*.json")} == artifacts
+        if history == "offline":
+            assert "retained for retry" in result.stderr and "stop=false" in result.stderr
+            data["fail_history"] = False
+            state.write_text(json.dumps(data))
+        else:
+            assert note["url"] in result.stderr and "stop=true" in result.stderr
+            token = re.search(r"reconcile-comment pr:12 ([0-9a-f]{64})", result.stderr)[1]
+            run_comment_tick(root, env, args=["reconcile-comment", "pr:12", token, "--restore"])
+        if case in ("dual", "stale_fixer", "pickup", "launching"):
+            return
+        run_comment_tick(root, env)
+    assert json.loads(state.read_text())["pr_labels"] == (
+        labels if case == "closed" else [pipeline.LABEL_NEEDS_HUMAN])
+    assert attempts.read(12) == 0 and not wt.exists()
+    assert (archive / "completion.json").read_bytes() == artifacts["completion.json"]
 
 
 @pytest.mark.parametrize("label", ["ai:changes-requested", "ai:implemented", "ai:revised"])
@@ -345,6 +784,38 @@ def test_cli_unverifiable_history_never_authorizes_spend(comment_cli, label, mut
     assert not list(root.rglob("dispatch.json"))
     assert not list(root.rglob("engine-argv.json"))
     assert "comment_history_refused" in "".join(p.read_text() for p in root.rglob("*.jsonl"))
+
+
+@pytest.mark.parametrize("fault", ["none", "first", "middle", "last", "deleted", "missing",
+                                   "editor", "duplicate", "mismatch", "incomplete", "blank"])
+def test_only_complete_authorised_ordinary_versions_can_supply_input(fault):
+    note = edited_note()
+    versions = note["userContentEdits"]
+    if fault in ("first", "middle", "last"):
+        versions[{"first": -1, "middle": 1, "last": 0}[fault]]["diff"] = "quote " + pipeline.FIX_MARKER
+        note["body"] = versions[0]["diff"]
+    elif fault == "deleted":
+        versions[1]["deletedAt"] = note["lastEditedAt"]
+    elif fault == "missing":
+        versions[1]["diff"] = None
+    elif fault == "editor":
+        versions[1]["editor"] = {"login": "mallory"}
+    elif fault == "duplicate":
+        versions[1]["id"] = versions[0]["id"]
+    elif fault == "mismatch":
+        versions[0]["diff"] = "Other version"
+    elif fault == "incomplete":
+        note["includesCreatedEdit"] = False
+    elif fault == "blank":
+        versions[1]["diff"] = ""
+    if fault not in ("none", "editor"):
+        with pytest.raises(ValueError):
+            pipeline.count_review_rounds([note], trusted_author="test-owner")
+        return
+    assert pipeline.count_review_rounds([note], trusted_author="test-owner") == 0
+    selected = pipeline.fixer_input_comment([note], trusted_author="test-owner")
+    assert selected == (None if fault == "editor" else {"kind": "approved", "comment": note})
+    assert pipeline.DiscussionPolicy("test-owner", ["mallory"]).allows_text(note)
 
 
 def test_crlf_header_keeps_round_replay_and_raw_body():
@@ -522,14 +993,19 @@ def test_fixer_input_selects_only_approved_unmarked_or_review(history, expected)
 
 
 def test_fixer_input_ignores_approved_comment_edited_by_someone_else():
-    edited = comment("rename it", "alice")
-    edited.update(lastEditedAt="2026-10-11T12:00:00Z", editor={"login": "mallory"})
+    edited = edited_note("alice")
+    edited["userContentEdits"][1]["editor"] = {"login": "mallory"}
     assert pipeline.fixer_input_comment(
         [edited], trusted_author="operator", approved_reviewers=["alice"]) is None
-    edited["editor"] = {"login": "alice"}
+    edited["userContentEdits"][1]["editor"] = {"login": "alice"}
     assert pipeline.fixer_input_comment(
         [edited], trusted_author="operator", approved_reviewers=["alice"],
     )["comment"] is edited
+    versions = edited.pop("userContentEdits")
+    with pytest.raises(ValueError, match="edit provenance"):
+        pipeline.fixer_input_comment(
+            [edited], trusted_author="operator", approved_reviewers=["alice"])
+    edited["userContentEdits"] = versions
     edited.pop("editor")
     with pytest.raises(ValueError, match="edit provenance"):
         pipeline.fixer_input_comment(
@@ -616,6 +1092,53 @@ def test_cli_newer_approved_comment_resumes_held_pr(comment_cli, mode):
     assert "Rename the helper, then continue." in prompt.read_text()
     log = "".join(p.read_text() for p in root.rglob("*.jsonl"))
     assert '"action": "resume"' in log
+
+
+@pytest.mark.parametrize("receipt", ["legacy", "legacy_creation", "published", "current", "creation"])
+def test_cli_edit_respects_prior_hold_reservation(comment_cli, receipt, monkeypatch):
+    root, state, env = comment_cli
+    approve(env, ["alice"])
+    data = json.loads(state.read_text())
+    note = edited_note("alice")
+    data.update(pr_labels=[pipeline.LABEL_NEEDS_HUMAN], history=[note],
+                versions={"C1": note.pop("userContentEdits")})
+    worktrees = root / ".claude/worktrees"
+    monkeypatch.setattr(tick, "WT_ROOT", str(worktrees))
+    path = worktrees / ".receipts/pr-12-approved-inputs.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if receipt == "creation":
+        assert tick._record_approved_input(12, dict(comment("original", "alice"), id="C1"))
+    else:
+        path.write_text(json.dumps(["id:C1:edit:13" if receipt == "current" else "id:C1"]))
+    if receipt == "legacy_creation":
+        state.write_text(json.dumps({**data, "history": [dict(comment("original", "alice"), id="C1")]}))
+        run_comment_tick(root, env)
+        assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+    if receipt == "published":
+        fix = pipeline.render_fix_comment(
+            action="escalate", label=pipeline.LABEL_NEEDS_HUMAN,
+            sentinel=pipeline.SENTINEL_NEEDS_HUMAN_DECISION,
+            review_sha256=hashlib.sha256(b"earlier").hexdigest(),
+            approved_input_sha256=hashlib.sha256(b"id:C1").hexdigest())
+        data["history"].append(dict(comment(fix, "operator"), createdAt="2026-10-14T12:00:00Z"))
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    expected = pipeline.LABEL_NEEDS_HUMAN if receipt in ("legacy", "current") else pipeline.LABEL_FIXING
+    assert json.loads(state.read_text())["pr_labels"] == [expected]
+    if expected == pipeline.LABEL_FIXING:
+        assert len(tick._approved_input_reservations(12, wt_root=str(worktrees))) == 2
+    else:
+        assert not (worktrees / "pr-12/dispatch.json").exists()
+        # A second observation of the same version is still consumed. A
+        # subsequent saved edit proves it was made after the silent hold.
+        run_comment_tick(root, env)
+        assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+        note["body"] = "New request"
+        data["versions"]["C1"].insert(0, dict(data["versions"]["C1"][0], id="14", diff=note["body"]))
+        state.write_text(json.dumps(data))
+        run_comment_tick(root, env)
+        assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_FIXING]
+        assert len(tick._approved_input_reservations(12, wt_root=str(worktrees))) == 2
 
 
 def test_cli_consumed_approved_comment_does_not_resume_after_silent_hold(comment_cli):
@@ -741,6 +1264,411 @@ def test_distinct_approved_inputs_count_separately_and_replay_once(protocol):
     assert pipeline.count_review_rounds(fixes + fixes, trusted_author="test-owner") == 3
 
 
+@pytest.mark.parametrize("fault", ["erased", "deleted", "missing", "added", "null", "no_id",
+                                   "creation_only", "ordinary_only"])
+def test_cli_reconcile_exact_comment_revision_before_restart(comment_cli, fault):
+    root, state, env = comment_cli
+    config = Path(env["PR_PIPELINE_CONFIG"])
+    config.write_text(config.read_text().replace("[defaults]\n", "[defaults]\nmax_iterations=1\n"))
+    data = json.loads(state.read_text())
+    note = edited_note("operator")
+    versions = note.pop("userContentEdits")
+    ordinary = fault in ("added", "ordinary_only")
+    original = "Ordinary note" if ordinary else legacy_review("Genuine round")
+    versions[-1]["diff"] = original
+    if fault == "added":
+        versions[0]["diff"] = note["body"] = legacy_review("Injected round")
+    if fault == "deleted":
+        versions[1]["deletedAt"] = note["lastEditedAt"]
+        versions[1]["diff"] = None
+    if fault == "missing":
+        versions[-1]["diff"] = None
+    if fault == "null":
+        versions[1] = None
+    if fault == "no_id":
+        del versions[1]["id"]
+    if fault in ("creation_only", "ordinary_only"):
+        versions = versions[-1:]
+    data.update(history=[note, dict(comment("Rebase", "operator"), id="C2",
+                                    createdAt="2026-10-14T12:00:00Z")],
+                versions={"C1": versions})
+    state.write_text(json.dumps(data))
+    result = run_comment_tick(root, env)
+    assert note["url"] in result.stderr
+    assert not list(root.rglob("dispatch.json"))
+    token = re.search(r"reconcile-comment pr:12 ([0-9a-f]{64})", result.stderr)[1]
+    command = ["bash", str(Path(__file__).parents[1] / "tick.sh"), "reconcile-comment", "pr:12", token]
+    file = root / "original.txt"
+    file.write_text(legacy_review("Injected round") if ordinary else "Wrong original")
+    if fault != "missing":
+        assert "--restore" in result.stderr
+        assert subprocess.run([*command, "--original-file", file], cwd=root, env=env).returncode != 0
+    file.write_text(original)
+    recovery = ["--original-file", file] if fault == "missing" else ["--restore"]
+    subprocess.run([*command, *recovery], cwd=root, env=env, check=True)
+    # A same-second edit to identical text is a new revision.
+    saved_id = data["versions"]["C1"][0]["id"]
+    data["versions"]["C1"][0]["id"] = "newer"
+    state.write_text(json.dumps(data))
+    assert note["url"] in run_comment_tick(root, env).stderr
+    assert subprocess.run([*command, *recovery], cwd=root, env=env).returncode != 0
+    data["versions"]["C1"][0]["id"] = saved_id
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == ["ai:fixing" if ordinary else "ai:max-iterations"]
+    if ordinary:
+        [marker] = list(root.rglob("dispatch.json"))
+        assert json.loads(marker.read_text())["approved_input_sha256"] == hashlib.sha256(b"id:C2").hexdigest()
+
+
+@pytest.mark.parametrize("case", ["creation", "latest", "same_second", "foreign", "deleted"])
+def test_lone_saved_version_requires_distinct_creation_evidence(case):
+    note = edited_note()
+    versions = note["userContentEdits"]
+    entry = versions[0] if case == "latest" else versions[-1]
+    note["userContentEdits"] = [entry]
+    if case == "same_second":
+        note["lastEditedAt"] = note["createdAt"]
+    if case == "foreign":
+        entry["editor"] = {"login": "someone"}
+    if case == "deleted":
+        entry["deletedAt"] = note["lastEditedAt"]
+    assert pipeline.comment_edit_conflict(note)
+    assert pipeline.saved_comment_original(note) == ("original" if case == "creation" else None)
+
+
+@pytest.mark.parametrize("stage,state_at_hold", [
+    ("review", "OPEN"), ("fix", "OPEN"), ("fix", "CLOSED"), ("review", "retry"), ("fix", "retry"),
+    ("fix", "cap"), ("fix", "transient_exhausted")])
+def test_cli_completed_hold_verifies_history_before_release(comment_cli, stage, state_at_hold):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    head = data["head"]
+    config = tick._REVIEWER_CONFIG if stage == "review" else tick._FIXER_CONFIG
+    labels = [config.in_flight_label, pipeline.LABEL_NEEDS_HUMAN]
+    note = edited_note("operator")
+    versions = note.pop("userContentEdits")
+    versions[-1]["diff"] = legacy_review("Original findings")
+    data.update(pr_labels=labels, pr_state="CLOSED" if state_at_hold == "CLOSED" else "OPEN", history=[note],
+                versions={"C1": versions}, fail_history=True)
+    state.write_text(json.dumps(data))
+    wt = root / ".claude/worktrees/pr-12"
+    subprocess.run(["git", "worktree", "add", "--detach", str(wt), head],
+                   cwd=root, check=True, capture_output=True)
+    marker = {"engine": "codex" if stage == "review" else "claude", "stage": stage,
+              "pr_number": 12, "deadline": 9999999999, "base_ref": "main", "base_sha": head,
+              "head_sha": head, "pre_label": config.pre_label, "dispatch_id": f"{stage}-12-held",
+              "pid": 99999999, "pgid": 99999999, "start_time": 1.0}
+    if stage == "review":
+        marker["base_tip_sha"] = head
+        (wt / "review.json").write_text('{"verdict":"ready_for_human","findings":[]}')
+        (wt / "completion.json").write_text(json.dumps({
+            "dispatch_id": marker["dispatch_id"], "exit_status": 0, "result_valid": True,
+            "wrapper_pid": 99999999, "start_time": 1.0}))
+    else:
+        marker["edit_snapshot"] = "none"
+        (wt / "result.json").write_text(json.dumps({"result": pipeline.SENTINEL_FIXES_PUSHED}))
+    (wt / "dispatch.json").write_text(json.dumps(marker))
+    if state_at_hold in ("retry", "cap", "transient_exhausted"):
+        intent = Path(tick._terminal_intent_path(str(wt.parent), "pr", 12))
+        intent.parent.mkdir(exist_ok=True)
+        decision = {
+            "retry": dict(kind="escalate", harvest_label=pipeline.LABEL_NEEDS_HUMAN,
+                          comment_body="Prior decision"),
+            "cap": dict(kind="cap", failures=3),
+            "transient_exhausted": dict(kind="transient_exhausted", failure_class="timeout", attempt=3),
+        }[state_at_hold]
+        intent.write_text(json.dumps({
+            "dispatch_id": marker["dispatch_id"], "stage": stage,
+            "label": pipeline.LABEL_NEEDS_HUMAN, **decision}))
+    artifacts = {p.name: p.read_bytes() for p in wt.glob("*.json")}
+    for transient in (True, False):
+        data["fail_history"] = transient
+        state.write_text(json.dumps(data))
+        result = run_comment_tick(root, env)
+        data = json.loads(state.read_text())
+        assert data["pr_labels"] == labels and not data.get("posted")
+        assert {p.name: p.read_bytes() for p in wt.glob("*.json")} == artifacts
+        if transient:
+            assert "stop=false" in result.stderr
+    assert "stop=true" in result.stderr
+    token = re.search(r"reconcile-comment pr:12 ([0-9a-f]{64})", result.stderr)[1]
+    run_comment_tick(root, env, args=["reconcile-comment", "pr:12", token, "--restore"])
+    if state_at_hold == "cap":
+        # A damaged snapshot must not turn a retry into a legacy publication.
+        (wt / "dispatch.json").write_text(json.dumps(dict(marker, edit_snapshot="bad")))
+        run_comment_tick(root, env)
+        assert not json.loads(state.read_text()).get("posted")
+        assert intent.exists()
+        (wt / "dispatch.json").write_text(json.dumps(marker))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+    assert len(data["posted"]) == 1 and not (wt / "dispatch.json").exists()
+    if state_at_hold == "retry":
+        assert data["posted"] == ["Prior decision"] and not intent.exists()
+    elif stage == "fix":
+        pending = edited_note()
+        selected = pipeline.fixer_input_comment(
+            [pending, comment(data["posted"][0])], trusted_author="test-owner")
+        assert selected == {"kind": "approved", "comment": pending}
+    assert list((wt.parent / ".harvest-evidence").rglob(config.result_file))
+
+
+@pytest.mark.parametrize("verdict,change", [
+    ("changes_requested", "same_second"), ("changes_requested", "seen"),
+    ("needs_human_decision", "first_edit"), ("needs_human_decision", "unapproved"),
+    ("ready_for_human", "held"), ("invalid", "first_edit"),
+])
+def test_cli_reviewer_publication_preserves_unseen_edits(comment_cli, report, verdict, change):
+    root, state, env = comment_cli
+    if verdict != "changes_requested":
+        report.update(verdict=verdict, findings=[])
+    install_reviewer_shim(root, env, report)
+    data = json.loads(state.read_text())
+    note = edited_note("operator")
+    versions = note.pop("userContentEdits")
+    history = [note]
+    saved = {"C1": versions}
+    if change == "first_edit":
+        history = [dict(comment("original", "operator"), id="C1")]
+        saved = {}
+    else:
+        # Initial review reads in creation order. The newest edit is first.
+        older = dict(note, id="C2", body="earlier", lastEditedAt=versions[1]["editedAt"])
+        history.append(older)
+        saved["C2"] = versions[1:]
+    pickup = pipeline.LABEL_REVISED if change == "same_second" else pipeline.LABEL_IMPLEMENTED
+    data.update(pr_labels=[pickup], history=history, versions=saved,
+                published_at="2026-10-15T12:00:00Z")
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    wt = root / ".claude/worktrees/pr-12"
+    wait_for_artifact(wt / "completion.json")
+    marker = json.loads((wt / "dispatch.json").read_text())
+    data = json.loads(state.read_text())
+    if change == "held":
+        data["pr_labels"].append(pipeline.LABEL_NEEDS_HUMAN)
+        # A concurrent workflow decision still prevents automatic release.
+        data["pr_labels"].append(pipeline.LABEL_MAX_ITERATIONS)
+    if change != "seen":
+        if change == "unapproved":
+            note["editor"] = {"login": "mallory"}
+        note["body"] = "Request after launch"
+        if change != "same_second":
+            note["lastEditedAt"] = "2026-10-14T12:00:00Z"
+        versions.insert(0, dict(versions[0], id="new", editedAt=note["lastEditedAt"],
+                                editor=note["editor"], diff=note["body"]))
+        data["history"][0] = note
+        data["versions"]["C1"] = versions
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    [posted] = data["posted"]
+    if change == "held":
+        assert set(data["pr_labels"]) == {pipeline.LABEL_NEEDS_HUMAN, pipeline.LABEL_MAX_ITERATIONS}
+        assert not (wt / "dispatch.json").exists()
+        pending = dict(note, userContentEdits=versions)
+        assert pipeline.fixer_input_comment([pending, comment(posted, "operator")],
+                                            trusted_author="operator") == {"kind": "approved", "comment": pending}
+    elif change == "unapproved":
+        assert data["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+        assert not (wt / "dispatch.json").exists()
+    else:
+        assert data["pr_labels"] == [pipeline.LABEL_FIXING]
+        fix = json.loads((wt / "dispatch.json").read_text())
+        if change == "seen":
+            assert fix["review_handoff"] == pipeline.review_reports.handoff(posted)
+            assert "approved_input_sha256" not in fix
+        else:
+            assert fix["approved_input_sha256"] == hashlib.sha256(b"id:C1:edit:new").hexdigest()
+            assert note["body"] in (wt / "prompt.txt").read_text()
+    assert pipeline.valid_marker(marker, expected_stage="review")
+    assert not pipeline.valid_marker(dict(marker, edit_snapshot="invalid"), expected_stage="review")
+
+
+@pytest.mark.parametrize("change", ["later", "same_second", "review", "seen", "unapproved"])
+def test_cli_fix_keeps_unseen_edit_to_another_source(comment_cli, change):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    first = edited_note("operator")
+    other = dict(edited_note("operator"), id="C2")
+    versions = {"C1": first.pop("userContentEdits"), "C2": other.pop("userContentEdits")}
+    # At equal times the later comment in connection order wins. The
+    # worker sees both versions, but fixes only C1 or the controller review.
+    history = [other, first]
+    if change == "review":
+        history.append(dict(comment(legacy_review(), "operator"), createdAt="2026-10-13T16:00:00Z"))
+    data.update(history=history, versions=versions, published_at="2026-10-15T12:00:00Z")
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    path = root / ".claude/worktrees/pr-12/dispatch.json"
+    wait_for_engine_result(path.parent)
+    marker = json.loads(path.read_text())
+    if change == "review":
+        assert "approved_input_sha256" not in marker
+    else:
+        assert marker["approved_input_sha256"] == hashlib.sha256(b"id:C1:edit:13").hexdigest()
+    from test_fixer_reports import revision_for
+    report = revision_for(marker["review_handoff"], dispatch_id=marker["dispatch_id"],
+                          pinned_head=marker["head_sha"], published_head=marker["head_sha"],
+                          outcome=pipeline.SENTINEL_NEEDS_HUMAN_DECISION)
+    path.with_name("result.json").write_text(json.dumps({
+        "type": "result", "is_error": False, "claude_exit_status": 0,
+        "report_protocol_version": 2, "result": json.dumps(report), "structured_output": report}))
+    if change != "seen":
+        other["body"] = "Second request"
+        if change != "same_second":
+            other["lastEditedAt"] = "2026-10-14T12:00:00Z"
+        if change == "unapproved":
+            other["editor"] = {"login": "mallory"}
+        versions["C2"].insert(0, dict(versions["C2"][0], id="new", editor=other["editor"],
+                                      editedAt=other["lastEditedAt"], diff=other["body"]))
+    state.write_text(json.dumps({**json.loads(state.read_text()), "history": history, "versions": versions}))
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert len(data["posted"]) == 1
+    if change in ("seen", "unapproved"):
+        assert data["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+        assert not path.exists()
+    else:
+        assert data["pr_labels"] == [pipeline.LABEL_FIXING]
+        assert json.loads(path.read_text())["approved_input_sha256"] == hashlib.sha256(b"id:C2:edit:new").hexdigest()
+        assert "Second request" in path.with_name("prompt.txt").read_text()
+
+
+def test_cli_fix_harvest_retains_result_until_history_is_restored(comment_cli):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    note = edited_note("operator")
+    versions = note.pop("userContentEdits")
+    data.update(history=[note], versions={"C1": versions})
+    state.write_text(json.dumps(data))
+    run_comment_tick(root, env)
+    [path] = list(root.rglob("dispatch.json"))
+    wait_for_engine_result(path.parent)
+    marker = json.loads(path.read_text())
+    from test_fixer_reports import revision_for
+    report = revision_for(marker["review_handoff"], dispatch_id=marker["dispatch_id"],
+                          pinned_head=marker["head_sha"], published_head=marker["head_sha"],
+                          outcome=pipeline.SENTINEL_NEEDS_HUMAN_DECISION)
+    path.with_name("result.json").write_text(json.dumps({
+        "type": "result", "is_error": False, "claude_exit_status": 0,
+        "report_protocol_version": 2, "result": json.dumps(report), "structured_output": report}))
+    data = json.loads(state.read_text())
+    # Adding a marker to the selected note cannot authorize a new round.
+    data["history"][0]["body"] = pipeline.REVIEW_MARKER
+    versions.insert(0, dict(versions[0], id="14", diff=pipeline.REVIEW_MARKER))
+    data["versions"]["C1"] = versions
+    state.write_text(json.dumps(data))
+    result = run_comment_tick(root, env)
+    assert note["url"] in result.stderr and "stop=true" in result.stderr
+    assert path.exists() and not json.loads(state.read_text()).get("posted")
+    token = re.search(r"reconcile-comment pr:12 ([0-9a-f]{64})", result.stderr)[1]
+    run_comment_tick(root, env, args=["reconcile-comment", "pr:12", token, "--restore"])
+    run_comment_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["pr_labels"] == [pipeline.LABEL_NEEDS_HUMAN]
+    assert not path.exists()
+    assert pipeline.approved_input_pin(data["posted"][0]) == marker["approved_input_sha256"]
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_incomplete_edit_pages_still_bind_the_observed_revision(tmp_path, monkeypatch, truncated):
+    note = edited_note()
+    versions = note.pop("userContentEdits")
+    versions[1] = None
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    monkeypatch.setattr(tick, "_comment_history_snapshot", lambda number: [dict(note)])
+    monkeypatch.setattr(tick, "gh_json", lambda *args: {"data": {"node": {"userContentEdits": {
+        "totalCount": len(versions) + int(truncated), "nodes": versions,
+        "pageInfo": {"hasNextPage": False, "endCursor": "v"}}}}})
+
+    def conflict(number):
+        history = tick._confirmed_history(number, pipeline.DiscussionPolicy("test-owner"))
+        [(_, record)] = tick._comment_conflicts(number, history["comments"])
+        return record
+
+    record = conflict(12)
+    if truncated:
+        assert "--original-file PATH" in record.notice()
+    else:
+        with pytest.raises(ValueError, match="creation"):
+            record.decision("contradiction")
+    tick.publication.write(record.path, record.decision("original"))
+    assert conflict(12).restored()["body"] == "original"
+    assert conflict(13).restored() is None
+    versions[0]["id"] = "newer"
+    assert conflict(12).restored() is None
+
+
+def test_legacy_body_pin_requires_an_authorised_saved_version():
+    note = edited_note()
+    fix = pipeline.render_fix_comment(
+        action="recheck", label=pipeline.LABEL_REVISED, sentinel=pipeline.SENTINEL_NO_CHANGES,
+        review_sha256=hashlib.sha256(b"original").hexdigest())
+    history = [note, comment(fix)]
+    assert pipeline.fixer_original_review(history, fix, trusted_author="test-owner") == "original"
+    note["userContentEdits"][1]["editor"]["login"] = "stranger"
+    assert pipeline.fixer_original_review(history, fix, trusted_author="test-owner") == ""
+
+
+@pytest.mark.parametrize("fault", ["later", "earlier", "pinned"])
+def test_pinned_input_checks_all_editors_through_the_answered_version(fault):
+    note = edited_note("alice")
+    versions = note["userContentEdits"]
+    versions.insert(2, dict(versions[1], id="between", diff="another edit"))
+    versions[{"later": 0, "earlier": 2, "pinned": 1}[fault]]["editor"] = {"login": "mallory"}
+    note["editor"] = versions[0]["editor"]
+    fix = pipeline.render_fix_comment(
+        action="recheck", label=pipeline.LABEL_REVISED, sentinel=pipeline.SENTINEL_NO_CHANGES,
+        review_sha256=hashlib.sha256(b"earlier").hexdigest(),
+        approved_input_sha256=hashlib.sha256(b"id:C1:edit:12").hexdigest())
+    policy = dict(trusted_author="test-owner", approved_reviewers=["alice"])
+    assert pipeline.fixer_input_comment([note], **policy) is None
+    assert pipeline.fixer_original_review([note, comment(fix)], fix, **policy) == (
+        "earlier" if fault == "later" else "")
+
+
+@pytest.mark.parametrize("text,new_input", [("latest", False), ("earlier", True),
+                                            ("original", True), ("missing", False)])
+def test_upgrade_bare_pin_uses_source_and_body(text, new_input):
+    note = edited_note("alice")
+    pin = hashlib.sha256(b"id:C1").hexdigest()
+    fix = pipeline.render_fix_comment(
+        action="recheck", label=pipeline.LABEL_REVISED, sentinel=pipeline.SENTINEL_NO_CHANGES,
+        review_sha256=hashlib.sha256(text.encode()).hexdigest(), approved_input_sha256=pin)
+    history = [dict(comment(text, "alice"), id="C2"), note, comment(fix)]
+    policy = dict(trusted_author="test-owner", approved_reviewers=["alice"])
+    assert pipeline.fixer_input_comment(history, **policy) == (
+        {"kind": "approved", "comment": note} if new_input else None)
+    assert pipeline.fixer_original_review(history, fix, **policy) == ("" if text == "missing" else text)
+    assert pipeline.count_review_rounds(history, trusted_author="test-owner",
+                                        approved_input_reservations=[pin]) == 1
+
+
+def test_fixer_keeps_pinned_version_and_next_edit_is_distinct():
+    note = edited_note()
+    before = dict(note, body="earlier", userContentEdits=note["userContentEdits"][1:],
+                  lastEditedAt=note["userContentEdits"][1]["editedAt"])
+    pin = pipeline.approved_input_identity(before)
+    fix = pipeline.render_fix_comment(
+        action="recheck", label=pipeline.LABEL_REVISED, sentinel=pipeline.SENTINEL_NO_CHANGES,
+        no_change_round="e" * 64, review_sha256=hashlib.sha256(b"earlier").hexdigest(),
+        approved_input_sha256=pin)
+    # Harvest publishes after an edit the worker did not see.
+    history = [note, dict(comment(fix), createdAt="2026-10-14T12:00:00Z")]
+    assert pipeline.fixer_original_review(history, fix, trusted_author="test-owner") == "earlier"
+    assert pipeline.fixer_input_comment(history, trusted_author="test-owner")["comment"] == note
+    latest = pipeline.approved_input_identity(note)
+    assert latest != pin
+    assert pipeline.count_review_rounds(history, trusted_author="test-owner",
+                                        approved_input_reservations=[latest, pin]) == 2
+    history.append(dict(comment(fix.replace(pin, latest)), createdAt="2026-10-15T12:00:00Z"))
+    assert pipeline.fixer_input_comment(history, trusted_author="test-owner") is None
+
+
 def test_cli_approved_input_identity_is_pinned_before_launch(comment_cli):
     root, state, env = comment_cli
     approve(env, ["alice"])
@@ -752,6 +1680,9 @@ def test_cli_approved_input_identity_is_pinned_before_launch(comment_cli):
     marker = json.loads(marker_path.read_text())
     assert marker["approved_input_sha256"] == hashlib.sha256(b"id:source-1").hexdigest()
     assert pipeline.valid_marker(marker, expected_stage="fix")
+    assert marker["edit_snapshot"] == "none"
+    for bad in (None, "", "garbage", "2026-10-11T12:00:00Z invalid"):
+        assert not pipeline.valid_marker(dict(marker, edit_snapshot=bad), expected_stage="fix")
 
 
 @pytest.mark.parametrize("with_identity", [True, False])
@@ -771,7 +1702,8 @@ def test_rereview_cannot_restore_revoked_author_through_pin(comment_cli, with_id
     assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_REVISED]
     assert not (root / ".claude/worktrees/pr-12").exists()
     logs = "".join(p.read_text() for p in (root / ".claude/worktrees/.tick-log").glob("*.jsonl"))
-    assert "fixer report, original review or head missing or mismatched" in logs
+    assert "pinned fixer input" in logs and "reviewer permissions" in logs
+    assert "fixer report, original review or head missing or mismatched" not in logs
     assert "EXCLUDED-pinned-note" not in logs
 
 
@@ -922,7 +1854,9 @@ def test_dispatch_compares_unfiltered_records_before_review_ordering(monkeypatch
         include_reviews=True, approved_reviewers=["alice"], discussion_pr=discussion) is None
 
 
-@pytest.mark.parametrize("source_kind", ["submitted", "marked_comment"])
+@pytest.mark.parametrize("source_kind", ["submitted", "marked_comment", "reconciled", "legacy",
+                                         "later_deleted", "later_null", "later_foreign", "lost_pin",
+                                         "body_only", "body_only_foreign", "body_only_null", "body_only_lost"])
 def test_cli_rereview_preserves_approved_source_and_single_finding(comment_cli, source_kind):
     root, state, env = comment_cli
     approve(env, ["alice"])
@@ -933,26 +1867,58 @@ def test_cli_rereview_preserves_approved_source_and_single_finding(comment_cli, 
     if source_kind == "marked_comment":
         body = pipeline.REVIEW_MARKER + "\n" + body
     source = {**comment(body, "alice"), "id": "input-1", "createdAt": "2026-10-11T12:00:00Z"}
+    key = b"id:input-1" if source_kind in ("submitted", "marked_comment") else (
+        b"id:C1" if source_kind == "legacy" else b"id:C1:edit:12")
     digest = hashlib.sha256(body.encode()).hexdigest()
+    body_only = source_kind.startswith("body_only")
     fix = pipeline.render_fix_comment(
         action="recheck", label=pipeline.LABEL_REVISED, sentinel=pipeline.SENTINEL_NO_CHANGES,
         no_change_round="e" * 64, review_sha256=digest,
-        approved_input_sha256=hashlib.sha256(b"id:input-1").hexdigest())
+        approved_input_sha256="" if body_only else hashlib.sha256(key).hexdigest())
     data = json.loads(state.read_text())
     data.update(pr_labels=[pipeline.LABEL_REVISED], history=[{
-        **comment(fix, "operator"), "createdAt": "2026-10-12T12:00:00Z"}])
+        **comment(fix, "operator"), "url": "https://github.com/example/project/pull/12#issuecomment-42",
+        "createdAt": "2026-10-12T12:00:00Z"}])
     if source_kind == "submitted":
         data["reviews"] = [{**source, "state": "CHANGES_REQUESTED",
                             "submittedAt": source["createdAt"]}]
-    else:
+    elif source_kind == "marked_comment":
         data["history"].insert(0, source)
+    else:
+        note = edited_note("operator" if source_kind == "reconciled" else "alice")
+        versions = note.pop("userContentEdits")
+        versions[1]["diff"] = body
+        if source_kind == "reconciled":
+            note["body"] = versions[0]["diff"] = pipeline.REVIEW_MARKER + "\nInjected"
+        elif source_kind in ("later_foreign", "body_only_foreign"):
+            note["editor"] = versions[0]["editor"] = {"login": "mallory"}
+            note["body"] = versions[0]["diff"] = "Injected"
+        elif source_kind in ("later_deleted", "later_null", "body_only_null"):
+            versions.insert(1, None if source_kind.endswith("_null") else
+                            dict(versions[0], id="gap", deletedAt=note["lastEditedAt"], diff=None))
+        elif source_kind in ("lost_pin", "body_only_lost"):
+            versions[1]["diff"] = None
+        data.update(history=[note, data["history"][0]], versions={"C1": versions})
+        if source_kind not in ("legacy", "later_foreign", "body_only", "body_only_foreign"):
+            state.write_text(json.dumps(data))
+            refused = run_comment_tick(root, env)
+            token = re.search(r"reconcile-comment pr:12 ([0-9a-f]{64})", refused.stderr)[1]
+            run_comment_tick(root, env, args=["reconcile-comment", "pr:12", token, "--restore"])
     state.write_text(json.dumps(data))
-    run_comment_tick(root, env)
+    result = run_comment_tick(root, env)
+    if source_kind in ("lost_pin", "body_only_foreign", "body_only_null", "body_only_lost"):
+        assert "pinned fixer input" in result.stderr and "stop=true" in result.stderr
+        notice = (root / ".claude/worktrees/.tick-state/comment-history/pr-12.json").read_text()
+        assert "pinned fixer input" in notice and "#issuecomment-42" in notice and "manual review" in notice
+        assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_REVISED]
+        assert not list(root.rglob("dispatch.json"))
+        return
     assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_REVIEWING]
     prompt = root / ".claude" / "worktrees" / "pr-12" / "review-prompt.txt"
-    from test_review_reports import wait_for_artifact
     wait_for_artifact(prompt)
     assert body in prompt.read_text()
+    assert "Injected" not in prompt.read_text()
+    assert "Injected" not in next(root.rglob("discussion.json")).read_text()
     assert digest + ":C1" in prompt.read_text()
     assert '"version": 3' in prompt.read_text()
 
@@ -1153,6 +2119,28 @@ def test_marked_approved_candidate_retries_only_unpublished_reservation(tmp_path
     assert tick._consumed_approved_inputs(12) == {"id:current-input"}
 
 
+def test_cli_review_replay_keeps_pending_edit_and_report_identity(tmp_path, report):
+    review = tmp_path / "review.json"
+    review.write_text(json.dumps(report))
+    comments = tmp_path / "comments.json"
+    pending = edited_note()
+    comments.write_text(json.dumps([pending]))
+    command = [sys.executable, str(Path(pipeline.__file__)), "harvest-review",
+               "--trusted-author", "test-owner", "--review", str(review),
+               "--comments", str(comments), "--pinned-base", "b", "--current-base", "b",
+               "--pinned-head", "h", "--current-head", "h", "--report-protocol-version", "2",
+               "--review-identity", "review-12", "--edit-snapshot", "none"]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    posted = json.loads(result.stdout)["comment_body"]
+    assert pipeline.review_reports.handoff(posted)["finding_refs"] == [
+        pipeline.review_reports.digest("review-12") + ":F1"]
+    history = [pending, comment(posted)]
+    assert pipeline.fixer_input_comment(history, trusted_author="test-owner")["comment"] == pending
+    comments.write_text(json.dumps(history))
+    replay = json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout)
+    assert not replay["post_comment"] and replay["rounds"] == 1
+
+
 def test_cli_review_harvest_replay_includes_local_reservations(tmp_path):
     review = tmp_path / "review.json"
     review.write_text(json.dumps({"verdict": "changes_requested", "findings": [
@@ -1180,6 +2168,16 @@ def test_cli_review_harvest_replay_includes_local_reservations(tmp_path):
 
 
 # --- Helpers ---
+
+
+def edited_note(login="test-owner"):
+    entries = [dict(id=str(day), editedAt=f"2026-10-{day}T12:00:00Z", diff=text,
+                    deletedAt=None, editor={"login": login})
+               for day, text in [(13, "latest"), (12, "earlier"), (11, "original")]]
+    return dict(comment("latest", login), id="C1", includesCreatedEdit=True,
+                lastEditedAt=entries[0]["editedAt"], editor={"login": login},
+                createdAt=entries[-1]["editedAt"], userContentEdits=entries,
+                url="https://github.com/example/project/pull/12#issuecomment-99")
 
 
 def comment(body, login="test-owner"):

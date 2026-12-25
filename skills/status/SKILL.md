@@ -37,6 +37,11 @@ It reads only the state sources the pipeline externalizes:
    `not_running` only refutes the recorded identity and says nothing about work
    completion. See the [record and classifier contract](LOOP-STATUS.md).
 
+5. **Comment history** (`.claude/worktrees/.tick-state/comment-history/`) shows
+   the last confirmed local conflicts until the next successful history check.
+   Follow the [recovery instructions](../tick/README.md#reconcile-an-edited-pr-comment)
+   for each listed PR. A notice cannot authorize a label change.
+
 ## Run
 
 Run with the **target repository** as the working directory: the dashboard reads

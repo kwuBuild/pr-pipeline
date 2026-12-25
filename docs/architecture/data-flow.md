@@ -58,6 +58,7 @@ Each worktree contains pipeline state files:
 │                      #  base_tip_sha (review only: base tip freshness anchor;
 │                      #  base_sha is then the merge-base diff anchor),
 │                      #  fix_round (review only, after a controlled fix or no-change),
+│                      #  edit_snapshot (review and fix, observed PR edits),
 │                      #  publication (new writers only, target, branch and tree),
 │                      #  review_sha256 (fix only: originating review fingerprint)}
 ├── completion.json    # Reviewer-only wrapper exit proof and HARVEST gate
@@ -155,11 +156,19 @@ an approved-comment handoff (version 3). It pins the GraphQL source identity
 independently of body text. Harvest preserves it in the controller header;
 re-review resolves that exact source and body. See the authoritative
 [selection and round rules](../../skills/tick/README.md#comment-trust-and-incomplete-history).
+New reviewer and fixer markers pin `edit_snapshot`. This field contains
+`none` or the latest observed edit timestamp followed by the space-separated
+version fingerprints tied at that time. The reviewer wrapper preserves it
+when it writes the process identity. The fixer publication record binds it
+to the dispatch. Harvest includes it in reports and escalation notices so
+later ticks can identify edits made during the run. Older markers omit it.
+
 An invalid marker is treated as marker-less, and marker absence is
 never evidence: reconciliation **retains** the `ai:reviewing` label and takes no
 action rather than driving an incorrect revert from a corrupt record. The one
-place a corrupt marker still escalates is *dispatch* — an item selected from a
-pickup label whose worktree holds an unreadable marker moves to
+place a corrupt marker still escalates is *dispatch*. After
+[PR history verification](../../skills/tick/README.md#comment-trust-and-incomplete-history),
+a PR selected from a pickup label whose worktree holds an unreadable marker moves to
 `ai:needs-human-decision` and keeps the marker for inspection, because there the
 tick is about to spend money and cannot prove no engine is already running. That
 exception is about imminent spend, not about custody inference. It is reached
@@ -198,8 +207,9 @@ there.
    tick may have written the marker and launched the engine but failed to flip the
    label before returning, leaving the PR in the pickup set; without this guard the
    next tick would launch a duplicate engine into the same worktree and double-spend.
-   An unreadable or unclassifiable marker retains custody and moves a pickup item to
-   `ai:needs-human-decision`; it is never deleted or skipped indefinitely.
+   Dispatch retains an unreadable or unclassifiable marker for inspection.
+   The [history check](../../skills/tick/README.md#comment-trust-and-incomplete-history)
+   also applies before it escalates or retires earlier scratch.
 1. Tick writes a `launching` lease (`dispatch.json` with `state: "launching"` and
    `dispatch_id` but no PID), spawns the engine, and *then* flips the label to
    `ai:reviewing`. The order is **lease → launch → relabel** in all three stages
@@ -246,11 +256,21 @@ there.
    because the tick crashed between spawning codex and rewriting the marker) → the
    paid child's liveness is unprovable, so reconcile **escalates** rather than treating
    it as stale and re-dispatching (which would double-spend).
-6. If the PID is still alive but `deadline` has passed → hung engine: tick kills the
-   entire process group (`terminate-group` via `os.killpg`), escalates to
-   `ai:needs-human-decision`, frees the slot, and excludes the dispatch from the
-   in-flight cadence input so it cannot pin the loop at "busy". Kill only fires when
-   identity is `matched` — never on `unknown` or `mismatched`.
+6. When the deadline passes and the process identity is `matched`, the tick
+   terminates the whole process group. For an open PR still in review or fix
+   custody, the controller first records its escalation decision atomically in
+   `.tick-state/timeouts/` under the worktree root. The filename binds the PR
+   and dispatch ID. The record binds the complete validated marker. A new
+   dispatch has a different ID.
+
+   Termination proceeds even when comment history is unavailable. A live
+   group keeps its slot. After group death the tick resumes the recorded
+   escalation before considering stale retries or results. It verifies
+   [comment history](../../skills/tick/README.md#comment-trust-and-incomplete-history)
+   and rechecks the marker, open PR and stage labels before moving to
+   `ai:needs-human-decision`. A refusal or failed label edit leaves the
+   decision in place. A human hold, closure or transfer of custody still
+   takes precedence. Cleanup archives interrupted output without publishing it.
 7. Terminal-PR cleanup (merged/closed while reviewer runs) also uses identity-verified,
    group-aware termination before dropping the scratch.
 8. Retained or completed scratch is archived under

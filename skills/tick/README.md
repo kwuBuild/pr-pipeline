@@ -714,6 +714,10 @@ the selected PR to remain open in the completion observation. If it closed or
 merged after scope resolution while the issue remains open and unlabelled,
 completion is unknown; the next tick resolves the scope again.
 
+A PR with a [confirmed comment history conflict](#reconcile-an-edited-pr-comment)
+also stops its target. The tick keeps the label and any completed result.
+A failed history read keeps the loop on the short poll.
+
 The existing human-hold priority applies: `ai:needs-human-decision` is terminal
 even beside another workflow label, including a live engine's label. The reason
 names all observed labels, and stopping does not release the marker.
@@ -822,6 +826,7 @@ tick. No listed item is dispatchable and this machine has no engine or
    starts with `--only <list>:`, names each item's labels, and says
    `--only list settled`. An item is settled when one of these is true:
    - It is closed or merged.
+   - The tick confirmed a [comment history conflict](#reconcile-an-edited-pr-comment) on that PR.
    - It carries `ai:needs-human-decision`. This hold outranks any other label,
      the same priority as [target completion](#target-completion-and-cadence).
    - It carries exactly one label, and that label is `ai:ready-for-human` or
@@ -2142,9 +2147,8 @@ before preparing the **complete eligible discussion** for either role.
   resolution. Dispatch retains the pickup label without spending a round.
 - The operator and the target's `approved_reviewers` can supply discussion
   with the same edit evidence. An empty list admits only the operator.
-  The stricter [controller history rules](#comment-trust-and-incomplete-history)
-  still apply to PR conversation comments and selected inputs. In particular,
-  an edited operator conversation comment stops dispatch.
+  For PR conversation comments, the [history rules](#comment-trust-and-incomplete-history)
+  require evidence for every saved version.
 - The controller omits optional text with an unknown or unapproved author,
   foreign editor or missing edit evidence. It logs only counts by reason in
   `discussion_filtered`. Each eligible source keeps its attribution and text.
@@ -2523,10 +2527,21 @@ behavior. A malformed new result can never select that fallback.
 ### Comment trust and incomplete history
 
 The tick uses the operator login validated at startup to authenticate PR
-comments. Before reviewer/fixer dispatch and reviewer harvest, it reads the
+comments. Before dispatch and harvest for both PR stages, it reads the
 GraphQL comment connection twice. Each traversal must have unique comment IDs,
 valid page boundaries, and a stable total equal to the number of returned records.
 The two complete traversals must match.
+
+This check also applies when setup or an engine fails. Before escalating
+a failed fetch, rejecting a fixer branch or retiring a failed dispatch,
+the tick verifies the PR history. A refusal keeps the label, attempts and
+local evidence in place for the rest of the tick. A later tick checks again.
+The controller can still terminate an overdue process with proven identity.
+If the controller terminated a reviewer or fixer for exceeding its deadline,
+rerun the tick after history recovery. The [recorded timeout](../../docs/architecture/data-flow.md#reviewer-dispatch-marker-lifecycle)
+still requires `ai:needs-human-decision` while the open PR remains in that
+stage's custody. The tick archives any interrupted output without using it
+as a result or launching a replacement.
 
 Before dispatch, the tick also compares the PR conversation in the
 [launch discussion](#governing-context-the-fixer-is-handed) with that confirmed
@@ -2538,10 +2553,25 @@ It reserves no fixer input. A later tick reads the discussion afresh.
 GitHub provides no atomic snapshot across these reads. A change after the
 last read can still reach the next launch.
 
-Only unedited comments by that operator, with an exact marker on the first line,
-can supply controller metadata or review replay proof. The same published review
-token counts once; older trusted
-comments without a round token still count individually. LF and CRLF separators
+For each edited PR conversation comment by the operator or an approved
+reviewer, both reads also paginate GitHub's `userContentEdits`. The tick checks
+the version IDs, order, editors, deletion flags and saved text (`diff`). The
+newest version must match the current comment. The oldest must be the creation
+entry. These checks also work on PRs that predate this feature.
+
+- If every version is free of `<!-- pr-pipeline:` markers, the latest text is
+  ordinary discussion. The author and every editor must be the operator or
+  an approved reviewer. The worker never receives text from an unauthorized
+  editor. A known unauthorized edit excludes the note from input.
+- A marker anywhere in any version, including a quotation or a marker added
+  and removed later, holds that PR. A missing, deleted or unreadable version
+  also holds it. [Reconcile the affected comment](#reconcile-an-edited-pr-comment).
+- Only a comment as first posted by the operator with an exact marker on
+  its first line can supply controller metadata or review replay proof.
+  The marker cannot distinguish people or agents sharing that account.
+
+Each published review token counts once. Older trusted comments without a
+round token still count individually. LF and CRLF separators
 are accepted; header whitespace is not. Raw bodies stay unchanged for fingerprints.
 
 Fixer input is one approved source, selected as follows:
@@ -2557,14 +2587,17 @@ Fixer input is one approved source, selected as follows:
    disqualifies it. Existing operator-authored pipeline review reports retain
    their controller finding set.
 3. Operator conversation comments with control markers are *pipeline actions*.
-   The newest approved input after the last action wins. Without one, the
+   The newest approved input after the last action wins, including an
+   unseen edit carried past a review or fix as described below. Without one, the
    latest operator pipeline review is the fixer input. Submitted reviews use
-   `submittedAt`, not draft creation time; comments use `createdAt`. A pipeline
-   action wins a same-timestamp tie with a submitted review. The informational
+   `submittedAt`. Ordinary edits use `lastEditedAt` and other comments use
+   `createdAt`. A pipeline action wins a same-timestamp tie with a submitted review. The informational
    review-limit notice below is the exception. It leaves the pending input
    eligible for a retry.
 4. Each approved input is one finding, `C1`. Dispatch pins both its body SHA-256
-   and the SHA-256 of `id:<GraphQL source ID>`. Harvest publishes the latter as
+   and the SHA-256 of `id:<GraphQL source ID>`. For a verified ordinary edit,
+   dispatch appends `:edit:<saved version ID>` before hashing. Harvest publishes
+   the source fingerprint as
    `pr-pipeline:approved-input` in its controller header. Each distinct source
    counts as a round even if its text repeats an earlier input. Publication
    retries count once, and source deletion cannot erase the published round.
@@ -2573,11 +2606,23 @@ Fixer input is one approved source, selected as follows:
 
 Fixer selection and resume read both comment and review connections twice,
 with the same complete-pagination and stable-snapshot checks described above.
-An approved input needs explicit unedited provenance, or a valid edit timestamp
-and a known editor matching its author. Unknown or malformed edit provenance
-blocks progress; an edit by another user is not eligible. Operator conversation
-comments retain the stricter unedited-only rule below. Submitted reviews never
-supply controller metadata, even when authored by the operator.
+A reviewer or fixer finishes with its launch snapshot. The controller
+records the latest saved edit time and the identities of all versions at
+that time, or `none` if it saw no edits. It copies this evidence from
+`dispatch.json` to the `pr-pipeline:edit-snapshot` header of reviews, fixes
+and escalations, including notices for results completed under a hold.
+The newest eligible edit the worker did not see stays pending, even when
+it arrived in the same second as a version the worker saw. A review takes
+precedence over instructions already visible at launch. The existing
+hold and budget checks still apply. Submitted reviews keep their separate
+author and last-editor check and never supply controller metadata.
+
+Earlier reviews and escalations without a snapshot clear prior inputs.
+For older fixes without a snapshot, only an edit to the
+answered source can be proved newer before publication. An old source ID
+can refer to the author's own edit. The controller matches the body
+fingerprint against that source's saved versions. When several versions
+match, it assumes the newest matching version was answered.
 
 A newer approved input also releases a hold. Each tick lists open
 `ai:needs-human-decision` PRs (or the `--only` PRs). With no other workflow label
@@ -2621,33 +2666,80 @@ reviewer harvest while preserving custody. Receipts are local: another checkout
 cannot reconstruct silent attempts, while published source pins remain available
 through GitHub.
 
-GitHub's `lastEditedAt`, `editor`, and `includesCreatedEdit` must explicitly report
-no edit on every operator-authored comment. Original authorship and matching REST
-timestamps do not authenticate the current body. An edited operator comment holds
-processing even when its marker is gone, since ignoring it could erase a review
-round. This also holds ordinary operator notes and operator-made edits. Authors outside the approved set cannot direct fixes. Only the operator
-can supply controller metadata.
+Older receipts store only the comment ID, even when the fixer answered
+an edit. For a silent attempt without a published source pin, the first
+verified edit seen on hold stays consumed. The tick records that version
+as an upper bound in the same receipt. Only a later saved edit or a new
+approved input can then release the hold. This can defer an edit made
+before the first observation. Post a new comment if the old version is
+ambiguous. New reservations distinguish creation from edits.
 
-Controller-history accounting logs non-operator entries as
-`comment_authors_ignored`; `fixer_input` identifies the input actually selected.
-If a fixer has neither a trusted review nor a newer
-approved comment, setup escalates to `ai:needs-human-decision` without launching
-an engine. An approved comment with missing edit provenance logs
-`comment_history_refused` and holds the PR. Missing/malformed authors,
-missing edit provenance, edited operator comments, malformed bodies or pages,
-changing histories, and failed page reads are different: the tick records
-`comment_history_refused`, retains the current label and existing evidence, and
-launches no reviewer or fixer. Reviewer harvest cannot promote or reset rounds
-from that incomplete history. Restore access and retry a transient read or race.
-An edited operator record needs manual review and disposition; do not delete or
-repost it as a way to reset the recorded rounds. The tick has no automatic edit
-waiver. A missing author or edit record must not be treated as zero genuine reviews.
+### Reconcile an edited PR comment
 
-Review publication uses authenticated comment history for replay. Fixer and
-escalation publication use the existing controller-owned receipts under
-`WT_ROOT/.receipts/`; remote `FIX_MARKER` or `ESCALATION_MARKER` text cannot forge
-those receipts. Fixer comments are read only for authenticated re-review context.
-This boundary does not distinguish two actors using the same operator credential.
+A confirmed conflict preserves the [dispatch and harvest state](#comment-trust-and-incomplete-history)
+and the round budget. The tick reports the PR, comment URL, reason and command in
+`status` and as an `attention` milestone. The native loop reports each unchanged
+conflict once. It finishes other work. A positional target or settled `--only`
+list stops. The full queue uses its normal quiet threshold. Each new tick
+checks GitHub again. A failed request or changing history retries on the short
+poll without authorizing recovery. A retained launch lease still occupies an
+admission slot. If a confirmed conflict blocks it and there is no process to
+supervise, the lease alone does not keep the loop awake. An unreadable
+dispatch marker still makes occupancy unknown.
+
+1. Open the linked comment and inspect its GitHub edit history. Check the
+   first version, including hidden Markdown headers. Never delete or repost a
+   comment to reset the count.
+2. After the loop stops, use the command in the notice from the same target
+   checkout. The following examples use PR 12. Replace `REVISION` with the
+   exact token in the notice. The first command accepts GitHub's saved
+   creation version. Use the second only when that original is unavailable
+   and you can attest its exact Markdown from independent evidence.
+
+   ```bash
+   ~/.claude/pr-pipeline/bin/pr-pipeline tick reconcile-comment pr:12 REVISION --restore
+   ~/.claude/pr-pipeline/bin/pr-pipeline tick reconcile-comment pr:12 REVISION --original-file /path/to/original.md
+   ```
+
+   The file must contain only the original bytes in UTF-8, including line
+   endings. If you cannot establish the original, leave the PR held.
+   The controller checks the PR twice under the tick lock and refuses a
+   stale token or a file that contradicts a saved original. With complete
+   pagination, even a lone readable creation can establish the original
+   if the author and creation time match and the latest edit was later.
+   The missing edits still require reconciliation. A lone entry tied with
+   the latest edit or an uncertain end of the connection requires independent
+   evidence. The tick records
+   the decision atomically in `WT_ROOT/.receipts/pr-12-history-REVISION.json`.
+   Protect this local file as it contains the original text. The decision
+   binds the repository, PR, comment and observed versions. It grants no
+   authority to marker text introduced by an edit.
+3. Rerun the same tick or loop. The tick uses the original body at its
+   original position for counting, replay and input selection. If a fixer
+   answered a verified ordinary edit, re-review checks the published source
+   and text fingerprints and verifies every version through that edit.
+   A later unauthorized edit stays out of discussion. A later gap or marker
+   still requires reconciliation, even when the pinned version is intact.
+   No GitHub edit is needed. A new edit invalidates the old decision.
+   Other checkouts without this receipt must reconcile independently.
+
+If the notice says **Cannot verify the pinned fixer input**, follow the link
+to the fix report. Check access to the saved versions and the approved
+reviewer list. An older fix may pin only the text. Without a source
+fingerprint, the tick can verify an ordinary edit only through a currently
+eligible comment with complete history. Reconciliation restores the creation
+and cannot establish which edit supplied a body-only pin.
+Rerun after restoring access. An original file cannot replace
+a missing intermediate edit. If the pin cannot be verified, the PR owner
+must arrange manual review. The tick retains `ai:revised`.
+
+`comment_history_refused` with `details.conflict=true` identifies these cases.
+For a transient read error, restore access and retry. Incomplete comment
+pages, unknown authors and invalid bodies cannot establish a trusted history.
+`comment_authors_ignored` counts non-operator entries and `fixer_input` names
+the selected author. If no eligible input exists, fixer setup escalates to
+`ai:needs-human-decision`. Fixer and escalation publication still use local
+receipts for replay. A remote marker alone cannot prove those posts landed.
 
 ### Escalation publication coverage
 
@@ -2691,7 +2783,14 @@ Transient *exhaustion* is gated, because that one can be bounded: a failed post
 increments the attempt counter, and once the counter reaches the cap the item
 lands `ai:needs-human-decision` under the cap's own superseding comment.
 
-The **held completion** is gated on a different bound. It burns no attempt, so a
+Before publishing a **held completion** for a reviewer or fixer, the tick
+checks [comment history](#reconcile-an-edited-pr-comment) even on a closed
+or merged PR. A conflict or failed read leaves the result and in-flight
+label in place. The same check protects a pending PR escalation during
+recovery. After verification, the tick checks the hold again before
+publication and release.
+
+The held completion burns no attempt, so a
 persistently failing post retains full custody — marker, scratch, and in-flight
 label — until it lands, and it is the retained *marker* that keeps one admission
 slot occupied; the label alone never does. That is acceptable only because the
@@ -3061,7 +3160,7 @@ milestones once without `--follow` if no ending event was seen.
 | `held_result_published` | `held_result_published` | The tick published the held result and finalized its archive. Report the stage and outcome when available. The watch continues. |
 | `fixer_confirmation_delayed` | `fixer_confirmation_delayed` | Git confirmed the push. GitHub still shows the original PR head after one minute. |
 | `fixer_confirmation_recovered` | `fixer_confirmation_recovered` | GitHub confirmed the published commit and the controller completed the re-review handoff. |
-| `attention` | `kill_failed`, `escalation_comment_retry`, `corrupt_marker_escalate`, `terminal_label_failed`, `fixer_confirmation_blocked`, terminal-target `label_convergence_unverified` | An action failed, its outcome is unconfirmed, or custody was retained. The [event feed contract](../status/EVENTS.md#events-and-confirmation) defines terminal targets and episode rules. An unreadable confirmation says "terminal label not confirmed"; the remote label may already have changed |
+| `attention` | `kill_failed`, `escalation_comment_retry`, `corrupt_marker_escalate`, `terminal_label_failed`, `fixer_confirmation_blocked`, confirmed `comment_history_refused` conflicts, terminal-target `label_convergence_unverified` | An action failed, its outcome is unconfirmed, or custody was retained. The [event feed contract](../status/EVENTS.md#events-and-confirmation) defines terminal targets and episode rules. An unreadable confirmation says "terminal label not confirmed"; the remote label may already have changed |
 | `stalled` | `engine_stalled` | Item stalled, with `progress_age_seconds` and `seconds_to_deadline` |
 | `startup_failure`, `crash` | `startup_*` failures, `tick_crash` | Loop needs attention |
 | `stopped` | `loop_only_stop`, `loop_target_stop`, `loop_quiescent_stop` | Run finished, with the stop reason |
@@ -3456,17 +3555,19 @@ is no automatic archive expiry today; operator-controlled retention is tracked
 in [#69](https://github.com/kwuBuild/pr-pipeline/issues/69). A published local
 evidence path is subject to that operator cleanup, not a permanent hosted link.
 
-A dispatch-bound failed reviewer completion is not a retry signal. HARVEST archives
-its completion evidence, relabels the PR from `ai:reviewing` to
-`ai:needs-human-decision`, then finalizes scratch cleanup; it must not be redispatched.
+A dispatch-bound failed reviewer completion is terminal. After
+[verifying comment history](#comment-trust-and-incomplete-history), HARVEST
+prepares an archive of its evidence, relabels the PR from `ai:reviewing` to
+`ai:needs-human-decision`, then finalizes scratch cleanup.
 On archive failure, the in-flight label and scratch remain authoritative. On relabel
 failure, the evidence archive and scratch remain in pipeline custody so a later tick
 can retry the terminal transition without launching another reviewer.
 
 An unreadable or unclassifiable marker is never deleted because the engine's
-identity is uncertain. If the item is selected from a pickup label, dispatch moves
-it to `ai:needs-human-decision` and retains the marker for inspection instead of
-skipping it forever. That judgement is stage-scoped: one item has one scratch
+identity is uncertain. For a pickup item, dispatch first checks comment
+history if the item is a PR. Once the check passes, dispatch moves the item to
+`ai:needs-human-decision` and retains the marker for inspection.
+That judgement is stage-scoped: one item has one scratch
 directory, so a fix-stage dispatch can find a reviewer's marker there. A marker
 that is structurally valid for the item but records another stage is that
 stage's custody — dispatch skips and logs it, and only a marker this stage could

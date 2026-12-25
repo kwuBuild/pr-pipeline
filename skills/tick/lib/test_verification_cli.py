@@ -138,6 +138,9 @@ elif args[:2] == ["pr", "edit"]:
     payload = {}
 elif args[0] == "api" and "/labels?" in args[1]:
     payload = [[{"name": name} for name in VOCABULARY]]
+elif args[:2] == ["api", "graphql"] and "--slurp" in args and any("comments(first:" in arg for arg in args):
+    payload = [{"data": {"repository": {"pullRequest": {"comments": {
+        "totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}]
 elif args[:2] == ["api", "user"]:
     payload = {"login": "operator"}
 else:
