@@ -32,6 +32,8 @@ This document does not describe colors, fonts, or materials.
   ([planning design §2.4][plan-state]).
 - The Phase 2 actions of earlier drafts are withdrawn (sections 3c and 5).
   Loop control is outside the read-only scope.
+- The [local mode design](../../12/local-mode.md#73-the-dashboard) proposes one
+  exception: moving an issue's local label in the Goals view.
 
 Use the [dashboard snapshots](../../../../../skills/status/SNAPSHOT.md)
 and [reader health](../../../../../skills/status/EVENTS.md#reader-health-version-1).
