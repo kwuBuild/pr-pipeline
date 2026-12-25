@@ -213,8 +213,9 @@ Status (§2.3).
 operator opened, and the operator's issues and PRs that carry an `ai:` label.
 `tick` ignores everything else (D6, tick README, "Admission gate: issue
 authors"). A Goal's sub-issue that has no `ai:` label, or that someone else
-opened, is outside the pipeline. It still keeps its Goal open, so the Goal's
-detail lists it in one line (issue row 16). A dropped issue, closed as not
+opened, is outside the pipeline. It still keeps its Goal open, so the view shows
+it in its Goal (issue row 16). A standalone issue outside the pipeline appears
+only in the shown backlog. A dropped issue, closed as not
 planned or as a duplicate, does not appear (D19).
 
 **Read-only.** A view never writes a label, an edge, or an issue state. It
@@ -288,34 +289,23 @@ issue matches row 16.
 | 13 | `ai:planned`, and the verdict is `ready` | Needs you: ready to start |
 | 14 | `ai:available`, and the verdict is `ready` | In pipeline: queued |
 | 15 | Any other `ai:` label | Needs you, with the exact labels |
-| 16 | No `ai:` label, or another author | Outside the pipeline. The view lists it only in its Goal's detail, in one line, because it keeps the Goal open. A standalone issue outside the pipeline does not appear. |
+| 16 | No `ai:` label, or another author | Outside the pipeline. With the `backlog` label: Backlog. Otherwise: No plan. For another author, the detail names the author. A standalone issue here appears only when it is Backlog. |
 
 A closed blocker counts as done, whatever its reason (D19). While a blocker is
 open, the verdict is `waiting`. A blocker that cannot be read gives
 `unresolvable` first (§5.2).
 
-**Board columns.** The Goals board groups the issues by state, in this order:
-Proposals, Blocked, In pipeline, Needs you, and Done. Proposals
-stay in their own column and their own Goal section, so that a draft never
-hides an issue that is ready to merge or ready to start. Needs you collects the
-issue rows that say so and the Goal attention rows 2 and 3. An issue at Readiness unknown appears in the Blocked column,
-marked Unknown, because `tick` also skips it (§5.2). The column counts it
-separately, never as blocked. The view can sort Goals and issues by an
-existing `priority:*` label. The label means nothing else.
+**Words on the page.** The page uses one short word for each state. The
+[Mission Control design](mission-control/design.md#state-words) maps each issue
+row to its word and color. It also decides the layout and the order of the Goals.
+An issue at Readiness unknown is never counted as blocked, planned or queued.
 
-**Goal sections.** The board lists each Goal in one section. The first
-matching rule decides:
-
-1. The read is incomplete: Proposals if the Goal carries `ai:proposed`,
-   otherwise Active. The Goal shows Unavailable instead of its progress.
-2. Active: the Goal's attention is Needs you, or one of its sub-issues is
-   Blocked, In pipeline, or Needs you.
-3. Proposals: the Goal carries `ai:proposed`, or one of its sub-issues is a
-   Proposal.
-4. Complete: the Goal's attention is Complete.
-5. Not started: any other Goal.
-
-A Goal that carries `ai:proposed` shows a Proposal marker in every section.
+**Backlog.** `backlog` is a user label. It decides only what the view shows
+first, and `tick` ignores it. The view hides an issue at row 16 that carries
+`backlog`. It hides a Goal that carries `backlog` when none of its sub-issues is
+Blocked, In pipeline or Needs you. The view always says how many Goals and issues
+it hides, and one control shows them. A hidden issue still counts in its Goal's
+total.
 
 **Mission Control's own stage rules.** The Mission Control
 [component inventory](mission-control/components.md#42-stage-github-labels) (§4.2, rows 3, 4, and 12) classifies `ai:goal`,
@@ -366,8 +356,7 @@ in the former D1 is also withdrawn.
   label vocabulary, the Your turn sources (C4), the stage row in
   [§4.2](mission-control/components.md#42-stage-github-labels), the Blocked end in C7 and in the cut list's "four ends", the
   Blocked station in the [design's pipeline map](mission-control/design.md),
-  and the Blocked station in the
-  [static monitor sample](mission-control/mockup.html).
+  and the Blocked station in the [sample page](mission-control/mockup.html).
 
 **Rollout on a repository**
 
@@ -684,9 +673,9 @@ The operator plans Goal `G` with the sub-issues `A`, `B`, and `C`.
   progress, but no field in them shows whether an issue is blocked. The
   pipeline also cannot read or create a saved view. So the read-only visualizer
   becomes the Goals view of Mission Control, not a separate tool. It applies
-  §2.4 in three views: a Goals board, a plan map of the `blockedBy` edges, and
-  the pipeline map with a Goal filter. It writes nothing.
-  The [Goals sample](mission-control/goals-mockup.html) illustrates a snapshot.
+  §2.4 in one Goals view with two drawings, Simple and Architect, linked to the
+  pipeline map. It writes nothing.
+  The [sample page](mission-control/mockup.html) illustrates a snapshot.
   The [Mission Control design](mission-control/design.md) and
   [stage rules](mission-control/components.md#42-stage-github-labels)
   define the behavior.
