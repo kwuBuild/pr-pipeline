@@ -232,14 +232,20 @@ def test_fixer_harvest_preserves_context_and_complete_closure_set(tmp_path, auth
 
 
 def test_shared_prompt_example_uses_the_publication_contract():
-    from test_skill_contract import _PROMPT_RENDER_VARIABLES
     contract = Path(tick._PROMPTS_DIR, "pr-body-contract.md").read_text()
     example = contract.split("```md\n", 1)[1].split("```", 1)[0].replace("#N", "#7")
     assert tick._pr_body_matches_guidelines(example, 7)
-    for name in ("implementer", "fixer"):
-        rendered = tick.load_prompt_template(name, _PROMPT_RENDER_VARIABLES[name])
-        assert contract in rendered
-        assert "exactly these `##` sections" not in rendered
+    assert not tick._pr_layout_notice(example)
+    assert ("test coverage", "### New and changed tests") in tick._pr_document_lines(example)
+
+
+@pytest.mark.parametrize("name", ["implementer", "reviewer", "fixer"])
+def test_each_prompt_includes_the_shared_report_contract_once(name):
+    from test_skill_contract import _PROMPT_RENDER_VARIABLES
+    contract = Path(tick._PROMPTS_DIR, "pr-body-contract.md").read_text()
+    rendered = tick.load_prompt_template(name, _PROMPT_RENDER_VARIABLES[name])
+    assert rendered.count(contract) == 1
+    assert "exactly these `##` sections" not in rendered
 
 
 def test_metadata_notice_composes_with_existing_verification_warning(tmp_path):

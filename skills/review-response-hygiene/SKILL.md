@@ -77,10 +77,10 @@ valid finding still needs a repair.
    - Review fixes often land on one engine type, one doc file, or one loop path.
    - Explicitly inspect the siblings the original finding implies.
 
-4. **Preserve verification truth**
-   - The revision note must say what was actually rerun and what stayed review-only.
-   - Do not inherit the earlier PR-body test story if the final revision changed
-     the scope or ownership.
+4. **Keep evidence current**
+   - Distinguish observed results from conclusions based on inspection.
+   - Update the [PR test list](../tick/lib/prompts/pr-body-contract.md#test-evidence)
+     for the current change. If no test changed, explain why.
 
 5. **Re-read the issue/contract named by the review**
    - If the review cited an issue or contract, make sure the revised head now
@@ -93,8 +93,7 @@ valid finding still needs a repair.
 2. Name the related cases and sibling surfaces that the rule governs.
 3. Verify the diff fixes each sibling or explicitly defer it.
 4. Verify the PR body/revision comment still describes the final live change.
-5. Re-run only the checks that actually prove the repaired surface, then report
-   them exactly.
+5. Run required checks and exercise the repaired cases and valid controls.
 
 ## Review Questions
 
@@ -104,27 +103,23 @@ valid finding still needs a repair.
 - If I review only the blocker area named last time, what second-order drift is
   still visible right now?
 
-## Dispatched revision reports
+## Required Output
+
+Follow the [shared report contract](../tick/lib/prompts/pr-body-contract.md).
+Give the next reviewer a response to each finding. Link to the PR test list
+and other shared evidence from each response that relies on it.
+
+### Dispatched revision reports
 
 When the controller pins a versioned report protocol, use its complete finding
 references and response template. Preserve the assessment, disposition, evidence,
 and change or concrete no-change reason for every original finding. Explain a
 replacement's changed contract, tradeoff and affected surfaces in useful prose;
 there is no fixed four-line layout. Record unresolved work explicitly, including
-partial pushes and unavailable verification. Additional context is welcome.
+partial pushes and unavailable verification.
 The report requests independent review or a human decision; it never grants
 approval. See [complete fixer reports](../tick/README.md#complete-fixer-reports)
 for controller-owned validation, publication and recovery.
-
-## Required Output
-
-Structure the pass in these buckets:
-
-1. Blocker-surface repairs
-2. Sibling-surface gaps
-3. PR-body / revision-note drift
-4. Verification truth
-5. Residual risks
 
 ## Common Misses
 

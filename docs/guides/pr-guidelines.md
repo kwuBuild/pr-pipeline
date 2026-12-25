@@ -47,11 +47,10 @@ with the previous findings and fixer report as supporting context.
 
 ## PR body template
 
-Use the authoritative [shared PR report contract and template](../../skills/tick/lib/prompts/pr-body-contract.md).
-The controller injects that same file into implementer and fixer prompts.
-Include Summary, Why this approach, What changed, Test coverage, and Test plan.
-Additional context is optional. Explain structure and impact in natural prose;
-paragraphs, nested lists, and useful subsections are allowed.
+Use the [shared PR report contract and template](../../skills/tick/lib/prompts/pr-body-contract.md).
+The controller includes it in the implementer, reviewer and fixer prompts.
+Keep the body current for the person merging the PR. Use all five template
+sections. Additional context is optional.
 
 Harvest checks closure authority and publication size mechanically. A missing
 or hidden primary reference receives a marked controller reference to the known
@@ -65,7 +64,7 @@ above owns closure syntax, accepted heading variants, and normalization rules.
 
 ### Summary
 
-Keep this short and outcome-focused. A reviewer should understand the user-visible or architectural change in a few seconds.
+Lead with the problem and the outcome that matters to the person merging the PR.
 
 ### Why this approach
 
@@ -89,15 +88,18 @@ Good prompts:
 
 ### What changed
 
-Walk the reviewer through the diff. Keep it concrete and file-oriented, but avoid repeating the design rationale from `## Why this approach` or implementation details already obvious from the patch.
+Explain how the affected components work together and what changes for their users.
 
 ### Test coverage
 
-State what is exercised and why the chosen test shape is appropriate.
+Include the [completion evidence or exemption](../../skills/definition-of-done/SKILL.md#required-output)
+and keep the [single test list](../../skills/tick/lib/prompts/pr-body-contract.md#test-evidence)
+current across revisions.
 
 ### Test plan
 
-List the exact local verification that passed, then call out any remaining manual checks.
+Use the [template](../../skills/tick/lib/prompts/pr-body-contract.md#pr-body-template)
+to report check exceptions and any remaining manual checks.
 
 ## Issue creation
 
