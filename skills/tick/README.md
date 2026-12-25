@@ -1427,13 +1427,17 @@ checks apply in all modes.
    hides a blocker or the [blocker counts](../../docs/reference/pr-pipeline-internals.md#issue-dispatch)
    disagree, the verdict is `unresolvable`. Check the token's access and
    the dependency links.
-4. After preparing the worktree and lease, `tick` repeats the live checks
+4. Before creating a worktree or lease, `tick` reads the issue body for the
+   prompt. An empty body is valid. If the read fails, `tick` logs a `skip`,
+   leaves the issue at `ai:available` and continues to the next candidate.
+   The issue keeps the loop awake for a retry while it remains eligible.
+5. After preparing the worktree and lease, `tick` repeats steps 1–3
    before starting either writer. The tick log records the reason for refusal
    as `skip` at admission or `launch_refused` at launch. Neither decision
    changes a label or escalates. A successful launch still moves the issue
    to `ai:implementing`.
 
-On refusal, `tick` removes the prepared worktree and lease. If removal
+On launch refusal, `tick` removes the prepared worktree and lease. If removal
 fails, look for `launch_cleanup_failed` and the dispatch ID. A surviving
 lease still occupies a slot. Restore filesystem access and run the tick
 again. HARVEST [retries cleanup](../../docs/reference/pr-pipeline-internals.md#issue-dispatch)

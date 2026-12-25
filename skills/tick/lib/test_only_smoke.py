@@ -827,6 +827,13 @@ elif a[:2] in (["issue", "view"], ["pr", "view"]):
     if os.environ.get("LOOP_TEST_FAIL_CLOSING_REFS") and "closedByPullRequestsReferences" in a:
         print("GraphQL: rate limited", file=sys.stderr); sys.exit(1)
     result = item(a[0], int(a[2]))
+    if a[0] == "issue" and a[3:5] == ["--json", "body"]:
+        failure = root / f"fail-body-once-{a[2]}"
+        if failure.exists():
+            failure.unlink()
+            print("issue body unavailable", file=sys.stderr)
+            sys.exit(1)
+        result["body"] = os.environ.get("LOOP_TEST_ISSUE_BODY", result["body"])
 elif a[:2] in (["issue", "edit"], ["pr", "edit"]):
     key = f"{a[0]}:{a[2]}"
     labels = state[key]

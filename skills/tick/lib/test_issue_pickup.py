@@ -14,7 +14,9 @@ import pytest
 import pipeline
 import tick
 from conftest import TRUSTED_AUTHOR, available_page, issue_page
-from test_only_smoke import TICK_SH, calls, items, log_entries, only_repo, run_tick, write_items
+from test_only_smoke import (
+    TICK_SH, calls, items, log_entries, only_repo, run_tick, wait_for_file, write_items,
+)
 from test_smoke_loop import ENGINE_SHIM, cadence_lines, run_until_reported_stop, wait_for, write_peer
 
 
@@ -440,6 +442,48 @@ def test_queue_logs_each_refusal_without_writes(only_repo):
                               "another login", "bot", "no label event", "unknown"], 1):
         assert word in reasons[i]
     assert "queue=unknown" in result.stderr and "next_wake=270 stop=false" in result.stderr
+
+
+def test_failed_issue_body_read_keeps_queue_awake_and_retries(only_repo):
+    repo, env = only_repo
+    quiet_after_one(env)
+    write_items(repo, {"issue:6": ["ai:available"]})
+    (repo / "fail-body-once-6").touch()
+    env["LOOP_TEST_ISSUE_BODY"] = "Recovered requirements"
+    work = repo / ".claude/worktrees/issue-6"
+
+    first = run_tick(repo, env)
+    assert first.returncode == 0, first.stderr
+    assert_no_launch(repo)
+    assert not work.exists()
+    assert items(repo)["issue:6"] == ["ai:available"]
+    assert any(e["pr"] == 6 and e["stage"] == "implement" and e["action"] == "skip"
+               and "issue body" in e["reason"] for e in log_entries(repo))
+    assert "in_flight=0 queue=true quiescent=false" in first.stderr
+    assert "next_wake=270 stop=false" in first.stderr
+
+    second = run_tick(repo, env)
+    assert second.returncode == 0, second.stderr
+    assert items(repo)["issue:6"] == ["ai:implementing"]
+    wait_for_file(repo / "engine-started")
+    assert sum(c[0] == "claude" for c in calls(repo)) == 1
+    assert "Issue body:\nRecovered requirements" in (work / "prompt.txt").read_text()
+
+
+def test_failed_issue_body_read_leaves_slot_for_next_empty_issue(only_repo):
+    repo, env = only_repo
+    write_items(repo, {"issue:6": ["ai:available"], "issue:8": ["ai:available"]})
+    (repo / "fail-body-once-6").touch()
+    env["LOOP_TEST_ISSUE_BODY"] = ""
+
+    result = run_tick(repo, env)
+    assert result.returncode == 0, result.stderr
+    assert items(repo) == {"issue:6": ["ai:available"], "issue:8": ["ai:implementing"]}
+    assert not (repo / ".claude/worktrees/issue-6").exists()
+    work = repo / ".claude/worktrees/issue-8"
+    assert (work / "dispatch.json").exists()
+    wait_for_file(repo / "engine-started")
+    assert "Issue body:\n\n" in (work / "prompt.txt").read_text()
 
 
 def test_ready_issue_after_two_hundred_waiting_issues(only_repo):
