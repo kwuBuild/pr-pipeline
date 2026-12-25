@@ -1396,10 +1396,10 @@ and again on a successful launch (`launch`).
 New reviewer dispatches pin report protocol 2 through the wrapper and harvest.
 The [reviewer report contract](../../docs/reference/reviewer-report-contract.md)
 owns report fields, examples, compatibility, size limits and finding identity.
-Full reports include reasoning, scope, detailed findings, verification, risks,
-and optional observations. A valid human-decision report needs no invented code
-finding. Invalid or oversized output is retained intact and produces an
-escalation notice; it never starts a code fixer or counts as a completed round.
+Comments lead with the verdict and any findings. A reviewer can request a
+human decision without a code finding. The controller retains invalid or
+oversized output intact and posts an escalation notice. Neither case starts
+a code fixer or counts as a completed round.
 
 The archive contains `review.json`, `review-rendered.md`, and
 `review-manifest.json`. Archive, post and relabel failures retain custody for

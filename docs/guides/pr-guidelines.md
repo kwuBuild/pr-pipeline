@@ -305,13 +305,10 @@ Workflow:
 8. Report the comment URL to the user. Explain any skipped or unconfirmed
    label change.
 
-Use the [reviewer report contract](../reference/reviewer-report-contract.md) for report
-content and examples. Manual reviewers can write Markdown directly; dispatched
-reviewers return the versioned JSON schema. State the verdict and scope,
-findings with stable IDs and evidence, verification actually performed, remaining
-risks, and optional observations. Keep observations outside the agreed scope
-explicit. A clean review needs reasoning and a verification account, with no
-invented finding. Use `ai:needs-human-decision` when required evidence, authority,
+Follow the [reviewer report contract](../reference/reviewer-report-contract.md#report-content)
+for content and order. Manual reviewers can write Markdown directly. Dispatched
+reviewers return the versioned JSON report. Lead with the verdict and findings.
+Use `ai:needs-human-decision` when required evidence, authority,
 or access prevents a defensible conclusion, and explain the missing input.
 Mechanical report validation does not certify review quality.
 
