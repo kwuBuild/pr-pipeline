@@ -309,6 +309,52 @@ def test_dontask_cannot_bypass_a_failed_codex_stage_probe(monkeypatch, tmp_path,
             permission_mode="dontAsk", base_ref="main")
 
 
+def test_setup_preserves_disabled_claude_sandbox_with_codex_fixer(doubles, tmp_path, monkeypatch):
+    isolated_codex_path(tmp_path, doubles, monkeypatch)
+    settings = '{"sandbox": {"enabled": false}}'
+    flags = ("--engine-settings", settings)
+    probe = run_setup_public("probe", REPO, "--fix-engine", "codex", *flags)
+    assert probe.returncode == 0, probe.stderr
+    fixer = json.loads(probe.stdout)["stages"]["fix"]
+    assert "--settings" not in fixer["argv"] and settings not in fixer["argv"]
+    calls = claude_calls(doubles)
+    assert [mode_of(call) for call in calls] == ["dontAsk", "auto"]
+    for call in calls:
+        argv = call["argv"]
+        assert argv.count("--settings") == argv.count(settings) == 1
+        assert argv[argv.index("--settings") + 1] == settings
+
+    write = ("write-config", REPO, "--login", "operator-a", *flags, "--permission-mode")
+    refused = run_setup_public(*write, "dontAsk")
+    assert refused.returncode == 1 and "Codex" in refused.stderr
+    assert not pipeline.operator_config_path().exists()
+    result = run_setup_public(*write, "auto")
+    assert result.returncode == 0, result.stderr
+    config = pipeline.resolve_config(REPO)
+    assert not config.errors and config.engine_settings == settings
+    assert (config.impl_engine, config.fix_engine) == ("claude", "codex")
+
+
+@pytest.mark.parametrize("settings", [
+    '{"permissions":{"deny":["Bash(false)"]}}',
+    '{"sandbox":{"enabled":false},"extra":1}',
+    '{}',
+    'SETTINGS_FILE',
+    'private-invalid-text',
+])
+def test_setup_refuses_other_settings_before_codex_probe(doubles, tmp_path, settings):
+    if settings == "SETTINGS_FILE":
+        path = tmp_path / "settings.json"
+        path.write_text('{"sandbox":{"enabled":false}}')
+        settings = str(path)
+    result = run_setup_public("probe", REPO, "--fix-engine", "codex", "--engine-settings", settings)
+    assert result.returncode == 1 and "engine_settings" in result.stderr
+    assert '{"sandbox":{"enabled":false}}' in result.stderr
+    assert settings not in result.stderr
+    assert not doubles["claude_log"].exists()
+    assert not setup_flow.probe_record_path(REPO).exists()
+
+
 @pytest.mark.parametrize("failure", ["missing-codex", "missing-git", "interrupted"])
 def test_codex_latest_probe_attempt_controls_write_config(doubles, tmp_path, monkeypatch, failure):
     """pass → failed attempt → write refused → successful re-probe → write accepted."""
@@ -775,6 +821,7 @@ def test_write_config_keeps_blank_engine_settings_over_a_nonblank_default(
 @pytest.mark.parametrize(("probed", "written"), [
     ((), ("--engine-settings", '{"sandbox":{"enabled":false}}')),
     (("--engine-settings", '{"sandbox":{"enabled":false}}'), ()),
+    ((), ("--engine-settings", '{"env":{"TOKEN":"private-value"}}')),
 ])
 def test_write_config_refuses_engine_settings_other_than_the_ones_probed(
     doubles, probed: tuple[str, ...], written: tuple[str, ...],
@@ -786,6 +833,7 @@ def test_write_config_refuses_engine_settings_other_than_the_ones_probed(
 
     assert result.returncode == 1
     assert "engine_settings" in result.stderr
+    assert "private-value" not in result.stderr
     assert "rerun the probe" in result.stderr
     assert not pipeline.operator_config_path().exists()
 

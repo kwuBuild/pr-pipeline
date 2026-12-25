@@ -218,8 +218,9 @@ fix_model = ""
 # environment and settings apply, and runs claude-ds at max. Blank fix_effort
 # inherits impl_effort within the Claude family or within Codex. Crossing that
 # boundary uses the destination default. Codex accepts low/medium/high/xhigh
-# through model_reasoning_effort; max is rejected. Codex writers refuse
-# dontAsk and non-empty engine_settings. verify_tools grants apply to Claude. Codex uses
+# through model_reasoning_effort; max is rejected. Codex writers require auto.
+# Leave engine_settings blank or use the inline '{"sandbox":{"enabled":false}}' above.
+# verify_tools grants apply to Claude. Codex uses
 # --approve-for-me (workspace-write plus automatic approval review). See the
 # README's "Optional Codex write stages" before adoption.
 impl_effort = ""

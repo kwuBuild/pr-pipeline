@@ -86,10 +86,9 @@ UNFINISHED = "unfinished"
 
 # The supported remedy when the operator's interactive settings sandbox Bash
 # and auto-allow it there. `--settings` outranks user, project and local
-# settings, so this turns the sandbox off for engines only. Measured on the
+# settings, so this turns the sandbox off for Claude writers only. Measured on the
 # #19 L3 host: with it, the control was denied and `auto` passed.
-SANDBOX_OFF_SETTINGS = '{"sandbox":{"enabled":false}}'
-SANDBOX_OFF_REMEDY = f"--engine-settings '{SANDBOX_OFF_SETTINGS}'"
+SANDBOX_OFF_REMEDY = f"--engine-settings '{pipeline.SANDBOX_OFF_SETTINGS}'"
 
 _ALLOWLIST_ENTRY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\(([^()]*)\))?")
 
@@ -240,7 +239,7 @@ def run_probe(
         "measure nothing. The usual cause is `sandbox.autoAllowBashIfSandboxed` "
         "in the Claude settings the engine loads (for example "
         "~/.claude/settings.json): Bash then runs without the allowlist. Probe "
-        f"again with {SANDBOX_OFF_REMEDY} to launch engines unsandboxed without "
+        f"again with {SANDBOX_OFF_REMEDY} to launch Claude unsandboxed without "
         "editing those settings, and pass the same value to write-config. "
         "Otherwise a settings `permissions.allow` rule grants the command; "
         "remove it from the operator's settings"
@@ -752,9 +751,8 @@ def plan_config(
     probed_settings = record.get("engine_settings", "")
     if probed_settings != engine_settings:
         raise SetupRefused(
-            f"the recorded probe for {repo} used engine_settings "
-            f"{probed_settings!r}, not {engine_settings!r}; rerun the probe with "
-            "the engine settings you mean to write"
+            f"the recorded probe for {repo} used different engine_settings. "
+            "Please rerun the probe with the engine settings you mean to write"
         )
     probed_engine, probed_model = record.get("impl_engine"), record.get("model")
     if not isinstance(probed_engine, str) or not isinstance(probed_model, str):
@@ -1438,10 +1436,7 @@ def _checked_tools(tools: Sequence[str]) -> tuple[str, ...]:
 def _checked_settings(settings: str) -> str:
     cleaned = settings.strip()
     if cleaned and not pipeline.valid_engine_settings(cleaned):
-        raise SetupRefused(
-            f"{settings!r} is not an engine_settings value: give a JSON object "
-            "or an absolute path to a settings file"
-        )
+        raise SetupRefused(f"engine_settings: {pipeline.ENGINE_SETTINGS_HINT}")
     return cleaned
 
 

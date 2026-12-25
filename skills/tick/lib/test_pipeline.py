@@ -6490,6 +6490,36 @@ def test_resolve_config_reports_a_blank_permission_mode(
         assert any("permission_mode" in e for e in config.errors), blank
 
 
+@pytest.mark.parametrize("settings", [
+    "",
+    '{"sandbox":{"enabled":false}}',
+    ' { "sandbox": { "enabled": false } } ',
+])
+def test_codex_policy_accepts_only_blank_or_disabled_claude_sandbox(settings: str) -> None:
+    assert pipeline.codex_policy_problem("auto", settings) == ""
+
+
+@pytest.mark.parametrize("settings", [
+    '{"sandbox":{"enabled":0}}',
+    '{"sandbox":{"enabled":"false"}}',
+    '{"sandbox":{"enabled":true}}',
+    '{"sandbox":{"enabled":null}}',
+    '{"sandbox":{"enabled":false,"extra":1}}',
+    '{"sandbox":{"enabled":true,"enabled":false}}',
+    '{"sandbox":{},"sandbox":{"enabled":false}}',
+    '{"sandbox":{"enabled":false},"permissions":{}}',
+    '{"sandbox":false}',
+    '{}',
+    '[]',
+    'not-json',
+    '/path/to/settings.json',
+])
+def test_codex_policy_refuses_other_settings_without_echoing_them(settings: str) -> None:
+    problem = pipeline.codex_policy_problem("auto", settings)
+    assert '{"sandbox":{"enabled":false}}' in problem
+    assert settings not in problem
+
+
 def test_resolve_config_leaves_engine_settings_unset_by_default(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

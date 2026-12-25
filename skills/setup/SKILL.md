@@ -92,7 +92,10 @@ not work around it.
       any other file.
       Codex stages follow the [native probe contract](../tick/README.md#optional-codex-write-stages):
       verify, commit and push in linked worktrees with the dispatch permission
-      preset. Every Codex stage requires a passing probe, `auto`, and empty `engine_settings`.
+      preset. Each Codex writer must pass its probe and use `auto`. Leave
+      `engine_settings` blank or use only the inline JSON
+      `{"sandbox":{"enabled":false}}`. Only Claude receives `--settings`.
+      Codex keeps its own sandbox and approval review.
       The Claude probe asks a headless engine, launched as dispatch launches one, to
       run `git init` in a throwaway directory. That command is in no grant.
       The first run uses `dontAsk`, a negative control that must be denied.
@@ -115,8 +118,8 @@ not work around it.
         `sandbox.autoAllowBashIfSandboxed` in the operator's Claude settings,
         which auto-allows Bash inside the sandbox. For that cause, offer a
         third outcome: probe again with
-        `--engine-settings '{"sandbox":{"enabled":false}}'`. Engines then run
-        unsandboxed, like the tick's own process, and the operator's
+        `--engine-settings '{"sandbox":{"enabled":false}}'`. This disables
+        Claude's sandbox for the probe and Claude writers. The operator's
         interactive settings stay unchanged. A settings `permissions.allow`
         rule that grants `git init` is the other cause; engine settings
         cannot remove it, so the operator must remove it from their settings.
