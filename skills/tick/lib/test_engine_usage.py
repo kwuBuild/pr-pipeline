@@ -13,7 +13,7 @@ from unittest import mock
 
 import pytest
 
-from conftest import implementer_harvest_decision
+from conftest import implementer_harvest_decision, writer_fields
 from test_smoke_loop import install_remote_head
 
 
@@ -622,6 +622,7 @@ def test_shipped_tick_harvest_reports_usage_without_changing_outcome(
         json.dumps(
             {
                 "engine": "claude",
+                **writer_fields("implement", "agent/issue-7"),
                 "stage": "implement",
                 "pr_number": 7,
                 "deadline": 9999999999,

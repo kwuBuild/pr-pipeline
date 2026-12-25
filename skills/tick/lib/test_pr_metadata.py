@@ -122,13 +122,16 @@ def test_cli_invalid_control_escalates_with_source(offline_tick, body, reason):
 
 
 @pytest.mark.parametrize("failure", ["read", "stage"])
-def test_io_failure_retains_custody_and_never_falls_back(tmp_path, monkeypatch, failure):
+def test_io_failure_retains_custody_and_never_falls_back(tmp_path, monkeypatch, failure, published_implementation):
     import builtins
     root = tmp_path / "worktrees"
     wt = root / "issue-7"
     wt.mkdir(parents=True)
     decision = implementer_harvest_decision(wt, dispatch_id="impl-7")
-    (wt / "result.json").write_text('{"result":"IMPLEMENTATION_COMPLETE"}')
+    (wt / "result.json").write_text(json.dumps({
+        "result": f"Implementation head: {'a' * 40}\nIMPLEMENTATION_COMPLETE",
+        "is_error": False, "claude_exit_status": 0,
+    }))
     source = "fix: title\n\n## Summary\nCloses #7\nExact evidence.\n"
     (wt / ".pr-body.md").write_text(source)
     calls = []
@@ -317,7 +320,7 @@ def test_cli_undecodable_report_preserves_title_without_claims(offline_tick):
 
 
 @pytest.mark.parametrize("drift", ["body", "head", "hold"])
-def test_metadata_notice_guard_preserves_newer_state(tmp_path, monkeypatch, drift):
+def test_metadata_notice_guard_preserves_newer_state(tmp_path, monkeypatch, drift, published_implementation):
     old = {"labels": [], "headRefOid": "a" * 40, "body": "Human content.\n"}
     live = dict(old)
     if drift == "body":
@@ -331,7 +334,7 @@ def test_metadata_notice_guard_preserves_newer_state(tmp_path, monkeypatch, drif
     monkeypatch.setattr(tick, "gh", lambda *args: writes.append(args))
     verdict = tick._ensure_implementation_warning(
         issue_number=7, number=12, snapshot=old, wt_root=str(tmp_path), dispatch_id="impl-7",
-        tick_log=None, verification_unconfigured=False,
+        tick_log=None, verification_unconfigured=False, publisher=published_implementation,
         metadata_notice="> **Metadata/layout notice:** missing sections.")
     assert verdict == ("held" if drift == "hold" else "drifted")
     assert writes == []
@@ -424,7 +427,6 @@ def test_list_fence_boundaries_preserve_later_primary(example):
 @pytest.mark.parametrize("repair", ["partial", "complete"])
 @pytest.mark.parametrize("warning", [False, True])
 def test_cli_fixer_refreshes_current_layout_notice(offline_tick, repair, warning):
-    from conftest import fixer_harvest_marker
     import subprocess
     root, state, cfg, env = offline_tick
     original = "## Summary\nCloses #7\nAuthored explanation.\n"
@@ -433,19 +435,7 @@ def test_cli_fixer_refreshes_current_layout_notice(offline_tick, repair, warning
     replacement = original + "\n## Why this approach\nKeep the controller as owner.\n"
     if repair == "complete":
         replacement += "\n## What changed\nPreserve reports.\n## Test coverage\nExact evidence.\n## Test plan\nReview it.\n"
-    data = json.loads(state.read_text())
-    data.update(labels=[], pr_labels=["ai:fixing"], existing_pr=True, body=original)
-    state.write_text(json.dumps(data))
-    wt = root / ".claude" / "worktrees" / "pr-12"
-    wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(fixer_harvest_marker(
-        pid=99999999, pgid=99999999,
-        pr_body=tick._pr_body_provenance(original, truncated=False).as_marker_field()))
-    (wt / "completion.json").write_text(json.dumps({
-        "dispatch_id": "fix-12-1", "exit_status": 0, "wrapper_pid": 99999999,
-        "start_time": 1234567.0, "result_valid": True}))
-    (wt / "result.json").write_text('{"result":"FIXES_PUSHED_RECHECK_NEEDED"}')
-    (wt / ".pr-body-revision.md").write_text(fixer_revision_file(replacement, head=data["head"]))
+    wt, source = completed_fixer(offline_tick, original, replacement)
     cli = Path(tick.__file__).resolve().parent.parent / "tick.sh"
     result = subprocess.run(["bash", str(cli), "pr:12"], cwd=root, env=env,
                             capture_output=True, text=True, timeout=30)
@@ -460,7 +450,7 @@ def test_cli_fixer_refreshes_current_layout_notice(offline_tick, repair, warning
         assert "sections: What changed, Test coverage, Test plan." in published
     assert live["pr_labels"] == ["ai:revised"]
     records = list((wt.parent / ".pr-publications").glob("pr-*/.pr-body-revision.md"))
-    assert [p.read_text() for p in records] == [fixer_revision_file(replacement, head=data["head"])]
+    assert [p.read_text() for p in records] == [source]
 
 
 @pytest.mark.parametrize("embedded", ["prose", "fenced", "custom-prefix", "two-prefixes"])
@@ -603,7 +593,6 @@ def test_inline_paragraph_fences_preserve_reference_authority(tmp_path, paragrap
 ], ids=["list-fence", "list-transition", "inline-paragraph"])
 @pytest.mark.parametrize("primary", [False, True], ids=["hidden-primary", "fenced-conflict"])
 def test_cli_preserves_primary_through_creation_and_revision(offline_tick, example, primary):
-    from conftest import fixer_harvest_marker
     import subprocess
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
@@ -629,18 +618,8 @@ def test_cli_preserves_primary_through_creation_and_revision(offline_tick, examp
     original = "## Summary\nCloses #7\nOriginal details.\n"
     if primary:
         original += "\n```md\nCloses #999\n```\n"
-    live.update(labels=[], pr_labels=["ai:fixing"], body=original)
-    state.write_text(json.dumps(live))
-    fixer = root / ".claude" / "worktrees" / "pr-12"
-    fixer.mkdir()
     pinned = tick._pr_body_provenance(original, truncated=False)
-    (fixer / "dispatch.json").write_text(fixer_harvest_marker(
-        pid=99999999, pgid=99999999, pr_body=pinned.as_marker_field()))
-    (fixer / "completion.json").write_text(json.dumps({
-        "dispatch_id": "fix-12-1", "exit_status": 0, "wrapper_pid": 99999999,
-        "start_time": 1234567.0, "result_valid": True}))
-    (fixer / "result.json").write_text('{"result":"FIXES_PUSHED_RECHECK_NEEDED"}')
-    (fixer / ".pr-body-revision.md").write_text(fixer_revision_file(body, head=live["head"]))
+    _, revision = completed_fixer(offline_tick, original, body)
     cli = Path(tick.__file__).resolve().parent.parent / "tick.sh"
     result = subprocess.run(["bash", str(cli), "pr:12"], cwd=root, env=env,
                             capture_output=True, text=True, timeout=30)
@@ -652,7 +631,7 @@ def test_cli_preserves_primary_through_creation_and_revision(offline_tick, examp
     assert tick._declared_closures(revised["body"]) == pinned.closes
     assert revised["pr_labels"] == ["ai:revised"]
     records = list((wt.parent / ".pr-publications").glob("pr-*/.pr-body-revision.md"))
-    assert [p.read_text() for p in records] == [fixer_revision_file(body, head=live["head"])]
+    assert [p.read_text() for p in records] == [revision]
 
 
 @pytest.mark.parametrize("block", ["***", "___", "- - -", "Paragraph\n---", "Paragraph\n==="])
@@ -748,3 +727,40 @@ def completed_implementer(root, env):
     wt = root / ".claude" / "worktrees" / "issue-7"
     wait_for_engine_result(wt)
     return wt
+
+
+def completed_fixer(offline_tick, original, replacement):
+    """Stage a real local revision of PR 12 for controller publication."""
+    import subprocess
+    import publication
+    from conftest import fixer_harvest_marker, fixer_result, seed_managed_pr
+
+    root, state, _, env = offline_tick
+    data = json.loads(state.read_text())
+    data.update(labels=[], pr_labels=["ai:fixing"], existing_pr=True, body=original, branch="fix")
+    state.write_text(json.dumps(data))
+    work = root / ".claude/worktrees/pr-12"
+    work.parent.mkdir(parents=True, exist_ok=True)
+    head = data["head"]
+
+    def git(*args, cwd=root):
+        return subprocess.check_output([env["LOOP_TEST_GIT"], *args], cwd=cwd, text=True).strip()
+
+    git("push", env["LOOP_TEST_REMOTE"], f"{head}:refs/heads/fix")
+    seed_managed_pr(root, "example/project", 12, head)
+    git("worktree", "add", "--detach", str(work), "main")
+    git("read-tree", "--reset", "-u", head, cwd=work)
+    marker = json.loads(fixer_harvest_marker(
+        pid=99999999, pgid=99999999, head_sha=head, base_sha=git("rev-parse", "main"),
+        pr_body=tick._pr_body_provenance(original, truncated=False).as_marker_field()))
+    marker["publication"]["tree"] = git("write-tree", cwd=work)
+    publication.pin(str(work.parent), marker)
+    (work / "dispatch.json").write_text(json.dumps(marker))
+    (work / "revision").write_text("repair")
+    git("add", "revision", cwd=work)
+    git("commit", "-qm", "fix: repair\n\nWhat:\nRepair\n\nWhy:\nReview", cwd=work)
+    candidate = git("rev-parse", "HEAD", cwd=work)
+    (work / "result.json").write_text(fixer_result(pinned=head, candidate=candidate))
+    source = fixer_revision_file(replacement, head=candidate)
+    (work / ".pr-body-revision.md").write_text(source)
+    return work, source

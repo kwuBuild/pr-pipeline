@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pipeline
 import pytest
+from conftest import writer_fields
 
 # Slack for the fixer comment's own framing — marker, headline, outcome lines,
 # and the details/fence wrapper — on top of the bounded engine excerpt. The
@@ -2215,6 +2216,7 @@ def test_cli_harvest_implementation_emits_create_pr(
     out = json.loads(capsys.readouterr().out)
     assert out["action"] == "create_pr"
     assert out["sentinel"] == "IMPLEMENTATION_COMPLETE"
+    assert out["candidate"] == "a" * 40
 
 
 def test_cli_harvest_implementation_escalates_on_needs_human(
@@ -2299,6 +2301,15 @@ def test_parse_implementation_result_prefers_last_sentinel_on_multiple() -> None
 
 
 # --- valid_marker: implement stage ---
+
+
+@pytest.mark.parametrize("stage", ["implement", "fix"])
+def test_writer_publication_is_required_independently_of_dispatch_id(stage):
+    marker = impl_marker() if stage == "implement" else fix_marker()
+    marker["dispatch_id"] = "opaque-run-id"
+    assert pipeline.valid_marker(marker)
+    del marker["publication"]
+    assert not pipeline.valid_marker(marker)
 
 
 def test_valid_marker_accepts_implement_stage_marker() -> None:
@@ -2459,7 +2470,7 @@ def test_decide_implementation_harvest_retries_session_limit() -> None:
 
 
 def test_decide_implementation_harvest_sentinel_precedes_transient_fields() -> None:
-    """A completed implementation is not requeued for surrounding limit prose."""
+    """Malformed success with limit prose escalates without a retry."""
     d = pipeline.decide_implementation_harvest(
         result_obj={
             "result": "IMPLEMENTATION_COMPLETE\nHandled rate limit exceeded errors.",
@@ -2468,7 +2479,7 @@ def test_decide_implementation_harvest_sentinel_precedes_transient_fields() -> N
         pre_label="ai:available",
     )
 
-    assert d["action"] == "create_pr"
+    assert d["action"] == "escalate"
     assert d["sentinel"] == "IMPLEMENTATION_COMPLETE"
 
 
@@ -3133,7 +3144,7 @@ def test_decide_fix_harvest_recheck_comment_states_what_was_fixed() -> None:
         (
             "implement",
             {"result": "IMPLEMENTATION_COMPLETE\nCreated PR #42."},
-            "IMPLEMENTATION_COMPLETE",
+            "unrecognized",
         ),
         (
             "fix",
@@ -3429,7 +3440,8 @@ def test_marker_rejects_invalid_original_review_fingerprint(digest: object) -> N
 
 
 def test_original_review_fingerprint_is_only_valid_on_fixer_markers() -> None:
-    assert pipeline.valid_marker(fix_marker(review_sha256="a" * 64))
+    assert pipeline.valid_marker(fix_marker())
+    assert not pipeline.valid_marker(fix_marker(review_sha256="a" * 64))
     assert not pipeline.valid_marker(marker(review_sha256="a" * 64))
     assert not pipeline.valid_marker(impl_marker(review_sha256="a" * 64))
 
@@ -4189,6 +4201,7 @@ def impl_marker(**overrides: object) -> dict[str, object]:
         "head_sha": "h1",
         "pre_label": "ai:available",
         "dispatch_id": "d-impl-001",
+        **writer_fields("implement", "agent/issue-1"),
         "pid": 5,
         "start_time": 1000.0,
         "pgid": 5,
@@ -4210,7 +4223,8 @@ def impl_lease(**overrides: object) -> dict[str, object]:
 
 def impl_complete_result() -> dict[str, object]:
     """A claude -p result.json with the IMPLEMENTATION_COMPLETE sentinel."""
-    return {"result": "All tests pass. IMPLEMENTATION_COMPLETE", "is_error": False}
+    return {"result": f"Implementation head: {'a' * 40}\nIMPLEMENTATION_COMPLETE",
+            "is_error": False, "claude_exit_status": 0}
 
 
 def impl_needs_human_result() -> dict[str, object]:
@@ -4274,6 +4288,7 @@ def fix_marker(**overrides: object) -> dict[str, object]:
         "head_sha": "h1",
         "pre_label": "ai:changes-requested",
         "dispatch_id": "d-fix-001",
+        **writer_fields("fix"),
         "pid": 5,
         "start_time": 1000.0,
         "pgid": 5,

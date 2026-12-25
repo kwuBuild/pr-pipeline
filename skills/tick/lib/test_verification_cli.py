@@ -14,7 +14,7 @@ import pytest
 
 from test_review_reports import wait_for_engine_result
 from test_smoke_loop import GIT_SHIM, write_peer
-from conftest import PICKUP_SHIM, legacy_writer_marker, publication_remote
+from conftest import PICKUP_SHIM, replace_writer_marker, publication_remote
 
 
 @pytest.fixture
@@ -95,7 +95,11 @@ elif args[:2] == ["pr", "create"]:
     if s.get("lost_create_response"):
         raise SystemExit(1)
     print("https://github.com/example/project/pull/12"); raise SystemExit
+elif args[:2] == ["api", "repos/example/project/branches/fix"]:
+    payload = {"name": "fix", "protected": False, "commit": {"sha": s["head"]}}
 elif args[:2] == ["pr", "view"]:
+    if s.get("branch") == "fix" and (path.parent / "target/published-head").exists():
+        s["head"] = (path.parent / "target/published-head").read_text()
     if "headRepositoryOwner" in fields and "confirm_labels" in s:
         if s.get("adopt_first"):
             del s["adopt_first"]
@@ -109,7 +113,7 @@ elif args[:2] == ["pr", "view"]:
         payload["state"] = s.get("pr_state", "OPEN")
     else:
         payload["number"] = int(args[2])
-    if (path.parent / "target/published-head").exists():
+    if s.get("branch") == "fix" or (path.parent / "target/published-head").exists():
         payload.update(headRefName=s.get("branch", "agent/issue-7"), baseRefName="main", isCrossRepository=False,
                        headRepositoryOwner={"login": "example"}, headRepository={"name": "project"})
     payload = {key: payload[key] for key in fields.split(",") if key in payload}
@@ -177,6 +181,34 @@ print(json.dumps(event))
     return root, state, cfg, env
 
 
+def test_cli_unharvested_writer_blocks_admission_and_names_marker(offline_tick):
+    root, state, _, env = offline_tick
+    work = root / ".claude/worktrees/issue-8"
+    work.mkdir(parents=True)
+    marker = work / "dispatch.json"
+    head = json.loads(state.read_text())["head"]
+    marker.write_text(json.dumps({
+        "stage": "implement", "engine": "claude", "pr_number": 8,
+        "dispatch_id": "impl-8-old", "pre_label": "ai:available",
+        "base_ref": "main", "base_sha": head, "head_sha": head,
+        "pid": 4242, "pgid": 4242, "start_time": 1234567.0, "deadline": 9999999999,
+    }))
+    (work / "result.json").write_text('{"result":"IMPLEMENTATION_COMPLETE"}')
+    (work / "completion.json").write_text(json.dumps({
+        "dispatch_id": "impl-8-old", "wrapper_pid": 4242, "start_time": 1234567.0,
+        "exit_status": 0, "result_valid": True,
+    }))
+
+    # A different eligible issue reaches the checkout-wide admission gate.
+    run_tick(root, env)
+    reasons = [entry["reason"] for entry in tick_log_entries(root) if entry["phase"] == "dispatch"]
+    assert any("admission_error" in reason and "issue-8/dispatch.json" in reason for reason in reasons), reasons
+    assert json.loads(state.read_text())["labels"] == ["ai:available"]
+    assert not (work.parent / "issue-7").exists()
+    assert not (root / "published-head").exists()
+    assert marker.exists() and (work / "result.json").exists()
+
+
 @pytest.mark.parametrize("defect", ["duplicate", "truncated", "missing-type", "padded-type", "wrong-engine"])
 def test_cli_rejects_ambiguous_claude_completion(offline_tick, defect):
     root, state, _, env = offline_tick
@@ -225,7 +257,7 @@ def test_cli_held_implementation_requires_completion_proof(offline_tick, defect)
     elif defect == "waiver":
         payload["result"] = payload["result"].replace("VERIFICATION_UNCONFIGURED_WAIVER\n", "")
     elif defect == "replaced-marker":
-        legacy_writer_marker(work, pre_upgrade=False)
+        replace_writer_marker(work)
     result.write_text(json.dumps(payload))
     data = json.loads(state.read_text())
     data["labels"].append("ai:needs-human-decision")
@@ -233,6 +265,11 @@ def test_cli_held_implementation_requires_completion_proof(offline_tick, defect)
     state.write_text(json.dumps(data))
     run_tick(root, env)
     data = json.loads(state.read_text())
+    if defect == "replaced-marker":
+        assert not data.get("comments") and not (root / "published-head").exists()
+        assert "ai:needs-human-decision" in data["labels"]
+        assert (work / "dispatch.json").exists() and json.loads(result.read_text()) == payload
+        return
     expected = "IMPLEMENTATION_COMPLETE" if defect == "valid" else "unrecognized"
     assert f"Engine outcome: `{expected}`" in data["comments"][-1]
     assert data["labels"] == ["ai:needs-human-decision"]
@@ -270,7 +307,7 @@ def test_implementation_completion_requires_one_full_head(head_lines):
     result = {"is_error": False, "claude_exit_status": 0,
               "result": head_lines + "VERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE"}
     decision = pipeline.harvest_implementation(
-        result=json.dumps(result), dispatch_id="impl-7-publish-run", verification_unconfigured=True)
+        result=json.dumps(result), verification_unconfigured=True)
     assert decision["action"] == "escalate"
     assert decision["label"] == pipeline.LABEL_NEEDS_HUMAN
     assert "Implementation head:" in decision["reason"]

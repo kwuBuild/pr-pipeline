@@ -42,19 +42,6 @@ def dispatch_path(root: str, marker: dict) -> Path:
     return directory(root) / f"{marker['stage']}-{marker['pr_number']}.json"
 
 
-def conflicts_with_legacy(root: str, marker: dict) -> bool:
-    """Only a verified absence permits a validated pre-upgrade writer marker."""
-    if marker["stage"] not in ("implement", "fix") or "publication" in marker:
-        return False
-    try:
-        dispatch_path(root, marker).lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return True
-
-
 def matches_fixer_handoff(root: str, number: int, head: str, fix_round: str, review: str) -> bool:
     """Match the authenticated recheck to the dispatch that survives scratch cleanup."""
     path = dispatch_path(root, {"stage": "fix", "pr_number": number})

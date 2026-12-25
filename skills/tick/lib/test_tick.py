@@ -23,7 +23,7 @@ from types import ModuleType
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-from conftest import implementer_harvest_decision, legacy_review, writer_harvest_decision
+from conftest import fixer_result, implementer_harvest_decision, legacy_review, writer_fields, writer_harvest_decision
 
 import pytest
 
@@ -5580,6 +5580,7 @@ def test_held_setup_failure_leaves_no_marker_for_harvest_to_escalate(
     # The lease three call sites write before anything is spawned.
     (wt_dir / "dispatch.json").write_text(json.dumps({
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-42"),
         "stage": "implement",
         "pr_number": 42,
         "deadline": 9999999999.0,
@@ -6683,6 +6684,7 @@ def test_reconcile_one_completed_dual_labels_use_marker_owned_custody(
     wt_dir = tmp_path / f"{worktree_prefix}-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields(stage),
         "engine": engine, "stage": stage, "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": pre_label,
@@ -6924,6 +6926,7 @@ def test_reconcile_one_dual_label_human_hold_wins_over_completed_marker(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:changes-requested",
@@ -6981,6 +6984,7 @@ def test_reconcile_one_harvests_a_completed_result_beside_the_removed_blocked_la
     wt_dir = tmp_path / "issue-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("implement", "agent/issue-42"),
         "engine": "claude", "stage": "implement", "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:available",
@@ -7023,12 +7027,13 @@ def test_reconcile_one_harvests_a_completed_result_beside_the_removed_blocked_la
         ),
         (
             "implement", "issue", "claude", "ai:implementing", "ai:available",
-            "result.json", {"result": "IMPLEMENTATION_COMPLETE"},
+            "result.json", {"result": f"Implementation head: {'a' * 40}\nIMPLEMENTATION_COMPLETE",
+                            "claude_exit_status": 0, "is_error": False},
             "IMPLEMENTATION_COMPLETE",
         ),
         (
             "fix", "pr", "claude", "ai:fixing", "ai:changes-requested",
-            "result.json", {"result": "FIXES_PUSHED_RECHECK_NEEDED"},
+            "result.json", json.loads(fixer_result(dispatch_id="fix-42")),
             "FIXES_PUSHED_RECHECK_NEEDED",
         ),
     ],
@@ -7065,9 +7070,10 @@ def test_reconcile_one_completed_hold_carries_the_stage_outcome(
     wt_dir = tmp_path / f"{prefix}-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields(stage),
         "engine": engine, "stage": stage, "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
-        "head_sha": "h1", "pre_label": pre_label,
+        "head_sha": "d" * 40, "pre_label": pre_label,
         "dispatch_id": f"{stage}-42", "pid": 99999, "start_time": 1000.0,
         "pgid": 99999,
     }))
@@ -7131,6 +7137,7 @@ def test_reconcile_one_names_the_hold_it_actually_observed(
     wt_dir = tmp_path / f"{prefix}-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields(stage),
         "engine": "claude", "stage": stage, "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": pre_label,
@@ -7206,6 +7213,7 @@ def test_hung_engine_with_proven_identity_is_killed_under_a_hold(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 1.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:changes-requested",
@@ -7271,6 +7279,7 @@ def test_terminal_hold_kills_hung_matched_engine_like_the_open_path(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 1.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:changes-requested",
@@ -7331,6 +7340,7 @@ def test_hung_engine_with_unprovable_identity_is_left_alone_under_a_hold(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 1.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:changes-requested",
@@ -7392,6 +7402,7 @@ def test_launching_lease_under_a_hold_is_reclaimed_not_stranded(
     wt_dir = tmp_path / "issue-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("implement", "agent/issue-42"),
         "engine": "claude", "stage": "implement", "pr_number": 42,
         "deadline": 1.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:available",
@@ -7435,6 +7446,7 @@ def test_launching_lease_under_a_hold_releases_a_surviving_in_flight_label(
     wt_dir = tmp_path / "issue-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("implement", "agent/issue-42"),
         "engine": "claude", "stage": "implement", "pr_number": 42,
         "deadline": 1.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:available",
@@ -7477,6 +7489,7 @@ def test_launching_lease_under_a_hold_reclaims_scratch_through_the_executor(
     wt_dir = tmp_path / "issue-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("implement", "agent/issue-42"),
         "engine": "claude", "stage": "implement", "pr_number": 42,
         "deadline": 1.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:available",
@@ -7561,6 +7574,7 @@ def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     wt_dir = tmp_path / f"{prefix}-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields(stage),
         "engine": engine, "stage": stage, "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": pre_label,
@@ -7783,15 +7797,14 @@ def test_held_completed_result_is_logged_as_published_after_archive(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
-        "head_sha": "h1", "pre_label": "ai:changes-requested",
+        "head_sha": "d" * 40, "pre_label": "ai:changes-requested",
         "dispatch_id": "fix-42", "pid": 99999, "start_time": 1000.0,
         "pgid": 99999,
     }))
-    (wt_dir / "result.json").write_text(json.dumps({
-        "result": "FIXES_PUSHED_RECHECK_NEEDED",
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-42"))
     dual = {"labels": [
         {"name": "ai:fixing"}, {"name": "ai:needs-human-decision"},
     ]}
@@ -8605,6 +8618,7 @@ def test_reconcile_one_hung_dual_label_kills_but_never_relabels(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 1000.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:changes-requested",
@@ -8658,6 +8672,7 @@ def test_cancelled_kill_escalation_reaches_the_event_feed_as_attention_only(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 1000.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:changes-requested",
@@ -9618,6 +9633,7 @@ def test_reconcile_one_retains_sibling_stage_marker_on_terminal_pr(
     wt_dir.mkdir()
     # A structurally valid fix-stage marker (not corrupt — just wrong stage)
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
         "head_sha": "h1", "pre_label": "ai:changes-requested",
@@ -9739,6 +9755,7 @@ def test_reconcile_one_falls_back_to_config_pre_label_when_marker_missing(
     wt_dir.mkdir()
     # Marker without pre_label field
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("implement", "agent/issue-7"),
         "engine": "claude", "stage": "implement", "pr_number": 7,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc",
         "head_sha": "", "pre_label": "",  # empty string — not a valid pre_label
@@ -10589,6 +10606,7 @@ def test_live_wrapperless_engine_cannot_complete_from_matching_envelope(
     wt_dir.mkdir(parents=True)
     marker: dict[str, object] = {
         "engine": engine,
+        **writer_fields("implement", "agent/issue-99"),
         "stage": "implement",
         "pr_number": 99,
         "deadline": 9999999999.0,
@@ -10910,6 +10928,7 @@ def test_existing_marker_blocks_dispatch_archives_before_cleanup(
     wt_dir.mkdir()
     marker = {
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-42"),
         "stage": "implement",
         "pr_number": 42,
         "deadline": 1000.0,
@@ -10995,6 +11014,7 @@ def test_existing_marker_blocks_dispatch_retains_scratch_when_archive_creation_f
     wt_dir.mkdir()
     marker = {
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-42"),
         "stage": "implement",
         "pr_number": 42,
         "deadline": 1000.0,
@@ -11044,6 +11064,7 @@ def test_existing_marker_blocks_dispatch_retains_scratch_when_archive_copy_fails
     wt_dir.mkdir()
     marker = {
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-42"),
         "stage": "implement",
         "pr_number": 42,
         "deadline": 1000.0,
@@ -11235,6 +11256,7 @@ def test_existing_marker_blocks_dispatch_escalates_mismatched_identity(
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
         "engine": "claude",
+        **writer_fields("fix"),
         "stage": "fix",
         "pr_number": 42,
         "deadline": 1000.0,
@@ -11330,6 +11352,7 @@ def test_classify_marker_treats_empty_result_file_as_absent(
 
     marker: dict[str, object] = {
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-99"),
         "stage": "implement",
         "pr_number": 99,
         "deadline": 9999999999.0,
@@ -11491,6 +11514,7 @@ def test_implementer_harvest_requires_pinned_base_before_creating_pr(
 
 
 @pytest.mark.parametrize("base_ref", ["main", "master", "release/stable"])
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_creates_pr_on_create_pr_action(
     tmp_path: Path,
     base_ref: str,
@@ -11509,7 +11533,7 @@ def test_harvest_one_implementer_creates_pr_on_create_pr_action(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr",
+            "action": "create_pr", "candidate": "a" * 40,
             "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
@@ -11531,7 +11555,6 @@ def test_harvest_one_implementer_creates_pr_on_create_pr_action(
     # Verify pipeline.harvest_implementation was called with result content
     harvest_impl.assert_called_once_with(
         engine="claude",
-        dispatch_id="d-42",
         verification_unconfigured=False,
         result='{"result": "IMPLEMENTATION_COMPLETE", "exit_status": 0}',
         pre_label="ai:available",
@@ -11567,6 +11590,7 @@ def test_harvest_one_implementer_creates_pr_on_create_pr_action(
 
 
 @pytest.mark.parametrize("base_ref", ["master", ""])
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_resumes_handoff_for_existing_pr(
     tmp_path: Path,
     base_ref: str,
@@ -11601,7 +11625,7 @@ def test_harvest_one_implementer_resumes_handoff_for_existing_pr(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr", "label": "",
+            "action": "create_pr", "candidate": "a" * 40, "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
         with mock.patch("tick.gh_text", side_effect=gh_text_side_effect):
@@ -11627,6 +11651,7 @@ def test_harvest_one_implementer_resumes_handoff_for_existing_pr(
     assert not wt_dir.exists()
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_resume_preserves_progressed_pr_state(
     tmp_path: Path,
 ) -> None:
@@ -11657,7 +11682,7 @@ def test_harvest_one_implementer_resume_preserves_progressed_pr_state(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr", "label": "",
+            "action": "create_pr", "candidate": "a" * 40, "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
         with mock.patch("tick.gh_text", side_effect=gh_text_side_effect):
@@ -11678,6 +11703,7 @@ def test_harvest_one_implementer_resume_preserves_progressed_pr_state(
     assert not wt_dir.exists()
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_resume_ignores_cross_repository_pr(
     tmp_path: Path,
 ) -> None:
@@ -11712,7 +11738,7 @@ def test_harvest_one_implementer_resume_ignores_cross_repository_pr(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr", "label": "",
+            "action": "create_pr", "candidate": "a" * 40, "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
         with mock.patch("tick.gh_json", side_effect=gh_json_side_effect):
@@ -11736,6 +11762,7 @@ def test_harvest_one_implementer_resume_ignores_cross_repository_pr(
     relabel_mock.assert_called_once_with("pr", 99, "", "ai:implemented")
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_resume_retries_on_malformed_label_read(
     tmp_path: Path,
 ) -> None:
@@ -11759,7 +11786,7 @@ def test_harvest_one_implementer_resume_retries_on_malformed_label_read(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr", "label": "",
+            "action": "create_pr", "candidate": "a" * 40, "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
         with mock.patch("tick.gh_json", side_effect=gh_json_reads):
@@ -11776,6 +11803,7 @@ def test_harvest_one_implementer_resume_retries_on_malformed_label_read(
     assert (wt_dir / "dispatch.json").is_file()
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_fails_closed_when_pr_lookup_fails(
     tmp_path: Path,
 ) -> None:
@@ -11803,7 +11831,7 @@ def test_harvest_one_implementer_fails_closed_when_pr_lookup_fails(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr", "label": "",
+            "action": "create_pr", "candidate": "a" * 40, "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
         with mock.patch("tick.gh_json", side_effect=gh_json_side_effect):
@@ -11821,6 +11849,7 @@ def test_harvest_one_implementer_fails_closed_when_pr_lookup_fails(
     assert (wt_dir / "dispatch.json").is_file()
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_logs_failed_label_removal(
     tmp_path: Path,
 ) -> None:
@@ -11854,7 +11883,7 @@ def test_harvest_one_implementer_logs_failed_label_removal(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr",
+            "action": "create_pr", "candidate": "a" * 40,
             "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
@@ -11888,6 +11917,7 @@ def test_harvest_one_implementer_logs_failed_label_removal(
     assert attempts.read(42) >= 1
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_uses_valid_pr_body_file(
     tmp_path: Path,
 ) -> None:
@@ -11932,7 +11962,7 @@ def test_harvest_one_implementer_uses_valid_pr_body_file(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr",
+            "action": "create_pr", "candidate": "a" * 40,
             "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
@@ -12037,6 +12067,7 @@ def test_pr_body_guideline_markers_accept_authored_positions() -> None:
     assert _pr_body_matches_guidelines(impact_not_last, 42)
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_clears_custody_before_reviewer_dispatch(
     tmp_path: Path,
 ) -> None:
@@ -12065,7 +12096,7 @@ def test_harvest_one_implementer_clears_custody_before_reviewer_dispatch(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr", "label": "", "sentinel": "IMPLEMENTATION_COMPLETE",
+            "action": "create_pr", "candidate": "a" * 40, "label": "", "sentinel": "IMPLEMENTATION_COMPLETE",
         }
         with mock.patch("tick.gh_json", side_effect=gh_json_no_holds):
             with mock.patch("tick.gh_text",
@@ -12654,6 +12685,7 @@ def test_harvest_one_implementer_retains_label_when_archive_move_fails(
     assert not (archives[0] / "scratch").exists()
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_skips_cleanup_on_gh_failure(
     tmp_path: Path,
 ) -> None:
@@ -12673,7 +12705,7 @@ def test_harvest_one_implementer_skips_cleanup_on_gh_failure(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr",
+            "action": "create_pr", "candidate": "a" * 40,
             "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
@@ -13730,6 +13762,7 @@ def test_harvest_one_reviewer_escalates_after_repeated_comment_failures(
     assert attempts.read(5) == 0, "attempt counter must be cleared"
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_escalates_after_repeated_gh_failures(
     tmp_path: Path,
 ) -> None:
@@ -13756,7 +13789,7 @@ def test_harvest_one_implementer_escalates_after_repeated_gh_failures(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr",
+            "action": "create_pr", "candidate": "a" * 40,
             "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
@@ -13792,6 +13825,7 @@ def test_harvest_one_implementer_escalates_after_repeated_gh_failures(
     assert attempts.read(3) == 0, "attempt counter must be cleared"
 
 
+@pytest.mark.usefixtures("published_implementation")
 def test_harvest_one_implementer_increments_attempts_on_gh_failure(
     tmp_path: Path,
 ) -> None:
@@ -13813,7 +13847,7 @@ def test_harvest_one_implementer_increments_attempts_on_gh_failure(
 
     with mock.patch("tick.pipeline.harvest_implementation") as harvest_impl:
         harvest_impl.return_value = {
-            "action": "create_pr",
+            "action": "create_pr", "candidate": "a" * 40,
             "label": "",
             "sentinel": "IMPLEMENTATION_COMPLETE",
         }
@@ -13831,53 +13865,6 @@ def test_harvest_one_implementer_increments_attempts_on_gh_failure(
     relabel_mock.assert_not_called()
     assert wt_dir.is_dir(), "marker must survive for retry below the cap"
     assert attempts.read(3) == 1
-
-
-def test_harvest_one_fixer_escalates_after_repeated_relabel_failures(
-    tmp_path: Path,
-) -> None:
-    """A permanently failing recheck relabel escalates at the attempt cap."""
-    from tick import Attempts, _harvest_one_fixer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    wt_dir = wt_root / "pr-7"
-    wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED"}',
-    )
-
-    attempts = Attempts(str(wt_root))
-    for _ in range(3):
-        attempts.incr(7)
-
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-7-1"}))
-    decision = writer_harvest_decision(wt_dir)
-
-    with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
-        harvest_fix.return_value = {
-            "action": "recheck",
-            "label": "ai:revised",
-            "sentinel": "FIXES_PUSHED_RECHECK_NEEDED",
-        }
-        bodies: list[str] = []
-        with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
-            with mock.patch(
-                "tick._converge_pipeline_labels", side_effect=[False, True],
-            ) as converge_mock:
-                _harvest_one_fixer(
-                    decision, str(wt_root),
-                    tick_log=None, attempts=attempts,
-                )
-
-    assert any(
-        call.args[:3] == ("pr", 7, "ai:needs-human-decision")
-        for call in converge_mock.call_args_list
-    )
-    assert len(bodies) == 1, "the capped escalation must explain itself"
-    assert not wt_dir.is_dir(), "scratch must be cleaned after escalation"
-    assert (wt_root / ".harvest-evidence/pr-7-fix-7-1/result.json").is_file()
-    assert attempts.read(7) == 0, "attempt counter must be cleared"
 
 
 def test_bound_failed_harvest_retains_custody_when_archive_fails(
@@ -14170,139 +14157,27 @@ def test_harvest_failed_reviewer_retains_marker_when_relabel_fails(
 # --- Fixer harvest side effects ---
 
 
-def test_harvest_one_fixer_rechecks_and_relabels(
-    tmp_path: Path,
-) -> None:
-    """_harvest_one_fixer relabels to ai:revised and cleans up on recheck."""
-    from tick import _harvest_one_fixer  # type: ignore[import-untyped]
+def test_harvest_one_fixer_verifies_candidate_before_recheck(tmp_path: Path, published_fix) -> None:
+    """The live PR still has its original head when the fixer proposes a revision."""
+    import tick
 
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    wt_dir = wt_root / "pr-12"
-    wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "fix",
-        "pr_number": 12,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "abc",
-        "head_sha": "def",
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "d-12",
-        "pid": 12345,
-        "start_time": 9999999999.0,
-        "pgid": 12345,
-    }))
-
-    decision = writer_harvest_decision(wt_dir)
-
-    with mock.patch(
-        "tick.gh_json", return_value={"headRefOid": "a" * 40},
+    root, work = fixer_harvest_scratch(tmp_path)
+    (work / "dispatch.json").write_text(fixer_harvest_marker())
+    bodies = []
+    with (
+        mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}),
+        mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)),
+        mock.patch("tick._converge_pipeline_labels", return_value=True) as converge,
+        mock.patch("tick.cleanup_scratch") as cleanup,
     ):
-        with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
-            harvest_fix.return_value = {
-                "action": "recheck",
-                "label": "ai:revised",
-                "sentinel": "FIXES_PUSHED_RECHECK_NEEDED",
-            }
-            with mock.patch(
-                "tick._converge_pipeline_labels", return_value=True,
-            ) as converge_mock:
-                with mock.patch("tick.cleanup_scratch") as cleanup_mock:
-                    _harvest_one_fixer(
-                        decision, str(wt_root),
-                        tick_log=None, attempts=None,
-                    )
+        tick._harvest_one_fixer(writer_harvest_decision(work), str(root))
 
-    harvest_fix.assert_called_once_with(
-        engine="claude",
-        verification_unconfigured=False,
-        result='{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-        pre_label="ai:changes-requested",
-        pinned_head="def",
-        current_head="a" * 40,
-        body_revision="",
-        dispatch_id="d-12",
-        review_sha256="",
-        approved_input_sha256="",
-        report_protocol_version=None, review_handoff=None, report_transport=None,
-        publication_error="",
-    )
-    converge_mock.assert_called_once_with(
-        "pr", 12, "ai:revised",
-        tick_log=None, phase="harvest", stage="fix",
-    )
-    cleanup_mock.assert_called_once_with(str(wt_dir))
-
-
-def test_harvest_one_fixer_escalates_when_head_unchanged(
-    tmp_path: Path,
-) -> None:
-    """A FIXES_PUSHED claim with an unchanged live head escalates, not rechecks.
-
-    Runs the real pipeline.harvest_fix (no harvest mock): the live head
-    point-read equals the marker's pinned head, so the sentinel is
-    contradictory output. Relabeling to ai:revised here would re-enter an
-    identical review round whose comment the replay token suppresses,
-    freezing the iteration count below the cap — the unbounded-spend loop
-    this check exists to terminate.
-    """
-    from tick import _harvest_one_fixer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    wt_dir = wt_root / "pr-12"
-    wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "fix",
-        "pr_number": 12,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "b" * 40,
-        "head_sha": "d" * 40,
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "d-12",
-        "pid": 12345,
-        "start_time": 9999999999.0,
-        "pgid": 12345,
-    }))
-
-    decision = writer_harvest_decision(wt_dir)
-
-    bodies: list[str] = []
-    with mock.patch(
-        "tick.gh_json", return_value={"headRefOid": "d" * 40},
-    ) as gh_json_mock:
-        with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
-            with mock.patch(
-                "tick._converge_pipeline_labels", return_value=True,
-            ) as converge_mock:
-                _harvest_one_fixer(
-                    decision, str(wt_root),
-                    tick_log=None, attempts=None,
-                )
-
-    gh_json_mock.assert_called_once_with(
-        "pr", "view", "12", "--json", "headRefOid,body",
-    )
-    converge_mock.assert_called_once_with(
-        "pr", 12, "ai:needs-human-decision",
-        tick_log=None, phase="harvest", stage="fix",
-    )
-
-    # The escalation states its reason on the PR — an operator must not have to
-    # read a local evidence archive to learn why a decision is required.
-    assert len(bodies) == 1
-    assert "`escalate` → `ai:needs-human-decision`" in bodies[0]
-    assert "the PR head did not advance" in bodies[0]
+    published_fix.publish.assert_called_once_with("e" * 40)
+    published_fix.confirm_pr.assert_called_once_with(12, "e" * 40)
+    converge.assert_called_once_with("pr", 12, "ai:revised", tick_log=None, phase="harvest", stage="fix")
+    assert len(bodies) == 1 and "`recheck` → `ai:revised`" in bodies[0]
+    assert f"head `{'d' * 40}` → `{'e' * 40}`" in bodies[0]
+    cleanup.assert_called_once_with(str(work))
 
 
 def test_harvest_one_fixer_retains_marker_on_failed_head_read(
@@ -14382,98 +14257,34 @@ def test_harvest_one_fixer_retains_marker_on_malformed_head_payload(
         assert (wt_dir / "dispatch.json").is_file(), payload
 
 
-def test_harvest_one_fixer_rechecks_when_head_advanced(
-    tmp_path: Path,
+def test_fixer_harvest_never_requests_review_without_a_candidate(
+    tmp_path: Path, published_fix,
 ) -> None:
-    """An advanced live head confirms the push — real decision path rechecks."""
-    from tick import _harvest_one_fixer  # type: ignore[import-untyped]
+    """An advanced live head alone cannot permit a handoff."""
+    import tick
 
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    wt_dir = wt_root / "pr-12"
-    wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "d-12",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
-
-    decision = writer_harvest_decision(wt_dir)
-
-    with mock.patch(
-        "tick.gh_json", return_value={"headRefOid": "e" * 40},
+    root, work = fixer_harvest_scratch(tmp_path)
+    (work / "dispatch.json").write_text(fixer_harvest_marker())
+    decision = writer_harvest_decision(work)
+    with (
+        mock.patch("tick.gh_json", return_value={"headRefOid": "e" * 40, "state": "OPEN",
+                                                "labels": [{"name": "ai:fixing"}]}),
+        mock.patch("tick.pipeline.harvest_fix", return_value={
+            "action": "recheck", "label": "ai:revised", "sentinel": "FIXES_PUSHED_RECHECK_NEEDED",
+        }) as harvest,
+        mock.patch("tick._post_harvest_comment") as post,
+        mock.patch("tick._converge_pipeline_labels", return_value=True) as converge,
     ):
-        with mock.patch("tick.gh") as gh_mock:
-            gh_mock.side_effect = capture_comment_bodies(bodies := [])
-            with mock.patch(
-                "tick._converge_pipeline_labels", return_value=True,
-            ) as converge_mock:
-                with mock.patch("tick.cleanup_scratch") as cleanup_mock:
-                    _harvest_one_fixer(
-                        decision, str(wt_root),
-                        tick_log=None, attempts=None,
-                    )
-
-    converge_mock.assert_called_once_with(
-        "pr", 12, "ai:revised",
-        tick_log=None, phase="harvest", stage="fix",
-    )
-    cleanup_mock.assert_called_once_with(str(wt_dir))
-
-    # The recheck comment names the head before and after the push.
-    assert len(bodies) == 1
-    assert f"head `{'d' * 40}` → `{'e' * 40}`" in bodies[0]
-    assert "`recheck` → `ai:revised`" in bodies[0]
+        tick._harvest_one_fixer(decision, str(root))
+    harvest.assert_called_once()
+    published_fix.publish.assert_not_called()
+    published_fix.confirm_pr.assert_not_called()
+    post.assert_not_called()
+    converge.assert_not_called()
+    assert (work / "dispatch.json").exists()
 
 
-def test_harvest_one_fixer_skips_head_read_without_marker_head(
-    tmp_path: Path,
-) -> None:
-    """A marker without head_sha disables the push check — no gh read, recheck.
-
-    Backward compatibility for in-flight fix markers written before the
-    push-verification field mattered; the check cannot prove a contradiction
-    without dispatch-time provenance.
-    """
-    from tick import _harvest_one_fixer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    wt_dir = wt_root / "pr-12"
-    wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "d-12",
-        "engine": "claude",
-    }))
-
-    decision = writer_harvest_decision(wt_dir)
-
-    with mock.patch("tick.gh_json") as gh_json_mock:
-        with mock.patch("tick.gh"):
-            with mock.patch(
-                "tick._converge_pipeline_labels", return_value=True,
-            ) as converge_mock:
-                with mock.patch("tick.cleanup_scratch"):
-                    _harvest_one_fixer(
-                        decision, str(wt_root),
-                        tick_log=None, attempts=None,
-                    )
-
-    gh_json_mock.assert_not_called()
-    converge_mock.assert_called_once_with(
-        "pr", 12, "ai:revised",
-        tick_log=None, phase="harvest", stage="fix",
-    )
-
-
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_escalates(
     tmp_path: Path,
 ) -> None:
@@ -14513,6 +14324,7 @@ def test_harvest_one_fixer_escalates(
     cleanup_mock.assert_called_once()
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_posts_comment_before_relabel(tmp_path: Path) -> None:
     """A recheck harvest posts the fixer comment before flipping the label."""
     from tick import _harvest_one_fixer  # type: ignore[import-untyped]
@@ -14521,20 +14333,13 @@ def test_harvest_one_fixer_posts_comment_before_relabel(tmp_path: Path) -> None:
     wt_root.mkdir()
     wt_dir = wt_root / "pr-12"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-12-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result())
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker())
 
     decision = writer_harvest_decision(wt_dir)
 
     calls: list[str] = []
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch("tick.gh") as gh_mock:
             gh_mock.side_effect = lambda *a: calls.append(f"gh:{a[1]}")
             with mock.patch(
@@ -14556,6 +14361,7 @@ def test_harvest_one_fixer_posts_comment_before_relabel(tmp_path: Path) -> None:
     assert not body_path.startswith(str(wt_dir))
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_failed_post_blocks_relabel(tmp_path: Path) -> None:
     """A failed comment post leaves the label unchanged and retains the scratch."""
     from tick import _harvest_one_fixer  # type: ignore[import-untyped]
@@ -14564,19 +14370,12 @@ def test_harvest_one_fixer_failed_post_blocks_relabel(tmp_path: Path) -> None:
     wt_root.mkdir()
     wt_dir = wt_root / "pr-12"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-12-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result())
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker())
 
     decision = writer_harvest_decision(wt_dir)
 
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch(
             "tick.gh",
             side_effect=subprocess.CalledProcessError(1, "gh"),
@@ -14594,6 +14393,7 @@ def test_harvest_one_fixer_failed_post_blocks_relabel(tmp_path: Path) -> None:
     assert (wt_dir / "result.json").exists()
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_does_not_repost_after_relabel_failure(
     tmp_path: Path,
 ) -> None:
@@ -14609,20 +14409,13 @@ def test_harvest_one_fixer_does_not_repost_after_relabel_failure(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-12"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-12-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result())
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker())
 
     decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
             # First tick: comment lands, relabel fails → scratch retained.
             with mock.patch("tick._converge_pipeline_labels", return_value=False):
@@ -14648,68 +14441,7 @@ def test_harvest_one_fixer_does_not_repost_after_relabel_failure(
     )
 
 
-def test_harvest_one_fixer_reposts_when_the_retry_changes_the_decision(
-    tmp_path: Path,
-) -> None:
-    """A same-dispatch retry that decides differently publishes the new outcome.
-
-    Every retry point-reads a fresh head and recomputes the decision before it
-    consults the receipt, so a receipt keyed on the dispatch alone would let a
-    first tick's ``escalate`` comment stand while the second tick lands
-    ``ai:revised`` — publishing a comment that contradicts the label, which is
-    the exact audit gap this comment path exists to close.
-    """
-    from tick import _harvest_one_fixer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    wt_dir = wt_root / "pr-12"
-    wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-12-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
-
-    decision = writer_harvest_decision(wt_dir)
-
-    bodies: list[str] = []
-    with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
-        # First tick: the head still matches the pinned dispatch head, so the
-        # success claim is contradictory and the run escalates. The relabel
-        # fails, so the scratch and the receipt survive.
-        with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
-            with mock.patch("tick._converge_pipeline_labels", return_value=False):
-                _harvest_one_fixer(
-                    decision, str(wt_root), tick_log=None, attempts=None,
-                )
-
-        assert len(bodies) == 1
-        assert "ai:needs-human-decision" in bodies[0]
-
-        # Second tick: the push is now visible, so the same dispatch decides
-        # recheck instead. The stale escalation receipt must not suppress it.
-        with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
-            with mock.patch(
-                "tick._converge_pipeline_labels", return_value=True,
-            ) as converge_mock:
-                with mock.patch("tick.cleanup_scratch"):
-                    _harvest_one_fixer(
-                        decision, str(wt_root), tick_log=None, attempts=None,
-                    )
-
-    converge_mock.assert_called_once_with(
-        "pr", 12, "ai:revised",
-        tick_log=None, phase="harvest", stage="fix",
-    )
-    assert len(bodies) == 2
-    assert "ai:revised" in bodies[1]
-
-
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_starts_the_configured_transient_cooldown(
     tmp_path: Path,
 ) -> None:
@@ -14812,6 +14544,7 @@ def test_harvest_one_fixer_posts_no_comment_on_transient_retry(
     assert list((wt_root / ".receipts").glob("*")) == []
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_ignores_branch_controlled_receipt(
     tmp_path: Path,
 ) -> None:
@@ -14827,22 +14560,15 @@ def test_harvest_one_fixer_ignores_branch_controlled_receipt(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-12"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-12-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result())
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker())
     # Branch content masquerading as a controller receipt.
     (wt_dir / "fix-comment.posted").write_text("posted\n")
 
     decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
             with mock.patch("tick._converge_pipeline_labels", return_value=True):
                 with mock.patch("tick.cleanup_scratch"):
@@ -14853,6 +14579,7 @@ def test_harvest_one_fixer_ignores_branch_controlled_receipt(
     assert len(bodies) == 1, "branch content must not suppress the post"
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_reposts_for_a_later_dispatch(tmp_path: Path) -> None:
     """A receipt binds to one dispatch — the next fixer run posts its own comment."""
     from tick import _harvest_one_fixer  # type: ignore[import-untyped]
@@ -14861,22 +14588,16 @@ def test_harvest_one_fixer_reposts_for_a_later_dispatch(tmp_path: Path) -> None:
     wt_root.mkdir()
     wt_dir = wt_root / "pr-12"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
 
     def write_marker(dispatch_id: str) -> None:
-        (wt_dir / "dispatch.json").write_text(json.dumps({
-            "pre_label": "ai:changes-requested",
-            "dispatch_id": dispatch_id,
-            "engine": "claude",
-            "head_sha": "d" * 40,
-        }))
+        wt_dir.mkdir(exist_ok=True)
+        (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(dispatch_id=dispatch_id))
+        (wt_dir / "result.json").write_text(fixer_result(dispatch_id=dispatch_id))
 
     bodies: list[str] = []
     write_marker("fix-12-1")
     decision = writer_harvest_decision(wt_dir)
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
             with mock.patch("tick._converge_pipeline_labels", return_value=True):
                 with mock.patch("tick.cleanup_scratch"):
@@ -14896,6 +14617,7 @@ def test_harvest_one_fixer_reposts_for_a_later_dispatch(tmp_path: Path) -> None:
     assert len(bodies) == 2, "a new dispatch must record its own run"
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_cap_escalation_posts_superseding_comment(
     tmp_path: Path,
 ) -> None:
@@ -14912,15 +14634,8 @@ def test_harvest_one_fixer_cap_escalation_posts_superseding_comment(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-7-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-7-1"))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-1"))
 
     attempts = Attempts(str(wt_root))
     for _ in range(3):
@@ -14929,7 +14644,7 @@ def test_harvest_one_fixer_cap_escalation_posts_superseding_comment(
     decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
             with mock.patch(
                 "tick._converge_pipeline_labels", side_effect=[False, True],
@@ -14950,7 +14665,12 @@ def test_harvest_one_fixer_cap_escalation_posts_superseding_comment(
     assert "4 times in a row" in bodies[1]
     assert "Attempts: 4" in bodies[1]
 
+    assert not wt_dir.is_dir(), "scratch must be cleaned after escalation"
+    assert (wt_root / ".harvest-evidence/pr-7-fix-7-1/result.json").is_file()
+    assert attempts.read(7) == 0, "attempt counter must be cleared"
 
+
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_resumes_the_cap_after_a_failed_terminal_relabel(
     tmp_path: Path,
 ) -> None:
@@ -14968,15 +14688,8 @@ def test_harvest_one_fixer_resumes_the_cap_after_a_failed_terminal_relabel(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-7-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-7-1"))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-1"))
 
     attempts = Attempts(str(wt_root))
     for _ in range(3):
@@ -16551,6 +16264,7 @@ def test_implementer_escalate_finalize_failure_resumes_next_tick_not_held_replay
     ]
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_fixer_escalate_finalize_failure_resumes_next_tick_not_held_replay(
     tmp_path: Path,
 ) -> None:
@@ -16641,6 +16355,7 @@ def test_fixer_escalate_finalize_failure_resumes_next_tick_not_held_replay(
     ]
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
     tmp_path: Path,
 ) -> None:
@@ -16661,15 +16376,8 @@ def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-7-2",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-7-2"))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-2"))
 
     intent_path = Path(_terminal_intent_path(str(wt_root), "pr", 7))
     intent_path.parent.mkdir(parents=True, exist_ok=True)
@@ -16683,7 +16391,7 @@ def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
 
     decision = writer_harvest_decision(wt_dir)
 
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies([])):
             with mock.patch(
                 "tick._converge_pipeline_labels", return_value=True,
@@ -16701,6 +16409,7 @@ def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
     assert not intent_path.exists(), "a stale intent must be retired, not kept"
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_gates_its_escalation_comment_on_the_terminal_intent(
     tmp_path: Path,
 ) -> None:
@@ -16767,6 +16476,7 @@ def test_harvest_one_fixer_gates_its_escalation_comment_on_the_terminal_intent(
     ]
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_retires_a_malformed_intent_from_an_earlier_dispatch(
     tmp_path: Path,
 ) -> None:
@@ -16789,15 +16499,8 @@ def test_harvest_one_fixer_retires_a_malformed_intent_from_an_earlier_dispatch(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-7-2",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-7-2"))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-2"))
 
     # No kind, no failure count: unparseable as a typed record, but provably
     # from the previous dispatch.
@@ -16811,7 +16514,7 @@ def test_harvest_one_fixer_retires_a_malformed_intent_from_an_earlier_dispatch(
 
     decision = writer_harvest_decision(wt_dir)
 
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies([])):
             with mock.patch(
                 "tick._converge_pipeline_labels", return_value=True,
@@ -16829,6 +16532,7 @@ def test_harvest_one_fixer_retires_a_malformed_intent_from_an_earlier_dispatch(
     assert not intent_path.exists(), "a stale intent must be retired, not kept"
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_cap_escalation_relabels_when_post_fails(
     tmp_path: Path,
 ) -> None:
@@ -16877,6 +16581,7 @@ def test_harvest_one_fixer_cap_escalation_relabels_when_post_fails(
     assert attempts.read(7) == 0, "terminal transition must clear the counter"
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_requeues_transient_result(tmp_path: Path) -> None:
     """Transient fixer results requeue behind the shared provider cooldown."""
     from tick import (  # type: ignore[import-untyped]
@@ -16926,6 +16631,7 @@ def test_harvest_one_fixer_requeues_transient_result(tmp_path: Path) -> None:
     cleanup_mock.assert_called_once_with(str(wt_dir))
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_escalates_third_transient_result(tmp_path: Path) -> None:
     """The third transient fixer result exhausts the shared retry bound."""
     from tick import (  # type: ignore[import-untyped]
@@ -16991,6 +16697,7 @@ def test_harvest_one_fixer_escalates_third_transient_result(tmp_path: Path) -> N
     cleanup_mock.assert_called_once_with(str(wt_dir))
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_archives_evidence_on_escalation(
     tmp_path: Path,
 ) -> None:
@@ -17059,6 +16766,7 @@ def test_harvest_one_fixer_archives_evidence_on_escalation(
     assert evidence["details"]["archive_dir"] == str(archives[0])
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_logs_skills_used(tmp_path: Path) -> None:
     """The fixer harvest summary reports skills from skill-usage.log."""
     from tick import TickLog, _harvest_one_fixer  # type: ignore[import-untyped]
@@ -17126,6 +16834,7 @@ def test_harvest_one_fixer_retains_scratch_when_evidence_copy_fails(
     assert (wt_dir / "result.json").is_file()
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_skips_cleanup_on_relabel_failure(
     tmp_path: Path,
 ) -> None:
@@ -17136,28 +16845,19 @@ def test_harvest_one_fixer_skips_cleanup_on_relabel_failure(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-4"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED"}',
-    )
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-4-1"))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=4, dispatch_id="fix-4-1"))
+    with (
+        mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}),
+        mock.patch("tick.gh", side_effect=capture_comment_bodies([])),
+        mock.patch("tick._converge_pipeline_labels", return_value=False) as converge,
+        mock.patch("tick.cleanup_scratch") as cleanup,
+    ):
+        _harvest_one_fixer(writer_harvest_decision(wt_dir), str(wt_root))
 
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-4-1"}))
-    decision = writer_harvest_decision(wt_dir)
-
-    with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
-        harvest_fix.return_value = {
-            "action": "recheck",
-            "label": "ai:revised",
-            "sentinel": "FIXES_PUSHED_RECHECK_NEEDED",
-        }
-        with mock.patch("tick._converge_pipeline_labels", return_value=False):
-            with mock.patch("tick.cleanup_scratch") as cleanup_mock:
-                _harvest_one_fixer(
-                    decision, str(wt_root),
-                    tick_log=None, attempts=None,
-                )
-
-    # Cleanup must NOT be called — marker survives for retry
-    cleanup_mock.assert_not_called()
+    converge.assert_called_once_with("pr", 4, "ai:revised", tick_log=None, phase="harvest", stage="fix")
+    cleanup.assert_not_called()
+    assert (wt_dir / "dispatch.json").exists()
 
 
 def test_harvest_one_fixer_returns_early_when_result_missing(
@@ -17186,6 +16886,7 @@ def test_harvest_one_fixer_returns_early_when_result_missing(
     cleanup_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_harvest_fixers_routes_harvest_decisions_to_helper(
     tmp_path: Path,
 ) -> None:
@@ -17196,23 +16897,8 @@ def test_harvest_fixers_routes_harvest_decisions_to_helper(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-99"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED"}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "fix",
-        "pr_number": 99,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "abc",
-        "head_sha": "def",
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "d-99",
-        "pid": 12345,
-        "start_time": 9999999999.0,
-        "pgid": 12345,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="d-99"))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=99, dispatch_id="d-99"))
 
     def fake_gh_json(*args: str) -> object:
         if "headRefOid" in args[-1]:
@@ -17225,7 +16911,7 @@ def test_harvest_fixers_routes_harvest_decisions_to_helper(
             gh_json_mock.side_effect = fake_gh_json
             with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
                 harvest_fix.return_value = {
-                    "action": "recheck",
+                    "action": "recheck", "candidate": "e" * 40, "rendered_report": "",
                     "label": "ai:revised",
                     "sentinel": "FIXES_PUSHED_RECHECK_NEEDED",
                 }
@@ -17238,6 +16924,7 @@ def test_harvest_fixers_routes_harvest_decisions_to_helper(
                         )
 
     assert result is True
+    harvest_fix.assert_called_once()
 
 
 # --- Fixer-authored PR body revision ---
@@ -17676,15 +17363,13 @@ def test_harvest_withholds_a_pr_body_revision_from_an_escalating_run(
 ) -> None:
     """A run that did not reach re-review does not get to rewrite the body.
 
-    The replacement describes a head the engine claims to have pushed. An
-    escalation is exactly the outcome where that claim did not hold — a missing
-    sentinel, or a ``FIXES_PUSHED`` contradicted by an unmoved head — so
-    publishing its body would replace a true handoff with a speculative one.
+    The replacement describes a local commit. Publication must succeed
+    before that description may replace the live PR body.
     """
     from tick import harvest_fixers  # type: ignore[import-untyped]
 
     wt_root, wt_dir = fixer_harvest_scratch(tmp_path)
-    (wt_dir / "result.json").write_text('{"result": "NEEDS_HUMAN_DECISION"}')
+    (wt_dir / "result.json").write_text(fixer_result(outcome="NEEDS_HUMAN_DECISION"))
     (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(
         pr_body=fixer_body_provenance(STALE_PR_BODY),
     ))
@@ -19626,6 +19311,7 @@ def test_surface_retained_scratch_dirs_skips_live_engines(tmp_path: Path) -> Non
     live_dir.mkdir()
     (live_dir / "dispatch.json").write_text(json.dumps({
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-10"),
         "stage": "implement",
         "pr_number": 10,
         "deadline": 9999999999.0,
@@ -20945,6 +20631,7 @@ def test_compute_post_dispatch_state_counts_a_real_on_disk_marker(
     marker_dir.mkdir(parents=True)
     marker = {
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-42"),
         "stage": "implement",
         "pr_number": 42,
         "deadline": 9999999999.0,
@@ -21965,15 +21652,14 @@ def test_terminal_hold_completed_result_is_published_and_logged_after_archive(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
+        **writer_fields("fix"),
         "engine": "claude", "stage": "fix", "pr_number": 42,
         "deadline": 1.0, "base_ref": "main", "base_sha": "b1",
-        "head_sha": "h1", "pre_label": "ai:changes-requested",
+        "head_sha": "d" * 40, "pre_label": "ai:changes-requested",
         "dispatch_id": "fix-42", "pid": 99999, "start_time": 1000.0,
         "pgid": 99999,
     }))
-    (wt_dir / "result.json").write_text(json.dumps({
-        "result": "FIXES_PUSHED_RECHECK_NEEDED",
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-42"))
     dual = {"labels": [
         {"name": "ai:fixing"}, {"name": "ai:needs-human-decision"},
     ]}
@@ -22736,6 +22422,7 @@ def foreign_process_marker(
     (wt_dir / "result.json").write_text('{"result": "IMPLEMENTATION_COMPLETE"}')
     return str(wt_dir), {
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-99"),
         "stage": "implement",
         "pr_number": 99,
         "deadline": 9999999999.0,

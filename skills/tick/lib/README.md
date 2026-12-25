@@ -44,12 +44,11 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 
 # For both writer decisions, copy --engine from dispatch.json (claude,
 # claude-ds or codex). Omitting it selects claude.
-# Check an implementation completion using dispatch.json's dispatch_id.
+# Success requires a verified implementation head and a successful writer exit.
 # Pass --verification-unconfigured only when the marker requires the waiver.
-# Controlled completions return the candidate SHA with create_pr. Only the
-# tick can publish it. Omitting the dispatch ID models legacy completion.
+# create_pr returns a candidate SHA. Only the tick can publish it.
 "$PY" "$PIPELINE" harvest-implementation --result result.json \
-  --engine <engine> --dispatch-id <implementer-dispatch-id> [--verification-unconfigured]
+  --engine <engine> [--verification-unconfigured]
 
 # Decide a finished review's outcome (prints a decision JSON object).
 # --comments requires complete history with body and author.login for every entry,
@@ -85,17 +84,12 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
   [--approved-input-reservation <sha256-source>] \
   [--pre-label ai:implemented|ai:revised] [--threshold 5]
 
-# Validate a fixer report. For a controller-owned dispatch the CLI returns
-# recheck with a candidate, no comment and no label. Only tick can advance it
-# after verifying the candidate. A legacy FIXES_PUSHED claim requires an
-# advanced live head when both pinned and current head are available.
-# NO_CHANGES_RECHECK_NEEDED instead requires equal, non-empty head SHAs,
-# --dispatch-id and --review-sha256 from the fixer marker. New dispatches also
-# require --report-protocol-version 2 and --review-handoff <snapshot.json>, where
-# snapshot.json contains the marker's exact review_handoff object. Legacy markers
-# omit those options and retain the old bounded no-change block grammar.
-# A controlled no-change result returns the pinned head as its candidate.
-# The review fingerprint pins the original finding set for the coverage check.
+# Validate a fixer report. A recheck returns a candidate, no comment and
+# no label. Only tick can advance it after verifying the candidate.
+# Copy dispatch_id, review_sha256 and the report protocol from the marker.
+# Save its exact review_handoff object in snapshot.json. For Claude routes,
+# also supply the marker's report_transport. A no-change report requires
+# equal, non-empty head SHAs and returns the pinned head as its candidate.
 #
 # --body-revision reproduces the comment's PR-body line for a run in which the
 # fixer offered a replacement body (see the tick's `_fixer_body_revision`).
@@ -105,9 +99,10 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 # comment restating it.
 "$PY" "$PIPELINE" harvest-fix \
   --result result.json --engine <engine> [--pre-label ai:changes-requested] \
-  [--pinned-head <sha> --current-head <sha>] \
-  [--dispatch-id <fixer-dispatch-id> --review-sha256 <original-review-sha256>] \
-  [--report-protocol-version 2 --review-handoff <snapshot.json>] \
+  --pinned-head <sha> --current-head <sha> \
+  --dispatch-id <fixer-dispatch-id> --review-sha256 <original-review-sha256> \
+  --report-protocol-version 2 --review-handoff <snapshot.json> \
+  [--report-transport <report_transport>] \
   [--verification-unconfigured] \
   [--body-revision <state>]
 
@@ -146,11 +141,13 @@ gh pr view 100 --json author,headRepository,isCrossRepository \
 # Report whether a dispatch marker is structurally valid for a given PR/stage
 # (prints {"valid": true|false}). Validation is by type + enumeration + identity and
 # rejects unknown fields: the marker must carry the FULL provenance set (engine, stage,
-# pr_number, deadline, base_ref, base_sha, head_sha, pre_label) and nothing extra, with
+# pr_number, deadline, base_ref, base_sha, head_sha, pre_label, dispatch_id).
+# Both writer stages require publication. Fixers also require the report
+# version and review handoff. The validator checks for
 # a non-empty string engine, a known stage matching --stage, a real (non-bool) int
-# pr_number matching --pr, non-empty string base_ref/base_sha/head_sha, a pre_label that
-# is one of the real pre-dispatch labels (ai:implemented/ai:revised — never an arbitrary
-# or terminal label a revert would promote to), a finite numeric deadline (NaN/Infinity
+# pr_number matching --pr, non-empty string base_ref/base_sha/head_sha, a pre_label
+# valid for the stage (ai:available for implement, ai:changes-requested for fix,
+# ai:implemented or ai:revised for review), a finite numeric deadline (NaN/Infinity
 # rejected), and EXACTLY ONE ownership signal — a usable pid XOR a `launching` lease
 # state (a marker carrying both, or a pid masking an invalid state, is rejected).
 # The optional base_tip_sha (the freshness anchor of the two-SHA model) is validated
@@ -263,14 +260,14 @@ dispatch pins the token. Duplicate publication and harvest retries reuse it.
 
 | key | meaning |
 |---|---|
-| `action` | `recheck` \| `escalate` \| `retry` |
-| `candidate` | Commit for tick to verify before a controlled `recheck`. For no-change this is the original head. |
+| `action` | `recheck` \| `escalate` |
+| `candidate` | Commit for tick to verify before a `recheck`. For no-change this is the original head. |
 | `label` | GitHub label to set, empty while the candidate awaits confirmation. |
-| `sentinel` | Validated new report outcome or extracted legacy sentinel; `null` when unavailable. |
-| `head_advanced` | Absent for a candidate. Terminal versioned reports compare the live and pinned heads. Legacy results set `false` for an accepted no-change claim or a pushed claim with an unchanged head. |
-| `failure_class` | A provider limit can trigger a legacy `retry` or a versioned escalation with a writer cooldown. |
-| `post_comment` | `false` for an unconfirmed candidate, `true` on terminal outcomes, absent on `retry`. |
-| `comment_body` | Present only when `post_comment` is true. Holds the full report or a concise decision notice. Legacy results keep a bounded excerpt and visible legacy note. |
+| `sentinel` | Validated report outcome, `null` when unavailable. |
+| `head_advanced` | Absent for a candidate. Terminal reports compare the live and pinned heads. |
+| `failure_class` | A provider limit can trigger escalation with a writer cooldown. |
+| `post_comment` | `false` for an unconfirmed candidate, `true` on terminal outcomes. |
+| `comment_body` | Present only when `post_comment` is true. Holds the full report or a concise decision notice. |
 | `rendered_report` | Complete attempted new-report rendering, retained even when oversized. |
 | `validation_reason` | Terminal versioned reports include the validation failure reason or an empty string for a valid report. |
 
@@ -318,12 +315,9 @@ repost must preserve that path.
 
 Engine-authored text is embedded on **both** terminal outcomes. An escalation
 explains the decision for the owner. A recheck preserves the revision rationale
-in the PR discussion after the prior commit is replaced. Versioned fixers also
-retain the [complete report](../README.md#revision-commits-and-review-scope)
-outside the worktree. Legacy successful fixers have no archive, so their
-comment is the only full account after cleanup. The excerpt is neutralised for
-`<!--`, `-->`, ` ``` `, and `</details>` before rendering. The delimiters protect
-the published report layout. Marker consumers separately
+in the PR discussion after the prior commit is replaced. The controller archives
+the [complete report](../README.md#complete-fixer-reports) outside the
+worktree and neutralises reserved markers in the comment. Marker consumers
 require operator authorship and an exact first-line header; quoted markers do not
 count as reviews. See [comment trust](../README.md#comment-trust-and-incomplete-history)
 for history validation and replay authority.

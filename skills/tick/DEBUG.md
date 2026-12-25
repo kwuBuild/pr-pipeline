@@ -776,7 +776,7 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
   failure logs its cause as a dispatch `skip` and retains the pickup label for
   retry. See the [governing-context contract](README.md#governing-context-the-fixer-is-handed)
   for source selection, pagination, attribution and excerpt budgets
-- New fixer reports: inspect `report_protocol_version`, `report_transport`,
+- For fixer reports, inspect `report_protocol_version`, `report_transport`,
   `review_handoff`, and `review_sha256` in the marker, then `result.json`,
   `fix-rendered.md` and `fix-manifest.json` in scratch or `.harvest-evidence/`.
   With `report_transport="structured_output"` the report is `result.json`'s
@@ -788,9 +788,8 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
   complete source/rendered digests and validation reason. A malformed or
   oversized report takes a human hold; do not rerun code merely to repair prose.
   See [complete fixer reports](README.md#complete-fixer-reports) for limits,
-  outcomes, legacy compatibility and explicit operator recovery.
-- If writer harvest logs `corrupt_marker_escalate` or
-  `legacy marker conflicts with controller publication record`, preserve
+  outcomes and operator recovery.
+- If writer harvest logs `corrupt_marker_escalate`, preserve
   the worktree and compare `dispatch.json` with the controller's
   [publication record](README.md#rewrite-authority-and-recovery). Check the
   dispatch ID, branch and base before retrying. Do not remove either record to
@@ -910,3 +909,18 @@ A result file or heartbeat never overrides live process custody. Preserve
 markers and evidence after publication failure, then let the next tick retry.
 See [Optional Codex write stages](README.md#optional-codex-write-stages) for
 the policy and native acceptance requirements.
+
+## Admission errors
+
+If an eligible item cannot start, look for `admission_error` in
+`.claude/worktrees/.tick-log/*.jsonl`. A corrupt marker blocks dispatch
+across the checkout. The skip reason names the affected `dispatch.json`,
+which can belong to a different item. Preserve that file, the worktree and
+any result. Check the stage and compare the marker with the controller's
+[publication record](README.md#rewrite-authority-and-recovery).
+
+Implementers and fixers require `publication`. If the run predates this
+field, follow the [upgrade steps](../../CHANGELOG.md#writer-publication-upgrade)
+to finish it with a compatible controller. If the marker changed or its
+origin is uncertain, stop and ask the owner to reconcile the records.
+Do not invent fields or delete a marker to release a slot.

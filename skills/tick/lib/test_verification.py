@@ -14,12 +14,12 @@ import tick
 from conftest import (
     REVISED_PR_BODY, STALE_PR_BODY, fixer_body_provenance, fixer_gh_json,
     fixer_git, fixer_harvest_gh, fixer_harvest_marker, fixer_harvest_scratch,
-    fixer_revision_file, fixer_harvest_completion, implementer_harvest_decision,
+    fixer_revision_file, fixer_harvest_completion, implementer_harvest_decision, fixer_result,
 )
 
 
 @pytest.fixture
-def implementer_handoff(tmp_path, monkeypatch):
+def implementer_handoff(tmp_path, monkeypatch, published_implementation):
     """Real reconciliation/harvest files, with only external peers replaced."""
     root = tmp_path / "worktrees"
     wt = root / "issue-7"
@@ -27,7 +27,8 @@ def implementer_handoff(tmp_path, monkeypatch):
     implementer_harvest_decision(wt, dispatch_id="implement-7", verification_unconfigured=True)
     (wt / "completion.json").write_text(fixer_harvest_completion("implement-7"))
     (wt / "result.json").write_text(json.dumps({
-        "result": "VERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE",
+        "result": f"Implementation head: {'e' * 40}\nVERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE",
+        "claude_exit_status": 0, "is_error": False,
     }))
     state = {"labels": [], "headRefOid": "e" * 40, "body": "Human PR body"}
     calls = []
@@ -144,14 +145,25 @@ def test_dispatch_pins_grants_warning_and_completion_requirement(tmp_path, monke
         assert warnings[0]["dispatch_id"] == marker["dispatch_id"]
 
 
-@pytest.mark.parametrize("stage,sentinel", [
-    ("implement", "IMPLEMENTATION_COMPLETE"), ("fix", "FIXES_PUSHED_RECHECK_NEEDED"),
-])
-@pytest.mark.parametrize("waiver", ["", "VERIFICATION_UNCONFIGURED_WAIVER\n"])
-def test_empty_grant_success_requires_explicit_waiver(stage, sentinel, waiver):
-    fn = pipeline.harvest_implementation if stage == "implement" else pipeline.harvest_fix
-    decision = fn(result=json.dumps({"result": waiver + sentinel}), verification_unconfigured=True)
-    assert decision["action"] == (("create_pr" if stage == "implement" else "recheck") if waiver else "escalate")
+@pytest.mark.parametrize("stage", ["implement", "fix"])
+@pytest.mark.parametrize("waiver", [False, True])
+def test_empty_grant_success_requires_explicit_waiver(stage, waiver):
+    if stage == "implement":
+        line = "VERIFICATION_UNCONFIGURED_WAIVER\n" if waiver else ""
+        event = {"result": f"Implementation head: {'a' * 40}\n{line}IMPLEMENTATION_COMPLETE",
+                 "is_error": False, "claude_exit_status": 0}
+        decision = pipeline.harvest_implementation(result=json.dumps(event), verification_unconfigured=True)
+    else:
+        marker = json.loads(fixer_harvest_marker())
+        decision = pipeline.harvest_fix(
+            result=fixer_result(waiver=waiver), verification_unconfigured=True,
+            dispatch_id=marker["dispatch_id"], pinned_head=marker["head_sha"], current_head=marker["head_sha"],
+            review_sha256=marker["review_sha256"], review_handoff=marker["review_handoff"],
+            report_protocol_version=marker["report_protocol_version"],
+        )
+    success = "create_pr" if stage == "implement" else "recheck"
+    assert decision["action"] == (success if waiver else "escalate")
+    assert ("candidate" in decision) == waiver
 
 
 @pytest.mark.parametrize("failure", [{}, {"is_error": True}, {"claude_exit_status": 1}])
@@ -160,7 +172,7 @@ def test_controlled_candidate_requires_successful_writer_exit(failure):
     result = {"result": f"Implementation head: {head}\nIMPLEMENTATION_COMPLETE",
               "is_error": False, "claude_exit_status": 0, **failure}
     decision = pipeline.harvest_implementation(
-        result=json.dumps(result), dispatch_id="impl-7-publish-run", engine="claude")
+        result=json.dumps(result), engine="claude")
     if failure:
         assert decision["action"] == "escalate" and "candidate" not in decision
     else:
@@ -189,7 +201,7 @@ def test_implementation_cli_pins_writer_adapter(tmp_path, engine):
         "turn_completed": True, "claude_exit_status": 1,
     }))
     proc = subprocess.run([sys.executable, pipeline.__file__, "harvest-implementation",
-                           "--result", str(result), "--dispatch-id", "implement-7-publish-run",
+                           "--result", str(result),
                            "--engine", engine], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["action"] == ("create_pr" if engine == "codex" else "escalate")
@@ -222,9 +234,8 @@ def test_controlled_implementation_rejects_duplicate_result_keys(tmp_path):
     raw = (f'{{"result":"Implementation head: {a}\\nIMPLEMENTATION_COMPLETE",'
            f'"result":"Implementation head: {b}\\nIMPLEMENTATION_COMPLETE",'
            '"is_error":false,"claude_exit_status":0}')
-    assert pipeline.harvest_implementation(result=raw, dispatch_id="impl-7")["action"] == "create_pr"
-    marker = {"engine": "claude", "dispatch_id": "impl-7-publish-run"}
-    decision = pipeline.harvest_implementation(result=raw, **marker)
+    marker = {"engine": "claude", "dispatch_id": "impl-7"}
+    decision = pipeline.harvest_implementation(result=raw)
     assert decision["action"] == "escalate" and "candidate" not in decision
     (tmp_path / "dispatch.json").write_text(json.dumps(marker))
     (tmp_path / "result.json").write_text(raw)
@@ -232,11 +243,14 @@ def test_controlled_implementation_rejects_duplicate_result_keys(tmp_path):
 
 
 @pytest.mark.parametrize("engine_body", [False, True])
-def test_implementer_harvest_composes_warning_from_marker(tmp_path, monkeypatch, engine_body):
+def test_implementer_harvest_composes_warning_from_marker(tmp_path, published_implementation, engine_body):
     wt = tmp_path / "issue-7"
     wt.mkdir()
     decision = implementer_harvest_decision(wt, dispatch_id="implement-7", verification_unconfigured=True)
-    (wt / "result.json").write_text(json.dumps({"result": "VERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE"}))
+    (wt / "result.json").write_text(json.dumps({
+        "result": f"Implementation head: {'e' * 40}\nVERIFICATION_UNCONFIGURED_WAIVER\nIMPLEMENTATION_COMPLETE",
+        "claude_exit_status": 0, "is_error": False,
+    }))
     if engine_body:
         (wt / ".pr-body.md").write_text("A useful change\n\n" + REVISED_PR_BODY)
     bodies = []
@@ -280,7 +294,7 @@ def test_fixer_harvest_preserves_warning(tmp_path, current_empty, historical, re
     (wt / "dispatch.json").write_text(fixer_harvest_marker(
         pr_body=fixer_body_provenance(live), verification_unconfigured=current_empty,
     ))
-    (wt / "result.json").write_text(json.dumps({"result": "VERIFICATION_UNCONFIGURED_WAIVER\nFIXES_PUSHED_RECHECK_NEEDED"}))
+    (wt / "result.json").write_text(fixer_result(waiver=True))
     if replacement:
         (wt / ".pr-body-revision.md").write_text(fixer_revision_file(REVISED_PR_BODY))
     if retry:
@@ -306,7 +320,7 @@ def test_warning_publication_failure_retains_custody(tmp_path, replacement, fail
     (wt / "dispatch.json").write_text(fixer_harvest_marker(
         pr_body=fixer_body_provenance(STALE_PR_BODY), verification_unconfigured=True,
     ))
-    (wt / "result.json").write_text(json.dumps({"result": "VERIFICATION_UNCONFIGURED_WAIVER\nFIXES_PUSHED_RECHECK_NEEDED"}))
+    (wt / "result.json").write_text(fixer_result(waiver=True))
     if replacement:
         (wt / ".pr-body-revision.md").write_text(fixer_revision_file(REVISED_PR_BODY))
     failure_args = {
@@ -339,7 +353,7 @@ def test_waiver_never_turns_blocked_or_missing_evidence_into_success(report):
 def test_warning_append_does_not_require_engine_body_revision_provenance(tmp_path, live):
     wt_root, wt = fixer_harvest_scratch(tmp_path)
     (wt / "dispatch.json").write_text(fixer_harvest_marker(verification_unconfigured=True))
-    (wt / "result.json").write_text(json.dumps({"result": "VERIFICATION_UNCONFIGURED_WAIVER\nFIXES_PUSHED_RECHECK_NEEDED"}))
+    (wt / "result.json").write_text(fixer_result(waiver=True))
     calls, staged = [], []
     with fixer_harvest_gh(calls, staged, live_body=live), mock.patch.object(tick, "cleanup_scratch"):
         tick.harvest_fixers(wt_root=str(wt_root))
@@ -351,8 +365,7 @@ def test_warning_append_does_not_require_engine_body_revision_provenance(tmp_pat
 def test_implementation_resume_requires_reconciled_marker(implementer_handoff, fault):
     root, wt, state, calls, _ = implementer_handoff
     path = wt / "dispatch.json"
-    legacy = path.read_text()
-    marker = json.loads(legacy)
+    marker = json.loads(path.read_text())
     marker.update(dispatch_id="impl-7-publish-run", publication={
         "repo": "example/project", "remote": "origin", "branch": "agent/issue-7",
         "tree": "a" * 40,
@@ -377,7 +390,8 @@ def test_implementation_resume_requires_reconciled_marker(implementer_handoff, f
         del marker["publication"]
         path.write_text(json.dumps(marker))
     elif fault == "legacy":
-        path.write_text(legacy)
+        del marker["publication"]
+        path.write_text(json.dumps({**marker, "dispatch_id": "impl-7-old"}))
     else:
         path.write_text(json.dumps({**marker, "base_ref": "other"}))
 
@@ -525,12 +539,9 @@ def test_existing_pr_hold_keeps_implementation_custody(implementer_handoff, exis
 def test_no_change_fixer_harvest_requires_and_publishes_empty_grant_evidence(tmp_path):
     root, wt = fixer_harvest_scratch(tmp_path)
     (wt / "dispatch.json").write_text(fixer_harvest_marker(
-        verification_unconfigured=True, review_sha256="b" * 64,
+        verification_unconfigured=True,
     ))
-    (wt / "result.json").write_text(json.dumps({"result": (
-        "Finding: guard\nDecision: no-change\nReason: Already present.\n"
-        "VERIFICATION_UNCONFIGURED_WAIVER\nNO_CHANGES_RECHECK_NEEDED"
-    )}))
+    (wt / "result.json").write_text(fixer_result(candidate="d" * 40, waiver=True))
     calls, staged = [], []
     with fixer_harvest_gh(calls, staged, live_body=STALE_PR_BODY, live_head="d" * 40), mock.patch.object(tick, "cleanup_scratch") as cleanup:
         tick.harvest_fixers(wt_root=str(root))
@@ -545,9 +556,7 @@ def test_historical_hidden_warning_is_restored_without_a_replacement(tmp_path, e
     root, wt = fixer_harvest_scratch(tmp_path)
     live = STALE_PR_BODY + "\n<!--\n" + pipeline.VERIFICATION_WARNING + "\n-->"
     (wt / "dispatch.json").write_text(fixer_harvest_marker(verification_unconfigured=empty))
-    (wt / "result.json").write_text(json.dumps({"result": (
-        "VERIFICATION_UNCONFIGURED_WAIVER\nFIXES_PUSHED_RECHECK_NEEDED"
-    )}))
+    (wt / "result.json").write_text(fixer_result(waiver=True))
     calls, staged = [], []
     with fixer_harvest_gh(calls, staged, live_body=live), mock.patch.object(tick, "cleanup_scratch"):
         tick.harvest_fixers(wt_root=str(root))

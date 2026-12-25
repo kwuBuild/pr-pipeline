@@ -624,13 +624,12 @@ fetched at dispatch remains the required parent if its branch advances
 during the run. A replacement with the same staged PR tree must change
 the message beyond whitespace. Reviewers judge the content.
 
-For both writers, `_reconcile_one` checks for the controller's
-[publication record](../../skills/tick/README.md#rewrite-authority-and-recovery)
-before accepting a pre-upgrade marker. It passes the validated marker to
-harvest. `_reconciled_writer_marker` requires the same marker on disk before
-harvest selects the [writer completion](../../skills/tick/README.md#implementer-completion)
-contract. `pipeline.harvest_implementation` rejects duplicate JSON fields
-for controlled dispatches. `Publisher.publish` checks the declared candidate
+For both writers, `pipeline.valid_marker` requires `publication`.
+`_reconcile_one` passes the validated marker to harvest.
+`_reconciled_writer_marker` requires the same marker on disk before
+harvest reads the [writer completion](../../skills/tick/README.md#implementer-completion).
+`pipeline.harvest_implementation` rejects duplicate JSON fields.
+`Publisher.publish` checks the declared candidate
 against HEAD and any existing receipt before creating the branch or resuming
 a handoff. A different local commit cannot replace the verified candidate.
 
@@ -654,7 +653,7 @@ for reconciliation. A stable, nonempty set prevents the initial review label.
 GitHub reads and writes are separate requests. A change after the last read
 can still race the write.
 
-For new writers, `publication.pin` records the dispatch inputs outside
+For both writers, `publication.pin` records the dispatch inputs outside
 scratch. The implementer's `create_pr` and the fixer's `recheck` each carry a
 candidate commit. Both use `Publisher.publish` to check the target, branch
 policy and original lease, record the candidate and verify the remote
@@ -674,19 +673,19 @@ head can mean another actor reversed an accepted update.
 A no-change fix verifies the original head and skips the push. Only after
 confirming the PR does tick post the validated report and request another
 review. The [operator guide](../../skills/tick/README.md#revision-commits-and-review-scope)
-covers adoption, retries and pre-upgrade dispatches.
+covers adoption and retries.
 
-New fixer dispatches use versioned complete revision reports. Dispatch pins the
+Fixer dispatches use versioned complete revision reports. Dispatch pins the
 qualified finding set and original review digest; harvest checks exact coverage,
 head/dispatch binding, verification status and the dedicated outcome. It publishes
 a complete report or preserves source and takes a human hold. The report protocol,
-size policy, archive ownership and legacy compatibility have one authoritative
+size policy and archive ownership have one authoritative
 contract in [Complete fixer reports](../../skills/tick/README.md#complete-fixer-reports).
 
 A no-change outcome requires all expected findings to have evidence-backed
 no-change dispositions and the pinned head to remain unchanged. The controller
 publishes a stable dispatch-derived `pr-pipeline:no-change` token before
-relabeling to `ai:revised`. Every new fixer comment also carries the original
+relabeling to `ai:revised`. Every fixer report also carries the original
 review fingerprint in `pr-pipeline:fix-review`. This is a request for independent
 review, never approval or a machine judgment that the reasoning is correct.
 
@@ -698,8 +697,6 @@ The reviewer checks every original finding against the current code, including
 those omitted by the fixer. For new reports and legacy no-change rounds, a
 missing fingerprint or a deleted, edited or ineligible original retains the PR
 for retry. Dispatch skips launch and leaves the label unchanged.
-Legacy fixer markers without this fingerprint cannot complete the no-change
-path. Pushed fixes remain compatible.
 The fingerprint binds the content. The controller checks authorship separately.
 On `ai:revised`, `publication.matches_fixer_handoff` checks the trusted
 report against the surviving dispatch record before launch. A deleted

@@ -4540,9 +4540,10 @@ def can_dispatch_now(
     """
     try:
         marker_states = _scan_marker_identities()
-    except RuntimeError:
+    except RuntimeError as exc:
         return pipeline.AdmissionResult(
             can_dispatch=False,
+            detail=str(exc),
             reason="admission_error",
             in_flight_count=0,
             max_in_flight=max_in_flight,
@@ -4631,14 +4632,15 @@ def _held_result_outcome(
         marker = pipeline.review_reports.loads(Path(wt_dir, "dispatch.json").read_text())
         if not isinstance(marker, dict):
             return pipeline.OUTCOME_UNRECOGNIZED
-        if reconciled_marker is not None:
-            if (pipeline.review_reports.canonical(marker) != pipeline.review_reports.canonical(reconciled_marker)
-                    or publication.conflicts_with_legacy(os.path.dirname(wt_dir), marker)):
-                return pipeline.OUTCOME_UNRECOGNIZED
+        if (reconciled_marker is not None
+                and pipeline.review_reports.canonical(marker) != pipeline.review_reports.canonical(reconciled_marker)):
+            return pipeline.OUTCOME_UNRECOGNIZED
         version = marker.get("report_protocol_version")
         raw = Path(wt_dir, config.result_file).read_text()
-        controlled = config.stage == "implement" and "-publish-" in str(marker.get("dispatch_id"))
-        result_obj = pipeline.review_reports.loads(raw) if version is not None or controlled else json.loads(raw)
+        if config.stage == "implement" or version is not None:
+            result_obj = pipeline.review_reports.loads(raw)
+        else:
+            result_obj = json.loads(raw)
     except (OSError, ValueError, RecursionError):
         return pipeline.OUTCOME_UNRECOGNIZED
     return pipeline.held_completion_outcome(
@@ -5294,18 +5296,12 @@ def _reconcile_one(
             and marker.get("report_protocol_version") == pipeline.fixer_reports.VERSION
             and classify_state == "stale"
             and current_label in (config.in_flight_label, dispatch_pre_label)):
-        # A dead fixer may have local work or a legacy push. Preserve the
+        # A dead fixer may have local work. Preserve the
         # evidence and report the failure once the process tree is dead.
         decision = {"action": "report_missing" if identity == "dead" else "leave",
                     "kill": False, "label": ""}
 
     reason = classify_state
-    if (decision["action"] in ("harvest", "report_missing") and marker_valid
-            and isinstance(marker, dict)
-            and publication.conflicts_with_legacy(os.path.dirname(wt_dir), marker)):
-        reason = "legacy marker conflicts with controller publication record"
-        decision = {"action": "escalate", "kill": False, "label": pipeline.LABEL_NEEDS_HUMAN}
-
     # A dead wrapper can leave a paid child alive in its recorded process
     # group. That retains custody but cannot prove process identity strongly
     # enough to signal the group after the deadline. Escalate once while the
@@ -8214,8 +8210,7 @@ def _fixer_body_revision(
         dispatch_id: This run's dispatch id; the candidate must be stamped with
             it to prove the file was written by this engine rather than carried
             in by the branch checkout.
-        current_head: The commit the body must describe. Controlled writers
-            prepare it locally. Legacy writers already pushed it.
+        current_head: The local commit the replacement must describe.
         provenance: What dispatch pinned about the body it handed the engine, or
             ``None`` on a marker that pinned nothing.
         live_body: The PR's body point-read at harvest, or ``None`` when it
@@ -8702,10 +8697,10 @@ def _implementation_issue_clear(number: int, tick_log: TickLog | None) -> bool:
 
 
 def _implementation_handoff_pr(
-    branch: str, publisher: publication.Publisher | None,
+    branch: str, publisher: publication.Publisher,
 ) -> int | None:
     """Return the PR to verify, or None only when creation is still permitted."""
-    pinned = publisher.state.get("handoff_pr") if publisher else None
+    pinned = publisher.state.get("handoff_pr")
     if type(pinned) is int:
         return pinned
 
@@ -8807,7 +8802,6 @@ def _harvest_one_implementer(
     try:
         harvest_result = pipeline.harvest_implementation(
             engine=engine,
-            dispatch_id=dispatch_id,
             verification_unconfigured=verification_unconfigured,
             result=result_raw,
             pre_label=pre_label,
@@ -8848,34 +8842,30 @@ def _harvest_one_implementer(
     if harvest_action == "create_pr":
         head_branch = f"agent/issue-{n}"
 
-        publisher = None
-        candidate = harvest_result.get("candidate", "")
+        candidate = harvest_result["candidate"]
         handoff = None
         handoff_labels: set[str] = set()
         operation = "gh pr list (handoff resume)"
         try:
-            if "publication" in marker:
-                publisher = writer_publication(wt_root, wt_dir, marker)
+            publisher = writer_publication(wt_root, wt_dir, marker)
             existing_pr = _implementation_handoff_pr(head_branch, publisher)
             if not existing_pr:
                 pr_metadata_args = _implementation_pr_create_args(
                     wt_dir, n, verification_unconfigured=verification_unconfigured,
                 )
-            if publisher:
-                operation = "publish implementation"
-                if existing_pr and publisher.state["status"] == "pending":
-                    raise publication.Refused("An open PR already uses the implementation branch.")
-                if existing_pr:
-                    # Verify the exact PR before touching its notices or labels.
-                    handoff, handoff_labels = _pr_body_snapshot(existing_pr, candidate, publisher)
-                publisher.publish(candidate)
+            operation = "publish implementation"
+            if existing_pr and publisher.state["status"] == "pending":
+                raise publication.Refused("An open PR already uses the implementation branch.")
+            if existing_pr:
+                # Verify the exact PR before touching its notices or labels.
+                handoff, handoff_labels = publisher.check_pr(existing_pr, candidate, with_body=True)
+            publisher.publish(candidate)
             if existing_pr:
                 pr_number = existing_pr
             else:
                 if not _implementation_issue_clear(n, tick_log):
                     return
-                if publisher:
-                    publisher.begin_pr()
+                publisher.begin_pr()
                 operation = "gh pr create"
                 pr_url = gh_text(
                     "pr", "create",
@@ -8884,16 +8874,15 @@ def _harvest_one_implementer(
                     *pr_metadata_args,
                 )
                 pr_number = int(os.path.basename(pr_url.rstrip("/")))
-            if publisher:
-                publisher.bind_pr(pr_number)
+            publisher.bind_pr(pr_number)
             operation = "gh pr view (implementation handoff)"
             metadata_notice = _implementation_metadata_notice(wt_dir, n)
             if verification_unconfigured or existing_pr:
                 # Recovery already read the PR before adoption. A new PR
                 # starts with no workflow labels. Reconcile any change.
                 if handoff is None:
-                    handoff, handoff_labels = _pr_body_snapshot(pr_number, candidate, publisher)
-                    if publisher and handoff_labels:
+                    handoff, handoff_labels = publisher.check_pr(pr_number, candidate, with_body=True)
+                    if handoff_labels:
                         return
                 warning_state = _ensure_implementation_warning(
                     issue_number=n, number=pr_number, snapshot=handoff,
@@ -8904,7 +8893,7 @@ def _harvest_one_implementer(
                 if warning_state in ("held", "issue-blocked"):
                     return  # A hold cannot consume the retry budget.
                 skip_cleanup = warning_state != "clear"
-            if not skip_cleanup and publisher and publisher.confirm_pr(pr_number, candidate) != handoff_labels:
+            if not skip_cleanup and publisher.confirm_pr(pr_number, candidate) != handoff_labels:
                 return  # Reconcile a changed workflow on the next tick.
         except publication.Held:
             return
@@ -9268,19 +9257,6 @@ def _blocked_fixer_confirmation(marker: dict, tick_log: TickLog | None, error: E
     return "blocked"
 
 
-def _pr_body_snapshot(
-    number: int, head: str, publisher: publication.Publisher | None,
-) -> tuple[dict, set[str]]:
-    """Read the description and workflow together under the dispatch's original contract."""
-    if publisher:
-        return publisher.check_pr(number, head, with_body=True)
-    item = gh_json("pr", "view", str(number), "--json", "labels,headRefOid,body")
-    labels = _pipeline_labels(item)
-    if labels is None:
-        raise ValueError("Unreadable PR workflow labels.")
-    return item, set(labels)
-
-
 def _pr_body_write_authority(
     *,
     number: int,
@@ -9292,7 +9268,7 @@ def _pr_body_write_authority(
     expected_body: str | None = None,
     stage: str = "fix",
     expected_labels: set[str] | None = None,
-    publisher: publication.Publisher | None = None,
+    publisher: publication.Publisher,
 ) -> str:
     """Re-check, at the write itself, everything the replacement assumed.
 
@@ -9336,7 +9312,7 @@ def _pr_body_write_authority(
     """
     read_error = None
     try:
-        live, labels = _pr_body_snapshot(number, expected_head, publisher)
+        live, labels = publisher.check_pr(number, expected_head, with_body=True)
     except publication.Held:
         return "held"
     except (subprocess.CalledProcessError, OSError, ValueError) as exc:
@@ -9399,7 +9375,7 @@ def _ensure_implementation_warning(
     tick_log: TickLog | None,
     verification_unconfigured: bool = True,
     metadata_notice: str = "",
-    publisher: publication.Publisher | None = None,
+    publisher: publication.Publisher,
 ) -> str:
     """Require visible evidence on created and rediscovered PRs before handoff."""
     labels = _pipeline_labels(snapshot)
@@ -9921,8 +9897,7 @@ def _harvest_one_fixer(
     review_sha256 = marker.get("review_sha256", "")
     provenance = PRBodyProvenance.from_marker(marker.get("pr_body"))
 
-    # Legacy dispatches retain the original live-head check. Controlled
-    # writers must also prove the dispatch-bound Git and GitHub handoff.
+    # A fixer must prove the dispatch-bound Git and GitHub handoff.
     current_head = ""
     live_body: str | None = None
     if pinned_head:
@@ -9968,18 +9943,17 @@ def _harvest_one_fixer(
     publisher = None
     refusal = ""
     try:
-        if "publication" in marker:
-            try:
-                publisher = writer_publication(wt_root, wt_dir, marker)
-            except (publication.Held, publication.ConfirmationBlocked):
-                raise
-            except publication.Refused as exc:
-                refusal = str(exc)
+        try:
+            publisher = writer_publication(wt_root, wt_dir, marker)
+        except (publication.Held, publication.ConfirmationBlocked):
+            raise
+        except publication.Refused as exc:
+            refusal = str(exc)
 
-        # A controlled writer's replacement describes its local commit.
+        # A fixer's replacement describes its local commit.
         # Publication below verifies that exact commit before any edit.
         body_head = current_head
-        if "publication" in marker and os.path.lexists(os.path.join(wt_dir, _PR_BODY_REVISION_FILE)):
+        if os.path.lexists(os.path.join(wt_dir, _PR_BODY_REVISION_FILE)):
             body_head = git("-C", wt_dir, "rev-parse", "HEAD")
         revision_state, revision_body = _fixer_body_revision(
             wt_dir=wt_dir, dispatch_id=dispatch_id, current_head=body_head,
@@ -9987,7 +9961,7 @@ def _harvest_one_fixer(
             verification_unconfigured=verification_unconfigured,
         )
         harvest_result = decide()
-        candidate = harvest_result.get("candidate")
+        candidate = harvest_result["candidate"] if harvest_result["action"] == "recheck" else None
         try:
             if publisher:
                 publisher.check_fixer_replay(candidate)
@@ -10025,7 +9999,7 @@ def _harvest_one_fixer(
     except Exception as exc:
         # Only a known pre-publication failure can use the attempt cap here.
         # A failed receipt read leaves the publisher unassigned.
-        if "publication" in marker and (publisher is None or publisher.state["status"] == "published"):
+        if publisher is None or publisher.state["status"] == "published":
             _blocked_fixer_confirmation(marker, tick_log, exc)
             return
         _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
@@ -10201,8 +10175,7 @@ def _harvest_one_fixer(
     # be true by the time ``ai:revised`` invites one — and it goes ahead of the
     # comment as well, so a comment claiming the body was replaced is never
     # posted over a body that was not. Only a run that reached re-review
-    # publishes one: an escalated or requeued run may not have pushed the head
-    # the replacement describes.
+    # publishes one. An escalation cannot authorize the proposed edit.
     if (
         harvest_action == "recheck" and (
             verification_unconfigured
@@ -11272,7 +11245,7 @@ def dispatch_reviewers(
                 tick_log.log(
                     pr=pr_number, phase="dispatch", stage="review",
                     action="skip",
-                    reason=f"admission: {admission.reason}",
+                    reason=admission.log_reason,
                     engine="codex",
                     details={
                         "in_flight": admission.in_flight_count,
@@ -12441,7 +12414,7 @@ def dispatch_implementers(
                 tick_log.log(
                     pr=n, phase="dispatch", stage="implement",
                     action="skip",
-                    reason=f"admission: {admission.reason}",
+                    reason=admission.log_reason,
                     engine=impl_engine,
                     details={
                         "in_flight": admission.in_flight_count,
@@ -12641,6 +12614,7 @@ def _dispatch_one_implementer(
             output event, recorded beside ``stall_seconds``.
     """
     wt_dir = os.path.join(WT_ROOT, f"issue-{issue_number}")
+    # Keep this format so earlier controllers can validate the marker.
     dispatch_id = f"impl-{issue_number}-{int(time.time())}-publish-{uuid.uuid4().hex}"
 
     # Custody guard: never dispatch over an existing marker whose engine
@@ -13446,7 +13420,7 @@ def dispatch_fixers(
                 tick_log.log(
                     pr=pr_number, phase="dispatch", stage="fix",
                     action="skip",
-                    reason=f"admission: {admission.reason}",
+                    reason=admission.log_reason,
                     engine=impl_engine,
                     details={
                         "in_flight": admission.in_flight_count,
@@ -13563,6 +13537,7 @@ def _dispatch_one_fixer(
             beside the implicit operator login.
     """
     wt_dir = os.path.join(WT_ROOT, f"pr-{pr_number}")
+    # Keep this format so earlier controllers can validate the marker.
     dispatch_id = f"fix-{pr_number}-{int(time.time())}-publish-{uuid.uuid4().hex}"
 
     # Custody guard: never dispatch over an existing marker whose engine

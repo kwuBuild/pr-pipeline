@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -10,7 +9,7 @@ from unittest import mock
 
 import pytest
 
-from conftest import comment_pages, writer_harvest_decision
+from conftest import comment_pages, fixer_result, writer_fields, writer_harvest_decision
 
 import pipeline
 import tick
@@ -22,7 +21,7 @@ import tick
     (False, 2),
 ])
 def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
-    tmp_path: Path, lose_receipt: bool, max_iterations: int | None,
+    tmp_path: Path, lose_receipt: bool, max_iterations: int | None, published_fix,
 ) -> None:
     wt_root = tmp_path / "worktrees"
     wt_dir = wt_root / "pr-42"
@@ -57,6 +56,7 @@ def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
         mock.patch("tick.cleanup_scratch"),
     ):
         for round_index in range(cap):
+            wt_dir.mkdir(exist_ok=True)
             write_marker(wt_dir, stage="review", dispatch=f"review-{round_index}", fix_round=fix_round)
             (wt_dir / "review.json").write_text(json.dumps({
                 "verdict": "changes_requested", "findings": [
@@ -75,13 +75,11 @@ def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
             assert transitions[-1] == pipeline.LABEL_CHANGES_REQUESTED
 
             original_review = comments[-1]["body"]
-            write_marker(wt_dir, stage="fix", dispatch=f"fix-{round_index}",
-                         review_sha256=hashlib.sha256(original_review.encode()).hexdigest())
-            (wt_dir / "result.json").write_text(json.dumps({
-                "result": "Finding: Guard missing\nDecision: no-change\n"
-                          "Reason: The current caller already guards this input.\n"
-                          "NO_CHANGES_RECHECK_NEEDED",
-            }))
+            handoff = pipeline.review_reports.handoff(original_review)
+            write_marker(wt_dir, stage="fix", dispatch=f"fix-{round_index}", handoff=handoff)
+            (wt_dir / "result.json").write_text(fixer_result(
+                dispatch_id=f"fix-{round_index}", pinned="a" * 40, candidate="a" * 40, handoff=handoff,
+            ))
             allow_relabel = False
             fix_decision = writer_harvest_decision(wt_dir)
             tick._harvest_one_fixer(fix_decision, str(wt_root), None, None)
@@ -102,23 +100,27 @@ def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
             assert next_round and next_round != fix_round
             assert "current caller already guards" in reasoning
             fix_round = next_round
+        published_fix.unchanged.assert_called()
+        published_fix.publish.assert_not_called()
         assert pipeline.LABEL_READY_FOR_HUMAN not in transitions
 
 
 def test_harvest_cli_threads_no_change_identity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     result_path = tmp_path / "result.json"
-    result_path.write_text(json.dumps({"result":
-        "Finding: guard\nDecision: no-change\nReason: Already present.\nNO_CHANGES_RECHECK_NEEDED",
-    }))
+    handoff = pipeline.review_reports.comment_handoff("Fix this")
+    snapshot = tmp_path / "handoff.json"
+    snapshot.write_text(json.dumps(handoff))
+    result_path.write_text(fixer_result(dispatch_id="fix-42", pinned="a" * 40, candidate="a" * 40))
     assert pipeline.main([
-        "harvest-fix", "--result", str(result_path), "--pinned-head", "a",
-        "--current-head", "a", "--dispatch-id", "fix-42",
-        "--review-sha256", "e" * 64,
+        "harvest-fix", "--result", str(result_path), "--pinned-head", "a" * 40,
+        "--current-head", "a" * 40, "--dispatch-id", "fix-42",
+        "--review-sha256", handoff["comment_sha256"], "--report-protocol-version", "2",
+        "--review-handoff", str(snapshot),
     ]) == 0
     fix = json.loads(capsys.readouterr().out)
-    assert fix["label"] == pipeline.LABEL_REVISED
-    assert f"<!-- pr-pipeline:fix-review {'e' * 64} -->" in fix["comment_body"]
-    fix_round, _ = pipeline.latest_fixer_context([{"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": fix["comment_body"]}], trusted_author="test-owner")
+    assert fix["candidate"] == "a" * 40 and not fix["label"] and not fix["post_comment"]
+    assert f"<!-- pr-pipeline:fix-review {handoff['comment_sha256']} -->" in fix["rendered_report"]
+    fix_round, _ = pipeline.latest_fixer_context([{"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": fix["rendered_report"]}], trusted_author="test-owner")
     comments_path = tmp_path / "comments.json"
     comments_path.write_text("[]")
     review_path = tmp_path / "review.json"
@@ -141,7 +143,7 @@ def test_harvest_cli_threads_no_change_identity(tmp_path: Path, capsys: pytest.C
 
 
 def write_marker(
-    wt_dir: Path, *, stage: str, dispatch: str, fix_round: str = "", review_sha256: str = "",
+    wt_dir: Path, *, stage: str, dispatch: str, fix_round: str = "", handoff: dict | None = None,
 ) -> None:
     marker = {
         "engine": "codex" if stage == "review" else "claude", "stage": stage,
@@ -152,6 +154,7 @@ def write_marker(
     }
     if fix_round:
         marker["fix_round"] = fix_round
-    if review_sha256:
-        marker["review_sha256"] = review_sha256
+    if handoff:
+        marker.update(writer_fields(stage))
+        marker.update(review_handoff=handoff, review_sha256=handoff["comment_sha256"])
     (wt_dir / "dispatch.json").write_text(json.dumps(marker))

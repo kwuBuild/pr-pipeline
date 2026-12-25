@@ -103,6 +103,7 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
     assert len(list((root / ".harvest-evidence").iterdir())) == 1
 
 
+@pytest.mark.usefixtures("published_fix")
 def test_fixer_escalation_keeps_published_archive_until_relabel_recovers(tmp_path, monkeypatch):
     root = tmp_path / "worktrees"
     wt = root / "pr-7"

@@ -10,6 +10,45 @@ Each entry lists the changes users notice and any step that users must do
 after they update. Versions follow [Semantic Versioning](https://semver.org/).
 Before 1.0.0, a minor version can contain breaking changes.
 
+## [Unreleased]
+
+### Removed
+
+- Only the controller can publish implementer and fixer commits. A writer
+  marker without `publication` blocks new dispatches in that checkout.
+  The tick log names the marker in the `admission_error` reason.
+  Complete the [writer publication upgrade](#writer-publication-upgrade)
+  **before installing this release**.
+
+### Writer publication upgrade
+
+Version 0.4.0 (tag `v0.4.0`) introduced controller publication in
+[#226](https://github.com/kwuBuild/pr-pipeline/pull/226). Use that version
+to finish earlier runs before installing the next release.
+
+1. Stop all running loops and restart sessions on 0.4.0. Restart loops on
+   that release to finish pending work. An update
+   alone leaves running loops and sessions on their original code.
+   Stop the loops before checking each checkout.
+2. In **every target checkout**, inspect `.claude/worktrees/issue-*/dispatch.json`
+   and `.claude/worktrees/pr-*/dispatch.json`. Look for a marker whose
+   `stage` is `implement` or `fix` and which lacks the `publication` field.
+   Include completed runs that still await harvest. Review markers do not
+   require this field.
+3. For each such run, wait for the writer to finish. From the target root,
+   run a targeted tick with 0.4.0 to harvest it. For example,
+   use `~/.claude/pr-pipeline/bin/pr-pipeline tick '#7'` for issue 7 or
+   `~/.claude/pr-pipeline/bin/pr-pipeline tick pr:12` for PR 12.
+   Check the handoff and repeat the scan. If the marker remains,
+   preserve the worktree and records and resolve the hold or harvest failure
+   with the owner. Never delete or edit a marker to bypass admission.
+4. If you skipped 0.4.0 or installed this version too soon,
+   stop the loops. Use a separate checkout of tag `v0.4.0` and
+   run `bash /path/to/that-release/skills/tick/tick.sh '#7'` or the
+   corresponding `pr:12` command from the target root. Repeat steps 2 and 3
+   with that controller. Install or resume this release only after all
+   earlier writer runs have cleared. Restart loops and sessions on this release.
+
 ## [0.4.0] - 2026-12-24
 
 Mission Control, optional Codex writers, planning labels, and one verified
