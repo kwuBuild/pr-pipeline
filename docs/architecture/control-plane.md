@@ -109,6 +109,13 @@ quiet threshold. Targeted runs use the target completion rule instead. An
 occupancy stay global so unlisted engines still free their slots. Both a
 positional target and `--only` skip Goal closure.
 
+`_refresh_ready_queue` returns the clean head and target pair for each
+checked PR. An incomplete read or failed escalation prevents quiescence.
+For [target completion](../../skills/tick/README.md#target-completion-and-cadence),
+both positional and list observations compare the current ready PR with
+that tick's pairs. A cache entry from an earlier tick cannot establish
+which PRs this tick checked.
+
 Admission counts **local dispatch markers only** — those classified `live`,
 `launching`, or `hung`, or whose process group is still alive — keyed by
 `(kind, number, stage label)`. An authoritative `ai:` in-flight label is shared
@@ -200,10 +207,10 @@ separately. An incomplete approval that leaves both `ai:planned` and
 |---|---|---|
 | `ai:implemented` | PR raised, awaiting review | Dispatch reviewer |
 | `ai:reviewing` | Reviewer dispatched | Wait for result |
-| `ai:changes-requested` | Review found blockers | Dispatch fixer |
+| `ai:changes-requested` | Review found blockers or Git confirmed a conflict | Dispatch fixer |
 | `ai:fixing` | Fixer dispatched | Wait for result |
 | `ai:revised` | Revision reported, awaiting re-review | Dispatch reviewer |
-| `ai:ready-for-human` | Passed AI review | Skip (developer reviews) |
+| `ai:ready-for-human` | Passed AI review | Check mergeability before settlement |
 
 **Escalation states:**
 
@@ -223,13 +230,17 @@ pr:ai:implemented
     ──[tick dispatches reviewer]──▶ pr:ai:reviewing
 
 pr:ai:reviewing
-    ──[harvest: NO_BLOCKERS]──▶ pr:ai:ready-for-human
+    ──[harvest: NO_BLOCKERS and clean merge]──▶ pr:ai:ready-for-human
+    ──[confirmed merge conflict below round limit]──▶ pr:ai:changes-requested
     ──[harvest: BLOCKERS_FOUND]──▶ pr:ai:changes-requested
     ──[protocol 2 human decision, invalid or oversized report]──▶ pr:ai:needs-human-decision   (archive + explanation; no completed review round)
     ──[harvest: base or head drifted]──▶ pr:ai:implemented|ai:revised   (discard + re-dispatch)
     ──[dead reviewer + dispatch-bound failure envelope]──▶ pr:ai:needs-human-decision   (archive + terminal route; no redispatch)
     ──[dead PID, no result]──▶ pr:ai:implemented|ai:revised   (revert to pre_label + re-dispatch)
     ──[ai:reviewing with missing/corrupt marker]──▶ pr:ai:reviewing   (retained; no proof of custody)
+
+pr:ai:ready-for-human
+    ──[in-scope tick confirms a conflict]──▶ pr:ai:changes-requested
 
 pr:ai:changes-requested
     ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: latest operator review, or a newer approved comment/submitted review)
@@ -489,9 +500,7 @@ failure explanation. These gaps cannot all use the implementer result renderer.
 
 ## Publication durability
 
-Replay safety is receipt-based, not comment-derived:
-nothing counts fixer comments, so a `gh` read to detect a prior post would only
-add a failure mode that stalls the harvest. Receipts live under `WT_ROOT`
+The controller records comment receipts under `WT_ROOT`
 alongside `.iter` and `.harvest-evidence`, never inside the item's scratch — a
 fixer worktree contains the staged PR, so a tracked file at
 the receipt path would forge the "comment landed" proof and let the label move
@@ -499,9 +508,15 @@ with nothing published. A receipt is keyed to the run's `dispatch_id` **and** to
 the decision it published (target label plus rendered body), because the harvest
 point-reads a fresh head and recomputes its decision on every retry: a
 dispatch-only key would let a first attempt's escalation comment suppress the
-repost while a later attempt lands `ai:revised` under it. The guarantee is
-at-least-once — a crash between a landed post and the receipt write costs one
-duplicate — because failing a landed post would be worse.
+repost while a later attempt lands `ai:revised` under it. Most reports use
+at-least-once delivery. A crash between a post and its receipt can cause a
+duplicate.
+
+For conflict reports without a matching receipt, harvest checks authenticated
+history for the dispatch's `pr-pipeline:merge-conflict` marker. A matching
+body proves the comment landed even if GitHub lost the response. A changed
+body or unreadable history blocks the handoff. This extra read keeps a retry
+from posting another resolution for the same dispatch.
 
 The pre-launch `dispatch-escalation` receipt is the one exception to the
 `dispatch_id` half, and it inverts the argument above. It has no dispatch to key
@@ -617,7 +632,17 @@ write the same local ownership record.
 
 Before launching a fixer, dispatch checks ownership and branch policy.
 It checks out the fetched base in a detached worktree and stages the pinned
-PR with `git merge --squash`. A conflict requires owner intervention.
+PR with `git merge --squash`. For a [merge conflict](../../skills/tick/README.md#merge-conflicts),
+the controller binds the full index digest and ordered conflicting paths
+to the dispatch. The unmerged entries must agree with the independent
+merge check. Failure to establish the result cannot authorize a repair.
+When no child started, the controller can record an
+[unstarted fixer](../../skills/tick/README.md#rewrite-authority-and-recovery).
+Dispatch can retry that exact input across a base advance. A pending
+publication record also covers fixers that ran, so it cannot prove this
+exception. Before the first conflict rewrite, harvest authenticates the
+pipeline review and any pinned approved request against current history.
+
 The writer verifies the entire change and makes one local commit.
 The controller checks the parent, tree and message structure. The base
 fetched at dispatch remains the required parent if its branch advances

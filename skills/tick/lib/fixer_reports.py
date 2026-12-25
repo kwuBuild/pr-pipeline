@@ -14,6 +14,7 @@ HUMAN = "NEEDS_HUMAN_DECISION"
 WAIVER = "VERIFICATION_UNCONFIGURED_WAIVER"
 LEGACY_NOTE = "Legacy fixer evidence: this dispatch predates complete per-finding report validation."
 COMMENT_MARKER = "<!-- pr-pipeline:fix-report 2 -->"
+CONFLICT_MARKER = "<!-- pr-pipeline:merge-conflict {} -->"
 TEXT_FIELDS = {"dispatch_id", "pinned_head", "published_head", "review_sha256", "outcome",
                "revision_summary", "verification", "verification_status", "documentation", "remaining_work"}
 REQUIRED = TEXT_FIELDS | {"report_protocol_version", "findings", "verification_waiver"}
@@ -169,6 +170,11 @@ def binding_problem(report: dict, *, dispatch_id: str, pinned_head: str,
         return "Revision report does not match its dispatch, pinned head or originating review."
     if {f["reference"] for f in report["findings"]} != set(review_handoff["finding_refs"]):
         return "Missing or unknown originating finding references."
+    if "conflict" in review_handoff and report["outcome"] != HUMAN:
+        if (report["outcome"] != PUSHED or any(
+                f["disposition"] not in {"repair", "replacement"}
+                for f in report["findings"] if ":merge:" in f["reference"])):
+            return "Each merge conflict requires a verified resolution in a new commit."
     return ""
 
 

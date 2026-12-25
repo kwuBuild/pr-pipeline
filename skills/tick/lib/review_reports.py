@@ -139,7 +139,7 @@ def render(report: dict, *, identity: str, audit: str, header: str) -> str:
     return "\n".join(lines)
 
 
-def handoff(body: str) -> dict:
+def handoff(body: str, *, allow_empty: bool = False) -> dict:
     """Adapt an already authenticated controller report, retaining its exact text.
 
     New reports carry controller metadata. Historical reports must match the
@@ -171,20 +171,21 @@ def handoff(body: str) -> dict:
         if legacy.endswith("\n\n" + LEGACY_NOTE):
             legacy = legacy[:-len("\n\n" + LEGACY_NOTE)]
         old = legacy.splitlines()
-        if (len(old) < 8 or old[2] or old[4] or old[6]
+        if (len(old) < 6 or old[2] or old[4]
                 or not re.fullmatch(r"\*\*Codex review\*\* \([^\r\n]+\)", old[3])
-                or old[5] != "🔧 Changes requested."):
+                or old[5] not in {"🔧 Changes requested.", "✅ No blockers — ready for human review."}
+                or (len(old) != 6 and (len(old) < 8 or old[6]))):
             raise ValueError("Historical review does not match the unambiguous controller format.")
         findings = [re.fullmatch(r"- \*\*(blocker|major|minor)\*\* `([^`\r\n]+)` — ([^\r\n]+)", line)
                     for line in old[7:]]
-        if not findings or not all(findings):
+        if (not findings and old[5] == "🔧 Changes requested.") or not all(findings):
             raise ValueError("Historical finding boundaries are ambiguous; recover the original report.")
         ids = [f"F{i}" for i in range(1, len(findings) + 1)]
         identity = report_digest = digest(body)
         version = 1
     snapshot = {"version": version, "identity": identity, "report_sha256": report_digest,
                 "comment_sha256": digest(body), "finding_refs": [f"{identity}:{i}" for i in ids]}
-    if not valid_handoff(snapshot):
+    if not valid_handoff(snapshot, allow_empty=allow_empty):
         raise ValueError("Invalid report identity or digest.")
     return snapshot
 
@@ -205,9 +206,16 @@ def comment_handoff(body: str) -> dict:
     return snapshot
 
 
-def valid_handoff(obj: object) -> bool:
+def with_conflict(snapshot: dict, conflict: dict) -> dict:
+    """Keep the original fingerprint. Controller references cannot be reviewer IDs."""
+    findings = snapshot["finding_refs"] + conflict.get("review_refs", [])
+    refs = [f"{snapshot['identity']}:merge:{i}" for i in range(1, len(conflict["paths"]) + 1)]
+    return {**snapshot, "conflict": conflict, "finding_refs": findings + refs}
+
+
+def valid_handoff(obj: object, *, allow_empty: bool = False) -> bool:
     if (not isinstance(obj, dict)
-            or set(obj) != {"version", "identity", "report_sha256", "comment_sha256", "finding_refs"}
+            or set(obj) - {"conflict"} != {"version", "identity", "report_sha256", "comment_sha256", "finding_refs"}
             or type(obj["version"]) is not int
             or obj["version"] not in {1, VERSION, COMMENT_HANDOFF_VERSION}):
         return False
@@ -215,8 +223,34 @@ def valid_handoff(obj: object) -> bool:
                for k in ("identity", "report_sha256", "comment_sha256")):
         return False
     refs = obj["finding_refs"]
-    return (isinstance(refs, list) and bool(refs)
-            and all(isinstance(ref, str) and re.fullmatch(obj["identity"] + ":" + ID_PATTERN, ref) for ref in refs)
+    if not isinstance(refs, list) or not (refs or allow_empty):
+        return False
+    if "conflict" in obj:
+        conflict = obj["conflict"]
+        if (not isinstance(conflict, dict)
+                or set(conflict) - {"review_refs"} != {"head_sha", "base_sha", "base_ref", "paths", "review_sha256"}
+                or not isinstance(conflict["review_sha256"], str)
+                or not re.fullmatch("[a-f0-9]{64}", conflict["review_sha256"])
+                or not isinstance(conflict["base_ref"], str) or not conflict["base_ref"]
+                or not all(isinstance(conflict[k], str) and re.fullmatch("[a-f0-9]{40}", conflict[k])
+                           for k in ("head_sha", "base_sha"))):
+            return False
+        paths = conflict["paths"]
+        if (not isinstance(paths, list) or not paths
+                or not all(isinstance(p, str) and p and "\0" not in p for p in paths)
+                or sorted(set(paths)) != paths):
+            return False
+        # A newer approved request still owes responses to the reviewed findings.
+        extra = conflict.get("review_refs", [])
+        if (("review_refs" in conflict) != (obj["version"] == COMMENT_HANDOFF_VERSION)
+                or not isinstance(extra, list)
+                or not all(isinstance(r, str) and re.fullmatch("[a-f0-9]{64}:" + ID_PATTERN, r) for r in extra)
+                or not all(isinstance(r, str) for r in refs) or len(set(refs)) != len(refs)):
+            return False
+        refs = refs[:-(len(paths) + len(extra))]
+        if with_conflict({**obj, "finding_refs": refs}, conflict) != obj:
+            return False
+    return (all(isinstance(ref, str) and re.fullmatch(obj["identity"] + ":" + ID_PATTERN, ref) for ref in refs)
             and len(set(refs)) == len(refs))
 
 

@@ -9,7 +9,9 @@ the complete change. Reviewers use the PR discussion for the revision history.
 
 1. Fetch the actual target branch. Reapply the full PR change on its tip,
    preserve upstream work and resolve the findings. Check the entire diff
-   and run the required verification. Stop for owner input on conflicts.
+   and run the required verification. Stop for owner input on conflicts
+   unless the controller dispatched a [conflict repair](../../skills/tick/README.md#merge-conflicts).
+   In that case, stop if the two changes have incompatible requirements.
 2. For the implementation and each changed revision, prepare one commit whose
    only parent is that base tip. Refresh the subject and both body sections
    to describe the final behavior and rationale. Remove obsolete approaches.

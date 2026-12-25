@@ -127,6 +127,15 @@ matches the tree from the launch prompt, and `git diff --quiet --` finds no
 unstaged changes. Record the source head, tree, checks and full status in Phase A.
 Use this verified input for the before-change run. Stop if a check fails.
 
+When the controller reports a merge conflict, Git cannot write a staged tree.
+Verify the detached base and the full index digest from the prompt instead.
+Record the source head, digest, `git status --porcelain` and
+`git ls-files --unmerged`. Check the listed paths against the prompt. Stop on
+any mismatch. Use the failed merge and its index as the before-change evidence
+for the conflict. Test other findings on the original input where executable.
+Identify any checks that required a resolved input and run them after staging
+the resolutions. All required checks still apply to the complete result.
+
 A missing Phase A fails the definition of done, and disclosure is not an exit
 from it. Two exits keep the contract, and both are visible in the Phase B
 output:
@@ -209,7 +218,9 @@ because each one leaks alone.
    is an ancestor of the current one. For controller-staged fixer input only,
    compare the recorded staged entries with `git diff --name-status <base> <tree>`
    using the verified Phase A tree. Only those matching staged changes belong
-   to the original PR. Exclude them from the overlap check. Any other overlap
+   to the original PR. For a merge conflict, use the verified Phase A index
+   record instead. Account for each unmerged path and each clean staged edit
+   in the final diff. Exclude only the verified input from the overlap check. Any other overlap
    means the path was already modified before the declaration. If the work found
    a second invariant, move it to its own change or defer it with an owner. To
    absorb it silently turns a reviewable change into an unreviewable one. Delete

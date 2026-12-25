@@ -229,7 +229,8 @@ Review `rounds` is the accounted count **after the confirmed handoff**, from the
 same trusted comment history and approved-input reservations used for admission.
 A replayed publication does not add a round. A discarded stale review leaves the
 count unchanged. `max_iterations` is the configured cap at that decision. Approval
-at the cap still promotes; changes requested at the cap stop the fix loop.
+at the cap promotes only after a [clean merge check](../tick/README.md#merge-conflicts).
+Changes requested or a confirmed conflict at the cap stop the fix loop.
 Every successful round-limit transition emits a `terminal` event with these
 counts, including fixer admission and answered-hold release. A failed transition
 does not emit a success event.

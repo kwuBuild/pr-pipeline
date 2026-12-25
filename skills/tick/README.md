@@ -692,6 +692,14 @@ globally, and targeting never changes labels or scratch for unrelated work.
 
 ### Target completion and cadence
 
+Before counting a ready PR as settled, the tick checks
+[mergeability](#merge-conflicts). For positional targets and `--only`, the
+final observation reads the labels, PR number, head, target branch and tip
+together. An open ready PR must match a clean pair checked in this tick.
+A newly resolved closing PR or a changed pair waits for the next tick.
+An incomplete check or conflict escalation also prevents a quiet heartbeat
+in the full queue.
+
 Both a one-shot targeted tick and `--loop` check the target after harvest and
 dispatch. When every active stage scope is closed, merged, or carries exactly
 one terminal label (`ai:ready-for-human`, `ai:needs-human-decision`, or
@@ -1808,7 +1816,7 @@ alone merges. There is no append-only setting.
 1. Dispatch fetches the target base. For a fix it checks
    [rewrite permission](#rewrite-authority-and-recovery) and stages the
    entire pinned PR on that base with a squash merge in a detached worktree.
-   A conflict stops dispatch for owner resolution.
+   A [merge conflict](#merge-conflicts) gives the fixer the unmerged index.
 2. The [implementer](lib/prompts/implementer.txt) or
    [fixer](lib/prompts/fixer.txt) verifies the full change and makes one local
    commit. Refresh the subject and complete `What:` and `Why:` sections every
@@ -1835,6 +1843,43 @@ alone merges. There is no append-only setting.
    counts each new review after a fix, even if the PR stays at the same
    commit or returns to an earlier one. A retry counts once. Reviewers
    judge the message and the final change.
+
+#### Merge conflicts
+
+Before promoting a clean review, the controller checks the reviewed head
+against the fetched target tip with `git merge-tree --write-tree`. Use a Git
+installation that supports this mode. Each subsequent tick checks open
+`ai:ready-for-human` PRs in scope. A full tick covers the queue. A targeted
+tick or `--only` covers the named PRs and resolved closing PRs. A stopped
+loop checks again when you start it. The controller reuses a clean result
+only for the same repository, PR, head, base branch and tip. A clean base
+advance needs no label edit, comment or engine.
+
+A conflict can send the PR to `ai:changes-requested` even if the review
+found no blockers. The controller keeps the review intact. The conflict
+does not add a review round. The existing limit, holds, pickup checks and
+[rewrite permission](#rewrite-authority-and-recovery) still apply. The
+controller needs a trusted review for the exact head and target branch.
+It checks prior fixer evidence before spending another round.
+
+The fixer receives the clean staged edits and unmerged entries from a
+fresh squash on the detached base. This also applies when an ordinary fix
+encounters a conflict. The controller appends one `:merge:N` reference per
+path to the selected findings. If a newer approved request supplies `C1`,
+the fixer also receives the original review and its finding references.
+The fixer must explain each resolution, preserve both sides' intent and
+verify the full staged change. Before the first push, harvest confirms the
+originating review. For an approved request it also reads comments and
+submitted reviews and checks the exact source ID, body digest, author policy
+and submission state. Uncertain history keeps the result for retry. A missing,
+changed or ineligible request requires a human decision.
+The controller rejects unmerged entries and runs
+`git diff --check` against the fetched base. Incompatible
+intent, unresolved paths and failed or unavailable checks require a human
+decision. A conflict cannot use the no-change outcome. Only the controller
+can publish the single replacement using the pinned head lease. Publication
+returns the PR to `ai:revised` for independent review and another merge check.
+See [diagnostics](DEBUG.md) for merge evidence and retry behavior.
 
 #### Implementer completion
 
@@ -1914,8 +1959,14 @@ item replaces it. The separate `pr-N.json` record tracks branch ownership.
 
 Implementers start at `checking` during the
 [final pickup check](../../docs/reference/pr-pipeline-internals.md#issue-dispatch).
-For both writers, `pending` pins launch inputs. `prepared` pins the validated
-candidate before the push. The controller uses an explicit
+For both writers, `pending` pins launch inputs. If fixer setup fails after
+that write and the controller knows no child started, it records
+`unstarted` with the pipeline review digest. Once scratch custody clears,
+the same head, target branch and authenticated inputs can retry, even if a
+new base tip changes a clean squash into a conflict. An empty candidate in
+`pending` alone cannot establish that the fixer never ran.
+
+`prepared` pins the validated candidate before the push. The controller uses an explicit
 `--force-with-lease=refs/heads/<branch>:<original-head>` and the candidate
 SHA as source. Creation uses an empty expected head. Git must report a new
 ref (`*` in `git push --porcelain`) for that exact source and destination.
@@ -2469,9 +2520,11 @@ validation reason. A dead fixer without a report takes a human hold.
 The controller preserves its work and avoids a second code run. Process-tree death and the
 existing result authority still gate harvest; fixers do not use reviewer envelopes.
 
-Comment receipts retain the existing at-least-once publication contract: retries
-with a receipt suppress duplicates, while a crash after GitHub accepts a comment
-but before its receipt is saved can publish one duplicate. Head/hold checks run
+Comment receipts suppress duplicates. For [merge conflicts](#merge-conflicts),
+harvest also checks authenticated history to recover a lost comment response.
+Other fixer reports can repeat if GitHub accepts a comment and the controller
+exits before saving the receipt. See [publication durability](../../docs/architecture/control-plane.md#publication-durability).
+Head/hold checks run
 again before new-report publication and re-review transition. PR body replacement
 keeps its existing provenance, closure, concurrent-edit and pushed-head guards.
 
@@ -2580,7 +2633,7 @@ When changes are still needed at the limit, the controller posts a separate
 **Review limit reached** comment before applying `ai:max-iterations`. It
 shows counted rounds and the configured limit, explains why no fixer starts,
 and asks the PR owner to decide how to proceed. A clean review can still
-advance to `ai:ready-for-human`. The count includes approved inputs, so it
+advance to `ai:ready-for-human` if the merge check passes. The count includes approved inputs, so it
 can exceed the number of reviewer runs and even the configured limit.
 
 The notice uses the reserved first line `<!-- pr-pipeline:iteration-limit -->`.

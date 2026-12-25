@@ -32,6 +32,8 @@ Use each complete finding reference (originating review identity plus ID) in a
 finding response. Historical findings have ordinal IDs in original order.
 An approved reviewer's comment without controller metadata is one finding with
 the ID `C1`: respond to the whole comment under that single reference.
+If the snapshot also contains a merge conflict, respond to every listed
+review reference and each numbered conflict in this same revision.
 Additional observations are context, not required findings. Do not infer a new
 finding set or cross-round carry-forward from prose.
 
@@ -52,11 +54,9 @@ Before editing, {revision_hygiene_skill_invocation}
 {skill_loading_contract} If required guidance or supporting files are missing or denied,
 report NEEDS_HUMAN_DECISION in the outcome field below.
 
-Before editing, verify the controller's staged PR input with
-`git diff --cached --quiet {staged_tree} --` and `git diff --quiet --`.
-Both must exit zero. Otherwise report NEEDS_HUMAN_DECISION. For Phase A
-record this tree, the source head {head_sha} and the full baseline status.
-Use the staged tree as the before-change version for this round.
+{staging_instructions}
+For Phase A record the source head {head_sha} and full baseline status.
+If the input does not match, report NEEDS_HUMAN_DECISION.
 
 Assess every finding against the current code and governing requirements.
 Verify each finding independently before you accept its explanation or suggested
@@ -96,10 +96,10 @@ on its own line with the explanation below it. Remove superseded
 approaches from the message. Keep round details in the revision report.
 If only the commit message needs correction, commit the staged PR with
 the corrected message. A whitespace-only edit does not count as a fix.
-Respect target policy. Report conflicts as NEEDS_HUMAN_DECISION.
+Respect target policy. Report incompatible requirements as NEEDS_HUMAN_DECISION.
 
 Do not push. Only the controller can publish the verified revision to
-{target_remote}. If every finding needs no change, verify the existing behavior
+{target_remote}. With a clean input tree, if every finding needs no change, verify the existing behavior
 without fabricating a commit or pushing. Leave the staged PR unchanged.
 
 The controller can publish an optional PR body replacement. When the current

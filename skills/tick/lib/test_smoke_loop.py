@@ -440,7 +440,10 @@ def test_real_target_loop_stops_on_next_tick_with_unrelated_engine_live(loop_rep
             )
             # The emitted cadence is the loop decision; no second target
             # read can change this tick after the summary appears.
-            targets[f"pr:{terminal_number}"]["labels"] = [{"name": "ai:ready-for-human"}]
+            targets[f"pr:{terminal_number}"].update(
+                labels=[{"name": "ai:ready-for-human"}], baseRefName="main",
+                headRefName="fix", headRefOid=env["LOOP_TEST_SHA"], isCrossRepository=False,
+            )
             replacement = repo / "target-items.new"
             replacement.write_text(json.dumps(targets))
             replacement.replace(target_file)
@@ -512,7 +515,8 @@ def test_terminal_tick_uses_its_reported_decision_when_later_reads_fail(loop_rep
     env["LOOP_TEST_FAIL_AFTER_OBSERVATION"] = "1"
     (repo / "label").write_text("ai:parked")
     (repo / "target-items.json").write_text(json.dumps({
-        "pr:8": scope_item(8, "ai:ready-for-human"),
+        "pr:8": dict(scope_item(8, "ai:ready-for-human"), baseRefName="main",
+                     headRefName="fix", headRefOid=env["LOOP_TEST_SHA"], isCrossRepository=False),
     }))
     stderr = run_until_reported_stop(repo, env, [*mode, "pr:8"])
     lines = [line for line in stderr.splitlines() if line.startswith("tick-cadence:")]
@@ -767,6 +771,13 @@ if args == ["ls-remote", "--exit-code", "origin", "HEAD"]:
     print(os.environ.get("LOOP_TEST_SHA", "a" * 40) + "\\tHEAD")
     sys.exit(0)
 if "fetch" in args:
+    if os.environ.get("LOOP_TEST_FETCH_REMOTE"):
+        import subprocess
+        ref = "fix" if args[-1] == "pull/7/head" else args[-1]
+        if os.environ.get("FAIL_FETCH") == ref:
+            sys.exit(128)
+        sys.exit(subprocess.call([git, "fetch", "-q", os.environ["LOOP_TEST_REMOTE"],
+            "+refs/heads/" + ref + ":refs/remotes/origin/" + ref]))
     # Remote refs were seeded in the real local git repository.
     assert args[-2] == "origin" and args[-1] in ("main", "fix", os.environ.get("LOOP_TEST_PR_HEAD")), args
     sys.exit(0)
@@ -862,6 +873,7 @@ item = {"number": 7, "title": "Loop fixture", "body": "Fixture contract",
         "author": {"login": "test-owner"},
         "labels": [{"name": name} for name in label.splitlines()], "baseRefName": "main", "headRefName": "fix",
         "headRefOid": os.environ["LOOP_TEST_SHA"], "isCrossRepository": False,
+        "baseRefOid": os.environ.get("LOOP_TEST_BASE", os.environ["LOOP_TEST_SHA"]),
         "headRepositoryOwner": {"login": "example"},
         "headRepository": {"name": "loop", "nameWithOwner": "example/loop"},
         "closingIssuesReferences": [], "closedByPullRequestsReferences": [], "statusCheckRollup": [],
@@ -919,7 +931,8 @@ elif a[:2] == ["api", "graphql"]:
         bodies = [item["comments"][0]["body"]]
         if (root / "reports.json").exists():
             bodies = json.loads((root / "reports.json").read_text())
-        pr_pages["comments"] = [[{"id": str(i), "url": "https://example.invalid/" + str(i),
+        pr_pages["comments"] = [[body if isinstance(body, dict) else {
+            "id": str(i), "url": "https://example.invalid/" + str(i),
             "body": body, "author": {"login": "test-owner"}, "createdAt": "2026-01-01T00:00:00Z",
             "updatedAt": "2026-01-01T00:00:00Z", "lastEditedAt": None, "editor": None,
             "includesCreatedEdit": False} for i, body in enumerate(bodies)]]
@@ -966,7 +979,12 @@ elif a[:2] in (["issue", "list"], ["pr", "list"]):
 elif a[:2] in (["issue", "view"], ["pr", "view"]) and a[2] != "7":
     targets = json.loads((root / "target-items.json").read_text())
     item = targets[f"{a[0]}:{a[2]}"]
-    if a[0] == "pr" and "labels,state" in a:
+    if a[0] == "pr":
+        item.setdefault("baseRefOid", os.environ["LOOP_TEST_SHA"])
+    if "closedByPullRequestsReferences" in a and (root / "hide-closing-once").exists():
+        (root / "hide-closing-once").unlink()
+        item["closedByPullRequestsReferences"] = []
+    if a[0] == "pr" and any(arg.startswith("labels,state") for arg in a):
         if os.environ.get("LOOP_TEST_FAIL_AFTER_OBSERVATION") and (root / "target-observations").exists():
             sys.exit(1)
         if os.environ.get("LOOP_TEST_ABANDON_CLOSING_PR"):
@@ -975,6 +993,8 @@ elif a[:2] in (["issue", "view"], ["pr", "view"]) and a[2] != "7":
     label = "\\n".join(x["name"] for x in item["labels"])
 elif a[:2] == [kind, "view"]:
     fields = a[a.index("--json") + 1].split(",") if "--json" in a else []
+    if fields[:2] == ["labels", "state"]:
+        item.update(json.loads(os.environ.get("LOOP_TEST_OBSERVATION", "{}")))
     if fields == ["headRefOid", "body"]:
         if (root / "late-head").exists():
             (root / "published-head").write_text("c" * 40)
@@ -1012,7 +1032,7 @@ if "-q" in a:
         raise AssertionError(query)
 else:
     print(json.dumps(result))
-if a[:2] == ["pr", "view"] and a[2] != "7" and "labels,state" in a:
+if a[:2] == ["pr", "view"] and a[2] != "7" and any(arg.startswith("labels,state") for arg in a):
     with (root / "target-observations").open("a") as log:
         log.write(json.dumps(result) + "\\n")
 '''
