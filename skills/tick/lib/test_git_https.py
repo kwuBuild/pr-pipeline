@@ -103,9 +103,10 @@ def test_https_check_uses_selected_remote_in_linked_checkout(https_repo, url):
     (repo / "label").write_text("ai:ready-for-human")
     result = run_tick(linked, env, "pr:7", "--loop")
     assert result.returncode == 0, result.stderr
+    # Startup and the ready PR's base refresh both use the selected remote.
     assert (repo / "transport").read_text().splitlines() == [
         "https://github.com/example/loop" + (".git" if url.endswith(".git") else "")
-    ]
+    ] * 2
 
 
 @pytest.mark.parametrize("rewrite", ["insteadOf", "pushInsteadOf"])
@@ -120,7 +121,7 @@ def test_default_https_overrides_same_repo_ssh_prefix(https_repo, rewrite):
     (repo / "label").write_text("ai:ready-for-human")
     result = run_tick(repo, env, "pr:7")
     assert result.returncode == 0, result.stderr
-    assert (repo / "transport").read_text().splitlines() == ["https://github.com/example/loop.git"]
+    assert (repo / "transport").read_text().splitlines() == ["https://github.com/example/loop.git"] * 2
     assert subprocess.check_output([git, "remote", "get-url", "--push", "origin"],
                                    cwd=repo, text=True).strip() == "git@github.com:example/loop.git"
 
@@ -247,10 +248,10 @@ def test_https_review_dispatch_and_harvest(https_repo, report):
     assert result.returncode == 0, result.stderr
     assert (repo / "label").read_text() == "ai:ready-for-human", result.stderr
     assert "shell_environment_policy.set" not in (repo / "reviewer-argv.json").read_text()
-    # One initial probe, two dispatch fetches and one harvest freshness fetch.
+    # Probe, two dispatch fetches, harvest freshness, then ready PR refresh.
     assert (repo / "transport").read_text().splitlines() == [
         "https://github.com/example/loop.git"
-    ] * 4
+    ] * 5
 
 
 @pytest.mark.real_gh_helper

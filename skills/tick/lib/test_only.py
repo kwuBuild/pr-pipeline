@@ -433,6 +433,7 @@ def test_tick_body_harvests_globally_and_scopes_every_dispatch_stage() -> None:
         listed=(("issue", 5), ("pr", 7)),
         items=(("issue", 5), ("pr", 9), ("pr", 7)),
     )
+    pairs = {n: tick._ReadyPair(str(n) * 40, "main", "b" * 40) for n in (9, 7)}
     order: list[str] = []
     stale_ref = pipeline.InFlightRef(kind="pr", number=44, label=pipeline.LABEL_REVIEWING)
     with mock.patch("tick._surface_retained_scratch_dirs"), \
@@ -444,6 +445,7 @@ def test_tick_body_harvests_globally_and_scopes_every_dispatch_stage() -> None:
          mock.patch("tick.harvest_fixers", return_value=True) as hf, \
          mock.patch("tick.read_authoritative_in_flight_labels", return_value=[stale_ref]), \
          mock.patch("tick._reconcile_stale_in_flight_labels") as stale, \
+         mock.patch("tick._refresh_ready", side_effect=pairs.values()) as refresh, \
          mock.patch("tick.dispatch_reviewers", side_effect=lambda **_: order.append("review")) as dr, \
          mock.patch("tick.dispatch_implementers", side_effect=lambda **_: order.append("implement")) as di, \
          mock.patch("tick.dispatch_fixers", side_effect=lambda **_: order.append("fix")) as df, \
@@ -461,11 +463,12 @@ def test_tick_body_harvests_globally_and_scopes_every_dispatch_stage() -> None:
     assert hi.call_args.args[1] is None
     assert hf.call_args.args[1] is None
     assert stale.call_args.args[0] == [{"kind": "pr", "number": 44, "label": "ai:reviewing"}]
+    assert [call.args[0] for call in refresh.call_args_list] == [9, 7]
     assert order == ["review", "implement", "fix"]
     for dispatcher in (dr, di, df):
         assert dispatcher.call_args.kwargs["target"] is None
         assert dispatcher.call_args.kwargs["only"] == scope.items
-    observe.assert_called_once_with(scope, feedback=None)
+    observe.assert_called_once_with(scope, feedback=None, checked=pairs)
     assert post.call_args.kwargs["only_state"] is observe.return_value
     assert "actionable" in outcome.cadence.reason
 
@@ -499,6 +502,7 @@ def test_tick_body_list_scope_respects_the_installed_guidance_gate(
          mock.patch("tick.harvest_implementers", return_value=True), \
          mock.patch("tick.harvest_fixers", return_value=True), \
          mock.patch("tick.read_authoritative_in_flight_labels", return_value=[]), \
+         mock.patch("tick._refresh_ready_queue") as refresh, \
          mock.patch("tick.dispatch_reviewers") as dr, \
          mock.patch("tick.dispatch_implementers") as di, \
          mock.patch("tick.dispatch_fixers") as df, \
@@ -508,6 +512,7 @@ def test_tick_body_list_scope_respects_the_installed_guidance_gate(
         outcome = tick._run_tick_body(log, None, "claude", only=scope.listed)
 
     assert outcome.exit_code == 2
+    refresh.assert_not_called()
     dr.assert_not_called()
     df.assert_not_called()
     di.assert_called_once()
@@ -603,13 +608,14 @@ def test_observe_only_state_is_tri_state_over_the_resolved_items() -> None:
     payloads = {
         ("issue", "5"): {"state": "OPEN", "labels": [{"name": "ai:implementing"}],
                          "author": {"login": TRUSTED_AUTHOR}},
-        ("pr", "9"): {"state": "OPEN", "labels": [{"name": "ai:implemented"}]},
+        ("pr", "9"): {"state": "OPEN", "labels": [{"name": "ai:implemented"}], "number": 9,
+                      "headRefOid": "a" * 40, "baseRefName": "main", "baseRefOid": "b" * 40},
     }
     with mock.patch("tick.gh_json", side_effect=lambda *a, **_k: payloads[(a[0], a[2])]) as reads, \
          mock.patch("tick._resolve_stage_targets") as resolve:
         busy = tick._observe_only_state(scope)
         payloads[("pr", "9")]["labels"] = [{"name": "ai:ready-for-human"}]
-        drained = tick._observe_only_state(scope)
+        drained = tick._observe_only_state(scope, checked={9: tick._ReadyPair("a" * 40, "main", "b" * 40)})
         reads.side_effect = subprocess.CalledProcessError(1, ["gh"])
         unknown = tick._observe_only_state(scope)
 
@@ -738,10 +744,12 @@ def test_observe_only_state_reports_settled_list_as_terminal(labels, settled) ->
         if names == ["CLOSED"]:
             return {"state": "CLOSED", "labels": [], "author": {"login": TRUSTED_AUTHOR}}
         return {"state": "OPEN", "labels": [{"name": name} for name in names],
+                "number": int(number), "headRefOid": "a" * 40, "baseRefName": "main", "baseRefOid": "b" * 40,
                 "author": {"login": TRUSTED_AUTHOR}}
 
     with mock.patch("tick.gh_json", side_effect=view):
-        state = tick._observe_only_state(scope)
+        pair = tick._ReadyPair("a" * 40, "main", "b" * 40)
+        state = tick._observe_only_state(scope, checked={7: pair, 9: pair})
 
     assert state.terminal is settled
     assert state.actionable is False

@@ -214,6 +214,12 @@ HEAD, which is the pinned commit). If the live head differs from the pinned `hea
 the review is discarded and re-dispatched rather than promoting a head the reviewer
 never saw.
 
+Even a current review can cover a head that conflicts with its target.
+The [merge check](../../skills/tick/README.md#merge-conflicts) gates promotion
+and rechecks ready PRs. When a fixer receives an unmerged index, the controller
+adds read-only Git commands for inspecting the stages and computing the index
+digest. These commands do not count as operator verification grants.
+
 ## Reviewer preflight
 
 Run [preflight](../../skills/tick/SKILL.md#run-procedure) on the dispatch

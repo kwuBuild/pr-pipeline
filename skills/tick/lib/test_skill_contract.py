@@ -145,7 +145,7 @@ _PROMPT_RENDER_VARIABLES: dict[str, dict[str, object]] = {
     },
     "fixer": {
         "base_ref": "main", "base_sha": "b" * 40,
-        "head_sha": "a" * 40, "staged_tree": "c" * 40,
+        "head_sha": "a" * 40, "staging_instructions": "Check staged input.",
         "target_remote": "upstream",
         "verification_context": "Operator grants are configured.",
         "pr_number": 2,

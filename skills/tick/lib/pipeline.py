@@ -1792,6 +1792,11 @@ def _approved_input_body(body: str) -> bool:
     return bool(body.strip()) and not carries_pipeline_marker(body)
 
 
+def _eligible_submission(comment: dict) -> bool:
+    return (comment.get("_input_source") != "review"
+            or comment["state"] in {"CHANGES_REQUESTED", "COMMENTED"})
+
+
 def fixer_input_comment(
     comments: object, *, trusted_author: str,
     approved_reviewers: Iterable[str] = (),
@@ -1829,7 +1834,7 @@ def fixer_input_comment(
         login = comment["author"]["login"]
         body = comment["body"]
         submitted = comment.get("_input_source") == "review"
-        if submitted and comment["state"] not in {"CHANGES_REQUESTED", "COMMENTED"}:
+        if not _eligible_submission(comment):
             continue
         if (carries_pipeline_marker(body) and login == trusted_author and not submitted
                 and not _approved_input_body(body)):
@@ -1853,7 +1858,7 @@ def fixer_input_comment(
     return None
 
 
-def fixer_input_handoff(body: str, *, kind: str = "review") -> dict:
+def fixer_input_handoff(body: str, *, kind: str = "review", allow_empty: bool = False) -> dict:
     """Pin the finding identity of a selected fixer input body.
 
     A selected pipeline report keeps its controller finding set. An approved
@@ -1862,10 +1867,26 @@ def fixer_input_handoff(body: str, *, kind: str = "review") -> dict:
     """
     lines = body.replace("\r\n", "\n").split("\n", 1)
     if kind == "review" and lines[0] == REVIEW_MARKER:
-        return review_reports.handoff(body)
+        return review_reports.handoff(body, allow_empty=allow_empty)
     if not _approved_input_body(body):
         raise ValueError("A marked comment is not an approved reviewer comment.")
     return review_reports.comment_handoff(body)
+
+
+def latest_pipeline_review(comments: list[object], *, trusted_author: str) -> str:
+    """An approved request with an optional review marker is still a separate input."""
+    marked = trusted_marker_comments(comments, REVIEW_MARKER, trusted_author=trusted_author)
+    return next((c["body"] for c in reversed(marked) if not _approved_input_body(c["body"])), "")
+
+
+def reviewed_head(body: str, head: str, base_ref: str, fix_round: str) -> bool:
+    """Only the authenticated round header binds a review to a PR head and target."""
+    lines = body.splitlines()
+    if len(lines) < 2 or lines[0] != REVIEW_MARKER:
+        return False
+    fields = lines[1].removeprefix(_ROUND_MARKER_PREFIX).split(":")
+    return (len(fields) >= 4 and all(_COMMIT_OID_RE.fullmatch(s) for s in fields[:2])
+            and lines[1] == _round_token(fields[0], fields[1], head, base_ref, fix_round))
 
 
 def approved_input_identity(comment: dict) -> str:
@@ -4588,6 +4609,21 @@ def latest_fixer_context(
     return "", ""
 
 
+def pinned_approved_input(
+    comments: list[object], source_identity: str, body_digest: str, policy: DiscussionPolicy,
+    *, for_publication: bool = False,
+) -> str:
+    """A dismissed request cannot authorize a push. It can still document a past one."""
+    for comment in comments:
+        if (isinstance(comment, dict) and comment.get("id")
+                and approved_input_identity(comment) == source_identity
+                and review_reports.digest(comment["body"]) == body_digest
+                and (not for_publication or _eligible_submission(comment))
+                and policy.allows_text(comment)):
+            return comment["body"]
+    return ""
+
+
 def fixer_original_review(
     comments: list[object], fixer_summary: str, *, trusted_author: str,
     approved_reviewers: Sequence[str] = (),
@@ -4618,15 +4654,10 @@ def fixer_original_review(
         return ""
     policy = DiscussionPolicy(trusted_author, approved_reviewers)
     if source_identity:
-        for comment in comments:
-            if (comment.get("id") and approved_input_identity(comment) == source_identity
-                    and hashlib.sha256(comment["body"].encode()).hexdigest() == match[1]):
-                try:
-                    if policy.allows_text(comment):
-                        return comment["body"]
-                except ValueError:
-                    return ""
-        return ""
+        try:
+            return pinned_approved_input(comments, source_identity, match[1], policy)
+        except ValueError:
+            return ""
     for comment in trusted_marker_comments(
         comments, REVIEW_MARKER, trusted_author=trusted_author,
     ):
@@ -5206,6 +5237,14 @@ def _decide_fixer_report(
     metadata, rest = header.split("\n\n", 1)
     header = (metadata + "\n" + fixer_reports.COMMENT_MARKER
               + f"\n<!-- pr-pipeline:fix-dispatch {dispatch_digest} -->\n\n" + rest)
+    has_conflict = review_reports.valid_handoff(review_handoff) and "conflict" in review_handoff
+    if has_conflict:
+        replay_marker = fixer_reports.CONFLICT_MARKER.format(dispatch_digest)
+        header = header.replace("\n\n", f"\n{replay_marker}\n\n", 1)
+        conflict = review_handoff["conflict"]
+        header += ("\n\nController detected a merge conflict. The numbered paths match "
+                   "the `:merge:N` responses below.\n\n    "
+                   + review_reports.neutralize(json.dumps(conflict)))
     # Keep the complete rendering for evidence even when the publication bound
     # requires a small human-decision notice instead. Never retry code for prose.
     rendered = fixer_reports.render(report, header) if report else ""
@@ -5219,6 +5258,8 @@ def _decide_fixer_report(
             review_sha256=review_sha256,
             approved_input_sha256=approved_input_sha256,
         )
+        if has_conflict:
+            body = body.replace("\n\n", f"\n{replay_marker}\n\n", 1)
     else:
         body = rendered
     if action == "recheck" and controlled:
@@ -5529,7 +5570,8 @@ def valid_marker_observation(
         stage not in {"implement", "fix"}
         or (stage == "fix" and "report_protocol_version" not in obj)
         or not isinstance(publication, dict)
-        or set(publication) != {"repo", "remote", "branch", "tree"}
+        or set(publication) not in ({"repo", "remote", "branch", "tree"},
+                                    {"repo", "remote", "branch", "index"})
         or not all(isinstance(value, str) and value for value in publication.values())
     ):
         return False
@@ -5589,6 +5631,14 @@ def valid_marker_observation(
         if stage != "fix" or not review_reports.valid_handoff(obj["review_handoff"]):
             return False
         if obj.get("review_sha256") != obj["review_handoff"]["comment_sha256"]:
+            return False
+
+    conflict = obj.get("review_handoff", {}).get("conflict")
+    if conflict or (controlled and "index" in publication):
+        if (not controlled or stage != "fix" or not conflict
+                or ("review_refs" in conflict) != ("approved_input_sha256" in obj)
+                or not _COMMIT_OID_RE.fullmatch(publication.get("index", ""))
+                or any(conflict[key] != obj[key] for key in ("base_ref", "base_sha", "head_sha"))):
             return False
 
     # Implementer launch policy is one optional snapshot. Old markers omit it;

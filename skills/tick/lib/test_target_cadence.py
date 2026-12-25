@@ -31,7 +31,7 @@ def target_reads(monkeypatch):
 def test_terminal_target_precedes_unrelated_occupancy(target_reads, label):
     items, _ = target_reads
     items[("pr", 7)] = item(label)
-    state = tick._observe_target_state(("pr", 7))
+    state = tick._observe_target_state(("pr", 7), checked={7: tick._ReadyPair("a" * 40, "main", "b" * 40)})
     decision = pipeline.compute_next_wake(
         in_flight_count=2, at_capacity=True, target_state=state,
     )
@@ -67,7 +67,7 @@ def test_issue_handoff_follows_terminal_closing_pr(target_reads):
     items[("issue", 7)] = item()
     items[("pr", 8)] = item("ai:ready-for-human", number=8)
     references.append(reference(8))
-    observed = tick._observe_target_state(("issue", 7))
+    observed = tick._observe_target_state(("issue", 7), checked={8: tick._ReadyPair("a" * 40, "main", "b" * 40)})
     assert observed.terminal and observed.actionable is False
     assert "issue #7" in observed.description and "pr #8" in observed.description
     assert "ai:ready-for-human" in observed.description
@@ -85,7 +85,8 @@ def test_issue_does_not_finish_with_an_unfinished_stage(target_reads, issue_labe
     items[("issue", 7)] = item(issue_label)
     items[("pr", 8)] = item(pr_label, number=8)
     references.append(reference(8))
-    assert not tick._observe_target_state(("issue", 7)).terminal
+    pair = tick._ReadyPair("a" * 40, "main", "b" * 40)
+    assert not tick._observe_target_state(("issue", 7), checked={8: pair}).terminal
 
 
 @pytest.mark.parametrize("payload", [
@@ -267,12 +268,12 @@ def test_issue_handoff_revalidates_selected_pr_state(target_reads, monkeypatch, 
 
     def changing_read(entity, command, number, *args):
         payload = read(entity, command, number, *args)
-        if entity == "pr" and "labels,state" in args:
+        if entity == "pr" and any(arg.startswith("labels,state") for arg in args):
             return {**payload, "state": observed_state}
         return payload
 
     monkeypatch.setattr(tick, "gh_json", changing_read)
-    observed = tick._observe_target_state(("issue", 7))
+    observed = tick._observe_target_state(("issue", 7), checked={8: tick._ReadyPair("a" * 40, "main", "b" * 40)})
     assert not observed.terminal
     assert observed.actionable is None
 
@@ -282,6 +283,7 @@ def test_issue_handoff_revalidates_selected_pr_state(target_reads, monkeypatch, 
 
 def item(label=None, *, number=7, state="OPEN"):
     return {"number": number, "state": state, "author": {"login": "test-owner"},
+            "headRefOid": "a" * 40, "baseRefName": "main", "baseRefOid": "b" * 40,
             "labels": [] if label is None else [{"name": label}]}
 
 

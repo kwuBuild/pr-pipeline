@@ -776,6 +776,29 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
   failure logs its cause as a dispatch `skip` and retains the pickup label for
   retry. See the [governing-context contract](README.md#governing-context-the-fixer-is-handed)
   for source selection, pagination, attribution and excerpt budgets
+- For [merge conflicts](README.md#merge-conflicts), look for `merge_conflict`
+  in the tick log and inspect `.tick-state/mergeability/pr-N.json` under the
+  worktree root. The record identifies the PR head, target branch and tip.
+  `merge_check_retry` means the controller could not confirm the inputs or
+  result. Check Git access, local objects and support for
+  `git merge-tree --write-tree`. A fetch or worktree failure during initial
+  fixer setup follows the setup escalation path.
+- If an open ready target stays active, compare the PR number, head, base
+  branch and tip in the merge record with the current PR. A mismatch needs
+  another tick. For a confirmed conflict, look for `escalation_comment_retry`
+  or a failed label edit. The loop retries the transition before it can stop.
+- If setup stopped before the fixer ran, inspect the
+  [publication record](README.md#rewrite-authority-and-recovery).
+  Only `unstarted` proves that setup failed before launch. Preserve a
+  `pending` record even when it has no candidate. For an approved conflict
+  request, check both the comment and submitted review history for the
+  pinned source. A failed history read retains the result for retry.
+- For a conflicted squash, compare `review_handoff.conflict.paths` in
+  `dispatch.json` with the numbered responses. Before resolution,
+  `git ls-files --stage -z | git hash-object --stdin` gives the
+  `publication.index` digest. This dispatch has no `publication.tree`
+  because the original index was unmerged. Preserve the marker and evidence on
+  failure. A manually rewritten head cannot reuse a stale revision report.
 - New fixer reports: inspect `report_protocol_version`, `report_transport`,
   `review_handoff`, and `review_sha256` in the marker, then `result.json`,
   `fix-rendered.md` and `fix-manifest.json` in scratch or `.harvest-evidence/`.

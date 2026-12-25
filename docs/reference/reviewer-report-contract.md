@@ -110,6 +110,12 @@ exact published-comment digest in `review_handoff`. The complete report enters
 the fixer prompt unchanged. Re-review receives the exact originating report and
 the same snapshot, with explicit carry-forward rather than prose matching.
 
+For a [merge conflict](../../skills/tick/README.md#merge-conflicts), the
+controller keeps the original review identity and digest. It appends
+`:merge:N` references to the dispatch snapshot, including when the review
+has no findings. The controller records the ordered paths separately from
+reviewer IDs. The reviewer checks each response against the final PR.
+
 Historical comments use the shared authenticated-author predicate from #32.
 The adapter preserves their original text and assigns ordinal `F1`, `F2`, ...
 IDs only when the controller's historical one-line format is unambiguous.

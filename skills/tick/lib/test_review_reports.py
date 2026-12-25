@@ -748,6 +748,9 @@ from pathlib import Path
 root = Path(os.environ["LOOP_TEST_ROOT"])
 a = sys.argv[1:]
 reports = json.loads((root / "reports.json").read_text())
+work = root / ".claude/worktrees/pr-7"
+if os.environ.get("BLOCK_PROMPT") and work.is_dir():
+    (work / "prompt.txt").mkdir(exist_ok=True)
 takeover = root / "review-takeover"
 if a[:2] == ["pr", "view"] and takeover.exists():
     when = takeover.read_text()
@@ -761,6 +764,8 @@ if a[:2] == ["pr", "comment"]:
         sys.exit(1)
     reports.append(Path(a[a.index("--body-file") + 1]).read_text())
     (root / "reports.json").write_text(json.dumps(reports))
+    if os.environ.get("LOSE_RESPONSE"):
+        sys.exit(1)
     print("https://example.invalid/comment/" + str(len(reports)))
     sys.exit(0)
 if a[:2] == ["pr", "edit"] and (root / "fail-label").exists():

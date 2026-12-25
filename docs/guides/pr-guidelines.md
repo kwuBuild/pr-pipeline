@@ -563,7 +563,7 @@ issue at `ai:available` before the second command runs.
 | Label | Meaning | What happens next |
 |---|---|---|
 | `ai:implemented` | PR opened, awaiting review | Reviewer looks at it |
-| `ai:changes-requested` | Review found issues | Author pushes fixes |
+| `ai:changes-requested` | Review found issues or the controller confirmed a conflict | Author or dispatched fixer prepares a revision |
 | `ai:revised` | Revision reported, awaiting re-review | Reviewer looks again |
 | `ai:ready-for-human` | Passed AI review | Owner follows the [squash-merge policy](commit-guidelines.md#default-history-shape) |
 
@@ -620,7 +620,8 @@ Automation transitions (driven by the tick, not by a human):
 
 ```
 pr:ai:implemented / ai:revised ──[dispatch reviewer]──▶ pr:ai:reviewing
-pr:ai:reviewing ──[verdict ready_for_human]──▶ pr:ai:ready-for-human
+pr:ai:reviewing ──[verdict ready_for_human and clean merge]──▶ pr:ai:ready-for-human
+pr:ai:reviewing / ai:ready-for-human ──[confirmed merge conflict below limit]──▶ pr:ai:changes-requested
 pr:ai:reviewing ──[verdict changes_requested]──▶ pr:ai:changes-requested
 pr:ai:reviewing ──[changes_requested at iteration cap]──▶ pr:ai:max-iterations
 pr:ai:changes-requested / ai:needs-human-decision ──[fixer admission at limit]──▶ pr:ai:max-iterations
@@ -628,6 +629,9 @@ pr:ai:changes-requested ──[dispatch fixer]──▶ pr:ai:fixing
 pr:ai:fixing ──[revision reported]──▶ pr:ai:revised
 any ──[scope/design question]──▶ ai:needs-human-decision
 ```
+
+See [merge conflicts](../../skills/tick/README.md#merge-conflicts) for target
+scope, rewrite authority and independent re-review.
 
 ### Transitions
 

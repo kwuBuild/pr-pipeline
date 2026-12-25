@@ -55,30 +55,48 @@ def conflicts_with_legacy(root: str, marker: dict) -> bool:
     return True
 
 
-def matches_fixer_handoff(root: str, number: int, head: str, fix_round: str, review: str) -> bool:
-    """Match the authenticated recheck to the dispatch that survives scratch cleanup."""
+def fixer_handoff(root: str, number: int, head: str, fix_round: str, review: str,
+                  *, retry_review: str = "", retry_approved: dict | None = None) -> dict | None:
+    """Return the pinned snapshot only for the authenticated recheck and exact head."""
     path = dispatch_path(root, {"stage": "fix", "pr_number": number})
     try:
         path.lstat()
         state = read(path)
     except FileNotFoundError:
-        return True  # No local controlled dispatch. Keep legacy and manual review behavior.
-    except OSError:
-        return False
+        return None  # No local controlled dispatch. Keep legacy and manual review behavior.
+    except OSError as exc:
+        raise Refused("Cannot read the previous fixer handoff.") from exc
     marker = state.get("dispatch") if isinstance(state, dict) else None
+    # Only dispatch can retry a proven launch failure. A pending receipt
+    # alone could also belong to a completed no-change fix or a lost result.
+    if retry_review and isinstance(marker, dict) and state.get("status") == "unstarted":
+        digest = pipeline.review_reports.digest
+        selected = retry_approved["body"] if retry_approved else retry_review
+        source = pipeline.approved_input_identity(retry_approved) if retry_approved else None
+        if (state == _unstarted_record(marker, retry_review)
+                and "publication" in marker
+                and pipeline.valid_marker({**marker, "state": "launching"}, expected_pr=number, expected_stage="fix")
+                and marker["head_sha"] == head
+                and pipeline.reviewed_head(retry_review, head, marker["base_ref"], fix_round)
+                and marker["review_sha256"] == digest(selected)
+                and marker.get("approved_input_sha256") == source):
+            return None
+        raise Refused("Unstarted fixer inputs differ from the current review.")
     if (not isinstance(marker, dict) or marker.get("stage") != "fix"
             or marker.get("pr_number") != number or not review
-            or marker.get("review_sha256") != pipeline.review_reports.digest(review)):
-        return False
-    dispatch_id = marker.get("dispatch_id")
-    if not isinstance(dispatch_id, str) or not dispatch_id:
-        return False
-    token = pipeline.review_reports.digest(dispatch_id)
-    if state.get("status") == "published":
-        return head == state.get("candidate") and fix_round == f"changed:{token}"
+            or marker.get("review_sha256") != pipeline.review_reports.digest(review)
+            or not pipeline.review_reports.valid_handoff(marker.get("review_handoff"))
+            or marker["review_handoff"]["comment_sha256"] != marker["review_sha256"]
+            or not isinstance(marker.get("dispatch_id"), str) or not marker["dispatch_id"]):
+        raise Refused("Missing or inconsistent prior fixer evidence.")
+    token = pipeline.review_reports.digest(marker["dispatch_id"])
     # A no-change fix leaves the original head and the pending receipt intact.
-    return (state.get("status") == "pending" and state.get("candidate") == ""
-            and head == marker.get("head_sha") and fix_round == token)
+    if ((state.get("status") == "published" and head == state.get("candidate")
+         and fix_round == f"changed:{token}")
+            or (state.get("status") == "pending" and state.get("candidate") == ""
+                and head == marker.get("head_sha") and fix_round == token)):
+        return marker["review_handoff"]
+    raise Refused("Prior fixer report does not match the current head and round.")
 
 
 def owner_path(root: str, number: int) -> Path:
@@ -139,11 +157,27 @@ def matches_issue_check(root: str, marker: dict) -> bool:
     return canonical(read(dispatch_path(root, marker))) == canonical(_issue_check_record(marker))
 
 
+def _pending_record(marker: dict) -> dict:
+    return {"dispatch": binding(marker), "status": "pending", "candidate": ""}
+
+
 def pin(root: str, marker: dict) -> None:
     """Store the immutable launch contract outside the writer worktree."""
-    write(dispatch_path(root, marker), {
-        "dispatch": binding(marker), "status": "pending", "candidate": "",
-    })
+    write(dispatch_path(root, marker), _pending_record(marker))
+
+
+def _unstarted_record(marker: dict, review: str) -> dict:
+    return {"dispatch": binding(marker), "status": "unstarted", "candidate": "",
+            "pipeline_review_sha256": pipeline.review_reports.digest(review)}
+
+
+def record_unstarted_fixer(root: str, marker: dict, review: str) -> None:
+    """The launcher knows no child started. Never downgrade a different receipt."""
+    path = dispatch_path(root, marker)
+    canonical = pipeline.review_reports.canonical
+    if canonical(read(path)) != canonical(_pending_record(marker)):
+        raise Refused("Cannot confirm the unstarted fixer dispatch.")
+    write(path, _unstarted_record(marker, review))
 
 
 class Refused(ValueError):
@@ -361,12 +395,19 @@ class Publisher:
         if (not subject.strip() or "\n" in subject or not what.startswith("What:\n")
                 or not what[6:].strip() or not why.strip()):
             raise Refused("A complete subject and nonempty What: and Why: sections are required.")
+        if "index" in self.marker["publication"]:
+            if self.git("-C", self.work, "ls-files", "--unmerged"):
+                raise Refused("The fixer left unmerged entries in the index.")
+            try:
+                self.git("-C", self.work, "diff", "--check", self.base, candidate, "--")
+            except subprocess.CalledProcessError:
+                raise Refused("Check the resolution for leftover conflict markers or whitespace errors.") from None
         tree = self.git("-C", self.work, "write-tree")
         if (not headers.startswith("tree " + tree + "\n")
                 or tree == self.git("rev-parse", self.base + "^{tree}")
                 or self.git("-C", self.work, "diff", "--name-only", "HEAD", "--")):
             raise Refused("Local tree is dirty or empty. Verify the complete PR diff.")
-        if not self.create and tree == self.marker["publication"]["tree"]:
+        if not self.create and tree == self.marker["publication"].get("tree"):
             # A new parent or timestamp alone does not address a finding.
             original = self.git("--no-replace-objects", "cat-file", "commit", self.original)
             if message.split() == original.partition("\n\n")[2].split():
@@ -374,7 +415,7 @@ class Publisher:
 
     def unchanged(self) -> None:
         """A no-change run must leave the pre-staged PR exactly as supplied."""
-        if (self.state["status"] != "pending"
+        if ("index" in self.marker["publication"] or self.state["status"] != "pending"
                 or self.git("-C", self.work, "rev-parse", "HEAD") != self.base
                 or self.git("-C", self.work, "write-tree") != self.marker["publication"]["tree"]
                 or self.git("-C", self.work, "diff", "--name-only", "--")):

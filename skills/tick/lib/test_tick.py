@@ -12810,7 +12810,7 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     side_effect_order: list[str] = []
     tick_log.log.side_effect = lambda **_kwargs: side_effect_order.append("log")
 
-    with mock.patch("tick.pipeline.harvest_review") as harvest_review:
+    with mock.patch("tick._merge_paths", return_value=[]) as merge, mock.patch("tick.pipeline.harvest_review") as harvest_review:
         harvest_review.return_value = {
             "action": "promote",
             "label": "ai:ready-for-human",
@@ -12848,6 +12848,7 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     assert call_kwargs["current_head"] == "def456"
     assert call_kwargs["pre_label"] == "ai:implemented"
 
+    merge.assert_called_once_with(str(wt_dir), "abc123", "def456")
     # Comment posted via gh pr comment
     gh_mock.assert_any_call(
         "pr", "comment", "42", "--body-file", mock.ANY,
@@ -19079,7 +19080,7 @@ def test_run_tick_body_does_not_mutate_a_markerless_issue_with_an_open_pr(
         return {"labels": [{"name": "ai:implementing"}]}
 
     with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch("tick.gh") as gh_mock:
+        with mock.patch("tick.gh") as gh_mock, mock.patch("tick.gh_text", return_value=""):
             with mock.patch("tick.gh_json", side_effect=fake_gh_json):
                 with mock.patch("tick.harvest_reviewers", return_value=True):
                     with mock.patch("tick.harvest_implementers", return_value=True):

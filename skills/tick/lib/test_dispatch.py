@@ -135,7 +135,7 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
     }
     hr.assert_called_once_with(None, ("pr", 551), max_iterations=5)
     hi.assert_called_once_with(None, ("issue", 462), **cooldown)
-    hf.assert_called_once_with(None, ("pr", 551), confirmations=mock.ANY, **cooldown)
+    hf.assert_called_once_with(None, ("pr", 551), confirmations=mock.ANY, approved_reviewers=(), **cooldown)
     assert isinstance(hf.call_args.kwargs["confirmations"], _FixerConfirmations)
     assert dr.call_args.kwargs == {
         "tick_log": None,

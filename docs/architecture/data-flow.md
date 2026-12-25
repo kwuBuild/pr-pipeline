@@ -58,7 +58,8 @@ Each worktree contains pipeline state files:
 │                      #  base_tip_sha (review only: base tip freshness anchor;
 │                      #  base_sha is then the merge-base diff anchor),
 │                      #  fix_round (review only, after a controlled fix or no-change),
-│                      #  publication (new writers only, target, branch and tree),
+│                      #  publication (new writers only, target, branch and tree
+│                      #  or a conflicted fixer's index digest),
 │                      #  review_sha256 (fix only: originating review fingerprint)}
 ├── completion.json    # Reviewer-only wrapper exit proof and HARVEST gate
 │                      # Protocol 2 records capture and validity separately
@@ -152,8 +153,12 @@ The optional `review_sha256` is fix-only and must also be a
 lowercase 64-hex fingerprint; it pins the review handed to that fixer.
 `approved_input_sha256`, when present, is fix-only, lowercase 64-hex, and requires
 an approved-comment handoff (version 3). It pins the GraphQL source identity
-independently of body text. Harvest preserves it in the controller header;
-re-review resolves that exact source and body. See the authoritative
+independently of body text. For an approved request with a
+[merge conflict](../../skills/tick/README.md#merge-conflicts), the marker must
+carry that source pin. The conflict snapshot also pins the accompanying
+pipeline review and its findings. Harvest checks both inputs before the first
+push and preserves the source pin in the controller header. Re-review
+resolves that exact source and body. See the authoritative
 [selection and round rules](../../skills/tick/README.md#comment-trust-and-incomplete-history).
 An invalid marker is treated as marker-less, and marker absence is
 never evidence: reconciliation **retains** the `ai:reviewing` label and takes no
