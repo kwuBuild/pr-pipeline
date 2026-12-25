@@ -48,6 +48,7 @@ for delivery status.
 - [Interactive planning decision](decisions/2026/12/interactive-planning.md) explains why the operator controls starts.
 - [Mission Control](designs/2026/11/mission-control/design.md) describes the monitor and Goals views.
   Its [component inventory](designs/2026/11/mission-control/components.md) defines data sources and display rules.
+- [Mission Control visual language decision](decisions/2026/12/mission-control-visual-language.md) explains the two Goals drawings and the color rule.
 
 ## Read trial records
 

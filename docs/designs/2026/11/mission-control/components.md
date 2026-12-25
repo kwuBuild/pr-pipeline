@@ -15,8 +15,7 @@ See [monitor work](https://github.com/kwuBuild/pr-pipeline/issues/147) for depen
 
 The cut list in section 7 names the early design mockups (`Main`,
 `InstrumentPanel`) where each removed element appeared. Those mockups are not in
-the repository. The [monitor](mockup.html) and
-[Goals](goals-mockup.html) mockups are visual samples only.
+the repository. The [sample page](mockup.html) is a visual sample only.
 Use the component contracts here for semantics and accessibility.
 
 ## Purpose and scope
@@ -88,24 +87,25 @@ section 4.2, row 4, or toward Parked items (C12).
 | 9 | What just happened across the pipeline? | Situational awareness without a terminal. | Event feed (C13) |
 | 10 | Which provider cooldowns were recorded? | Shows observed provider constraints without predicting a queued item's eligibility. | Cooldown banner (C14) |
 | 11 | What did a task cost and how long did it take? | Spend awareness. | Cost and duration readout (S10) |
-| 12 | How far has each Goal progressed? What can start, what blocks it and what needs me? | Connects the plan to the tasks at each station. | Goals board (G1), Goal and item details (G2, G3), Plan map (G4), Goal filter (G5) |
+| 12 | How far has each Goal progressed? What can start, what blocks it and what needs me? | Connects the plan to the tasks at each station. | Goals drawing (G6), Goal and item details (G2, G3) |
 
 ## 2. Information architecture
 
 The design document owns the page order
 ([Page layout](design.md#page-layout)). This section maps each
-component to a region of that layout. The three work views share one page.
+component to a region of that layout. The two views share one page.
 
 | Design region | Components |
 |---|---|
-| Toolbar | Header and scope bar (C1), Loop status (C2), Freshness stamp (S9). In #176, links to Goals, Plan map and Pipeline mark the current view with `aria-current`. |
-| Large title and summary | Summary counters (C5), written as one sentence |
-| Alarm strip | Alarm strip (C3) above all three work views. |
-| Work views | Pipeline map (C7) with Stage stations (S6) and Task tokens (S2). Selecting a station opens its Task list (C8). The Goals view adds the Goal filter (G5) and two alternative views, the Goals board (G1) and Plan map (G4). |
-| Running on this machine, and Your turn | Running here (C6), including Unattributed in-flight items (C11) as "Custody unknown" rows; Your turn list (C4) |
+| Header | Header and scope bar (C1), Loop status (C2), Freshness stamp (S9), Summary counters (C5), search (G7). Links to Goals and Pipeline mark the current view with `aria-current`. |
+| Alarm strip | Alarm strip (C3) above both views. |
+| Work | Pipeline map (C7) with Stage stations (S6) and Task tokens (S2), or the Goals drawing (G6) with the backlog control (G8) |
+| Your turn | Your turn list (C4), including Planned issues and the Blocked issues that wait behind them |
+| Agents working | Running here (C6), including Unattributed in-flight items (C11) as "Custody unknown" rows |
+| Done | Issues closed as completed in the last 24 hours (G9) |
 | Recent events | Event feed (C13), Cooldown banner (C14) |
-| Source health | Source health (C15), Parked items (C12) |
-| On selection | Task detail (C10), Goal detail (G2) or item detail (G3) in a sheet over the current view |
+| Sources | Source health (C15), Parked items (C12) |
+| On selection | Task detail (C10), Goal detail (G2) or item detail (G3) in a panel at the bottom of the window |
 
 "The machinery is broken" (an alarm) and "it is your turn" need different
 responses, so the Alarm strip and the Your turn list stay separate regions.
@@ -149,7 +149,7 @@ already runs.
 | S3 | Time-ago label | How long ago did this happen? | Event `ts`; heartbeat mtime; marker `start_time` (epoch, set at spawn); server read time | under 1 min; minutes; hours; days; unknown (no timestamp); clock skew (future time, show absolute) | Focus or hover shows absolute local time | 1 | Use `<time datetime>`. Update text at most every 30 s. Never announce updates. |
 | S4 | Deadline meter | How long until the tick treats this engine as hung? | Marker `deadline` (epoch) and `start_time`. Defaults: implement, fix and review 3600 s (`*_timeout_seconds`) | within deadline; under 20 % left; overdue (shared classification `hung`); lease (`state: launching`, no PID); no marker (hidden) | None | 1 | Text such as "18 min left of 60". Meter has `role="meter"` and `aria-valuetext`. |
 | S5 | Activity bar | Has the engine produced output recently? | Engine snapshot `progress_at` when `progress_source` is `heartbeat`, sampled every 5 s and held in memory only. All three stages. A marker without `stall_seconds` uses the default thresholds. | output seen in interval; no output in interval; no data (before server start or sample gap); not applicable (shared progress source `none`: no heartbeat and no usable `start_time`); unreadable | None | 1 | Text equivalent such as "Output in 9 of the last 15 min; last 2 min ago". "No data" must differ from "no output". Binary per interval only; no counts exist (GAP 3). |
-| S6 | Stage station | How many tasks are at this stage? | Label counts from the GitHub read, mapped by section 4.2 | empty; has tasks; has an alarm task (alarm border; every alarm token, including Attention, uses the alarm marker); crowded (more tasks than the token preview shows: "+N more"); selected; unavailable (GitHub read failed) | Activate, or activate "+N more", to open the Task list for this station. The token preview follows the design document ("Crowded stations"). | 1 | A button with a full name such as "Queued: 7 tasks, 2 shown" or "Reviewing: 2 tasks, 1 alarm". The selected station has `aria-pressed="true"`. |
+| S6 | Stage station | How many tasks are at this stage? | Label counts from the GitHub read, mapped by section 4.2 | empty; has tasks; has an alarm task (every alarm token, including Attention, uses the alarm marker); crowded (more tasks than the token preview shows: "+N more"); unavailable (GitHub read failed) | Activate a token to open its detail. Activate "+N more" to open the Task list for this station. The token preview follows the design document ("Crowded stations"). | 1 | A list item with a full name such as "Queued: 7 tasks, 2 shown" or "Reviewing: 2 tasks, 1 alarm". |
 | S7 | Label chip | Which exact label does GitHub show? | GitHub `labels[].name` starting with `ai:`; vocabulary from `labels.py vocabulary` | known workflow label; hold label; unknown `ai:` label; vocabulary unavailable | None | 1 | The visible text is the exact label name. |
 | S8 | Engine badge | Which engine and model run this stage? | Marker `engine` (`claude`, `claude-ds`, `codex`) and `stage`; `launch` event `details.model` and `details.effort` | known; model unknown (`null`); no engine | None | 1 | Text only, for example "codex reviewer, gpt-5.5". |
 | S9 | Freshness stamp | Is this data current? | Server-side time of the last successful read, per source | current; stale (older than 3 poll intervals); failed (with error class) | Activate opens Source health (C15) | 1 | Text such as "GitHub as of 14:31". Announce a change to stale or failed once, not on every poll. |
@@ -162,10 +162,10 @@ already runs.
 | C1 | Header and scope bar | Which repository and which machine am I looking at? | `skills/tick/resolve-target.sh` (the same resolver as `status.sh`); host name; S9 per source | normal; target resolution failed (resolver exits 2: whole-page error that names the cause); Python 3.11+ unavailable (warning: progress, tick logs, and vocabulary unavailable) | None | 1 | The page heading contains the repository. Permanent text: "Engines shown: this machine only". |
 | C2 | Tick outcome and loop evidence | Did the last tick succeed, and what scheduling/process evidence exists? | [`pipeline.py dispatch-scope --log-dir PATH --json`](../../../../../skills/status/SNAPSHOT.md#dispatch-scope-and-tick-evidence) supplies scope, `evidence_state`, timestamps, `tick_state`, `last_successful_tick_completion_at`, `coverage`, `cadence`, `action_counts` and source health. Use current GitHub items for waiting-work counts, `loop_process` for local identity and events for failures and stops. | see section 4.1 | Expand shows scope, source times and recorded action counts. `escalated` and `reverted` count decisions, not confirmed remote changes. | 1 | Announce outcome and activity changes separately in a polite live region. |
 | C3 | Alarm strip | Is anything stuck or broken? | The alarm rules in section 4.6 | hidden (no alarm and every source current; the strip never shows "No alarms" text); "Cannot check: <source> unavailable"; list of alarms | Each alarm names its task ID and title, and opens its Task detail or Source health. The strip lists every alarm; it is never truncated. | 1 | `role="alert"` only for a newly added alarm. The heading carries the count. |
-| C4 | Your turn list | What needs me? | Every item whose section 4.2 class is your turn, including unsupported, conflicting and parked items, grouped by stage; escalation reason from `terminal` event `details.reason` (can be `null`) | empty ("Nothing waiting for you", only when GitHub is current); unavailable; grouped list | Each item shows its ID and title. Open Task detail; open on GitHub. | 1 | Group headings name each reason in text. Ready-for-you and needs-decision are separate groups. |
+| C4 | Your turn list | What needs me? | Every item whose section 4.2 class is your turn, including unsupported, conflicting and parked items, grouped by stage. Each Planned issue ([§2.4, issue row 13][plan-state]), then the Blocked issues that wait behind one; escalation reason from `terminal` event `details.reason` (can be `null`) | empty ("Nothing waiting for you", only when GitHub is current); unavailable; grouped list | Each item shows its ID and title. Open Task detail; open on GitHub. | 1 | Group headings name each reason in text. Ready-for-you and needs-decision are separate groups. |
 | C5 | Summary counters | How much is in each bucket? | Counts from C3, C4, C6, and the issues at Queued (section 4.2, row 13) | number; unknown ("—" with the word "unknown"); stale | Activate moves focus to the section | 1 | Never show 0 for an unknown count. Accessible name such as "Alarms: unknown, GitHub unavailable". |
 | C6 | Running here | What is running on this machine, and is it producing output? | [`tick.py engine-progress --wt-root PATH --json`](../../../../../skills/status/SNAPSHOT.md#engine-progress) supplies `engines`, including per-marker classification, identity, progress, effective threshold and nested read health. Resolve PATH from the Git common directory. | see section 4.3; empty ("No engines on this machine"; the text must not say "nothing is running" because other machines are invisible) | Each row shows the task ID and title. Open Task detail; copy the worktree path (to read `stderr.log`) | 1 | A table with row headers. The progress state is text. |
-| C7 | Pipeline map | Where is all the work? | Stage counts by section 4.2 | per S6; shows the review and fix loop (`ai:changes-requested` → `ai:fixing` → `ai:revised` → `ai:reviewing`) and three ends (Ready for you, Needs decision, Round limit) | A station opens its Task list below the map. Stations keep a fixed size, so the map and its arrows never move when a count changes. | 1 | The map is a list in DOM order. Loop arrows have a text description. |
+| C7 | Pipeline map | Where is all the work? | Stage counts by section 4.2 | per S6; shows the review and fix loop (`ai:changes-requested` → `ai:fixing` → `ai:revised` → `ai:reviewing`) and three ends (Ready for you, Needs decision, Round limit) | A token opens its detail, and "+N more" opens the station's Task list. Stations keep a fixed size, so the map and its arrows never move when a count changes. | 1 | The map is a list in DOM order. Loop arrows have a text description. |
 | C8 | Task list | Where is each task, and what happened last? | Open GitHub items with an `ai:` label, with their `title`; issue-to-PR grouping from `pr_handoff` events (`issue_number`, `pr_number`) or the PR's `closingIssuesReferences` (GitHub GraphQL read); for each issue at `ai:available`, its open closing PRs from the issue's `closedByPullRequestsReferences`, which also returns unlabeled PRs and PRs from other repositories, and who added its `ai:available` label (the issue's `LABELED_EVENT` timeline items); newest event per task from `events --json` | normal; empty (no labeled open items); filtered empty; unavailable; stale | Default sort by S1 class: alarm, your turn, warning, unknown or stale, normal, waiting; within one class, by number. This order is not a queue position. Filter by station; a station's token preview uses the same order. Select opens Task detail. | 1 | Keyboard list or grid. The selected row has `aria-selected`. |
 | C9 | Task row | One task at a glance | S2 with the item title, S1 (stage and condition), S8, S3 (last output), S4, and the newest event `message` (display text only; never parsed) | union of sections 4.2 to 4.4 | Select; open on GitHub | 1 | The row reads as one sentence to a screen reader. |
 | C10 | Task detail | What is the full state of this task? | The item title (GitHub REST `title`); labels (S7); stage and condition (section 4); marker fields; the recorded failure counter `.claude/worktrees/<N>-attempts` (PR, shared by review and fix) or `.claude/worktrees/issue-<N>-attempts` (section 4.4, "Recorded failure counter"); review round count (GAP 6); cost (S10); worktree path | loading; normal; not in the current open-item snapshot (section 4.2); no retained events | Open issue or PR on GitHub; copy worktree path. | 1 | The panel heading shows the ID and the title. Focus moves to the heading on open. Escape closes the panel and returns focus to the row. |
@@ -187,7 +187,7 @@ IDs are not reused.
 
 The Goals view uses the [work region and navigation](design.md#goals-view)
 and the [shared collector](#server-boundary-applies-to-every-region).
-All three views use the same in-memory GitHub snapshot on the collector's
+Both views and both drawings use the same in-memory GitHub snapshot on the collector's
 existing schedule. Changing views, opening details and filtering are local
 operations. Keep the monitor GET-only. Link to GitHub for changes to
 labels, dependencies and issue state.
@@ -211,25 +211,34 @@ Unavailable. Gap 13 still applies to existing loops.
 | Goal membership and progress | GitHub `Issue.subIssues` for every Goal. Read open and closed children with `stateReason`, author, labels and sub-issue count. Keep the parent link. The count alone cannot supply progress. |
 | Closing PRs | For each shown open issue, including Goals, use `Issue.closedByPullRequestsReferences` for all open closing PRs and their labels. Include unlabeled PRs and PRs in other repositories. C8's retained handoffs and PR-side links cannot prove absence. |
 | Label actor | Read each issue's GraphQL `timelineItems` for `ai:available` (`LABELED_EVENT`, label, actor login and event order). Use the latest addition per [planning §5.4, D18](../planning-and-dependencies.md#54-dispatch-order-and-launch-check). Keep the actor separate from the author. Gap 13 covers PR pickup labels. |
-| Dependency links and readiness | For each shown issue, read `Issue.blockedBy` with each blocker's state and `stateReason`. For [§2.4 approval labels][plan-state], use the shared verdict from #155 ([planning §5.2](../planning-and-dependencies.md#52-dependency-check)). Preserve the verdict separately from the completeness of the edge list. The map never infers readiness from the arrows. |
+| Dependency links and readiness | For each shown issue, read `Issue.blockedBy` with each blocker's state and `stateReason`. For [§2.4 approval labels][plan-state], use the shared verdict from #155 ([planning §5.2](../planning-and-dependencies.md#52-dependency-check)). Preserve the verdict separately from the completeness of the edge list. The drawing never infers readiness from the arrows. |
+| Merge state | For each open PR that the page shows, GitHub `PullRequest.mergeable`. `CONFLICTING` shows "Don't merge yet, conflicts with" and the base branch. `UNKNOWN` or a failed read shows "Merge check unknown", never a clean result. |
+| PR facts | For each open PR that the page shows, its title, changed files, additions, deletions, the check rollup of its head commit and the Summary section of its body. [#255](https://github.com/kwuBuild/pr-pipeline/issues/255) owns the rules for the check result. |
+| Backlog | The `backlog` label on an issue or a Goal. It decides visibility only ([§2.4, Backlog][plan-state]). |
+| Loop scope | The scope of the running loop from C2. An item outside it shows "not in this loop". With no verified local loop, leave the words out. |
 
 #### Components
 
-[Planning design §2.4][plan-state] supplies the states, precedence, counts
-and section membership below. [§4.2](#42-stage-github-labels) supplies each
+[Planning design §2.4][plan-state] supplies the states, precedence and counts
+below. [§4.2](#42-stage-github-labels) supplies each
 PR's stage and class. Use [§4.7](#47-unknown-and-stale-data) for dependent
-totals and freshness and [Goal markers and counts](design.md#goal-markers-and-counts)
+totals and freshness and [Missing data](design.md#missing-data)
 for the visible examples.
 
 | ID and component | Data source and state owner | Interaction and accessibility | Unavailable presentation |
 |---|---|---|---|
-| G1 Goals board | Candidates, G2 and G3, grouped by [§2.4, Board columns and Goal sections][plan-state]. Optional sort uses existing `priority:*` labels. | Associate each count with its heading, including the separate Unknown count. Keep **No goal** after the Goal sections. | Mark the affected scope or section **Unavailable** and dependent totals unknown. Retain each known Goal's row. |
-| G2 Goal row and detail | Goal identity, labels, membership, child states and closing PRs. Use [§2.4, What counts as a Goal and Goal attention][plan-state] for nested Goals, the Proposal marker, progress and PR counts. | The row heading opens the sheet. Give the fraction a text equivalent. Show the author, attention, closing PRs, links to both maps and the [issue row 16][plan-state] entries. | Show **Unavailable** in place of progress and attention when the sub-issue read is incomplete. Name the missing input in the sheet. |
-| G3 Issue and PR tokens and detail | Child or standalone item, labels, closing PRs, label actor and shared verdict. Use [§2.4, issue state and PR counting][plan-state]. | Extend S2 and C10 with the reason, exact labels, label actor and each closing PR with its stage. List all related issues in a shared PR's sheet. | Mark an incomplete closing PR or label event read **Unavailable**. For [issue rows 10 and 12][plan-state], show the failed read with **Readiness unknown** or the unreadable blockers with **Not sure**. |
-| G4 Plan map and blocker endpoints | Goal lanes from G1, issue nodes from G2 and G3 and the `blockedBy` links. Use [§2.4, Complete reads and D19][plan-state] for endpoints. | Give nodes keyboard focus. Offer the same links in **Waits for** and **Unblocks** lists. Label outside endpoints with repository, number, title and state. | Mark the affected edge set **Unavailable**. Keep known blocker identities visible. |
-| G5 Pipeline Goal filter | G1 membership, G2 and G3 closing links and [§2.4 PR counts][plan-state] applied to C7 and C8. | Label the selector **Goal**. Offer **All goals**, named Goals and **No goal**. Announce the scope with station counts and the list. | If membership is incomplete, keep the selection and mark filtered results **Unavailable**. Allow an explicit return to the unfiltered map. |
+| G2 Goal row and detail | Goal identity, labels, membership, child states and closing PRs. Use [§2.4, What counts as a Goal and Goal attention][plan-state] for nested Goals, the Proposal marker, progress and PR counts. | The Goal's name opens the detail. Show the author, attention, closing PRs and every sub-issue with its state, including [issue row 16][plan-state] and the backlog. | Show **Unavailable** in place of progress and attention when the sub-issue read is incomplete. Name the missing input in the detail. |
+| G3 Issue and PR tokens and detail | Child or standalone item, labels, closing PRs, label actor and shared verdict. Use [§2.4, issue state and PR counting][plan-state]. | Extend S2 and C10 with the reason, exact labels, label actor and each closing PR with its stage. List all related issues in a shared PR's detail. | Mark an incomplete closing PR or label event read **Unavailable**. For [issue rows 10 and 12][plan-state], show the failed read with **Readiness unknown** or the unreadable blockers with **Not sure**. |
+| G6 Goals drawing | G2, G3 and the `blockedBy` links, in the [Simple or Architect](design.md#goals-view) drawing. Use [§2.4, Complete reads and D19][plan-state] for links. | A labelled pair of buttons with `aria-pressed` chooses the drawing. Every item is a button whose accessible name gives the number, title, state and facts. Draw the picture itself as decoration. Offer the same links in **Waits for** and **Unblocks** lists. | Mark the affected Goal or edge set **Unavailable**. Name a blocker outside the shown items by repository, number, title and state in **Waits for**. |
+| G7 Search | Numbers, titles and Goal titles from the snapshot, including the backlog | `/` moves the focus to the field. Arrow keys, Enter and Escape work as in [Search](design.md#search). Announce the number of results. | Say which part of the snapshot is missing. Never show "Nothing found" for an incomplete read. |
+| G8 Backlog control | The number of hidden Goals and issues by [§2.4, Backlog][plan-state] | One button, **Show** or **Hide**. It keeps the focus. | Show the count as unknown. |
+| G9 Done | Issues closed as `COMPLETED` in the last 24 hours, with the closing PR | Select an item to open its detail. | **Unavailable**, never an empty list |
 
-Use C10's focus and Escape behavior in both sheets. For an item from another
+G1 (Goals board), G4 (Plan map) and G5 (Pipeline Goal filter) are withdrawn
+([decision](../../../../decisions/2026/12/mission-control-visual-language.md)).
+Their IDs are not reused.
+
+Use C10's focus and Escape behavior for every detail. For an item from another
 repository, include its repository in the visible ID and accessible name.
 Show its title and state and link to its own URL. For an inaccessible item,
 show **cannot be read** beside its known identity. Local engine and event
@@ -423,7 +432,7 @@ and a failed PID probe does not prove that the process group is dead.
 | 6 | Exited without accepted completion | Classification `stale` | waiting ("the next tick reconciles current labels; requeue or escalation requires continuing workflow custody"); alarm when fresh active tick evidence is absent or the last outcome is failed/partial |
 | 7 | Stalled N min | Classification `live` and progress verdict `STALLED-Nm` | alarm (advisory: nothing is killed or relabelled) |
 | 8 | Progress unknown | Classification `live` and progress verdict `?` | unknown |
-| 9 | Last output N min ago | Classification `live`, progress source `heartbeat` | normal. This is the only state that shows recent output (the breathing light). The text never says "healthy" or "working"; `quiet-Nm` is not a health verdict (`skills/status/SKILL.md`, "Progress column"). |
+| 9 | Last output N min ago | Classification `live`, progress source `heartbeat` | normal. This is the only state that shows recent output (the breathing light). The row's text never says "healthy"; `quiet-Nm` is not a health verdict (`skills/status/SKILL.md`, "Progress column"). |
 | 10 | No output observed since launch | Classification `live`, progress source `start_time`: no heartbeat yet, so the clock runs from dispatch plus the startup grace | normal |
 | 11 | Running, no progress signal | Classification `live`, shared progress source `none`: no heartbeat and no usable `start_time`, so the helper has no clock | normal but visibly unmonitored: show only elapsed time and deadline. A marker without `stall_seconds` is not this row: it uses rows 8 to 10 with the default thresholds. |
 | 12 | Custody unknown | In-flight stage (Implementing, Reviewing or Fixing) and no local marker directory | unknown. It is never an alarm and never healthy. |
