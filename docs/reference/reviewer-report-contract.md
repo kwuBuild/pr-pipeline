@@ -17,47 +17,53 @@ discovered blocker or major findings within the task contract as well as any
 unresolved original findings.
 
 A revision-only diff helps explain what the fixer changed. It does not replace
-the full PR diff. State the scope actually examined and any material gaps in the
-report. Reuse applicable verification evidence with its tested revision and
-limits; full-PR review does not require rerunning every successful check.
-The controller supplies the full diff range and discussion context, but its
-structural report checks do not enforce review depth.
+the full PR diff. Reuse applicable evidence after checking its source, tested
+revision and limits. Run targeted probes for material gaps when permitted.
+The controller supplies the full diff range and discussion context. Its
+structural checks do not enforce review depth or prose rules.
+
+On re-review, the [reviewer prompt](../../skills/tick/lib/prompts/reviewer.txt)
+requires a disposition for every earlier finding by its exact reference, even
+when the fixer omitted it or made no change. Cite the reference in a continuing
+finding. Explain a closed finding briefly in `verification`. The schema has no
+separate disposition field.
 
 A material failure is investigated as a rule, not as one example. The
 [investigation method](../../skills/review-response-hygiene/SKILL.md#investigate-the-rule-behind-a-finding)
 defines how reviewers and fixers find related cases and valid exceptions, and how
-a re-review states the origin of a new blocker or major. This guidance adds no
-report field: `scope`, `explanation` and `evidence` carry the result. The
-controller does not check it.
+a re-review states the origin of a new blocker or major. Put the result in
+the finding's `explanation` and `evidence`.
 
 ## Report content
 
-New dispatches use `report_protocol_version: 2` and the installed
-[review schema](../../skills/tick/review-schema.json). These fields accept
-Markdown paragraphs, lists, and code blocks. There is no minimum length or
-universal checklist. A short change can have a short report.
+The first visible line gives the verdict. Findings follow immediately, each
+with its reproduction and any suggested resolution. The controller places the
+reviewed base ref, diff base, base tip and head at the end. State each fact
+once. Omit effort narration, test counts and restatements of the author's
+verification. Link to evidence instead of repeating it.
 
-The strict engine-facing schema requires every declared property. Use an empty
-string for `observations` or a finding's `resolution` when that optional content
-is absent. The renderer omits empty sections. The runtime validator also accepts
-omitted optional properties in retained protocol-2 reports for compatibility.
+New dispatches use `report_protocol_version: 2`. The strict
+[review schema](../../skills/tick/review-schema.json) requires every declared
+property, including each finding's `id`. Use an empty string for absent
+`risks`, `observations`, `location` or `resolution`. The renderer skips empty
+sections and preserves authored Markdown. The runtime validator still accepts
+retained protocol-2 reports that omit `observations` or `resolution`.
 
 | Field | Required content |
 |---|---|
 | `verdict` | `ready_for_human`, `changes_requested`, or `needs_human_decision`. |
-| `reasoning` | A concise explanation of the conclusion. A clean review needs an explanation, not an invented finding. |
-| `scope` | The task contract and relevant boundaries examined. Distinguish inspection from execution. The controller supplies the reviewed base ref, diff base, base tip and head. |
-| `findings` | An array, empty for a clean review. Each entry has a unique `id`, `severity` (`blocker`, `major`, `minor`), `location` (empty when not applicable), `explanation` of the trigger and consequence, and supporting `evidence`. Optional `resolution` suggests a fix only when justified. |
-| `verification` | Independent observations that bear on the verdict, attribution for supplied evidence and the consequences of missing proof. Distinguish inspection from execution. |
-| `risks` | Remaining uncertainty, nonblocking concerns, and deferred work with owner/reference when known. State that none were identified when applicable. |
+| `findings` | An array, empty for a clean review. Each entry has a unique `id`, `severity` (`blocker`, `major`, `minor`), `location` if applicable, and `explanation` of the trigger and consequence. Give the inputs, expected and actual results in `evidence`. Distinguish observed results from deductions. Suggest a `resolution` only when justified. |
+| `reasoning` | A brief explanation of the verdict, including for a clean review. |
+| `scope` | The task boundary in one or two sentences. |
+| `verification` | Independent probes that support or change the verdict, with inputs and observations. Give a short link to the source or revision for each claim, including any CI or author evidence used. Identify each missing check and its consequence. |
+| `risks` | Remaining uncertainty, nonblocking concerns and deferred work with an owner or reference when known. |
 | `observations` | Optional discussion, tradeoffs, questions, diagrams or titled subsections. Identify observations outside agreed scope. These are not required findings. |
 
 Use `changes_requested` only with a blocker or major finding. A contradictory
 new report is a protocol failure. Use `needs_human_decision` when required
 evidence, authority, or access prevents a defensible conclusion. Nonessential
-checks not run do not automatically require that outcome. Explain their
-relevance. Unknown or unavailable evidence is expressible without fabricating
-a code finding.
+checks not run do not automatically require that outcome. A reviewer can
+report a gap without inventing a code finding.
 
 ## Normal sequence and compatibility
 
@@ -127,7 +133,7 @@ A clean report can be concise:
   "reasoning": "The change retains failed-post evidence without changing the successful path.",
   "scope": "Result cleanup after a comment publication attempt.",
   "findings": [],
-  "verification": "With the GitHub double rejecting a comment, the next tick found the saved result and retried. After acceptance, cleanup removed the result.",
+  "verification": "When the GitHub double rejected a comment, the next tick retried the [saved result](worker.py#L42). After acceptance, cleanup removed it.",
   "risks": "The double cannot establish how the live service handles a lost acknowledgement.",
   "observations": ""
 }
@@ -141,7 +147,7 @@ A finding can retain the reproduction and omit a speculative fix:
   "severity": "major",
   "location": "worker.py:42",
   "explanation": "When comment publication fails, cleanup deletes the only result.\n\nThe next tick cannot retry publication.",
-  "evidence": "Executed:\n\n```sh\npytest -k failed_post\n```\n\nThe retained-result assertion failed: the result file was absent.",
+  "evidence": "Reject a comment and run another tick. I expected a retry. The result file was absent and the tick sent no request.",
   "resolution": ""
 }
 ```

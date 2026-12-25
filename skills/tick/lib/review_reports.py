@@ -34,11 +34,12 @@ def validation_problem(obj: object) -> str:
         return "Report protocol version does not match dispatch."
     if not isinstance(obj["verdict"], str) or obj["verdict"] not in VERDICTS:
         return "Unknown review outcome."
-    for field in ("reasoning", "scope", "verification", "risks"):
+    for field in ("reasoning", "scope", "verification"):
         if not isinstance(obj[field], str) or not obj[field].strip():
             return f"Missing or invalid {field}."
-    if "observations" in obj and not isinstance(obj["observations"], str):
-        return "Invalid observations."
+    for field in ("risks", "observations"):
+        if not isinstance(obj.get(field, ""), str):
+            return f"Invalid {field}."
     findings = obj["findings"]
     if not isinstance(findings, list):
         return "Findings must be an array."
@@ -118,24 +119,25 @@ def render(report: dict, *, identity: str, audit: str, header: str) -> str:
         "report_sha256": digest(canonical(report)),
         "finding_ids": [f["id"] for f in report["findings"]],
     }
-    lines = [header, METADATA_PREFIX + canonical(metadata) + " -->", "", audit, "",
-             "## Verdict and scope", "", f"**Outcome:** `{report['verdict']}`", "",
-             neutralize(report["reasoning"]), "", neutralize(report["scope"])]
+    lines = [header, METADATA_PREFIX + canonical(metadata) + " -->", "",
+             f"**Outcome:** `{report['verdict']}`"]
     if report["findings"]:
         lines += ["", "## Findings"]
         for finding in report["findings"]:
             lines += ["", f"### {finding['id']} — {finding['severity']}", "",
                       f"**Reference:** `{metadata['identity']}:{finding['id']}`"]
-            if finding["location"]:
+            if finding["location"].strip():
                 lines += ["", "**Location:** " + neutralize(finding["location"])]
             lines += ["", neutralize(finding["explanation"]), "", "**Evidence**", "",
                       neutralize(finding["evidence"])]
-            if finding.get("resolution"):
+            if finding.get("resolution", "").strip():
                 lines += ["", "**Suggested resolution**", "", neutralize(finding["resolution"])]
-    for key, title in (("verification", "Verification"), ("risks", "Remaining risks and follow-ups"),
+    for key, title in (("reasoning", "Reasoning"), ("scope", "Scope"),
+                       ("verification", "Verification"), ("risks", "Remaining risks and follow-ups"),
                        ("observations", "Additional observations")):
-        if report.get(key):
+        if report.get(key, "").strip():
             lines += ["", f"## {title}", "", neutralize(report[key])]
+    lines += ["", "---", "", audit]
     return "\n".join(lines)
 
 
@@ -230,7 +232,7 @@ def schema() -> dict:
                    "severity": {"type": "string", "enum": sorted(SEVERITIES)},
                    "location": {**text, "description": "Precise file/line or boundary; empty if not applicable."},
                    "explanation": {**text, "description": "Trigger and consequence; Markdown paragraphs, lists and code are welcome."},
-                   "evidence": {**text, "description": "Supporting source or reproduction and result; distinguish execution from inspection."},
+                   "evidence": {**text, "description": "Reproduction with inputs, expected and actual results. Identify the source or revision and distinguish observed from inferred results."},
                    "resolution": {**text, "description": "Optional suggestion; use an empty string when no particular fix is justified."},
                }}
     return {"type": "object", "additionalProperties": False,
@@ -238,10 +240,10 @@ def schema() -> dict:
             "required": sorted(REQUIRED | {"observations"}), "properties": {
                 "report_protocol_version": {"type": "integer", "enum": [VERSION]},
                 "verdict": {"type": "string", "enum": sorted(VERDICTS)},
-                "reasoning": {**text, "description": "Concise basis for the outcome; clean reviews need no invented finding."},
-                "scope": {**text, "description": "Task contract and relevant boundaries examined; separate inspected and executed work."},
+                "reasoning": {**text, "description": "Brief basis for the verdict without repeating findings."},
+                "scope": {**text, "description": "Describe the task boundary in one or two sentences. Omit accounts of effort."},
                 "findings": {"type": "array", "items": finding},
-                "verification": {**text, "description": "Checks/probes actually run, commands and outcomes; attribute CI/author evidence and explain relevant checks not run."},
-                "risks": {**text, "description": "Uncertainty, nonblocking concerns and deferred work with owner/reference when known; state none when applicable."},
+                "verification": {**text, "description": "Keep independent probes that bear on the verdict, short links to each claim's source or revision, and each missing check with its consequence. Omit test counts and restatements of author results."},
+                "risks": {**text, "description": "Remaining uncertainty, nonblocking concerns and follow-ups with owner or reference when known. Use an empty string when absent."},
                 "observations": {**text, "description": "Optional Markdown discussion, titled subsections, tradeoffs or diagrams; identify observations outside agreed scope. Use an empty string when absent."},
             }}

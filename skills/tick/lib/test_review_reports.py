@@ -65,20 +65,64 @@ def test_new_report_is_valid_and_retains_free_form_evidence(report):
         assert report["findings"][0][field] in result["comment_body"]
 
 
+def test_verdict_leads_directly_to_findings_and_their_reproductions(report):
+    finding = report["findings"][0]
+    finding["resolution"] = "Keep the result until publication succeeds."
+    body = harvest(report)["comment_body"]
+    handoff = pipeline.review_reports.handoff(body)
+    [reference] = handoff["finding_refs"]
+    assert reference == handoff["identity"] + ":F1"
+    visible = body.split("\n\n", 1)[1]
+    assert visible.startswith("**Outcome:** `changes_requested`\n\n## Findings\n")
+    parts = [reference, finding["explanation"], finding["evidence"], finding["resolution"],
+             report["reasoning"], report["scope"], report["verification"], "**Codex review**"]
+    positions = [visible.index(part) for part in parts]
+    assert positions == sorted(positions)
+
+
 def test_clean_report_needs_no_invented_finding_or_optional_sections(report):
-    report.update(verdict="ready_for_human", findings=[], reasoning="The ownership change preserves retries.")
-    del report["observations"]
+    report.update(verdict="ready_for_human", findings=[], reasoning="The ownership change preserves retries.",
+                  scope="Recovery after failed publication.", risks="", observations="",
+                  verification="After a rejected post, the next tick retried the [saved result](worker.py#L42).")
     result = harvest(report)
     assert result["label"] == pipeline.LABEL_READY_FOR_HUMAN
-    assert report["verification"] in result["comment_body"]
+    body = result["comment_body"]
+    assert body.split("\n\n", 1)[1].startswith("**Outcome:** `ready_for_human`")
+    for field in ("reasoning", "scope", "verification"):
+        assert report[field] in body
+    for section in ("## Findings", "## Remaining risks", "## Additional observations"):
+        assert section not in body
 
 
-@pytest.mark.parametrize("defect", ["legacy", "missing", "duplicate", "unknown", "contradiction", "wrong-version"])
+def test_retained_v2_report_can_omit_observations_and_resolution(report):
+    del report["observations"], report["findings"][0]["resolution"]
+    result = harvest(report)
+    assert result["label"] == pipeline.LABEL_CHANGES_REQUESTED
+    body = result["comment_body"]
+    assert report["risks"] in body and report["findings"][0]["evidence"] in body
+    assert "Additional observations" not in body and "Suggested resolution" not in body
+
+
+def test_blank_optional_text_leaves_no_empty_sections(report):
+    report.update(risks=" ", observations="\n")
+    report["findings"][0].update(location=" ", resolution="\n")
+    body = harvest(report)["comment_body"]
+    assert report["findings"][0]["evidence"] in body
+    for label in ("**Location:**", "**Suggested resolution**", "## Remaining risks", "## Additional observations"):
+        assert label not in body
+
+
+@pytest.mark.parametrize("defect", ["legacy", "missing", "missing-id", "invalid-risks", "duplicate",
+                                    "unknown", "contradiction", "wrong-version"])
 def test_invalid_new_report_cannot_downgrade_or_dispatch_a_fixer(report, defect):
     if defect == "legacy":
         report = {"verdict": "ready_for_human", "findings": []}
     elif defect == "missing":
         del report["verification"]
+    elif defect == "missing-id":
+        del report["findings"][0]["id"]
+    elif defect == "invalid-risks":
+        report["risks"] = None
     elif defect == "duplicate":
         report["findings"].append(copy.deepcopy(report["findings"][0]))
     elif defect == "unknown":
@@ -95,13 +139,18 @@ def test_invalid_new_report_cannot_downgrade_or_dispatch_a_fixer(report, defect)
 
 
 def test_human_decision_is_valid_and_is_not_a_completed_round(report):
-    report.update(verdict="needs_human_decision", findings=[], reasoning="Required production evidence is inaccessible.")
+    report.update(verdict="needs_human_decision", findings=[], reasoning="Recovery remains unproved.",
+                  scope="Recovery after failed publication.",
+                  verification="The staging queue is inaccessible, so replay after interruption is unverified.")
     assert pipeline.validate_review(report, report_protocol_version=2) == "needs_human_decision"
     result = harvest(report)
     assert result["label"] == pipeline.LABEL_NEEDS_HUMAN
-    assert result["comment_body"].startswith(pipeline.ESCALATION_MARKER)
-    assert report["verification"] in result["comment_body"]
-    assert pipeline.count_review_rounds([comment(result["comment_body"])], trusted_author="test-owner") == 0
+    body = result["comment_body"]
+    assert body.startswith(pipeline.ESCALATION_MARKER)
+    assert body.split("\n\n", 1)[1].startswith("**Outcome:** `needs_human_decision`")
+    assert "## Findings" not in body
+    assert body.count(report["verification"]) == 1
+    assert pipeline.count_review_rounds([comment(body)], trusted_author="test-owner") == 0
 
 
 @pytest.mark.parametrize("text", ["x" * 60001, "界" * 20001], ids=["characters", "utf8"])
@@ -257,6 +306,20 @@ def test_schema_and_engine_allowance_share_one_publication_bound():
 def test_shipped_schema_requires_every_declared_property_for_strict_output():
     schema = json.loads((Path(__file__).parents[1] / "review-schema.json").read_text())
     assert_strict_output_schema(schema)
+    assert "id" in schema["properties"]["findings"]["items"]["required"]
+
+
+def test_reviewer_prompt_and_schema_request_concise_verdict_evidence():
+    prompt = " ".join((Path(__file__).parent / "prompts/reviewer.txt").read_text().split())
+    fields = pipeline.review_reports.schema()["properties"]
+    for rule in ("one or two sentences", "Omit accounts of effort", "independent probes",
+                 "short link to the source or revision for each claim", "each missing check and its consequence",
+                 "Do not count tests, restate the author's verification or list passing commands",
+                 "prevents a defensible conclusion, use needs_human_decision"):
+        assert rule in prompt
+    assert "one or two sentences" in fields["scope"]["description"]
+    assert "independent probes" in fields["verification"]["description"]
+    assert "empty string" in fields["risks"]["description"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux reviewer sandbox")
@@ -491,9 +554,6 @@ def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(rep
 
 def test_real_no_change_handoff_preserves_original_report_and_finding_identity(report_repo, report):
     root, env = report_repo
-    followup = copy.deepcopy(report)
-    followup.update(verdict="ready_for_human", findings=[])
-    install_reviewer_shim(root, env, followup)
     claude = Path(env["PATH"].split(os.pathsep)[0]) / "claude"
     claude.write_text(f"#!{sys.executable}\n" + '''import json, sys
 from pathlib import Path
@@ -519,6 +579,11 @@ print(json.dumps(event))
     run_report_tick(root, env)
     body = json.loads((root / "reports.json").read_text())[0]
     snapshot = json.loads((worktree / "dispatch.json").read_text())["review_handoff"]
+    [reference] = snapshot["finding_refs"]
+    disposition = f"{reference} — withdrawn. A rejected post left the result available for retry."
+    followup = dict(report, verdict="ready_for_human", findings=[], reasoning="The retry path is intact.",
+                    verification=disposition)
+    install_reviewer_shim(root, env, followup)
     wait_for_engine_result(worktree)
     run_report_tick(root, env)
     wait_for_artifact(root / "reviewer-argv.json")
@@ -526,11 +591,17 @@ print(json.dumps(event))
     prompt = next(arg for arg in argv if "Review PR #7" in arg)
     assert body in prompt
     assert json.dumps(snapshot) in prompt
-    assert snapshot["finding_refs"][0] in prompt
+    assert reference in prompt
+    instructions = " ".join(prompt.split())
+    assert "give a disposition for every original finding by its exact reference" in instructions
+    assert "An omitted finding is unresolved" in instructions
+    assert "carry forward any blocker or major finding that remains valid" in instructions
     wait_for_artifact(worktree / "completion.json")
     run_report_tick(root, env)
     published = json.loads((root / "reports.json").read_text())
     assert len(published) == 3  # Initial review, fixer recheck, independent re-review.
+    assert disposition in published[-1]
+    assert published[0].splitlines()[1] != published[-1].splitlines()[1]
     assert pipeline.count_review_rounds([comment(body) for body in published], trusted_author="test-owner") == 2
     assert (root / "label").read_text() == pipeline.LABEL_READY_FOR_HUMAN
 
