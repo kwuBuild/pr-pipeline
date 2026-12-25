@@ -12,7 +12,7 @@ import pytest
 import pipeline
 import tick
 
-from test_smoke_loop import ENGINE_SHIM, loop_repo  # noqa: F401
+from test_smoke_loop import ENGINE_SHIM, loop_repo, write_peer  # noqa: F401
 from test_review_reports import (  # noqa: F401
     report, report_repo, install_reviewer_shim, run_report_tick, wait_for_artifact,
 )
@@ -20,21 +20,67 @@ from test_fixer_reports import original, prepare_fixer  # noqa: F401
 from test_verification_cli import offline_tick, run_tick  # noqa: F401
 
 
-@pytest.mark.parametrize("route,setting,key", [
-    ("--fix-engine", 'permission_mode="dontAsk"', "permission_mode"),
-    ("--impl-engine", """engine_settings='{"permissions":{"deny":["Bash(false)"]}}'""", "engine_settings"),
+@pytest.mark.parametrize("impl,fix", [
+    ("codex", "codex"), ("claude", "codex"), ("codex", "claude"),
 ])
-def test_codex_cli_refuses_incompatible_writer_policy(loop_repo, route, setting, key):
+@pytest.mark.parametrize("stage,target,label,worktree", [
+    ("implement", "#7", "ai:available", "issue-7"),
+    ("fix", "pr:7", "ai:changes-requested", "pr-7"),
+])
+def test_tick_passes_disabled_sandbox_only_to_claude(loop_repo, impl, fix, stage, target, label, worktree):
     root, env = loop_repo
+    settings = '{"sandbox": {"enabled": false}}'
     with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
-        config.write(setting + "\n")
+        config.write(f"engine_settings='{settings}'\n")
+        config.write(f'impl_engine="{impl}"\nfix_engine="{fix}"\n')
+    env.update(LOOP_TEST_STAGE=stage, PR_PIPELINE_PYTHON=sys.executable)
+    codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+    write_peer(codex, 'import os\nos.environ["LOOP_TEST_ENGINE"] = "codex"\n' + ENGINE_SHIM)
+    (root / "label").write_text(label)
+    (root / "engine-exit").touch()
+    command = ["bash", str(Path(__file__).parents[1] / "tick.sh"), target]
+    run = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=40)
+    assert run.returncode == 0, run.stderr
+    wait_for_artifact(root / ".claude/worktrees" / worktree / "result.json")
+    calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+    [launch] = [call for call in calls if call[0] in ("claude", "codex")]
+    assert launch[0] == (impl if stage == "implement" else fix)
+    if launch[0] == "claude":
+        assert launch.count("--settings") == launch.count(settings) == 1
+        assert launch[launch.index("--settings") + 1] == settings
+    else:
+        assert "--approve-for-me" in launch
+        assert "--settings" not in launch and settings not in launch
+
+
+@pytest.mark.parametrize("route,settings,mode", [
+    ("--fix-engine", "", "dontAsk"),
+    ("--fix-engine", '{"sandbox":{"enabled":false}}', "dontAsk"),
+    ("--impl-engine", '{"permissions":{"deny":["Bash(false)"]}}', "auto"),
+    ("--impl-engine", '{"sandbox":{"enabled":false},"extra":1}', "auto"),
+    ("--impl-engine", "{}", "auto"),
+    ("--impl-engine", "SETTINGS_FILE", "auto"),
+    ("--impl-engine", "private-invalid-text", "auto"),
+])
+def test_codex_cli_refuses_incompatible_writer_policy(loop_repo, route, settings, mode):
+    root, env = loop_repo
+    if settings == "SETTINGS_FILE":
+        path = root / "settings.json"
+        path.write_text('{"sandbox":{"enabled":false}}')
+        settings = str(path)
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write(f'permission_mode="{mode}"\nengine_settings={json.dumps(settings)}\n')
     env.update(LOOP_TEST_STAGE="implement", PR_PIPELINE_PYTHON=sys.executable)
     (root / "label").write_text("ai:available")
     command = ["bash", str(Path(__file__).parents[1] / "tick.sh"), "#7", route, "codex"]
     run = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=40)
-    assert run.returncode == 3 and key in run.stderr and "Codex" in run.stderr, run.stderr
+    assert run.returncode == 3 and "Codex" in run.stderr, run.stderr
+    assert "permission_mode" in run.stderr and "engine_settings" in run.stderr
+    assert '{"sandbox":{"enabled":false}}' in run.stderr
+    if mode == "auto":
+        assert settings not in run.stderr
     assert (root / "label").read_text() == "ai:available"
-    assert not (root / ".claude/worktrees/issue-7/dispatch.json").exists()
+    assert not (root / ".claude/worktrees/issue-7").exists()
 
 
 @pytest.mark.parametrize("selection", [[], ["#7"], ["--only", "#7"]])

@@ -2545,6 +2545,15 @@ _FIX_PROBE_KEYS = ("probed_fix_engine", "probed_fix_model")
 _CONFIG_PROBE_KEYS = (*_IMPL_PROBE_KEYS, *_FIX_PROBE_KEYS)
 
 CODEX_WRITE_POLICY = "workspace-write with --approve-for-me"
+SANDBOX_OFF_SETTINGS = '{"sandbox":{"enabled":false}}'
+CODEX_WRITE_REQUIREMENTS = (
+    'Codex write stages require permission_mode="auto" and either blank '
+    f'engine_settings or exactly {SANDBOX_OFF_SETTINGS} as inline JSON'
+)
+ENGINE_SETTINGS_HINT = (
+    "give a JSON object or an absolute path to a settings file. "
+    + CODEX_WRITE_REQUIREMENTS
+)
 
 
 # Wakes the cadence contract never picks (see compute_next_wake), refused
@@ -2626,7 +2635,7 @@ class ResolvedConfig:
             target's default branch" and is not malformed.
         git_transport: Git protocol for controller fetches and publication.
         permission_mode: The engine ``--permission-mode`` value.
-        engine_settings: The implementer and fixer ``--settings`` value: a
+        engine_settings: The Claude writer's ``--settings`` value: a
             JSON object or an absolute path to a settings file. ``""`` omits
             the flag, so engines load only the Claude settings hierarchy.
         max_in_flight: The admission cap: how many engines this checkout's
@@ -3073,20 +3082,34 @@ def _resolve_string(
             f"{label} {key}: blank is not one of its values"
         )
     if stripped and not valid(stripped):
+        if key == "engine_settings":
+            return default, f"{label} {key}: {ENGINE_SETTINGS_HINT}"
         return default, f"{label} {key}: {value!r} is not a valid {key}"
     return stripped, ""
 
 
 def codex_policy_problem(permission_mode: str, engine_settings: str) -> str:
     """Identify Claude restrictions the native Codex writer cannot enforce."""
-    incompatible = []
     if permission_mode != "auto":
-        incompatible.append("permission_mode=" + permission_mode)
-    if engine_settings:
-        incompatible.append("engine_settings")
-    if incompatible:
-        return "Codex write stages cannot enforce " + " and ".join(incompatible)
-    return ""
+        return CODEX_WRITE_REQUIREMENTS
+    if not engine_settings:
+        return ""
+
+    def single_key(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        # Check both objects before the decoder can collapse duplicate keys.
+        if len(pairs) != 1:
+            raise ValueError("expected exactly one setting")
+        return dict(pairs)
+
+    try:
+        settings = json.loads(engine_settings, object_pairs_hook=single_key)
+    except (ValueError, RecursionError):
+        return CODEX_WRITE_REQUIREMENTS
+    # A False pattern checks identity. Ordinary dict equality also accepts 0.
+    match settings:
+        case {"sandbox": {"enabled": False}}:
+            return ""
+    return CODEX_WRITE_REQUIREMENTS
 
 
 def valid_engine_settings(value: str) -> bool:
@@ -3111,7 +3134,7 @@ def valid_engine_settings(value: str) -> bool:
             return False
     try:
         return isinstance(json.loads(value), dict)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
 
 

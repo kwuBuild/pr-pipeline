@@ -1599,11 +1599,17 @@ that approval through the configured reviewer. A denied required action must
 produce `NEEDS_HUMAN_DECISION`; neither the controller nor the engine changes
 the policy or selects a fallback provider.
 
-Setup and tick refuse either Codex write stage when the effective configuration
-has `permission_mode = "dontAsk"` or a non-empty `engine_settings`. This also
-applies to CLI overrides, including a fixer-only override. `verify_tools` grants
-commands to Claude. Codex uses its approval reviewer for protected commands.
-The target's required verification still applies.
+If either writer uses Codex, setup and tick require `permission_mode = "auto"`.
+This includes CLI overrides for just the fixer. Leave `engine_settings` blank
+or use the inline JSON `{"sandbox":{"enabled":false}}`. Whitespace can vary.
+`sandbox.enabled` must be the JSON boolean `false`. Setup and tick reject extra or
+duplicate keys, `{}`, file paths and all other settings.
+
+This setting only turns off Claude's sandbox. Each Claude writer receives it
+once through `--settings`. Codex never receives it and keeps its own sandbox
+and approval reviewer. Other Claude settings can impose restrictions that
+Codex cannot enforce. `verify_tools` grants commands to Claude. The target's
+required verification still applies to both engines.
 
 Codex writers prepare local commits. The controller owns publication.
 The prompt cannot restrict the writer's ambient Git or GitHub credentials. Target branch protections backstop protected refs. The inherited
@@ -1666,8 +1672,8 @@ first, so queued Codex implementers and fixers wait for it; see
 The Codex reviewer runs independently of the writer cooldown. Usage comes from Codex counters. Existing Claude markers
 remain recoverable.
 
-The reviewer runs in a separate Codex session. Using Codex for both
-writing and review does not establish different model families. Author-led
+The reviewer always runs in a separate Codex session. A Codex writer
+therefore gets no second opinion from a different model family. Author-led
 checks cannot advance a PR to independent approval.
 
 ### Engine permission modes
@@ -1730,15 +1736,16 @@ user deny rules still apply to engines.
 The common case is an operator whose interactive sessions enable the Claude
 sandbox with `autoAllowBashIfSandboxed: true`. Engines inherit it, Bash runs
 without the allowlist, and the setup probe reports `unmeasurable`. Record this
-per repository to run engines unsandboxed:
+per repository to turn off the sandbox for Claude writers:
 
 ```toml
 [repos."owner/project"]
 engine_settings = '{"sandbox":{"enabled":false}}'
 ```
 
-The implementer, the fixer, and setup's probe build their argv with one
-function, `claude_engine_argv`, so they launch with the same settings. Setup
+This is the only nonblank value compatible with
+[Codex writers](#optional-codex-write-stages). Claude writers and setup's
+Claude probe use `claude_engine_argv` to launch with the same settings. Setup
 records the probed value and `write-config` refuses a different one. It writes
 the value to the repository section even when blank, so a nonblank
 `[defaults]` value cannot replace the "no flag" the probe measured.
