@@ -14230,7 +14230,7 @@ def test_harvest_one_fixer_rechecks_and_relabels(
         review_sha256="",
         approved_input_sha256="",
         report_protocol_version=None, review_handoff=None, report_transport=None,
-        publication_error="",
+        publication_error="", head_mismatch="", cap_failures=0,
     )
     converge_mock.assert_called_once_with(
         "pr", 12, "ai:revised",
@@ -16038,6 +16038,9 @@ def test_pre_upgrade_intent_parses_with_a_phase_the_upgrade_did_not_reach() -> N
         ("an unknown stage", {"stage": "deploy"}),
         ("a non-integer cap count", {"failures": "four"}),
         ("a missing cap count", {"failures": None}),
+        ("a cap report outside the fixer", {"comment_body": "untrusted"}),
+        ("a malformed fixer cap report", {"stage": "fix", "comment_body": 7}),
+        ("a recheck in a fixer cap", {"stage": "fix", "comment_body": "<!-- pr-pipeline:fix -->"}),
         ("a forged phase", {"phase": "archived"}),
         ("a swapped terminal label", {"label": "ai:revised"}),
     ],
@@ -17343,8 +17346,7 @@ def test_harvest_leaves_the_pr_body_alone_when_the_fixer_wrote_no_revision(
         "stale head",
         fixer_revision_file(REVISED_PR_BODY, head="f" * 40),
         STALE_PR_BODY,
-        "left unchanged — the fixer's revision names a commit other than the "
-        "head it pushed",
+        "left unchanged — the revision file does not match the expected revision head",
     ),
     (
         "summary closure swapped",

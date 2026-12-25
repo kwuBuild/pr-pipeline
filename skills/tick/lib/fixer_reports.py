@@ -15,10 +15,14 @@ WAIVER = "VERIFICATION_UNCONFIGURED_WAIVER"
 LEGACY_NOTE = "Legacy fixer evidence: this dispatch predates complete per-finding report validation."
 COMMENT_MARKER = "<!-- pr-pipeline:fix-report 2 -->"
 TEXT_FIELDS = {"dispatch_id", "pinned_head", "published_head", "review_sha256", "outcome",
-               "revision_summary", "verification", "verification_status", "documentation", "remaining_work"}
-REQUIRED = TEXT_FIELDS | {"report_protocol_version", "findings", "verification_waiver"}
+               "verification", "verification_status"}
+COMMON = TEXT_FIELDS | {"report_protocol_version", "findings", "verification_waiver"}
+REQUIRED = COMMON | {"test_evidence"}
+# Accept the complete earlier v2 shape on either transport. Never advertise
+# those fields to new writers or accept a partial mixture of the two shapes.
+EARLIER_TEXT_FIELDS = {"revision_summary", "documentation", "remaining_work"}
+EARLIER_REQUIRED = COMMON | EARLIER_TEXT_FIELDS
 FINDING_FIELDS = {"reference", "disposition", "assessment", "evidence", "change"}
-OPTIONAL_FIELDS = {"additional_context"}
 OUTCOMES = (PUSHED, NO_CHANGE, HUMAN)
 VERIFICATION_STATUSES = ("passed", "failed", "unavailable")
 WAIVERS = ("", WAIVER)
@@ -60,7 +64,7 @@ def schema() -> dict:
         "report_protocol_version": {"type": "integer", "const": VERSION},
         "findings": {"type": "array", "minItems": 1, "items": finding},
         "verification_waiver": {"type": "string", "enum": list(WAIVERS)},
-        **{field: {"type": "string"} for field in sorted(OPTIONAL_FIELDS)},
+        "test_evidence": {"type": "string"},
     })
     return {"type": "object", "properties": properties, "required": sorted(REQUIRED),
             "additionalProperties": False}
@@ -120,15 +124,23 @@ def parse_result(result: object, version: object,
 
 
 def validation_problem(report: object) -> str:
-    if (not isinstance(report, dict) or not REQUIRED <= report.keys()
-            or not report.keys() <= REQUIRED | OPTIONAL_FIELDS):
+    if not isinstance(report, dict):
+        return "Missing or unknown revision report fields."
+    fields = report.keys()
+    if fields == REQUIRED:
+        if not isinstance(report["test_evidence"], str):
+            return "Revision test evidence must be text."
+        text_fields = TEXT_FIELDS
+    elif fields == EARLIER_REQUIRED or fields == EARLIER_REQUIRED | {"additional_context"}:
+        if not isinstance(report.get("additional_context", ""), str):
+            return "Additional context must be text."
+        text_fields = TEXT_FIELDS | EARLIER_TEXT_FIELDS
+    else:
         return "Missing or unknown revision report fields."
     if type(report["report_protocol_version"]) is not int or report["report_protocol_version"] != VERSION:
         return "Revision report protocol does not match dispatch."
-    if any(not isinstance(report[k], str) or not report[k].strip() for k in TEXT_FIELDS):
+    if any(not isinstance(report[k], str) or not report[k].strip() for k in text_fields):
         return "Required revision fields must contain text."
-    if not isinstance(report.get("additional_context", ""), str):
-        return "Additional context must be text."
     if report["outcome"] not in OUTCOMES:
         return "Unknown revision outcome."
     if report["verification_status"] not in VERIFICATION_STATUSES:
@@ -191,19 +203,32 @@ def outcome_problem(report: dict, *, current_head: str, verification_unconfigure
     return ""
 
 
-def render(report: dict, header: str) -> str:
-    """Append complete authored fields, escaping only reserved controller markup."""
+def render(report: dict, header: str, *, body_revision: str, recheck: bool) -> str:
+    """Keep new proof in the comment unless the body edit precedes the post."""
     neutralize = review_reports.neutralize
-    lines = [header, "", "## Revision summary", "", neutralize(report["revision_summary"]),
-             "", "## Response to each finding"]
+    lines = [header]
+    earlier = "revision_summary" in report
+    if earlier:
+        lines += ["", "## Revision summary", "", neutralize(report["revision_summary"])]
+    lines += ["", "## Response to each finding"]
+    replaced = body_revision == "ready"
+    fallback = "" if replaced else report.get("test_evidence", "")
+    # A recheck can use the current list alongside fresh observations.
+    # A withheld candidate cannot vouch for the list in the live body.
+    link_tests = not earlier and recheck and body_revision in ("ready", "", "warning-only")
     for finding in report["findings"]:
         lines += ["", "### " + neutralize(finding["reference"]), "",
                   "**Disposition:** " + finding["disposition"], "",
                   neutralize(finding["assessment"]), "", "**Evidence**", "",
                   neutralize(finding["evidence"]), "", "**Change or reason**", "",
                   neutralize(finding["change"])]
-    lines += ["", "## Verification", "", "**Status:** " + report["verification_status"], "",
-              neutralize(report["verification"])]
+        if link_tests:
+            lines += ["", "[PR test list](#new-and-changed-tests)"]
+    if fallback:
+        lines += ["", "## Revision evidence", "", neutralize(fallback)]
+    lines += ["", "## Verification", "", "**Status:** " + report["verification_status"]]
+    if earlier or (not replaced and report["verification"] != "No exceptions."):
+        lines += ["", neutralize(report["verification"])]
     if report["verification_waiver"]:
         lines += ["", "**Verification waiver:** `" + report["verification_waiver"] + "`"]
     for field, title in (("documentation", "PR and documentation updates"), ("remaining_work", "Remaining work"),

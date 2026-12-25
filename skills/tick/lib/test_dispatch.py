@@ -4676,6 +4676,15 @@ def test_dispatch_one_fixer_prompt_shapes_the_published_declaration(
     assert "changed contract, tradeoff, rejected alternative and audited surfaces" in normalized
     assert "no four-line prose grammar" in normalized
     assert str(pipeline.fixer_reports.AUTHOR_ALLOWANCE) in prompt
+    fields = normalized.split("Add these required fields:", 1)[1].split("Prose strings", 1)[0]
+    for field in pipeline.fixer_reports.REQUIRED - {"dispatch_id", "pinned_head", "review_sha256",
+                                                    "report_protocol_version"}:
+        assert f"`{field}`" in fields
+    for removed in ("documentation", "additional_context", "remaining_work", "revision_summary"):
+        assert f"`{removed}`" not in fields
+    assert "only failures and required checks that could not run" in fields
+    assert "No tests changed" in fields and "No exceptions." in fields
+    assert "withholds the replacement" in fields
 
 
 def test_dispatch_one_fixer_prompt_offers_the_stamped_pr_body_revision_path(
@@ -4693,6 +4702,10 @@ def test_dispatch_one_fixer_prompt_offers_the_stamped_pr_body_revision_path(
 
     prompt = render_fixer_prompt(tmp_path)
 
+    normalized = " ".join(prompt.split())
+    assert "stale evidence" in normalized and "no revision history" in normalized
+    assert "one current definition-of-done block" in normalized
+    assert "Never claim publication" in normalized
     assert f"`{tick._PR_BODY_REVISION_FILE}` in the worktree root" in prompt, (
         f"the fixer prompt does not name the revision file, got: {prompt}"
     )
@@ -6005,6 +6018,8 @@ def test_dispatch_one_implementer_prompt_requests_guideline_pr_body_file(
         )
     assert "Closes #461" in prompt
     assert "Shared PR report contract" in prompt
+    assert "one list under `### New and changed tests`" in prompt
+    assert "Link to it from the Phase B block" in prompt
     assert "not required bullet tokens" in prompt
     assert "## Additional context" in prompt
     assert "Do not commit .pr-body.md" in prompt

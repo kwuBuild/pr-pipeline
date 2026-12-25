@@ -2019,10 +2019,14 @@ write, the managed head must already match the candidate. A successful
 handoff reports recovery once per dispatch.
 
 On replay, harvest reads the publication record before checking the local
-commit or preparing a description edit. An unreadable record, a failed
-local Git check on a published fix or a result that no longer matches the
-delayed fix stops the handoff. The controller retains the evidence and
-leaves the attempt counter unchanged. A missing record can also follow
+commit or preparing a description edit. While the receipt is `pending`,
+the controller can rule out a push. A failed Git check or a failure to
+save the prepared receipt uses the [bounded fixer retries](#the-pr-body-the-fixer-hands-back).
+Once the receipt is `prepared`, Git may have accepted the push. If a
+failed check leaves publication uncertain, harvest retains the evidence
+and leaves the attempt counter unchanged, even at the limit. The same
+rule applies to an unreadable record or a result that no longer matches
+the delayed fix. A missing record can also follow
 an interrupted push. Before reporting that refusal, the controller checks
 the original ownership and requires the open PR and Git to agree on the
 original or local head. A missing record can never authorize a push or review.
@@ -2264,18 +2268,20 @@ meaning or quality of the evidence or grants approval.
 
 ### The PR body the fixer hands back
 
-The fixer is instructed to leave GitHub metadata writes to the controller. It
-writes a full replacement to `.pr-body-revision.md` in its worktree root and
-lets the harvest publish it — the same engine-writes-file, controller-applies-it
-shape as the implementer's `.pr-body.md`. Leaving the file absent is the normal
-case and the prompt says so; it is written only when the body no longer describes
-the candidate commit.
+The fixer checks the PR body against the final local commit. If the change
+description or evidence is stale, it writes a full replacement to
+`.pr-body-revision.md` in its worktree root. An earlier `Proved at:` head or
+changed test makes the evidence stale. The replacement follows the
+[shared report contract](lib/prompts/pr-body-contract.md) and describes only
+the current head. Revision history belongs in the discussion. The fixer leaves
+the file absent for a no-change outcome, a current body or incomplete input.
+Only the controller writes GitHub metadata.
 
-For a present candidate, harvest retains the original `.pr-body-revision.md`
-and its classification in `.pr-publications/pr-<N>-<dispatch-id>/` before any
-body publication or scratch cleanup. A retention failure keeps custody for bounded
-retry. An absent candidate remains normal and never selects an implementation
-placeholder.
+Before a body edit, harvest retains the original `.pr-body-revision.md`
+and its classification in `.pr-publications/pr-<N>-<dispatch-id>/`.
+A retention failure keeps custody for bounded retry. If preparation
+stops before this step, look for the file in the harvest evidence archive
+after escalation. An absent candidate never selects an implementation placeholder.
 
 The file carries a two-line envelope before the body. The first line binds it to
 the **dispatch** (`pr-body-revision: <dispatch id>`), the second to the **commit**
@@ -2293,9 +2299,9 @@ that happens to match:
 |---|---|
 | Size | A file past `_PR_BODY_MAX_CHARS` (65,536), measured in characters *and* in UTF-8 bytes — GitHub does not document which it counts, so the stricter reading wins. The bound is applied to the `read` call, not to the string it returns, so a runaway engine file cannot exhaust the tick before being classified. A file present but unreadable is its own verdict again: neither is reported as a malformed body. |
 | Stamp | A file missing this run's dispatch stamp or head stamp on the first two lines. The staged PR can already contain a file from an earlier run. |
+| Head | A stamp that differs from the fixer's local HEAD for a controlled dispatch or the live PR head for a legacy dispatch. The controller checks the local commit against the proposed commit before publication. |
 | Provenance | A marker with no `pr_body` block (written before this path existed, or a PR whose body pinned no closure), or a live body the harvest could not read. Judging such a candidate on its content would report a perfectly good body as malformed. |
 | Truncation | A replacement when the marker records `pr_body.truncated: true`. An older dispatch could supply only a prefix, so a replacement could discard the unseen tail. |
-| Head | A head stamp that is not the PR's live head at harvest. A body written for an intermediate commit describes work that is no longer the tip. |
 | Closures | A body with conflicting primary authority, or whose full set of closing directives (`closes`/`fixes`/`resolves` anywhere in the body, cross-repo and URL forms included) differs from the set pinned at dispatch after supplying a missing primary reference. The controller can prepend the pinned issue with a marked explanation when formatting omits or hides the primary line. Merging acts on every one of them, so a swap, a drop, or an addition changes what the PR does. Read from the body rather than from `closingIssuesReferences`, which GitHub leaves empty for a PR based on a non-default branch. |
 | Presentation | Apply the shared PR report contract. Missing non-control sections add a notice; optional context and custom subsections survive. An empty candidate remains invalid. |
 | Conflict | A live body that no longer matches the digest dispatch recorded — somebody edited it while the fixer ran. A live body that already *equals* the candidate is this run's own landed write, not a conflict, so a retry re-applies it harmlessly. |
@@ -2319,13 +2325,27 @@ that lands after the last body read can still be overwritten.
 
 The edit lands before the fix comment, and therefore before `ai:revised` — the
 label that invites the next reviewer must never arrive over a handoff the
-pipeline knew was stale. A failed `gh pr edit` takes the same bound as a failed
-comment post: no comment, no relabel, scratch retained for the next tick.
+pipeline knew was stale. Below the attempt cap, a failed `gh pr edit` retains
+scratch and the in-flight label for retry. A withheld replacement normally
+leaves the live body intact and the fixer comment explains why. If a required
+verification warning is missing or hidden, harvest also withholds re-review
+and retries. A visible warning allows the usual conflict report.
 
-Every refusal is named in the published comment as `- PR body: left unchanged —
-<reason>`; only an absent file is silent. A body quietly left alone reads exactly
-like a pipeline that never looked at it, and the next reviewer cannot tell the
-difference. The tick log records the same verdict as `pr_body_revision`, and an
+If publication preparation, archival or a body update fails through the
+attempt cap, harvest checks the live PR head and workflow ownership again.
+With authority to proceed, it renders a valid [fixer report](#complete-fixer-reports)
+as a human escalation against the live head. It includes the findings,
+inline evidence and reason for stopping. A failed edit can leave its result
+uncertain, so the escalation makes no claim about that write.
+
+Harvest must save both the terminal rendering and its manifest, even when a
+previous tick prepared the archive. If either write fails, harvest retains
+the source and in-flight label for retry without recording an intent or
+posting a comment. Once both writes succeed, harvest saves the exact comment
+in the terminal intent before the best-effort post. A retry after a failed
+relabel uses that comment and its receipt.
+
+The tick log records the body classification as `pr_body_revision` and an
 abandoned write as `pr_body_revision_withheld`.
 
 The implementer needs no envelope of its own. It also writes `.pr-body.md` after
@@ -2448,19 +2468,33 @@ marker makes the marker invalid.
 The report repeats the dispatch ID, pinned head, published head and
 original review fingerprint. Its dedicated `outcome` field selects the result;
 completion tokens inside prose or code examples have no control authority.
-The report fields are defined once in `lib/fixer_reports.py` (the same sets
-build the schema and the validator) and explained in the fixer prompt: revision summary, one assessment/disposition/evidence/change-or-reason
-per finding, verification and status, PR/documentation updates, remaining work,
-and optional Additional context. Prose can contain paragraphs, lists, code fences
-and subsections. Mechanical validation checks identity, coverage and completeness;
-it does not judge the correctness of a rationale or grant independent approval.
+The [fixer prompt](lib/prompts/fixer.txt) asks for one assessment, disposition,
+evidence and change or reason per finding. When requesting re-review, harvest
+links each response to the [PR test list](lib/prompts/pr-body-contract.md#test-evidence)
+in the replacement or the unchanged body. A controller warning alone leaves the
+authored body unchanged. In that case, as with no edit, the comment also keeps
+new observations from `test_evidence`. If harvest withholds a proposed replacement
+or escalates, the comment omits the links and keeps the new evidence inline.
+
+`verification` must contain text. Report failures and unavailable required checks
+with reasons. If no test changed, explain why. Harvest shows that explanation
+in the comment when the body stays unchanged. Otherwise the replacement's test
+list owns it. With changed tests and no exceptions, use `No exceptions.`.
+The comment keeps the verification status and any required waiver.
+
+`lib/fixer_reports.py` defines the schema for new dispatches. Harvest also
+accepts complete earlier v2 reports on both transports, preserving their
+revision summary, documentation, remaining work and optional additional context.
+Mechanical validation checks identity, coverage and completeness. Independent
+review judges the reasoning and the accuracy of the evidence.
 
 | Complete report state | Harvest disposition |
 |---|---|
 | All expected findings resolved, at least one repair/replacement, verification passed, and controller confirms the intended published commit | Publish the complete report and request independent re-review at `ai:revised`. |
 | All expected findings have evidence-backed no-change dispositions, verification passed, and pinned head is unchanged | Publish the complete report and request independent re-review without a commit. |
 | Human-decision outcome, including unresolved findings, unavailable verification or partial pushes | Publish the complete explanation and take `ai:needs-human-decision`. |
-| Missing, duplicate or unknown references; malformed/incomplete report; contradictory outcome/head; oversized comment | Archive complete source and validation reason, publish a concise human-decision notice and hold. Never rerun implementation to repair prose. |
+| Valid report, but the controller refuses the proposed update | Leave the body unchanged. Post the complete escalation with the live head, refusal reason and finding responses, subject to the same size limit. |
+| Missing, duplicate or unknown references, malformed or incomplete report, contradictory outcome or head (including a reported commit that differs from local HEAD), or oversized comment | Archive complete source and validation reason, publish a concise human-decision notice and hold. Never rerun implementation to repair prose. |
 | Published fix awaiting confirmation or lacking current authority | Retain custody and follow the [confirmation rules](#delayed-fixer-confirmation). |
 | Archive, comment, body-update or label failure | Retain source, marker and attempts; retry publication under the existing bounded custody rules. |
 

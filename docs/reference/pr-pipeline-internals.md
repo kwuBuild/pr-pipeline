@@ -409,8 +409,19 @@ The reviewer uses a separate scrubbed environment.
 Publication surface: implementer result escalations publish
 `pipeline.render_implementation_escalation_comment`; its fields and limits are
 owned by the [operator report contract](../../skills/tick/README.md#escalation-publication-coverage).
-A new fixer report publishes complete Markdown through `fixer_reports.render`,
-with only reserved controller-marker syntax neutralized. Both successful and
+Harvest passes the re-review decision and body outcome to `fixer_reports.render`.
+The renderer links each response to the test list on re-review unless harvest
+withholds the replacement. It keeps new evidence inline whenever the body
+stays unchanged, including on publication refusal. A failed Git check
+can reach the attempt cap while the publication receipt is still
+[`pending`](../../skills/tick/README.md#delayed-fixer-confirmation).
+`_harvest_one_fixer` routes that failure through the same
+`_bound_failed_harvest` callback as report and body failures. The
+[archive and replay rules](../../skills/tick/README.md#the-pr-body-the-fixer-hands-back)
+apply even when the initial archive refresh failed.
+Older caps and other stages still use the recorded failure count alone.
+The renderer neutralizes reserved
+controller-marker syntax in authored Markdown. Both successful and
 human-decision runs archive source and rendered evidence before publication.
 Malformed or oversized reports retain the evidence and publish a concise human
 notice. The [complete fixer report contract](../../skills/tick/README.md#complete-fixer-reports)

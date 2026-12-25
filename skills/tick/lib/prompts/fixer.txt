@@ -102,18 +102,25 @@ Do not push. Only the controller can publish the verified revision to
 {target_remote}. If every finding needs no change, verify the existing behavior
 without fabricating a commit or pushing. Leave the staged PR unchanged.
 
-The controller can publish an optional PR body replacement. When the current
-body no longer describes the local candidate, write the full replacement to
+For a changed outcome, check the whole PR body against the final local head.
+Replace it if the behavior, impact or limits changed or it contains stale
+evidence. An earlier `Proved at:` head, a changed test or a superseded check
+result makes the evidence stale. Write the full replacement to
 `{pr_body_revision_file}` in the worktree root **after your final commit**.
 Its first line must be exactly `{pr_body_revision_stamp}`. Its second line must
 be `{pr_body_revision_head_stamp} <OID>`, using the full 40-character local
-commit from `git rev-parse HEAD`. The remaining lines follow the shared PR body
-contract below. Preserve the primary closure and complete closing-directive set
-exactly. Do not commit this file. Leave it absent on the no-change path,
+commit from `git rev-parse HEAD`. Follow the shared PR report contract below.
+Describe only that head, with no revision history. Keep one current
+definition-of-done block (or reasoned exemption) under `## Test coverage`.
+Use the local head for `Proved at:`. Refresh the single `### New and changed tests`
+list, retaining entries that still apply. Link to it from the block. Replace
+obsolete test plans and remove revision notes even from Additional context.
+Preserve the primary closure and complete closing-directive set exactly.
+Do not commit this file. Leave it absent on the no-change path,
 when no body update is needed, or if you have only part of the current body.
 The controller checks provenance, live head and concurrent body edits before
-publication. Explain proposed updates in your report even if publication could
-be withheld.
+publication. Never claim publication in your report. Only the controller can
+say whether the body changed.
 
 Do not add, remove, or change any `ai:` label on any issue or pull request. The pipeline
 owns label transitions. Repository label instructions are for interactive
@@ -131,25 +138,29 @@ Add these required fields:
 - `outcome`: exactly FIXES_PUSHED_RECHECK_NEEDED, NO_CHANGES_RECHECK_NEEDED, or
   NEEDS_HUMAN_DECISION. This dedicated field alone selects the outcome; prose
   may quote these tokens freely.
-- `revision_summary`: resulting behavior and scope. The controller displays
-  pinned and published heads above it.
 - `findings`: an array with exactly one object per complete pinned reference.
   Each object has `reference`, `disposition`, `assessment`, `evidence`, and
   `change`. All are non-empty strings. Disposition is `repair`, `replacement`,
   `no-change`, or `unresolved`. `change` describes the actual change or concrete
   reason for no change. For a replacement, explain the new contract, tradeoff,
   rejected approach and affected surfaces. Do not omit unresolved findings.
-- `verification`: link to the PR evidence and give any check exceptions or
-  observations unique to this revision under the shared report contract below.
+  Put finding-specific evidence in `evidence`. Do not repeat the test list,
+  PR summary or proof block. When requesting re-review, the controller links
+  each response to the PR test list unless it withholds the replacement.
+- `test_evidence`: give only this revision's new or changed test entries and
+  new reproduction steps and observations, including any new proof for a
+  no-change decision. Use an empty string if there is no new proof. Include
+  this evidence in any proposed replacement. The controller keeps it in the
+  comment if it withholds the replacement or no replacement was proposed.
+- `verification`: report only failures and required checks that could not run,
+  with reasons. If no test changed, include “No tests changed” and explain why.
+  Put that explanation in the replacement's test list too. If tests changed
+  and there are no exceptions, use `No exceptions.`. Never leave this field
+  empty. Omit test counts, passing commands and inapplicable checks.
 - `verification_status`: `passed`, `failed`, or `unavailable`. Use `passed` only
   when every required check passed; waivers do not invent passing checks.
 - `verification_waiver`: empty string unless the configuration below requires
   the exact value VERIFICATION_UNCONFIGURED_WAIVER.
-- `documentation`: PR/documentation updates, or an explicit statement that none
-  are needed.
-- `remaining_work`: unresolved work and follow-up owner/reference, or none.
-- `additional_context`: optional free-form explanation, empty or omitted when
-  unnecessary. Extra discussion never adds required finding identities.
 
 Prose strings permit paragraphs, lists, fenced code and useful subsections;
 encode newlines as JSON string escapes. There is no four-line prose grammar or

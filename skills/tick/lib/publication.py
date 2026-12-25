@@ -150,6 +150,10 @@ class Refused(ValueError):
     """Publication needs an owner decision."""
 
 
+class CandidateMismatch(Refused):
+    """The reported commit does not identify the writer's local revision."""
+
+
 class Held(Refused):
     """A human hold or another workflow stage takes precedence over harvest."""
 
@@ -229,10 +233,13 @@ class Publisher:
         self.state = state
 
     def _checkpoint(self, status: str, candidate: str) -> None:
-        self.state.update(status=status, candidate=candidate)
+        # A failed prepare write leaves the dispatch pending. Only a saved
+        # preparation can precede a push whose result is still unknown.
+        state = {**self.state, "status": status, "candidate": candidate}
         if self.create and status == "published":
-            self.state["handoff_pr"] = None
-        write(self.path, self.state)
+            state["handoff_pr"] = None
+        write(self.path, state)
+        self.state = state
 
     def begin_pr(self) -> None:
         """Record the attempt before GitHub can accept the creation request."""
@@ -349,7 +356,7 @@ class Publisher:
         if (not re.fullmatch("[0-9a-f]{40}", candidate)
                 or candidate == self.original
                 or self.git("-C", self.work, "rev-parse", "HEAD") != candidate):
-            raise Refused("Candidate does not identify a new local HEAD.")
+            raise CandidateMismatch("Candidate does not identify a new local HEAD.")
         # Read the object itself so grafts and replace refs cannot mask parents.
         raw = self.git("--no-replace-objects", "cat-file", "commit", candidate)
         headers, _, message = raw.partition("\n\n")

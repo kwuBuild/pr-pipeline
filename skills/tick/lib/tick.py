@@ -2895,15 +2895,15 @@ def _replace_evidence_file(
     return True
 
 
-def _copy_evidence_file(wt_dir: str, archive_dir: str, filename: str) -> bool:
-    """Copy one harvest evidence file if it exists.
+def _copy_evidence_file(wt_dir: str, archive_dir: str, filename: str, *, required: bool = False) -> bool:
+    """Copy one harvest evidence file.
 
     Returns:
-        ``True`` when the source is absent or copied successfully.
+        ``True`` when the copy succeeds or an optional source is absent.
     """
     source = os.path.join(wt_dir, filename)
     if not os.path.isfile(source):
-        return True
+        return not required
     return _replace_evidence_file(
         archive_dir, filename, lambda partial: shutil.copy2(source, partial),
     )
@@ -6239,8 +6239,8 @@ class TerminalIntent(NamedTuple):
         failure_class: The engine failure classification behind the retries
             (``transient_exhausted``).
         attempt: The attempt the exhaustion ends on (``transient_exhausted``).
-        comment_body: The stage comment the resume republishes (``escalate``;
-            empty for silent stages).
+        comment_body: Exact stage escalation or fixer cap comment to replay.
+            Empty for silent stages and caps rendered from the count alone.
     """
 
     dispatch_id: str
@@ -6333,9 +6333,20 @@ def _parse_terminal_intent(raw: object) -> TerminalIntent | None:
         failures = record.get("failures")
         if not _is_positive_int(failures):
             return None
+        comment_body = record.get("comment_body", "")
+        if "comment_body" in record:
+            if (stage != "fix" or not isinstance(comment_body, str)
+                    or not comment_body.startswith(pipeline.ESCALATION_MARKER + "\n")):
+                return None
+            try:
+                if not pipeline.review_reports.within_limit(comment_body):
+                    return None
+            except UnicodeError:
+                return None
         return TerminalIntent(
             target_label=pipeline.LABEL_NEEDS_HUMAN,
             failures=cast("int", failures),
+            comment_body=comment_body,
             **common,
         )
     if kind == "transient_exhausted":
@@ -6888,6 +6899,7 @@ def _resume_terminal_escalation(
             attempts=attempts,
             tick_log=tick_log,
             failures=intent.failures,
+            comment_body=intent.comment_body,
             skip_relabel=skip_relabel,
             release_label=release_label,
             hold_label=hold_label,
@@ -6906,6 +6918,7 @@ def _complete_terminal_escalation(
     attempts: Attempts,
     tick_log: TickLog | None,
     failures: int | None = None,
+    comment_body: str = "",
     skip_relabel: bool = False,
     release_label: str = "",
     hold_label: str = "",
@@ -6930,6 +6943,7 @@ def _complete_terminal_escalation(
             the counter as ``attempts.read(n) + 1``; the resume path passes
             the recorded count so the republished comment body — and therefore
             the receipt's decision key — matches the original.
+        comment_body: Exact fixer escalation saved before the first post.
         skip_relabel: True when the resume path has proven the terminal
             relabel must not be attempted — it already landed (intent phase or
             remote point-read), or a later actor owns the label. The
@@ -6981,7 +6995,7 @@ def _complete_terminal_escalation(
         number=n,
         wt_root=wt_root,
         dispatch_id=dispatch_id,
-        comment_body=pipeline.render_cap_escalation_comment(
+        comment_body=comment_body or pipeline.render_cap_escalation_comment(
             stage=stage, failures=failures,
         ),
         kind=_CAP_COMMENT_KIND,
@@ -7307,6 +7321,8 @@ def _bound_failed_harvest(
     attempts: Attempts | None,
     tick_log: TickLog | None = None,
     stage: str = "",
+    *,
+    fixer_cap: Callable[[int], str | None] | None = None,
 ) -> None:
     """Bound retries of a failing harvest side effect.
 
@@ -7327,12 +7343,19 @@ def _bound_failed_harvest(
         in_flight_label: The stage's in-flight label, removed on escalation.
         wt_dir: The item's worktree directory.
         attempts: Durable attempt counter, or ``None`` to skip bounding.
+        fixer_cap: Render and archive the withheld response at the cap.
+            A failed archive retains custody for retry.
     """
     if attempts is None:
         return
-    if attempts.read(n) >= pipeline.MAX_DISPATCH_ATTEMPTS:
+    prior = attempts.read(n)
+    if prior >= pipeline.MAX_DISPATCH_ATTEMPTS:
         dispatch_id = _read_dispatch_id(wt_dir)
         wt_root = os.path.dirname(wt_dir)
+        failures = prior + 1
+        comment_body = fixer_cap(failures) if fixer_cap else ""
+        if comment_body is None:
+            return
         # Record the decision before anything remote is attempted, so a failed
         # or interrupted relabel is resumed next tick rather than re-decided.
         # The failure count is captured with it: the resume republishes the
@@ -7343,7 +7366,8 @@ def _bound_failed_harvest(
         if not _record_terminal_intent(
             wt_root, entity, n, dispatch_id, stage,
             kind="cap",
-            failures=attempts.read(n) + 1,
+            failures=failures,
+            **({"comment_body": comment_body} if comment_body else {}),
         ):
             if tick_log:
                 tick_log.log(
@@ -7365,6 +7389,8 @@ def _bound_failed_harvest(
             stage=stage,
             attempts=attempts,
             tick_log=tick_log,
+            failures=failures,
+            comment_body=comment_body,
         )
     else:
         attempts.incr(n)
@@ -9945,7 +9971,8 @@ def _harvest_one_fixer(
         if isinstance(_live_body, str):
             live_body = _live_body
 
-    def decide(*, error: str = "") -> pipeline.HarvestResult:
+    def decide(*, error: str = "", head_mismatch: str = "",
+               cap_failures: int = 0) -> pipeline.HarvestResult:
         return pipeline.harvest_fix(
             engine=engine,
             verification_unconfigured=verification_unconfigured,
@@ -9961,12 +9988,79 @@ def _harvest_one_fixer(
             review_handoff=marker.get("review_handoff"),
             report_transport=marker.get("report_transport"),
             publication_error=error,
+            head_mismatch=head_mismatch,
+            cap_failures=cap_failures,
         )
+
+    def authority() -> str:
+        return _fixer_publication_authority(n, current_head, publisher, tick_log)
+
+    def failed_harvest(*, reason: str, label_edit: bool = False) -> None:
+        # A failed write may itself race a transfer or a competing push.
+        # The cap can publish a comment and label, so it needs authority too.
+        published = publisher and publisher.published(current_head)
+        if published:
+            if authority() != "clear":
+                return
+        elif label_edit and publisher and authority() == "held":
+            return  # A no-change fix can also lose custody during a label edit.
+
+        def fixer_cap(failures: int) -> str | None:
+            # Preparation and archive failures can precede the ordinary authority check.
+            if not published and authority() != "clear":
+                return None
+            # Re-render even if a previous attempt prepared an archive. Keep
+            # the publication decision and omit any unconfirmed body edit.
+            terminal = decide(error=f"{refusal} {reason}" if candidate and refusal else reason,
+                              head_mismatch=head_mismatch,
+                              cap_failures=failures)
+            if not archive_report(terminal):
+                return None
+            return terminal["comment_body"]
+
+        # Only a failed relabel already has a confirmed fixer comment.
+        withheld = "report_protocol_version" in marker and not label_edit
+        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
+                              attempts, tick_log, _FIXER_CONFIG.stage,
+                              fixer_cap=fixer_cap if withheld else None)
+
+    def archive_report(result: pipeline.HarvestResult) -> str:
+        rendered = str(result.get("rendered_report") or result.get("comment_body", ""))
+        try:
+            pipeline.atomic_write(os.path.join(wt_dir, "fix-rendered.md"), rendered)
+            pipeline.atomic_write(os.path.join(wt_dir, "fix-manifest.json"), json.dumps({
+                "report_protocol_version": marker["report_protocol_version"],
+                "dispatch_id": dispatch_id, "review_handoff": marker.get("review_handoff"),
+                "source_sha256": hashlib.sha256(result_bytes).hexdigest(),
+                "source_present": result_present,
+                "rendered_sha256": pipeline.review_reports.digest(rendered),
+                "validation_reason": result.get("validation_reason", ""),
+                "outcome": result["action"], "published_head": current_head,
+            }))
+        except (OSError, UnicodeError):
+            return ""
+        archive_dir = _archive_harvest_evidence(
+            wt_root=wt_root, wt_dir=wt_dir, kind="pr", number=n, dispatch_id=dispatch_id,
+            tick_log=tick_log, stage="fix", reuse_existing=True,
+            required_files=("dispatch.json", "fix-rendered.md", "fix-manifest.json")
+                           + (("result.json",) if result_present else ()),
+        )
+        if not archive_dir or not all(
+            _copy_evidence_file(wt_dir, archive_dir, name, required=True)
+            for name in ("fix-rendered.md", "fix-manifest.json")
+        ):
+            return ""
+        return archive_dir
 
     # Establish replay custody before reading a replacement's local HEAD
     # or interpreting the result. Either can fail or change between ticks.
     publisher = None
     refusal = ""
+    head_mismatch = ""
+    # A failed local HEAD read can reach the cap before body classification.
+    # The terminal decision still validates the report and makes no edit claim.
+    revision_state = ""
+    candidate = None
     try:
         if "publication" in marker:
             try:
@@ -10000,7 +10094,7 @@ def _harvest_one_fixer(
             else:
                 assert publisher is not None
                 if revision_state == "ready" and body_head != candidate:
-                    raise publication.Refused("The PR description and verified commit have different heads.")
+                    raise publication.CandidateMismatch("The PR description and verified commit have different heads.")
                 if harvest_result["sentinel"] == pipeline.SENTINEL_NO_CHANGES:
                     publisher.unchanged()
                 else:
@@ -10016,20 +10110,23 @@ def _harvest_one_fixer(
         except publication.Refused as exc:
             if publisher and candidate and publisher.published(candidate):
                 raise
-            harvest_result = decide(error=str(exc))
+            if isinstance(exc, publication.CandidateMismatch):
+                head_mismatch = str(exc)
+            else:
+                refusal = str(exc)
+            harvest_result = decide(error=refusal, head_mismatch=head_mismatch)
             publisher = None
     except publication.ConfirmationPending:
         raise  # The same wait can also surface at any pre-write check below.
     except publication.Held:
         return
     except Exception as exc:
-        # Only a known pre-publication failure can use the attempt cap here.
-        # A failed receipt read leaves the publisher unassigned.
-        if "publication" in marker and (publisher is None or publisher.state["status"] == "published"):
+        # Only a pending receipt rules out a push. A prepared rewrite may
+        # have landed before Git failed to confirm the remote ref.
+        if "publication" in marker and (publisher is None or publisher.state["status"] != "pending"):
             _blocked_fixer_confirmation(marker, tick_log, exc)
             return
-        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
-                              attempts, tick_log, _FIXER_CONFIG.stage)
+        failed_harvest(reason="Could not prepare the fixer revision for publication.")
         return
 
     harvest_action = str(harvest_result.get("action", ""))
@@ -10078,48 +10175,11 @@ def _harvest_one_fixer(
         if harvest_result.get("post_comment") is True else ""
     )
 
-    def authority() -> str:
-        return _fixer_publication_authority(n, current_head, publisher, tick_log)
-
-    def failed_harvest(*, label_edit: bool = False) -> None:
-        # A failed write may itself race a transfer or a competing push.
-        # The cap can publish a comment and label, so it needs authority too.
-        if publisher and publisher.published(current_head):
-            if authority() != "clear":
-                return
-        elif label_edit and publisher and authority() == "held":
-            return  # A no-change fix can also lose custody during a label edit.
-        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
-                              attempts, tick_log, _FIXER_CONFIG.stage)
-
     archive_dir = ""
     if "report_protocol_version" in marker:
-        rendered = str(harvest_result.get("rendered_report") or fixer_body)
-        try:
-            pipeline.atomic_write(os.path.join(wt_dir, "fix-rendered.md"), rendered)
-            pipeline.atomic_write(os.path.join(wt_dir, "fix-manifest.json"), json.dumps({
-                "report_protocol_version": marker["report_protocol_version"],
-                "dispatch_id": dispatch_id, "review_handoff": marker.get("review_handoff"),
-                "source_sha256": hashlib.sha256(result_bytes).hexdigest(),
-                "source_present": result_present,
-                "rendered_sha256": pipeline.review_reports.digest(rendered),
-                "validation_reason": harvest_result.get("validation_reason", ""),
-                "outcome": harvest_action, "published_head": current_head,
-            }))
-        except (OSError, UnicodeError):
-            failed_harvest()
-            return
-        archive_dir = _archive_harvest_evidence(
-            wt_root=wt_root, wt_dir=wt_dir, kind="pr", number=n, dispatch_id=dispatch_id,
-            tick_log=tick_log, stage="fix", reuse_existing=True,
-            required_files=("dispatch.json", "fix-rendered.md", "fix-manifest.json")
-                           + (("result.json",) if result_present else ()),
-        )
-        if not archive_dir or not all(
-            _copy_evidence_file(wt_dir, archive_dir, name)
-            for name in ("fix-rendered.md", "fix-manifest.json")
-        ):
-            failed_harvest()
+        archive_dir = archive_report(harvest_result)
+        if not archive_dir:
+            failed_harvest(reason="Could not archive the fixer report.")
             return
 
     if os.path.lexists(os.path.join(wt_dir, _PR_BODY_REVISION_FILE)):
@@ -10136,7 +10196,7 @@ def _harvest_one_fixer(
                 tick_log.log(pr=n, phase="harvest", stage="fix",
                              action="pr_metadata_retry", reason=str(exc),
                              dispatch_id=dispatch_id)
-            failed_harvest()
+            failed_harvest(reason="Could not retain the PR body decision.")
             return
 
     if revision_state and tick_log:
@@ -10153,7 +10213,7 @@ def _harvest_one_fixer(
         verdict = authority()
         if verdict != "clear":
             if verdict not in {"held", "blocked"}:
-                failed_harvest()
+                failed_harvest(reason="Could not verify the PR before publishing the fixer report.")
             return
 
     if harvest_action == "escalate":
@@ -10213,7 +10273,7 @@ def _harvest_one_fixer(
     ):
         # Never publish a successful revision without its durable warning.
         # Missing/conflicting/oversized body evidence retains custody for retry.
-        failed_harvest()
+        failed_harvest(reason="Could not establish a visible verification warning on the PR body.")
         return
     if harvest_action == "recheck" and revision_state in {"ready", "warning-only"}:
         verdict = _pr_body_write_authority(
@@ -10236,7 +10296,7 @@ def _harvest_one_fixer(
             #
             # A hold or lost publication authority also forbids cap escalation.
             if verdict not in {"held", "blocked"}:
-                failed_harvest()
+                failed_harvest(reason="Could not verify the PR body before the update.")
             return
         # A failed edit retains the label and the scratch, the same bound the
         # failed comment post below takes.
@@ -10247,7 +10307,7 @@ def _harvest_one_fixer(
             dispatch_id=dispatch_id,
             tick_log=tick_log,
         ):
-            failed_harvest()
+            failed_harvest(reason="Could not confirm the PR body update.")
             return
 
     # Record the run on the PR before any label moves. The label is the only
@@ -10268,7 +10328,7 @@ def _harvest_one_fixer(
             kind=_FIX_COMMENT_KIND,
             target_label=harvest_label,
         ):
-            failed_harvest()
+            failed_harvest(reason="Could not confirm publication of the fixer response.")
             return
 
     if harvest_action == "recheck":
@@ -10278,7 +10338,7 @@ def _harvest_one_fixer(
             "pr", n, harvest_label,
             tick_log=tick_log, phase="harvest", stage=_FIXER_CONFIG.stage,
         ):
-            failed_harvest(label_edit=True)
+            failed_harvest(reason="Could not apply the re-review label.", label_edit=True)
             return
         if attempts is not None and not archive_dir:
             attempts.clear(n)
