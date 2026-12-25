@@ -665,6 +665,57 @@ def test_cli_blocked_dispatch_still_harvests_finished_work(offline_tick, tmp_pat
     assert actions.index("skill_unresolved") > actions.index("harvest")
 
 
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_broken_codex_stops_before_work(offline_tick, failure):
+    root, state, _, env = offline_tick
+    skills = Path(__file__).resolve().parents[2]
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    codex = bin_dir / "codex"
+    codex.write_text(
+        '#!/usr/bin/env sh\necho "$@" >> calls\necho private-diagnostic >&2\n'
+        + ("sleep 8\n" if failure == "timeout" else "") + "exit 17\n"
+    )
+    # A non-Node wrapper must not trigger an unrelated Node installation.
+    write_peer(bin_dir / "node", 'open("unexpected-node", "w").close()\n')
+    options = dict(cwd=root, env=env, capture_output=True, text=True, timeout=12)
+    setup = subprocess.run(["bash", skills / "setup/setup.sh", "prereqs"], **options)
+    preflight = subprocess.run(["bash", skills / "tick/preflight.sh"], **options)
+    tick = subprocess.run(["bash", skills / "tick/tick.sh", "#7"], **options)
+
+    assert tick.returncode == 3 and "tick-state: status=FAILED" in tick.stderr
+    assert setup.returncode == preflight.returncode == 1
+    problem = json.loads(setup.stdout)["codex_problem"]
+    assert str(codex) in problem and "--version" in problem and "repair" in problem.lower()
+    assert ("timed out" if failure == "timeout" else "17") in problem
+    assert shutil.which("sh", path=env["PATH"]) in problem
+    assert "private-diagnostic" not in problem and "Node:" not in problem
+    assert problem in preflight.stdout and problem in tick.stderr
+    assert any(e["action"] == "startup_probe_failed" and problem in e["reason"]
+               for e in tick_log_entries(root))
+    assert (root / "calls").read_text().splitlines() == ["--version"] * 3
+    assert not (root / "unexpected-node").exists()
+    assert not Path(str(state) + ".calls").exists()
+    assert json.loads(state.read_text())["labels"] == ["ai:available"]
+    assert not (root / ".claude/worktrees/issue-7").exists()
+
+
+def test_ambiguous_path_stops_before_changing_directory(offline_tick):
+    root, state, _, env = offline_tick
+    cwd = root / "operator:bin"
+    cwd.mkdir()
+    env["PATH"] = f".:{env['PATH']}"
+    skills = Path(__file__).resolve().parents[2]
+    for script, args, expected in [
+        ("setup/setup.sh", ["prereqs"], 1),
+        ("tick/preflight.sh", [], 1),
+        ("tick/tick.sh", ["#7"], 3),
+    ]:
+        run = subprocess.run(["bash", skills / script, *args], cwd=cwd, env=env,
+                             capture_output=True, text=True, timeout=12)
+        assert run.returncode == expected and "absolute PATH" in run.stdout + run.stderr
+    assert not Path(str(state) + ".calls").exists()
+
+
 def test_cli_malformed_verification_is_a_startup_error(offline_tick):
     root, state, cfg, env = offline_tick
     cfg.write_text('[operator]\nlogin="operator"\n[defaults]\nverify_tools=7\n')

@@ -71,7 +71,7 @@ def doubles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
 
 @pytest.mark.parametrize("stage", ["implement", "fix"])
 @pytest.mark.parametrize("denied", [False, True])
-def test_codex_probe_exercises_verification_commit_and_push(tmp_path, monkeypatch, stage, denied):
+def test_codex_probe_exercises_verification_commit_and_push(doubles, tmp_path, monkeypatch, stage, denied):
     monkeypatch.setenv("TMUX_PANE", "%42")
     binary = tmp_path / "codex"
     binary.write_text(f"#!{sys.executable}\n" + '''import json, os, subprocess, sys
@@ -93,7 +93,9 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
 raise SystemExit(p.returncode)
 '''))
     binary.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    # A relative entry must still select this engine in the disposable worktree.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f".:{os.environ['PATH']}")
     report = setup_flow.run_probe("owner/repo", impl_engine="codex", model="gpt-5.5",
         effort="high", stage=stage, verify_tools=[])
     assert (report["outcome"] == setup_flow.PASS) != denied
@@ -102,6 +104,125 @@ raise SystemExit(p.returncode)
     assert report["authenticated_push_proven"] is False
     if denied:
         assert "permission denied" in report["detail"]
+
+
+@pytest.mark.parametrize("stage,version,problem", [
+    ("implement", "echo 'codex-cli 0.171.0'; exit 9", "exited with status 9"),
+    ("fix", "echo '  '; exit 0", "printed no version"),
+    ("fix", "sleep 3; echo late; exit 0", "timed out after 1s"),
+])
+def test_codex_probe_stops_before_work_on_version_failure(
+    doubles, tmp_path, monkeypatch, stage, version, problem,
+):
+    monkeypatch.setattr(setup_flow.codex_version, "VERSION_TIMEOUT_SECONDS", 1)
+    calls = tmp_path / "work"
+    monkeypatch.setenv("PROBE_WORK", str(calls))
+    launcher = doubles["bin"] / "codex"
+    launcher.write_text(f"""#!/bin/sh
+if [ "$1" = --version ]; then {version}; fi
+echo "$@" >> "$PROBE_WORK"
+""")
+    git = doubles["bin"] / "git"
+    git.write_text(f"""#!/bin/sh
+echo "git $*" >> "$PROBE_WORK"
+exec "{shutil.which('git')}" "$@"
+""")
+    git.chmod(0o755)
+
+    report = setup_flow.run_probe(REPO, impl_engine="codex", model="", stage=stage, verify_tools=[])
+
+    assert not calls.exists(), calls.read_text()
+    assert report["outcome"] == setup_flow.INCONCLUSIVE
+    assert report["stage"] == stage
+    assert f"{launcher} --version {problem}" in report["detail"]
+    assert "Repair" in report["detail"]
+
+
+@pytest.mark.parametrize("implement,fix,failed", [
+    ("codex", "codex", "implement"),
+    ("codex", "claude", "implement"),
+    ("claude", "codex", "fix"),
+])
+def test_failed_codex_version_blocks_both_writer_probes(
+    doubles, tmp_path, monkeypatch, implement, fix, failed,
+):
+    """Even a transient failure must stop the attempt before either paid call."""
+    tools = isolated_codex_path(tmp_path, doubles, monkeypatch)
+    calls = tmp_path / "calls"
+    monkeypatch.setenv("PROBE_CALLS", str(calls))
+    launcher = doubles["bin"] / "codex"
+    launcher.write_text(f"""#!/bin/sh
+if [ "$1" = --version ] && [ ! -f "$PROBE_CALLS" ]; then
+    echo "$1" > "$PROBE_CALLS"
+    exit 9
+fi
+echo "$1" >> "$PROBE_CALLS"
+exec "{tools / 'codex'}" "$@"
+""")
+    launcher.chmod(0o755)
+    result = run_setup_public("probe", REPO, "--impl-engine", implement, "--fix-engine", fix)
+
+    assert calls.read_text().splitlines() == ["--version"]
+    assert not doubles["claude_log"].exists()
+    assert result.returncode == 1, result.stderr
+    report = json.loads(result.stdout)
+    assert report == json.loads(setup_flow.probe_record_path(REPO).read_text())
+    assert report["outcome"] == setup_flow.INCONCLUSIVE
+    assert report["failed_stage"] == failed
+    assert report["detail"].startswith(f"{failed} stage: {launcher} --version exited with status 9")
+    assert all(report["stages"][stage]["outcome"] == setup_flow.INCONCLUSIVE
+               for stage in ("implement", "fix"))
+
+
+def test_broken_first_launcher_supersedes_a_passing_probe(doubles, tmp_path, monkeypatch):
+    """A missing interpreter must block the write even with a working fallback."""
+    isolated_codex_path(tmp_path, doubles, monkeypatch)
+    probe = ("probe", REPO, "--impl-engine", "codex")
+    write = ("write-config", REPO, "--login", "operator-a", "--permission-mode", "auto")
+    assert run_setup_public(*probe).returncode == 0
+
+    broken = doubles["bin"] / "codex"
+    broken.write_text("#!/no/such/interpreter\n")
+    broken.chmod(0o755)
+    failed = run_setup_public(*probe)
+    assert failed.returncode == 1, failed.stderr
+    report = json.loads(failed.stdout)
+    assert report == json.loads(setup_flow.probe_record_path(REPO).read_text())
+    assert report["outcome"] == report["stages"]["implement"]["outcome"] == setup_flow.INCONCLUSIVE
+    assert f"{broken} --version could not start" in report["detail"]
+    refused = run_setup_public(*write)
+    assert refused.returncode == 1 and "probe again" in refused.stderr
+    assert not pipeline.operator_config_path().exists()
+
+    broken.unlink()
+    assert run_setup_public(*probe).returncode == 0
+    assert run_setup_public(*write).returncode == 0
+    config = pipeline.resolve_config(REPO)
+    assert config.errors == () and (config.impl_engine, config.fix_engine) == ("codex", "codex")
+
+
+def test_codex_fixer_checks_version_again_after_implementation(doubles, tmp_path, monkeypatch):
+    """A working implementer cannot vouch for a launcher that later fails."""
+    tools = isolated_codex_path(tmp_path, doubles, monkeypatch)
+    calls = tmp_path / "calls"
+    monkeypatch.setenv("PROBE_CALLS", str(calls))
+    launcher = doubles["bin"] / "codex"
+    launcher.write_text(f"""#!/bin/sh
+echo "$1" >> "$PROBE_CALLS"
+if [ "$1" = --version ] && [ -f "$PROBE_CALLS.started" ]; then exit 9; fi
+if [ "$1" = exec ]; then : > "$PROBE_CALLS.started"; fi
+exec "{tools / 'codex'}" "$@"
+""")
+    launcher.chmod(0o755)
+    result = run_setup_public("probe", REPO, "--impl-engine", "codex")
+
+    assert calls.read_text().splitlines() == ["--version", "exec", "--version"]
+    assert result.returncode == 1, result.stderr
+    report = json.loads(result.stdout)
+    assert report["stages"]["implement"]["outcome"] == setup_flow.PASS
+    assert report["stages"]["fix"]["outcome"] == setup_flow.INCONCLUSIVE
+    assert report["failed_stage"] == "fix"
+    assert "exited with status 9" in report["detail"]
 
 
 def test_codex_probe_uses_dispatch_policy_and_records_both_effective_routes(monkeypatch):
@@ -1318,6 +1439,66 @@ def test_prereqs_names_every_missing_host_tool(doubles, monkeypatch, tmp_path) -
 
     assert report["missing"] == ["codex", "jq", "claude"]
     assert set(report["found"]) == {"gh", "git"}
+
+
+def test_prereqs_checks_npm_launcher_with_requested_path(tmp_path) -> None:
+    """The same launcher has an arm64 native package but no x64 package."""
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env node\n")
+    codex.chmod(0o755)
+    for name, arch in (("intel", "x64"), ("native", "arm64")):
+        runtime = tmp_path / name
+        runtime.mkdir()
+        node = runtime / "node"
+        node.write_text(f"""#!/bin/sh
+if [ "$1" = -p ] && [ "$2" = process.arch ]; then
+    echo {arch}
+elif [ "$1" = "{codex}" ] && [ "$2" = --version ] && [ {arch} = arm64 ]; then
+    echo 'codex-cli 0.177.4'
+else
+    exit 9
+fi
+""")
+        node.chmod(0o755)
+
+    report = setup_flow.check_prereqs(path=f"{tmp_path}:{tmp_path}/intel:{tmp_path}/native")
+    assert "codex" not in report["found"]
+    assert "codex" not in report["missing"]
+    problem = report["codex_problem"]
+    assert str(codex) in problem and str(tmp_path / "intel/node") in problem
+    assert "x64" in problem and "PATH" in problem and "native" in problem
+
+    repaired = setup_flow.check_prereqs(path=f"{tmp_path}:{tmp_path}/native")
+    assert repaired["found"]["codex"] == str(codex)
+    assert "codex_problem" not in repaired
+
+
+def test_prereqs_diagnoses_the_node_pinned_in_the_shebang(tmp_path) -> None:
+    node = tmp_path / "pinned/node"
+    node.parent.mkdir()
+    node.write_text('#!/bin/sh\n[ "$1" = -p ] || exit 9\necho arm64\n')
+    node.chmod(0o755)
+    codex = tmp_path / "codex"
+    codex.write_text(f"#!{node}\n")
+    codex.chmod(0o755)
+    problem = setup_flow.check_prereqs(path=str(tmp_path))["codex_problem"]
+    assert str(node) in problem and "arm64" in problem
+    assert "PATH" not in problem
+
+
+@pytest.mark.parametrize("script", ["#!/no/such/interpreter\n", "#!/bin/sh\nexit 0\n"])
+@pytest.mark.parametrize("empty_entry", [True, False])
+def test_prereqs_does_not_skip_broken_first_launcher(
+    doubles, tmp_path, script, monkeypatch, empty_entry,
+) -> None:
+    codex = tmp_path / "codex"
+    codex.write_text(script)
+    codex.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    first = "" if empty_entry else str(tmp_path)
+    report = setup_flow.check_prereqs(path=f"{first}:{doubles['bin']}")
+    assert str(codex) in report["codex_problem"]
+    assert "codex" not in report["found"] and "codex" not in report["missing"]
 
 
 # --- Deny rules ---

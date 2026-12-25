@@ -141,8 +141,11 @@ use `ai:needs-human-decision`. See [planning labels and custody](../../docs/guid
 ### Reviewer access
 
 Run preflight on each host before the first review and after changes to the
-Codex CLI, sandbox policy or approval setting. The tick checks the CLI version.
-It does not run preflight for you. Stop if preflight fails.
+Codex CLI, sandbox policy or approval setting. Use the same PATH for setup,
+preflight and tick. If PATH contains relative or empty entries, start all
+three from the same directory. Each checks that the selected Codex can run.
+Stop on failure and follow the [startup diagnostics](DEBUG.md#startup-failure-diagnostics).
+The tick does not run preflight for you.
 
 Codex starts with a read-only sandbox. On Linux, preflight first runs a local command inside the Codex
 sandbox without login or a model call. The command must read a generated
@@ -1629,6 +1632,13 @@ pr-pipeline, the equivalent command is:
 bash skills/setup/setup.sh probe owner/repo --impl-engine codex --impl-model gpt-6-astra --impl-effort high
 ```
 
+If either writer uses Codex, setup runs the [bounded version check](DEBUG.md#startup-failure-diagnostics)
+in the writer environment before either probe starts. A Codex fixer checks
+the same launcher again after the implementer probe. On failure, setup
+records `inconclusive` with the repair instructions and stops before creating
+that stage's worktree or making another model call. Repair the launcher and
+rerun the probe.
+
 The Codex probe uses the dispatch argv in disposable linked worktrees. It
 verifies a file, commits, and pushes to a local bare repository, with a detached
 HEAD for the fixer. Its report records CLI version, argv, routes, outcomes, and
@@ -1793,9 +1803,10 @@ The latest probe attempt is authoritative. After setup validates the request,
 it replaces the record with an `unfinished` one before it measures anything,
 and the attempt's own result replaces that. An interrupted or crashed attempt
 therefore cannot leave an earlier pass in force, and `write-config` refuses an
-`unfinished` record in every mode. When a stage does not pass, the record's
-`failed_stage` names the first such stage, and the top-level `detail` begins
-with that stage and repeats its explanation.
+`unfinished` record in every mode. The record's `failed_stage` names the first
+stage that failed. The top-level `detail` begins with that stage and repeats
+its explanation. If a Codex version check prevents a Claude probe, the
+Claude stage reports `skipped: true` and `failed_stage` names the Codex stage.
 `write-config` refuses `auto`, or an empty `verify_tools`, without a passing
 probe for exactly the grants and engine settings being written. It also refuses `dontAsk` with no
 grants, because that combination strands an engine mid-run. The probe does not

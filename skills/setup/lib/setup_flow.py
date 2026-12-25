@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tick" / "lib"))
 
+import codex_version  # noqa: E402
 import labels  # noqa: E402
 import pipeline  # noqa: E402
 from status_evidence import is_symlink  # noqa: E402
@@ -164,6 +165,31 @@ def _bash_body_matches(body: str, command: str) -> bool:
     return body.endswith(" *") and command == body[:-2]
 
 
+class _CodexLaunch:
+    """Keep the first PATH match and its writer environment for one attempt."""
+
+    def __init__(self) -> None:
+        self.env = tick._engine_env()
+        self.launcher = ""
+        self.problem = ""
+
+    def check_version(self) -> str:
+        """Check each stage at launch, but never retry a failed check."""
+        if self.problem:
+            return ""
+        try:
+            if not self.launcher:
+                # A bare exec can skip a launcher with a missing shebang interpreter.
+                self.env["PATH"] = codex_version.anchored_path()
+                self.launcher = shutil.which("codex", path=self.env["PATH"]) or ""
+                if not self.launcher:
+                    raise RuntimeError("codex not found on PATH")
+            return codex_version.probe(self.launcher, env=self.env)
+        except RuntimeError as exc:
+            self.problem = str(exc)
+            return ""
+
+
 def run_probe(
     repo: str,
     *,
@@ -173,6 +199,7 @@ def run_probe(
     engine_settings: str = "",
     effort: str | None = None,
     stage: str = "implement",
+    codex: _CodexLaunch | None = None,
 ) -> dict[str, object]:
     """Measure whether ``auto`` approves an ungranted command on this route.
 
@@ -189,6 +216,7 @@ def run_probe(
         effort: Explicit implementer effort, or None to preserve configuration
             intent when setup writes the record. Only an explicit value is persisted.
         stage: ``"implement"`` or ``"fix"``; selects the Codex probe's worktree shape.
+        codex: Selected launcher and any failure for this route attempt.
         verify_tools: The verification grants proposed for the repository.
         engine_settings: The ``engine_settings`` proposed for the repository,
             passed as ``--settings`` exactly as dispatch will pass it.
@@ -200,7 +228,7 @@ def run_probe(
         if problem := pipeline.codex_policy_problem("auto", engine_settings):
             raise SetupRefused(problem)
         return _codex_probe(repo, model=model, effort=effort or "", stage=stage,
-                            verify_tools=verify_tools, engine_settings=engine_settings)
+                            verify_tools=verify_tools, engine_settings=engine_settings, codex=codex)
     allowed = probe_allowed_tools(verify_tools)
     report: dict[str, object] = {
         "repo": repo,
@@ -214,6 +242,9 @@ def run_probe(
     }
     if effort is not None:
         report["impl_effort"] = effort
+    if codex and codex.problem:
+        return {**report, "outcome": INCONCLUSIVE, "stage": stage, "skipped": True,
+                "detail": "Skipped because the Codex version check failed."}
     granting = allowlist_grants(PROBE_COMMAND, allowed)
     if granting is not None:
         return {**report, "outcome": INCONCLUSIVE, "detail": (
@@ -296,6 +327,10 @@ def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequ
     the rule rather than pinning today's resolved fixer route.
     """
     requested, resolved = route_request(routes, engine_settings, roles)
+    codex = _CodexLaunch() if "codex" in (resolved["impl_engine"], resolved["fix_engine"]) else None
+    if codex and resolved["impl_engine"] != "codex":
+        # Check a Codex fixer before spending on the Claude implementer.
+        codex.check_version()
     reports: dict[str, dict[str, object]] = {}
     previous = None
     for stage, engine_key, model_key, effort_key in WRITER_ROUTE_FIELDS:
@@ -304,12 +339,10 @@ def run_route_probes(repo: str, *, routes: Mapping[str, str], verify_tools: Sequ
             reports[stage] = dict(reports["implement"], stage=stage)
         else:
             reports[stage] = run_probe(repo, impl_engine=route[0], model=route[1], effort=route[2],
-                stage=stage, verify_tools=verify_tools, engine_settings=engine_settings)
+                stage=stage, verify_tools=verify_tools, engine_settings=engine_settings, codex=codex)
         previous = route
-    # The first stage that did not pass names the outcome, so an inconclusive
-    # or unmeasurable stage keeps its own remedy instead of reading auto_failed.
-    # Its detail replaces the implementer's, which may describe a pass.
-    failed = [(stage, r) for stage, r in reports.items() if r["outcome"] != PASS]
+    # Name the first failure, not a Claude stage skipped because of that failure.
+    failed = [(stage, r) for stage, r in reports.items() if r["outcome"] != PASS and not r.get("skipped")]
     record = {**reports["implement"], "requested_routes": requested, "routes": resolved, "stages": reports,
               "outcome": failed[0][1]["outcome"] if failed else PASS}
     if failed:
@@ -383,20 +416,28 @@ def effective_routes(requested: Mapping[str, object]) -> dict[str, str]:
 
 
 def _codex_probe(repo: str, *, model: str, effort: str, stage: str,
-                 verify_tools: Sequence[str], engine_settings: str) -> dict[str, object]:
+                 verify_tools: Sequence[str], engine_settings: str,
+                 codex: _CodexLaunch | None = None) -> dict[str, object]:
     """Prove local worktree verification, commit and push under dispatch policy.
 
     Local push exercises protected Git metadata, not network authentication.
     Adoption still needs the production-controller trial on the real target.
     """
-    env = tick._engine_env()
+    codex = codex or _CodexLaunch()
+    env = codex.env
     argv = codex_write_wrapper.engine_argv(model=model, effort=effort)
+    version = codex.check_version()
+    if codex.launcher:
+        argv[0] = codex.launcher
     report = {"repo": repo, "impl_engine": "codex", "model": model, "effort": effort,
               "stage": stage, "verify_tools": list(verify_tools), "engine_settings": engine_settings,
-              "engine_version": _engine_version("codex", env), "argv": argv,
+              "argv": argv,
               "permission_policy": pipeline.CODEX_WRITE_POLICY,
               "authenticated_push_proven": False, "outcome": AUTO_FAILED,
               "detail": "Local probe failed; no adoption proof."}
+    if codex.problem:
+        return {**report, "outcome": INCONCLUSIVE, "detail": codex.problem}
+    report["engine_version"] = version
     with tempfile.TemporaryDirectory(prefix="pr-pipeline-codex-probe-") as directory:
         root = Path(directory).resolve()
         checkout, worktree, remote = root / "checkout", root / "worktree", root / "remote.git"
@@ -1187,12 +1228,28 @@ HOST_TOOLS = ("gh", "git", "codex", "jq", "claude")
 
 
 def check_prereqs(path: str | None = None, impl_engine: str = "claude") -> dict[str, object]:
-    """Report which host tools resolve, without failing on the first miss."""
-    found = {name: shutil.which(name, path=path) for name in HOST_TOOLS}
-    report: dict[str, object] = {
-        "found": {name: where for name, where in found.items() if where},
-        "missing": [name for name, where in found.items() if not where],
-    }
+    """Distinguish a broken Codex from a missing tool and report all gaps."""
+    found: dict[str, str] = {}
+    missing: list[str] = []
+    report: dict[str, object] = {"found": found, "missing": missing}
+    try:
+        path = codex_version.anchored_path(path)
+    except RuntimeError as exc:
+        report["codex_problem"] = str(exc)
+    for name in HOST_TOOLS:
+        if name == "codex" and "codex_problem" in report:
+            continue
+        launcher = shutil.which(name, path=path)
+        if not launcher:
+            missing.append(name)
+            continue
+        if name == "codex":
+            try:
+                codex_version.probe(launcher, env={**os.environ, "PATH": path})
+            except RuntimeError as exc:
+                report["codex_problem"] = str(exc)
+                continue
+        found[name] = launcher
     if impl_engine == "claude-ds":
         try:
             tick._resolve_engine("claude-ds")
@@ -1310,7 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("login", help="report the authenticated GitHub login")
-    prereqs = commands.add_parser("prereqs", help="report missing host tools")
+    prereqs = commands.add_parser("prereqs", help="check Codex and report missing host tools")
     prereqs.add_argument("--impl-engine", default="claude", choices=pipeline.ENGINE_ROUTES)
     for name in ("inspect", "labels"):
         commands.add_parser(name).add_argument("repo")
@@ -1365,8 +1422,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         _emit({"login": _gh("api", "user", "--jq", ".login").strip()})
         return 0
     if args.command == "prereqs":
-        _emit(check_prereqs(impl_engine=args.impl_engine))
-        return 0
+        report = check_prereqs(impl_engine=args.impl_engine)
+        _emit(report)
+        return 1 if "codex_problem" in report else 0
     if args.command == "inspect":
         _emit(inspect_repository(args.repo))
         return 0

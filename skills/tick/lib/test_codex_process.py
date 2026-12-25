@@ -120,6 +120,53 @@ def test_codex_cli_override_reaches_full_targeted_and_only_dispatch(loop_repo, s
     assert "Verification grants at dispatch" not in posted
 
 
+@pytest.mark.parametrize("stage,tool,entry", [
+    ("review", "codex", "tools"),
+    ("implement", "node", "tools"),
+    ("implement", "codex", ""),
+])
+def test_tick_keeps_operator_path_in_task_worktree(report_repo, report, stage, tool, entry):
+    root, env = report_repo
+    fallback = Path(env["PATH"].split(os.pathsep)[0])
+    if stage == "review":
+        (root / "label").write_text("ai:implemented")
+        install_reviewer_shim(root, env, report)
+        args, result = ["pr:7"], "pr-7/completion.json"
+    else:
+        env.update(LOOP_TEST_STAGE="implement", LOOP_TEST_ENGINE="codex")
+        (root / "label").write_text("ai:available")
+        (root / "engine-exit").touch()
+        (fallback / "codex").write_text(f"#!{sys.executable}\n" + ENGINE_SHIM)
+        args, result = ["#7", "--impl-engine", "codex"], "issue-7/result.json"
+
+    # Both installations work. Tag the process that runs each version and exec.
+    cwd = root if entry else root / "subdir"
+    selected = cwd / entry
+    selected.mkdir()
+    calls = root / "tool-calls"
+    launcher = fallback / "codex"
+    source = launcher.read_text()
+    if tool == "node":
+        launcher.write_text("#!/usr/bin/env node\n" + source)
+    for location, name in [(selected, "selected"), (fallback, "fallback")]:
+        wrapper = location / tool
+        wrapper.write_text(f"""#!{sys.executable}
+import os, sys
+with open({str(calls)!r}, "a") as out:
+    print("{name}", sys.argv[{2 if tool == 'node' else 1}], file=out)
+""" + ('os.execv(sys.executable, sys.argv)\n' if tool == "node" else source))
+        wrapper.chmod(0o755)
+    env["PATH"] = entry + os.pathsep + env["PATH"]
+    run = subprocess.run(["bash", Path(__file__).parents[1] / "tick.sh", *args],
+                         cwd=cwd, env=env, capture_output=True, text=True, timeout=40)
+    assert run.returncode == 0, run.stderr
+    wait_for_artifact(root / ".claude/worktrees" / result)
+    observed = calls.read_text().splitlines()
+    assert observed[0] == "selected --version"
+    assert observed[-1] == "selected exec"
+    assert all(call.startswith("selected ") for call in observed)
+
+
 @pytest.mark.parametrize("case", ["late-message", "fresh-turn", "untyped-item"])
 def test_codex_implementation_after_completed_decision(offline_tick, case):
     root, state, cfg, env = offline_tick

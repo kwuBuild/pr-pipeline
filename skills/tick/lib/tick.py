@@ -69,6 +69,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import claude_stream_wrapper
+import codex_version
 import discussion_context
 import engine_usage
 import labels
@@ -3467,15 +3468,7 @@ def verify_codex_bin(
     if not bin_path:
         raise RuntimeError("codex not found on PATH")
 
-    try:
-        version_result = subprocess.run(
-            [bin_path, "--version"],
-            capture_output=True, encoding="utf-8", errors="replace", check=True,
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        raise RuntimeError("codex --version failed") from None
-
-    version = version_result.stdout.strip().rstrip("\r")
+    version = codex_version.probe(bin_path)
     try:
         installed = _parse_codex_version(version)
         minimum = _parse_codex_version(min_version)
@@ -14065,22 +14058,23 @@ def _dispatch_one_fixer(
 
 
 def _startup_probe() -> dict[str, object]:
-    """Verify that required external binaries are reachable on PATH.
-
-    An E2BIG, missing binary, or broken PATH kills the tick process before
-    any logic runs. Recording probe results gives the operator a baseline to
-    correlate OS-level issues. Uses ``shutil.which`` (not ``subprocess.run``)
-    so the probe itself is cheap and does not spawn a child process.
+    """Resolve the required binaries and check Codex even for issue-only ticks.
 
     Returns:
         A dict with ``gh_found``, ``git_found``, ``codex_found`` (bool) and
-        ``gh_path``, ``git_path``, ``codex_path`` (str — empty when not found).
+        ``gh_path``, ``git_path``, ``codex_path`` (str — empty when not found),
+        plus ``codex_problem`` if the selected launcher failed to run.
     """
     probe: dict[str, object] = {}
     for binary in ("gh", "git", "codex"):
         path = shutil.which(binary)
         probe[f"{binary}_found"] = path is not None
         probe[f"{binary}_path"] = path or ""
+        if binary == "codex" and path:
+            try:
+                codex_version.probe(path)
+            except RuntimeError as exc:
+                probe["codex_problem"] = str(exc)
     return probe
 
 
@@ -14458,11 +14452,20 @@ def main(
         Process exit code: 0 = full tick completed, 1 = reconcile failed
         (dispatch gated), 2 = reconcile succeeded but authoritative in-flight
         label read failed (dispatch gated, retryable), 3 = startup probe
-        failed (required binary missing), 4 = unhandled exception or loop
+        failed (required binary missing or Codex unusable), 4 = unhandled exception or loop
         record startup failure, 5 = another tick already holds the mutex,
         6 = the target has no
         ``[repos."owner/name"]`` section (run setup; ``--loop`` logs a skip).
     """
+    # Startup, reviewer verification and both writer stages must use the
+    # same launcher and PATH-selected interpreter in every working directory.
+    try:
+        os.environ["PATH"] = codex_version.anchored_path()
+    except RuntimeError as exc:
+        print(f"tick: {exc}", file=sys.stderr)
+        print(pipeline.derive_tick_state(status="FAILED").format_line(), file=sys.stderr)
+        return 3
+
     # Resolve repo root. The main checkout, never the linked worktree the
     # operator happened to invoke from: cwd must agree with WT_ROOT or the
     # tick reads an empty marker space.
@@ -14816,11 +14819,15 @@ def _run_single_tick_locked(
         sys.stderr.flush()
         return TickOutcome(UNCONFIGURED_TARGET_EXIT_CODE)
 
-    # Fail fast when a required binary is missing.
+    # Reviewer dispatch separately enforces its minimum version.
     missing = [name for name in ("gh", "git", "codex")
                if not probe.get(f"{name}_found")]
+    msg = ""
     if missing:
         msg = f"tick: required binaries not found on PATH: {', '.join(missing)}"
+    elif "codex_problem" in probe:
+        msg = f"tick: {probe['codex_problem']}"
+    if msg:
         print(msg, file=sys.stderr)
         if tick_log is not None:
             tick_log.log(

@@ -554,12 +554,34 @@ reason says the repository was skipped; restart the loop after setup. See
 Every tick log starts with:
 
 - `startup_context` — Python version, cwd, PATH directories, tick PID.
-- `startup_probe` — whether `gh`, `git`, and `codex` resolved on PATH.
+- `startup_probe` — where `gh`, `git`, and `codex` resolved on PATH and any
+  `codex_problem` from running the selected launcher.
 
 A `startup_probe_failed` entry exits with code 3 before HARVEST. For a
 [Git access failure](README.md#git-access-at-startup), check the named
 transport from the loop's launch environment. A working GitHub API login
 alone does not verify a Git fetch. Fix access and restart the same command.
+
+Setup prerequisites, Codex writer probes, tick startup and preflight give
+`codex --version` five seconds to exit successfully with a nonempty version.
+If the launcher fails, run the reported path
+with `--version` from the same directory and shell. Repair that installation
+or its interpreter. The pipeline never tries another Codex.
+
+The tick resolves relative PATH entries from the directory where you started
+it. An empty entry means that directory. The startup log shows the resulting
+absolute entries. If the directory name contains `:`, the pipeline cannot
+put it in PATH as one entry. Use only absolute PATH entries or start from
+a directory without `:`. This error stops the tick before it opens the log.
+
+If the launcher's first line selects Node, the diagnostic gives that
+interpreter up to two seconds to report `process.arch`. On Apple
+Silicon, an Intel Node reports `x64` and needs a different native package
+from an `arm64` Node. If the launcher uses `env node`, put the intended Node
+first on PATH. If it pins a path, check that interpreter. Make sure the
+installed native Codex package matches the runtime. Retry prerequisites
+and preflight from the environment that will start the tick. If setup's
+route probe failed, rerun it before `write-config`.
 
 If the tick log is empty or missing, the process never reached `main()`.
 Check OS-level spawn failures such as E2BIG. Code 3 with no log and a message naming

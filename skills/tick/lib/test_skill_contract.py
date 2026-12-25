@@ -1484,11 +1484,7 @@ def test_verify_codex_bin_prevents_below_minimum_reviewer_launch() -> None:
     from tick import verify_codex_bin  # type: ignore[import-untyped]
 
     with mock.patch.object(_shutil, "which", return_value="/usr/local/bin/codex"):
-        with mock.patch("subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(
-                args=["/usr/local/bin/codex", "--version"],
-                returncode=0, stdout="codex-cli 0.140.0\n", stderr="",
-            )
+        with mock.patch("codex_version.probe", return_value="codex-cli 0.140.0"):
             with pytest.raises(RuntimeError, match="below minimum"):
                 verify_codex_bin(min_version="codex-cli 0.141.0")
 

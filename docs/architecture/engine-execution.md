@@ -234,7 +234,19 @@ preflight checks fresh context and diff evidence from successful Codex
 command events and the final protocol 2 report. This replaces the two
 default model calls. The wrapper and harvest protocol stay the same.
 
-**Version check.** The preflight script and `tick.verify_codex_bin` both
+**Executable selection.** `codex_version.anchored_path` interprets relative
+and empty PATH entries from the invocation directory. The tick sets this
+PATH before entering the main checkout. Both writer stages and the reviewer's
+restricted environment inherit it. Setup and preflight apply the same rule
+before their probes enter disposable repositories. This keeps the launcher
+and its PATH-selected interpreter consistent across directory changes.
+
+**Version check.** Setup prerequisites, [Codex writer probes](../../skills/tick/README.md#optional-codex-write-stages),
+tick startup and preflight share
+`codex_version.probe`. It runs the selected executable with `--version`
+under a [time limit](../../skills/tick/DEBUG.md#startup-failure-diagnostics).
+An execution failure stops the tick before HARVEST. The preflight script
+and `tick.verify_codex_bin` at reviewer dispatch also
 require at least `codex-cli 0.142.5`. A newer version can pass. If the
 reviewer version check raises `RuntimeError`, dispatch logs a skip and
 returns from the reviewer phase. Passing the version check does not prove
@@ -436,6 +448,7 @@ skills/
       pipeline.py               # pure decision logic + argparse CLI (imported by tick.py)
       process_control.py        # bounded TERM/KILL rollback helper
       claude_stream_wrapper.py  # stream-json reader + progress heartbeat
+      codex_version.py          # executable search path and bounded version check
       codex_write_wrapper.py    # native JSONL normalization + progress heartbeat
       reviewer_observability.py # bounded, sanitized reviewer stderr capture
       prompts/                  # implementer / reviewer / fixer templates
