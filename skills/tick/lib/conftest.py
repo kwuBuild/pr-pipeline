@@ -584,14 +584,28 @@ def isolate_pr_pickup(request, monkeypatch):
     import tick
 
     if request.node.get_closest_marker("real_pr_pickup") is None:
-        monkeypatch.setattr(tick, "_pr_pickup", lambda number, **kwargs: tick.PRPickup(True))
+        monkeypatch.setattr(tick, "_pr_pickup", lambda number, **kwargs: tick.Pickup(True))
+
+
+@pytest.fixture
+def ready_issue(monkeypatch):
+    """Supply pickup evidence to isolated worktree, launch and custody tests."""
+    import tick
+
+    def read(number):
+        item = {"number": number, "state": "OPEN", "author": {"login": tick.TRUSTED_REVIEW_AUTHOR},
+                "labels": [{"name": "ai:available"}]}
+        issue = issue_page(item, tick.TRUSTED_HEAD_REPO)["data"]["repository"]["issue"]
+        return issue, issue["timelineItems"]["nodes"], "ready"
+
+    monkeypatch.setattr(tick, "_read_issue_pickup", read)
 
 
 # --- Helpers ---
 
 
-# Source text for the ``gh`` shims: answers the live PR pickup query with the
-# pages that ``gh api graphql --paginate --slurp`` returns. GitHub's
+# Source text for the ``gh`` shims. PR pickup uses --paginate --slurp and
+# issue pickup requests each page with its own cursors. GitHub's
 # ``totalCount`` ignores the event-type filter, and its ``filteredCount``
 # counts the events that remain after the cursor.
 PICKUP_SHIM = '''
@@ -611,7 +625,56 @@ def pickup_pages(number, labels, login, state="OPEN", events=None):
                 "nodes": nodes, "pageInfo": {"hasNextPage": start + 100 < len(events),
                 "endCursor": "event-%d" % start if nodes else None}}}}}})
     return pages
+
+def available_page(items, cursor=0):
+    start = int(cursor)
+    nodes = items[start:start + 100]
+    return {"data": {"repository": {"issues": {
+        "totalCount": len(items), "nodes": nodes,
+        "pageInfo": {"hasNextPage": start + 100 < len(items), "endCursor": str(start + 100)}
+    }}}}
+
+def issue_page(item, repo, change="ready"):
+    if change == "failed":
+        raise SystemExit(1)
+    number, login = item["number"], item["author"]["login"]
+    names = [label["name"] for label in item["labels"]]
+    if change in ("ai:needs-human-decision", "ai:planned"):
+        names.append(change)
+    issue = pickup_pages(number, names, login)[0]["data"]["repository"]["pullRequest"]
+    timeline = issue["timelineItems"]
+    if change == "foreign":
+        timeline["nodes"][0]["actor"]["login"] = "stranger"
+    elif change == "bot":
+        timeline["nodes"][0]["actor"]["__typename"] = "Bot"
+    elif change == "missing":
+        timeline.update(nodes=[], filteredCount=0)
+    ref = {"number": 1, "repository": {"nameWithOwner": "other/repo"}, "state": "OPEN"}
+    blockers = []
+    if change in ("waiting", "resolved"):
+        blocker = dict(ref, repository={"nameWithOwner": repo}, stateReason=None)
+        if change == "resolved":
+            blocker.update(state="CLOSED", stateReason="COMPLETED")
+        blockers.append(blocker)
+    prs = [ref] if change == "closing" else []
+    issue.update(
+        repository={"nameWithOwner": repo}, author=item["author"],
+        state="CLOSED" if change == "closed" else item["state"],
+        subIssuesSummary={"total": int(change == "goal")},
+        closedByPullRequestsReferences={"totalCount": len(prs), "nodes": prs},
+        issueDependenciesSummary={"totalBlockedBy": len(blockers) + int(change == "hidden")},
+        blockedBy={"totalCount": len(blockers), "nodes": blockers,
+                   "pageInfo": {"hasNextPage": False, "endCursor": None}},
+    )
+    return {"data": {"repository": {"issue": issue}}}
 '''
+
+
+# Unit tests and the gh subprocess peers exercise the same response shapes.
+pickup_namespace: dict = {}
+exec(PICKUP_SHIM, pickup_namespace)
+available_page = pickup_namespace["available_page"]
+issue_page = pickup_namespace["issue_page"]
 
 
 def legacy_writer_marker(worktree: Path, *, pre_upgrade: bool = True) -> None:

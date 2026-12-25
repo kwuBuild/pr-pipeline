@@ -546,12 +546,11 @@ def decide_loop_cadence(
     """Choose the next sleep for unattended in-process loop mode.
 
     Args:
-        in_flight_count: Number of items currently carrying in-flight labels.
-        nearest_engine_deadline: Nearest dispatch deadline epoch seconds among
-            identity-verified markers still classified ``live`` or
-            ``launching``, or ``None``. Callers must not pass a deadline from a
-            mismatched, dead, or hung marker: it is a fixed past timestamp, so
-            it would pin the wake to the overdue floor indefinitely.
+        in_flight_count: Local slots counted for cadence after hold discounts.
+        nearest_engine_deadline: Nearest actionable deadline in epoch seconds,
+            or ``None``. Only live engines and launches that could have started
+            contribute. Exclude mismatched, dead, hung and proven unstarted
+            dispatches so a fixed past timestamp cannot force repeated retries.
         actionable_queue: Whether any label queue can dispatch work now.
         at_cap: Whether *supervisable* occupancy is saturated. This is not the
             admission cap: human-held slots are discounted here on purpose, so
@@ -706,6 +705,70 @@ class InFlightRef:
     kind: Literal["issue", "pr"]
     number: int
     label: Literal["ai:implementing", "ai:reviewing", "ai:fixing"]
+
+
+def github_item_identity(node: dict) -> tuple[str, int]:
+    """Return a case-insensitive repository and positive issue or PR number."""
+    repo, number = node["repository"]["nameWithOwner"], node["number"]
+    if (not isinstance(repo, str) or not _CONFIG_REPO_RE.fullmatch(repo)
+            or type(number) is not int or number <= 0):
+        raise ValueError("invalid repository or item number")
+    return repo.casefold(), number
+
+
+def dependency_verdict(
+    pages: Sequence[dict],
+) -> Literal["unknown", "unresolvable", "waiting", "ready"]:
+    """Classify a complete sequence of Issue.blockedBy GraphQL responses.
+
+    The connection silently omits inaccessible blockers from both nodes and
+    totalCount. The independent summary still counts them (recordings on #171).
+    A failed or malformed read takes precedence over any partial evidence.
+    """
+    identities: set[tuple[str, int]] = set()
+    waiting = missing = False
+    totals: set[int] = set()
+    if not pages:
+        return "unknown"
+    try:
+        for index, page in enumerate(pages):
+            errors = page.get("errors", [])
+            if not isinstance(errors, list):
+                return "unknown"
+            for error in errors:
+                if (error["type"] not in ("FORBIDDEN", "NOT_FOUND")
+                        or error["path"][:3] != ["repository", "issue", "blockedBy"]):
+                    return "unknown"
+                missing = True
+            if errors:
+                # A denied field can null out any part of the blocker node.
+                continue
+            issue = page["data"]["repository"]["issue"]
+            blockers = issue["blockedBy"]
+            summary = issue["issueDependenciesSummary"]["totalBlockedBy"]
+            for count in (blockers["totalCount"], summary):
+                if type(count) is not int or count < 0:
+                    return "unknown"
+                totals.add(count)
+            nodes = blockers["nodes"]
+            if (not isinstance(nodes, list)
+                    or blockers["pageInfo"]["hasNextPage"] is not (index + 1 < len(pages))):
+                return "unknown"
+            for node in nodes:
+                if node is None:
+                    missing = True
+                    continue
+                identities.add(github_item_identity(node))
+                if node["state"] not in ("OPEN", "CLOSED") or (
+                    node["stateReason"] is not None and not isinstance(node["stateReason"], str)
+                ):
+                    return "unknown"
+                waiting |= node["state"] == "OPEN"
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return "unknown"
+    if missing or totals != {len(identities)}:
+        return "unresolvable"
+    return "waiting" if waiting else "ready"
 
 
 @dataclass(frozen=True)
@@ -1160,8 +1223,8 @@ def compute_next_wake(
     State at end of tick                    Next wake
     ======================================  ===================================
     Target scopes terminal or closed       stop immediately
-    ≥1 engine in-flight                    ``min(nearest deadline, max poll)``
-                                            (max poll 270s)
+    ≥1 in-flight slot                      Max poll (270s), shortened by
+                                            actionable deadlines
     Actionable queue non-empty             short poll (270s)
     At ``max_in_flight`` with work           short poll (harvest to free a slot)
     Quiescent ``--only`` list, settled     stop immediately
@@ -1176,12 +1239,12 @@ def compute_next_wake(
     no local engine is in flight, so the loop never exits owing a harvest.
 
     Args:
-        in_flight_count: Number of engines currently occupying a concurrency
-            slot (live + launching + hung), or ``None`` when the tick could not
-            read marker state.
+        in_flight_count: Local slots counted for cadence after hold discounts,
+            including unstarted leases awaiting cleanup, or ``None`` when the
+            tick could not read marker state.
         nearest_deadline_s: Seconds from now until the nearest actionable
-            in-flight deadline, or ``None`` when no marker is still
-            ``live``/``launching`` or the deadline is unknown. A non-positive
+            in-flight deadline, or ``None`` when no engine needs deadline
+            supervision or the deadline is unknown. A non-positive
             value means the deadline lapsed while the caller was scanning.
         has_actionable_queue: ``True`` when any item carries a
             dispatch-eligible label, or ``None`` when queue reads failed.
@@ -2024,13 +2087,11 @@ def classify_dispatch(
     - ``live``: still running within its deadline — leave it, count as in-flight.
     - ``stale``: dead with no result (or only a bare result without envelope) —
       clean up and revert the in-flight label so the next dispatch re-queues it.
-    - ``hung``: still alive but past its deadline — escalate to a human and free
-      the slot so a stuck engine cannot pin the cadence at "busy".
-    - ``launching``: a pre-spawn lease whose real PID was never published (the tick
-      crashed between spawning ``codex`` and rewriting the marker). The liveness of
-      the paid child cannot be proven from a dead/absent PID, so this is reported
-      distinctly — reconciliation fails closed to a human rather than re-dispatching
-      (which would double-spend).
+    - ``hung``: still alive but past its deadline. The marker holds a slot
+      without contributing a deadline to cadence.
+    - ``launching``: a pre-spawn lease without a published PID. The lease
+      holds a slot even if the controller can prove the implementer never
+      started. The tick checks that proof separately for recovery and cadence.
 
     Args:
         now: Current epoch seconds.
@@ -5639,8 +5700,8 @@ def valid_marker_observation(
     return obj.get("state") in _VALID_LEASE_STATES
 
 
-# Classify states that hold a concurrency slot. This answers the *admission*
-# question — "could a paid engine still be running here?" — and nothing else.
+# States that hold an admission slot. A launching lease reserves its slot
+# until cleanup even when the controller can rule out a running engine.
 #
 # Cadence asks a different question of the same markers: "is there anything left
 # for the loop to supervise?" A marker currently held by a human answers yes to
@@ -5811,11 +5872,9 @@ def reconcile_dispatch(
         return {"action": "noop", "kill": False, "label": ""}
 
     if classify_state == "launching":
-        # A launching lease seen at reconcile means the spawn crashed between
-        # starting codex and publishing its PID. Unlike the markerless case
-        # this is proven custody — our own marker — and the paid child's
-        # liveness is unprovable, so fail closed to a human rather than
-        # re-dispatch (which would double-spend). Money may be burning.
+        # The tick handles proven unstarted implementers before this call.
+        # A remaining lease can mean a crash after spawn and before PID
+        # publication. Escalate in custody to avoid a second paid launch.
         if in_custody:
             return {"action": "escalate", "kill": False, "label": LABEL_NEEDS_HUMAN}
         return {"action": "cleanup", "kill": False, "label": ""}

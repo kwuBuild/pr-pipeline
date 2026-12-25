@@ -33,6 +33,8 @@ from test_dispatch import existing_dispatch_sources  # noqa: F401
 from conftest import (  # type: ignore[import-untyped]
     FIXER_HARVEST_HEAD,
     TRUSTED_AUTHOR,
+    available_page,
+    issue_page,
     REVISED_PR_BODY,
     STALE_PR_BODY,
     allow_escalation_comment,
@@ -51,6 +53,12 @@ from conftest import (  # type: ignore[import-untyped]
 def empty_goal_queue(monkeypatch):
     """Whole-tick unit tests have no Goals. test_goal_close runs the real scan."""
     monkeypatch.setattr("tick._goal_queue", lambda: [])
+
+
+@pytest.fixture
+def empty_issue_queue(monkeypatch):
+    """Startup and process supervision tests do not supply pickup candidates."""
+    monkeypatch.setattr("tick._available_issues", lambda: [])
 
 
 # --- WT_ROOT anchoring ---
@@ -1496,6 +1504,7 @@ def test_wake_watcher_loop_wakes_and_reports_a_stalled_engine(
     report.assert_called()
 
 
+@pytest.mark.usefixtures("empty_issue_queue")
 def test_one_shot_ticks_report_a_stall_once_across_separate_runs(
     tmp_path: Path,
 ) -> None:
@@ -1666,6 +1675,7 @@ def test_a_stall_scan_already_in_flight_is_not_run_twice(tmp_path: Path) -> None
     report.assert_called_once()
 
 
+@pytest.mark.usefixtures("empty_issue_queue")
 def test_a_failing_stall_scan_does_not_crash_the_tick(tmp_path: Path) -> None:
     """The tick-side caller needs the same guard the watcher-side one has.
 
@@ -2263,16 +2273,14 @@ def test_has_actionable_queue_ignores_human_held_items() -> None:
     awake: a held-only queue is quiescent, matching dispatch eligibility."""
     import tick  # type: ignore[import-untyped]
 
-    held_issue = [{"author": {"login": TRUSTED_AUTHOR}, "labels": [
-        {"name": "ai:available"}, {"name": "ai:needs-human-decision"},
-    ]}]
+    held_issue = issue_reads({1: ["ai:available", "ai:needs-human-decision"]})
     held_pr = [{"labels": [
         {"name": "ai:changes-requested"}, {"name": "ai:needs-human-decision"},
     ]}]
     empty: list[object] = []
 
     with mock.patch(
-        "tick.gh_json", side_effect=[held_issue, empty, empty, held_pr],
+        "tick.gh_json", side_effect=[*held_issue, empty, empty, held_pr],
     ):
         assert tick._has_actionable_queue() is False
 
@@ -2289,9 +2297,7 @@ def test_has_actionable_queue_ignores_an_in_flight_labelled_item() -> None:
     """
     import tick  # type: ignore[import-untyped]
 
-    in_flight_issue = [{"author": {"login": TRUSTED_AUTHOR}, "labels": [
-        {"name": "ai:available"}, {"name": "ai:implementing"},
-    ]}]
+    in_flight_issue = issue_reads({1: ["ai:available", "ai:implementing"]})
     in_flight_pr = [{"labels": [
         {"name": "ai:changes-requested"}, {"name": "ai:fixing"},
     ]}]
@@ -2299,7 +2305,7 @@ def test_has_actionable_queue_ignores_an_in_flight_labelled_item() -> None:
 
     with mock.patch(
         "tick.gh_json",
-        side_effect=[in_flight_issue, empty, empty, in_flight_pr],
+        side_effect=[*in_flight_issue, empty, empty, in_flight_pr],
     ):
         assert tick._has_actionable_queue() is False
 
@@ -2326,7 +2332,7 @@ def test_has_actionable_queue_ignores_an_ambiguous_pickup_pair() -> None:
 
     with mock.patch(
         "tick.gh_json",
-        side_effect=[empty, same_stage_pair, empty, cross_stage_pair],
+        side_effect=[available_page([]), same_stage_pair, empty, cross_stage_pair],
     ):
         assert tick._has_actionable_queue() is False
 
@@ -2348,37 +2354,30 @@ def test_has_actionable_queue_sees_hold_free_item_past_held_one() -> None:
     """One held item must not shadow a dispatchable one in the same queue."""
     import tick  # type: ignore[import-untyped]
 
-    issues = [
-        {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}, {"name": "ai:needs-human-decision"}]},
-        {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}]},
-    ]
-
-    with mock.patch("tick.gh_json", side_effect=[issues]):
+    reads = issue_reads({1: ["ai:available", "ai:needs-human-decision"], 2: ["ai:available"]})
+    with mock.patch("tick.gh_json", side_effect=reads) as read:
         assert tick._has_actionable_queue() is True
+    assert read.call_count == 3
 
 
-def test_has_actionable_queue_stays_warm_when_held_page_may_truncate() -> None:
-    """A full page of held items may hide a dispatchable one beyond the scan
-    limit — possible truncation must stay warm, never conclude quiescence."""
-    import tick  # type: ignore[import-untyped]
+def test_has_actionable_queue_stays_warm_when_held_pr_page_may_truncate() -> None:
+    """Only PR queues still have a fixed scan limit."""
+    import tick
 
-    full_held_page = [
-        {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}, {"name": "ai:needs-human-decision"}]}
-        for _ in range(tick._ACTIONABLE_QUEUE_SCAN_LIMIT)
-    ]
-
-    with mock.patch("tick.gh_json", side_effect=[full_held_page]):
+    held = {"labels": [{"name": "ai:implemented"}, {"name": "ai:needs-human-decision"}]}
+    with mock.patch("tick.gh_json", side_effect=[
+        available_page([]), [held] * tick._ACTIONABLE_QUEUE_SCAN_LIMIT,
+    ]):
         assert tick._has_actionable_queue() is True
 
 
 def test_has_actionable_queue_treats_malformed_labels_as_actionable() -> None:
-    """An unreadable label payload stays warm — the loop must not coerce
-    unknown state into quiescence."""
-    import tick  # type: ignore[import-untyped]
+    """An unreadable label payload stays warm."""
+    import tick
 
-    malformed = [{"labels": "not-a-list"}]
-
-    with mock.patch("tick.gh_json", side_effect=[malformed]):
+    reads = issue_reads({1: ["ai:available"]})
+    reads[1]["data"]["repository"]["issue"]["labels"]["nodes"] = "not-a-list"
+    with mock.patch("tick.gh_json", side_effect=reads):
         assert tick._has_actionable_queue() is True
 
 
@@ -2438,18 +2437,20 @@ def test_cadence_and_dispatch_agree_on_planning_precedence(
     def fake_gh_json(*args: str) -> object:
         if "closedByPullRequestsReferences" in args:
             return {"closedByPullRequestsReferences": []}
+        if args[:2] == ("api", "graphql"):
+            return issue_page(item, tick.TRUSTED_HEAD_REPO)
         return item
 
-    with mock.patch("tick.gh_text", return_value="\n".join(labels)):
+    with mock.patch("tick.gh_text", return_value="\n".join(labels)), \
+            mock.patch("tick.gh_json", side_effect=fake_gh_json):
         dispatch = tick._resolve_dispatchable_pickup_label(
             entity, 41, stage=stage, authoritative_in_flight=[], tick_log=None,
         )
-    with mock.patch("tick.gh_json", side_effect=fake_gh_json):
         target = tick._target_actionable_state((entity, 41))
         only = tick._observe_only_state(
             tick.OnlyScope(listed=((entity, 41),), items=((entity, 41),)),
         ).actionable
-    queue = tick._any_dispatchable_item([item], entity)
+        queue = tick._any_dispatchable_item([item], entity)
 
     assert dispatch == pickup
     assert (queue, target, only) == (pickup is not None,) * 3
@@ -3543,6 +3544,7 @@ def test_resolve_engine_claude_ds_keeps_default_model_without_override() -> None
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_resolves_model_for_claude_ds(
     tmp_path: Path,
 ) -> None:
@@ -3639,6 +3641,7 @@ def test_dispatch_one_implementer_resolves_model_for_claude_ds(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_escalates_when_engine_resolve_fails(
     tmp_path: Path,
 ) -> None:
@@ -4955,6 +4958,7 @@ def test_harvest_fixers_calls_reconcile_engine(tmp_path: Path) -> None:
 # --- main() (Step 11) ---
 
 
+@pytest.mark.usefixtures("empty_issue_queue")
 def test_main_runs_harvest_and_dispatch(tmp_path: Path) -> None:
     """main() runs HARVEST phases then DISPATCH phases."""
     from tick import main  # type: ignore[import-untyped]
@@ -6129,6 +6133,8 @@ def test_dispatch_skips_a_candidate_that_already_carries_an_in_flight_label(
         return "\n".join(labels)
 
     def fake_gh_json(*args: str, **kwargs: object) -> object:
+        if args[:2] == ("api", "graphql"):
+            return issue_response(args, {77: labels})
         if "list" in args:
             return [{"number": 77, "title": "Candidate", "author": {"login": TRUSTED_AUTHOR}}]
         if "author,headRepository,isCrossRepository" in args:
@@ -6190,6 +6196,7 @@ def test_each_dispatcher_queries_exactly_its_stages_pickup_labels(
     def record(*args: str, **kwargs: object) -> None:
         if "--label" in args:
             queried.append(args[args.index("--label") + 1])
+        queried.extend(a.split("=", 1)[1] for a in args if a.startswith("label="))
 
     def record_text(*args: str, **kwargs: object) -> str:
         record(*args)
@@ -11070,6 +11077,7 @@ def test_existing_marker_blocks_dispatch_retains_scratch_when_archive_copy_fails
         ("fix", "pr", "ai:changes-requested"),
     ],
 )
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_escalates_ambiguous_existing_marker_across_stages(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -18071,6 +18079,7 @@ def test_dispatch_one_reviewer_policy_touch_relabel_failure_does_not_propagate(
     {"defaultBranchRef": {"name": "  "}},
     {"defaultBranchRef": {"name": "--upload-pack=unexpected"}},
 ])
+@pytest.mark.usefixtures("ready_issue")
 def test_implementer_dispatch_reports_unresolved_default_branch(
     metadata: object, tmp_path: Path,
 ) -> None:
@@ -18105,6 +18114,7 @@ def test_implementer_dispatch_reports_unresolved_default_branch(
     (None, "master"), ("", "master"), ("  ", "master"),
     ("main", "main"), ("release/stable", "release/stable"),
 ])
+@pytest.mark.usefixtures("ready_issue")
 def test_implementer_dispatch_uses_target_default_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     configured_base: str | None, expected_base: str,
@@ -18166,6 +18176,7 @@ def test_implementer_dispatch_uses_target_default_branch(
         )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_creates_isolated_git_worktree(
     tmp_path: Path,
 ) -> None:
@@ -18263,6 +18274,7 @@ def test_dispatch_one_implementer_creates_isolated_git_worktree(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_escalates_when_label_flip_fails_and_kill_fails(
     tmp_path: Path,
 ) -> None:
@@ -18285,23 +18297,21 @@ def test_dispatch_one_implementer_escalates_when_label_flip_fails_and_kill_fails
     fake_proc = mock.MagicMock()
     fake_proc.pid = 12345
 
-    with mock.patch("tick.git", return_value="/repo"):
-        with mock.patch("tick.pipeline.atomic_write"):
-            with mock.patch("os.makedirs"):
-                with mock.patch("tick._launch_claude_engine", return_value=fake_proc):
-                    with mock.patch("tick._publish_marker_or_revert", return_value=True):
-                        with mock.patch(
-                            "tick.relabel", side_effect=fake_relabel,
-                        ) as relabel_mock:
-                            with mock.patch("tick._terminate_engine", return_value=False):
-                                with mock.patch("tick.cleanup_scratch"):
-                                    _dispatch_one_implementer(
-                                        issue_number=99,
-                                        issue_title="Test",
-                                        issue_body="Body",
-                                        tick_log=None,
-                                        impl_engine="claude",
-                                    )
+    def fake_git(*args: str) -> str:
+        if "add" in args:
+            (tmp_path / "issue-99").mkdir()
+        return "/repo"
+
+    with (
+        mock.patch("tick.WT_ROOT", str(tmp_path)),
+        mock.patch("tick.git", side_effect=fake_git),
+        mock.patch("tick._launch_claude_engine", return_value=fake_proc),
+        mock.patch("tick._publish_marker_or_revert", return_value=True),
+        mock.patch("tick.relabel", side_effect=fake_relabel) as relabel_mock,
+        mock.patch("tick._terminate_engine", return_value=False),
+        mock.patch("tick.cleanup_scratch"),
+    ):
+        _dispatch_one_implementer(issue_number=99, issue_title="Test", issue_body="Body")
 
     all_calls = [c[0] for c in relabel_mock.call_args_list]
     assert ("issue", 99, "ai:available", "ai:needs-human-decision") in all_calls, (
@@ -18420,6 +18430,7 @@ def test_dispatch_one_fixer_escalates_when_engine_resolve_fails(
 # --- Startup probe and exception handler ---
 
 
+@pytest.mark.usefixtures("empty_issue_queue")
 def test_main_logs_startup_context_as_first_entry(tmp_path: Path) -> None:
     """main() must write startup context (Python ver, cwd, PATH, PID) as first log entry.
 
@@ -18474,6 +18485,7 @@ def test_main_logs_startup_context_as_first_entry(tmp_path: Path) -> None:
     assert first["pr"] is None
 
 
+@pytest.mark.usefixtures("empty_issue_queue")
 def test_main_startup_probe_runs_and_logs_results(tmp_path: Path) -> None:
     """main() must probe gh, git, and codex reachability at startup and log results.
 
@@ -18649,6 +18661,7 @@ def test_main_exception_handler_still_prints_summary(tmp_path: Path) -> None:
     ), f"Crash line missing error details: {crash_lines}"
 
 
+@pytest.mark.usefixtures("empty_issue_queue")
 def test_startup_probe_logs_missing_binary_paths(tmp_path: Path) -> None:
     """When a binary is found, the probe must record its resolved path.
 
@@ -18918,14 +18931,14 @@ def test_run_tick_body_publishes_a_setup_failure_before_holding_the_issue(
     tick_log = TickLog.open(log_dir)
 
     def fake_gh_json(*args: str) -> object:
+        if args[:2] == ("api", "graphql"):
+            return issue_response(args, {42: ["ai:available"]})
         if args[:2] == ("issue", "list"):
             return [{"number": 42, "title": "Add a thing", "author": {"login": TRUSTED_AUTHOR}}]
         return {"author": {"login": TRUSTED_AUTHOR}, "labels": [{"name": "ai:available"}]}
 
     def fake_gh_text(*args: str) -> str:
-        # The eligibility gate reads the item's own label set; everything else
-        # reading text here is the issue body for the prompt.
-        return "ai:available" if "labels" in args else "issue body"
+        return "issue body"
 
     def fake_git(*args: str) -> str:
         if args == ("rev-parse", "--show-toplevel"):
@@ -19228,6 +19241,8 @@ def test_run_tick_body_dispatches_nothing_when_every_queue_is_mid_transition(
         return "\n".join(labels_by_number[int(args[2])])
 
     def fake_gh_json(*args: str) -> object:
+        if args[:2] == ("api", "graphql"):
+            return issue_response(args, labels_by_number)
         if "search" in args:
             return []
         if "list" in args:
@@ -20968,17 +20983,10 @@ def test_compute_post_dispatch_state_held_only_queue_not_actionable() -> None:
     actionable work so the external loop can quiesce."""
     from tick import _compute_post_dispatch_state  # type: ignore[import-untyped]
 
-    held_page = [{"author": {"login": TRUSTED_AUTHOR}, "labels": [
-        {"name": "ai:available"}, {"name": "ai:needs-human-decision"},
-    ]}]
-
-    def gh_json_side_effect(*args: str, **_kwargs: object) -> object:
-        if "ai:available" in args:
-            return held_page
-        return []
+    reads = issue_reads({1: ["ai:available", "ai:needs-human-decision"]})
 
     with mock.patch("tick._scan_marker_identities", return_value=[]):
-        with mock.patch("tick.gh_json", side_effect=gh_json_side_effect):
+        with mock.patch("tick.gh_json", side_effect=[*reads, [], [], []]):
             in_flight, has_queue, _ = _compute_post_dispatch_state()
 
     assert in_flight == 0
@@ -22500,6 +22508,7 @@ def test_tick_cadence_judges_capacity_against_the_configured_cap(
     assert next_wake.call_args.kwargs["at_capacity"] is False
 
 
+@pytest.mark.usefixtures("empty_issue_queue")
 def test_observe_loop_state_uses_the_configured_cap() -> None:
     """Loop occupancy and its fail-closed fallback both use the passed cap."""
     import tick  # type: ignore[import-untyped]
@@ -22635,6 +22644,8 @@ def cap_queue_fakes(
         return "\n".join(labels_by_number.get(int(args[2]), []))
 
     def fake_gh_json(*args: str) -> object:
+        if args[:2] == ("api", "graphql"):
+            return issue_response(args, labels_by_number)
         if "search" in args:
             return []
         if "list" in args:
@@ -22739,6 +22750,24 @@ def foreign_process_marker(
     }
 
 
+def issue_response(args: tuple[str, ...], labels: dict[int, list[str]]) -> dict:
+    pages = issue_reads(labels)
+    if "label=ai:available" in args:
+        return pages[0]
+    return next(page for page in pages[1:]
+                if f'number={page["data"]["repository"]["issue"]["number"]}' in args)
+
+
+def issue_reads(labels_by_number: dict[int, list[str]]) -> list[dict]:
+    """The available queue and live pickup pages for the same issue labels."""
+    import tick
+
+    items = [{"number": n, "state": "OPEN", "author": {"login": TRUSTED_AUTHOR},
+              "labels": [{"name": name} for name in labels]}
+             for n, labels in labels_by_number.items() if "ai:available" in labels]
+    return [available_page(items), *(issue_page(item, tick.TRUSTED_HEAD_REPO) for item in items)]
+
+
 def gh_json_no_holds(*args: str, **_kwargs: object) -> object:
     """gh_json mock for cadence tests: empty queues, no human holds.
 
@@ -22747,6 +22776,8 @@ def gh_json_no_holds(*args: str, **_kwargs: object) -> object:
     ``return_value`` cannot serve both, and a list handed to the hold read is
     a malformed payload that correctly fails closed.
     """
+    if "label=ai:available" in args:
+        return available_page([])
     if len(args) > 1 and args[1] == "view":
         return {"state": "OPEN", "labels": []}
     return []
@@ -22764,6 +22795,8 @@ def gh_json_four_foreign_implementing_labels(
     ``read_authoritative_in_flight_labels`` builds the four foreign refs
     itself rather than the test handing ``InFlightRef``s to a stub.
     """
+    if "label=ai:available" in args:
+        return available_page([])
     if len(args) > 1 and args[1] == "view":
         return {"labels": []}
     if args[:2] == ("issue", "list") and "ai:implementing" in args:
@@ -22799,6 +22832,8 @@ def fake_gh_json_terminal_pr_578(*args: str) -> object:
     Every ``list`` read returns a dispatchable page, so an unscoped probe sees
     actionable work; the point-read of #578 shows a merged, terminal PR.
     """
+    if "label=ai:available" in args:
+        return available_page([])
     if args[1] == "list":
         return [{"labels": [{"name": "ai:changes-requested"}]}]
     if args[:3] == ("pr", "view", "578"):

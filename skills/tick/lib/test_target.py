@@ -12,7 +12,7 @@ import pipeline
 import pytest
 from test_dispatch import existing_dispatch_sources  # noqa: F401
 
-from conftest import comment_pages
+from conftest import PICKUP_SHIM, comment_pages
 from tick import TickOutcome
 
 pytestmark = pytest.mark.real_target
@@ -179,7 +179,7 @@ def test_foreign_repository_runs_a_whole_tick_without_target_configuration(repos
 
     monkeypatch.setattr(tick.subprocess, "run", run)
     assert tick.main() == 0
-    check_goal_query(github_calls, "elsewhere", "operator", prefix=["gh"])
+    check_issue_queries(github_calls, "elsewhere", "operator", prefix=["gh"])
     assert github_calls
     assert all(call[-2:] == ["--repo", "github.com/elsewhere/project"] for call in github_calls)
     assert tick.TARGET_REMOTE == "upstream"
@@ -281,6 +281,7 @@ def test_pr_title_cannot_change_github_routing(monkeypatch, title):
 
 
 @pytest.mark.parametrize("stage", ["implement", "fix"])
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_refuses_a_different_worktree_destination(repository, monkeypatch, capsys, stage):
     """The real dispatcher must not spend on an engine pointed at another repo."""
     import publication
@@ -411,13 +412,18 @@ def test_tick_entrypoint_refuses_worktree_destination(repository, monkeypatch):
     stub_bin = repository / "bin"
     stub_bin.mkdir()
     gh_stub = stub_bin / "gh"
-    gh_stub.write_text(f"#!{sys.executable}\n" + '''import json, os, sys
+    gh_stub.write_text(f"#!{sys.executable}\n" + PICKUP_SHIM + '''import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 with (Path(os.environ["TARGET_PROBE_ROOT"]) / "gh-calls.jsonl").open("a") as stream:
     stream.write(json.dumps(args) + "\\n")
 if args[:2] == ["api", "repos/selected/project/labels?per_page=100"]:
     print(os.environ["TARGET_LABEL_VOCABULARY"])
+elif args[:2] == ["api", "graphql"] and not any("subIssues(" in arg for arg in args):
+    item = {"number": 11, "title": "Target", "state": "OPEN", "author": {"login": "test-owner"},
+            "labels": [{"name": "ai:available"}]}
+    print(json.dumps(available_page([item]) if "label=ai:available" in args
+                     else issue_page(item, "selected/project")))
 elif args[:2] == ["issue", "list"] and "ai:available" in args:
     print(json.dumps([{"number": 11, "title": "Target", "author": {"login": "test-owner"}, "labels": [{"name": "ai:available"}]}]))
 elif args[:2] == ["issue", "view"] and "labels" in args:
@@ -460,7 +466,7 @@ else:
     assert [call for call in calls if call[:2] == ["repo", "view"]] == [
         ["repo", "view", "github.com/selected/project", "--json", "defaultBranchRef"],
     ]
-    check_goal_query(calls, "selected", "test-owner", prefix=[])
+    check_issue_queries(calls, "selected", "test-owner", prefix=[])
     assert all(call[-2:] == ["--repo", "github.com/selected/project"]
                for call in calls[1:] if call[0] != "repo")
     assert all(call[1] in {"list", "view"} for call in calls[1:])
@@ -640,6 +646,7 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
 
 
 @pytest.mark.parametrize("advance_during", [0, 1], ids=["implement", "fix"])
+@pytest.mark.usefixtures("ready_issue")
 def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, monkeypatch, advance_during):
     """Exercise worktrees, fetches, ownership, prompts and pushes with real local Git."""
     import tick
@@ -796,8 +803,8 @@ def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, m
 # --- Helpers ---
 
 
-def check_goal_query(calls, owner, login, *, prefix):
-    """Check and consume the one read that binds its target via GraphQL variables."""
+def check_issue_queries(calls, owner, login, *, prefix):
+    """Check all reads that bind their target via GraphQL variables."""
     import tick
 
     expected = [*prefix, "api", "graphql", "--hostname", "github.com",
@@ -805,6 +812,15 @@ def check_goal_query(calls, owner, login, *, prefix):
                 "-f", "name=project", "-f", f"login={login}"]
     assert expected in calls
     calls.remove(expected)
+    for query, variables, count in (
+        (tick._AVAILABLE_QUERY, ["-f", f"login={login}", "-f", "label=ai:available"], 2),
+        (tick._ISSUE_PICKUP_QUERY, ["-F", "number=11"], 3 if owner == "selected" else 0),
+    ):
+        call = [*prefix, "api", "graphql", "--hostname", "github.com", "-f", f"query={query}",
+                "-f", f"owner={owner}", "-f", "name=project", *variables]
+        assert calls.count(call) == count
+        for _ in range(count):
+            calls.remove(call)
 
 
 def git(repo, *args):

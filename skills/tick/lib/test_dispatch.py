@@ -25,6 +25,8 @@ from conftest import comment_pages
 
 from conftest import (  # type: ignore[import-untyped]
     TRUSTED_AUTHOR,
+    available_page,
+    issue_page,
     allow_escalation_comment,
     fixer_gh_json,
     reviewer_gh_json,
@@ -173,13 +175,15 @@ def test_run_tick_body_fails_closed_when_issue_target_resolution_fails() -> None
 
 # --- dispatch_implementers ---
 
+ISSUE_CANDIDATE = {"number": 461, "title": "PWA icons", "author": {"login": TRUSTED_AUTHOR}}
+
 
 def test_dispatch_implementers_noop_when_no_available_issues() -> None:
     """dispatch_implementers() is a no-op when no ai:available issues exist."""
     from tick import dispatch_implementers  # type: ignore[import-untyped]
 
     with mock.patch("tick.gh_json") as gh_json_mock:
-        gh_json_mock.return_value = []  # no available issues
+        gh_json_mock.return_value = available_page([])
         with mock.patch("tick.can_dispatch_now") as cdn_mock:
             with mock.patch("tick._dispatch_one_implementer") as dispatch_one:
                 dispatch_implementers(
@@ -187,24 +191,23 @@ def test_dispatch_implementers_noop_when_no_available_issues() -> None:
                     authoritative_in_flight=[],
                 )
 
-    # Must have queried for available issues (comma-separated --json fields)
-    gh_json_mock.assert_called_once_with(
-        "issue", "list", "--label", "ai:available", "--state", "open",
-        "--author", TRUSTED_AUTHOR, "--limit", "200",
-        "--json", "number,title,author",
-    )
+    gh_json_mock.assert_called_once()
+    args = gh_json_mock.call_args.args
+    assert args[:4] == ("api", "graphql", "--hostname", "github.com")
+    assert f"login={TRUSTED_AUTHOR}" in args and "label=ai:available" in args
     # Must NOT have checked admission or dispatched — nothing to dispatch
     cdn_mock.assert_not_called()
     dispatch_one.assert_not_called()
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_implementers_skips_when_at_capacity() -> None:
     """dispatch_implementers() skips dispatch when admission denies."""
     import pipeline as _pipeline
     from tick import dispatch_implementers  # type: ignore[import-untyped]
 
     with mock.patch("tick.gh_json") as gh_json_mock:
-        gh_json_mock.return_value = [{"number": 461, "title": "PWA icons", "author": {"login": TRUSTED_AUTHOR}}]
+        gh_json_mock.return_value = available_page([ISSUE_CANDIDATE])
         with mock.patch("tick.gh_text", side_effect=gh_text_for_queue(
             queue="461", labels="ai:available", body="Issue body text",
         )):
@@ -226,6 +229,7 @@ def test_dispatch_implementers_skips_when_at_capacity() -> None:
     dispatch_one.assert_not_called()
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_implementers_skips_active_provider_cooldown(tmp_path: Path) -> None:
     """An account cooldown blocks implementer dispatch before admission."""
     import pipeline as _pipeline
@@ -246,7 +250,7 @@ def test_dispatch_implementers_skips_active_provider_cooldown(tmp_path: Path) ->
         with mock.patch("tick.time.time", return_value=1_000.0):
             with mock.patch(
                 "tick.gh_json",
-                return_value=[{"number": 461, "title": "PWA icons", "author": {"login": TRUSTED_AUTHOR}}],
+                return_value=available_page([ISSUE_CANDIDATE]),
             ):
                 with mock.patch("tick.gh_text", side_effect=gh_text_for_queue(
                     queue="461", labels="ai:available", body="Issue body text",
@@ -275,13 +279,14 @@ def test_dispatch_implementers_skips_active_provider_cooldown(tmp_path: Path) ->
     assert cooldown_skip["details"]["cooldown_until"] == 1_900.0
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_implementers_launches_engine_for_available_issue() -> None:
     """dispatch_implementers() launches an implementer engine when capacity exists."""
     import pipeline as _pipeline
     from tick import dispatch_implementers  # type: ignore[import-untyped]
 
     with mock.patch("tick.gh_json") as gh_json_mock:
-        gh_json_mock.return_value = [{"number": 461, "title": "PWA icons", "author": {"login": TRUSTED_AUTHOR}}]
+        gh_json_mock.return_value = available_page([ISSUE_CANDIDATE])
         with mock.patch("tick.gh_text", side_effect=gh_text_for_queue(
             queue="461", labels="ai:available", body="Issue body text",
         )):
@@ -306,54 +311,33 @@ def test_dispatch_implementers_launches_engine_for_available_issue() -> None:
 
 def test_dispatch_implementers_skips_human_hold_candidate() -> None:
     """An issue carrying ai:available plus a human hold is never dispatched."""
-    import pipeline as _pipeline
-    from tick import dispatch_implementers  # type: ignore[import-untyped]
+    import tick
 
-    def gh_text_side_effect(*args: str, **_kwargs: object) -> str:
-        if ".labels[].name" in args:
-            return "ai:available\nai:needs-human-decision"
-        return "Issue body text"
+    held = {"number": 461, "state": "OPEN", "author": {"login": TRUSTED_AUTHOR},
+            "labels": [{"name": "ai:available"}, {"name": "ai:needs-human-decision"}]}
+    with mock.patch("tick.gh_json", side_effect=[
+        available_page([held]), issue_page(held, tick.TRUSTED_HEAD_REPO),
+    ]), mock.patch("tick.can_dispatch_now") as admission, \
+            mock.patch("tick._dispatch_one_implementer") as dispatch_one:
+        tick.dispatch_implementers(authoritative_in_flight=[])
 
-    with mock.patch("tick.gh_json") as gh_json_mock:
-        gh_json_mock.return_value = [{"number": 461, "title": "PWA icons", "author": {"login": TRUSTED_AUTHOR}}]
-        with mock.patch("tick.gh_text", side_effect=gh_text_side_effect):
-            with mock.patch("tick.can_dispatch_now") as cdn_mock:
-                cdn_mock.return_value = _pipeline.AdmissionResult(
-                    can_dispatch=True, reason="",
-                    in_flight_count=0, max_in_flight=3,
-                )
-                with mock.patch("tick._dispatch_one_implementer") as dispatch_one:
-                    dispatch_implementers(
-                        tick_log=None, target=None,
-                        authoritative_in_flight=[],
-                    )
-
+    admission.assert_not_called()
     dispatch_one.assert_not_called()
 
 
-def test_dispatch_implementers_lists_queue_with_scan_limit() -> None:
-    """The issue queue query pages past held candidates parked on ai:available.
-
-    Held candidates keep their pre-dispatch label, so a default-size gh page
-    they fill would starve eligible work beyond it.
-    """
+def test_dispatch_implementers_reads_past_a_full_page() -> None:
+    """A full page must not hide an older available issue."""
     import tick
 
-    with mock.patch("tick.gh_json") as gh_json_mock:
-        gh_json_mock.return_value = []
-        tick.dispatch_implementers(
-            tick_log=None, target=None,
-            authoritative_in_flight=[],
-        )
-
-    gh_json_mock.assert_called_once()
-    args = gh_json_mock.call_args[0]
-    assert args[:2] == ("issue", "list")
-    assert ("--limit", str(tick._ACTIONABLE_QUEUE_SCAN_LIMIT)) in zip(
-        args, args[1:]
-    )
+    items = [{"number": n} for n in range(1, 102)]
+    with mock.patch("tick.gh_json", side_effect=[
+        available_page(items), available_page(items, 100),
+    ]) as read:
+        assert tick._available_issues() == items
+    assert "cursor=100" in read.call_args.args
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_implementers_respects_target_filter() -> None:
     """dispatch_implementers() only dispatches the targeted issue."""
     import pipeline as _pipeline
@@ -400,6 +384,7 @@ def test_dispatch_implementers_target_mismatch_skips() -> None:
     dispatch_one.assert_not_called()
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_implementers_logs_skip_when_at_capacity() -> None:
     """dispatch_implementers() logs skip entries when admission denies."""
     import tempfile
@@ -409,7 +394,7 @@ def test_dispatch_implementers_logs_skip_when_at_capacity() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         tick_log = TickLog.open(tmpdir)
         with mock.patch("tick.gh_json") as gh_json_mock:
-            gh_json_mock.return_value = [{"number": 461, "title": "PWA icons", "author": {"login": TRUSTED_AUTHOR}}]
+            gh_json_mock.return_value = available_page([ISSUE_CANDIDATE])
             with mock.patch("tick.gh_text", side_effect=gh_text_for_queue(
                 queue="461", labels="ai:available", body="Issue body text",
             )):
@@ -441,6 +426,7 @@ def test_dispatch_implementers_logs_skip_when_at_capacity() -> None:
 
 
 @pytest.mark.parametrize("engine", ["claude", "codex"])
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_creates_worktree_and_launches(
     tmp_path: Path, engine: str,
 ) -> None:
@@ -513,6 +499,7 @@ def test_dispatch_one_implementer_creates_worktree_and_launches(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_uses_claude_ds_engine(
     tmp_path: Path,
 ) -> None:
@@ -573,6 +560,7 @@ def test_dispatch_one_implementer_uses_claude_ds_engine(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_codex_skill_catalog_failure_escalates_without_starting_engine(tmp_path):
     import tick
 
@@ -599,6 +587,7 @@ def test_codex_skill_catalog_failure_escalates_without_starting_engine(tmp_path)
     ("claude-ds", "medium", "medium", "medium"),
     ("codex", "high", "low", "high"),
 ])
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_sends_and_logs_the_effort(
     tmp_path: Path, engine: str, effort: str, env_effort: str,
     logged: str | None,
@@ -622,6 +611,7 @@ def test_dispatch_one_implementer_sends_and_logs_the_effort(
     assert launch[-1]["details"]["effort"] == logged
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_handles_missing_codex(
     tmp_path: Path,
 ) -> None:
@@ -1139,6 +1129,7 @@ def test_dispatch_one_reviewer_terminates_on_relabel_failure(
     ).read_text() == "reviewer label-flip evidence"
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_terminates_on_relabel_failure(
     tmp_path: Path,
 ) -> None:
@@ -1478,6 +1469,7 @@ def test_dispatch_one_implementer_escalates_on_base_fetch_failure(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_branches_from_the_configured_base_ref(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -3031,6 +3023,7 @@ def test_dispatch_one_reviewer_escalates_to_needs_human_when_kill_fails(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_skips_cleanup_when_kill_fails(
     tmp_path: Path,
 ) -> None:
@@ -3140,6 +3133,7 @@ def test_dispatch_one_fixer_skips_cleanup_when_kill_fails(
 # --- M1: Implementer/fixer dispatch preserves parent env ---
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_passes_parent_env_to_popen(
     tmp_path: Path,
 ) -> None:
@@ -3682,6 +3676,7 @@ def test_fixer_dispatch_uses_pr_branch_for_worktree(
 
 
 @pytest.mark.parametrize("override", [None, "dontAsk"])
+@pytest.mark.usefixtures("ready_issue")
 def test_implementer_dispatch_uses_bounded_unattended_flags(
     tmp_path: Path, override: str | None,
 ) -> None:
@@ -3750,6 +3745,7 @@ def test_implementer_dispatch_uses_bounded_unattended_flags(
     assert "PWA icons" in prompt_text
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_implementer_dispatch_honors_permission_mode_auto(
     tmp_path: Path,
 ) -> None:
@@ -3797,6 +3793,7 @@ def test_implementer_dispatch_honors_permission_mode_auto(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_implementer_dispatch_launches_with_configured_engine_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3899,6 +3896,7 @@ def test_implementer_dispatch_refuses_a_broken_engine_settings_file(
     "max_in_flight = 0\n",
     'probed_impl_engine = "claude"\n',
 ])
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_ignores_a_tuning_key_edited_invalid_mid_tick(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, invalid: str,
 ) -> None:
@@ -3991,6 +3989,7 @@ def test_fixer_dispatch_refuses_a_missing_engine_settings_file(
     ({"timeout_seconds": 7200, "stall_seconds": 900,
       "stall_startup_grace_seconds": 60}, 7200, (900, 60)),
 ])
+@pytest.mark.usefixtures("ready_issue")
 def test_implementer_dispatch_records_its_deadline_and_stall_limits(
     tmp_path: Path, tuning: dict[str, int], deadline: int,
     stall: tuple[int, int],
@@ -4923,6 +4922,7 @@ def test_dispatch_one_fixer_escalates_when_the_install_lacks_a_bound_skill(
     ]
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_resolves_definition_of_done_from_the_install(
     tmp_path: Path,
 ) -> None:
@@ -4971,6 +4971,7 @@ def test_dispatch_one_implementer_resolves_definition_of_done_from_the_install(
     assert "Skill(pr-pipeline:definition-of-done)" in argv[argv.index("--allowedTools") + 1]
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_prompt_gates_completion_on_definition_of_done(
     tmp_path: Path,
 ) -> None:
@@ -5253,6 +5254,7 @@ def test_parse_cli_args_reads_permission_mode_flag() -> None:
 
 
 @pytest.mark.parametrize("override", [None, "auto", "dontAsk"])
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_implementers_passes_permission_mode_through(
     override: str | None,
 ) -> None:
@@ -5803,6 +5805,7 @@ def test_reviewer_rejected_value_is_reported(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_creates_named_branch_worktree(
     tmp_path: Path,
 ) -> None:
@@ -5864,6 +5867,7 @@ def test_dispatch_one_implementer_creates_named_branch_worktree(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_prompt_specifies_branch_name(
     tmp_path: Path,
 ) -> None:
@@ -5901,6 +5905,7 @@ def test_dispatch_one_implementer_prompt_specifies_branch_name(
     )
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_prompt_requires_green_verification_before_sentinel(
     tmp_path: Path,
 ) -> None:
@@ -5951,6 +5956,7 @@ def test_dispatch_one_implementer_prompt_requires_green_verification_before_sent
     assert "NEEDS_HUMAN_DECISION" in prompt
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_prompt_requests_guideline_pr_body_file(
     tmp_path: Path,
 ) -> None:
@@ -6001,6 +6007,7 @@ def test_dispatch_one_implementer_prompt_requests_guideline_pr_body_file(
     assert "Do not commit .pr-body.md" in prompt
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_cleans_stale_branch_before_worktree(
     tmp_path: Path,
 ) -> None:
@@ -6185,6 +6192,7 @@ def test_dispatch_one_fixer_escalates_when_unparseable_marker_exists(
         ("fix", "pr", "ai:changes-requested"),
     ],
 )
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_candidates_escalate_ambiguous_marker_before_admission(
     tmp_path: Path,
     stage: str,
@@ -6231,7 +6239,7 @@ def test_dispatch_candidates_escalate_ambiguous_marker_before_admission(
                     elif stage == "implement":
                         with mock.patch(
                             "tick.gh_json",
-                            return_value=[{"number": 42, "title": "Issue", "author": {"login": TRUSTED_AUTHOR}}],
+                            return_value=available_page([{"number": 42, "title": "Issue", "author": {"login": TRUSTED_AUTHOR}}]),
                         ):
                             dispatch_implementers(authoritative_in_flight=[])
                     else:
@@ -6244,6 +6252,7 @@ def test_dispatch_candidates_escalate_ambiguous_marker_before_admission(
     assert wt_dir.is_dir()
 
 
+@pytest.mark.usefixtures("ready_issue")
 def test_dispatch_one_implementer_clears_dead_marker_and_proceeds(
     tmp_path: Path,
 ) -> None:

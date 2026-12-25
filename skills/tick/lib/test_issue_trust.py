@@ -13,6 +13,7 @@ import pytest
 
 import pipeline
 import tick
+from conftest import available_page
 
 # The stubbed target's own section: a tick refuses a target setup never ran for.
 SECTION = '\n[repos."test-owner/test-repo"]\n'
@@ -23,7 +24,7 @@ SECTION = '\n[repos."test-owner/test-repo"]\n'
 def test_issue_trust_refuses_before_custody_or_body_reads(target, author):
     candidate = {"number": 42, "title": "Untrusted", "author": author, "state": "OPEN"}
     with (
-        mock.patch.object(tick, "gh_json", return_value=candidate if target else [candidate]),
+        mock.patch.object(tick, "gh_json", return_value=candidate if target else available_page([candidate])),
         mock.patch.object(tick, "gh_text") as body,
         mock.patch.object(tick, "_resolve_dispatchable_pickup_label") as custody,
         mock.patch.object(tick, "_dispatch_one_implementer") as launch,
@@ -38,16 +39,14 @@ def test_issue_trust_refuses_before_custody_or_body_reads(target, author):
 
 
 @pytest.mark.parametrize("target", [None, ("issue", 42)])
-def test_issue_trust_dispatches_operator_with_bounded_query(target):
+def test_issue_trust_dispatches_operator_with_filtered_query(target):
     candidate = issue(42)
     reads = []
 
     def read(*args):
         reads.append(args)
-        if args[:2] == ("issue", "list"):
-            if "--author" not in args:
-                return []  # The target need not be in the first page.
-            return [candidate]
+        if args[:2] == ("api", "graphql"):
+            return available_page([candidate])
         return candidate
 
     with (
@@ -64,12 +63,12 @@ def test_issue_trust_dispatches_operator_with_bounded_query(target):
     launch.assert_called_once()
     assert launch.call_args.kwargs["issue_number"] == 42
     first = reads[0]
-    assert "author" in first[first.index("--json") + 1].split(",")
     if target:
+        assert "author" in first[first.index("--json") + 1].split(",")
         assert first[:3] == ("issue", "view", "42")
     else:
-        assert first[first.index("--author") + 1] == tick.TRUSTED_REVIEW_AUTHOR
-        assert first[first.index("--limit") + 1] == str(tick._ACTIONABLE_QUEUE_SCAN_LIMIT)
+        assert f"login={tick.TRUSTED_REVIEW_AUTHOR}" in first
+        assert "createdBy: $login" in first[5]
 
 
 @pytest.mark.parametrize("state", ["CLOSED", None, 123])
@@ -92,21 +91,20 @@ def test_issue_trust_target_does_not_dispatch_closed_or_unreadable_state(state):
         ([1, 201], list(range(1, 201)), "199 or more available issues not authored by the operator."),
         ([42], [42], None),
         ([42], [43], None),  # Inconsistent exhaustive reads: do not guess.
-        (list(range(1, 201)), list(range(2, 202)), "0 or more available issues not authored by the operator."),
+        (list(range(1, 201)), list(range(2, 202)), "1 or more available issues not authored by the operator."),
     ],
 )
 def test_issue_trust_logs_only_provable_bounded_exclusion_count(owned, total, expected):
     log = mock.Mock()
     with (
-        mock.patch.object(tick, "gh_json", side_effect=[
-            [issue(n) for n in owned], [{"number": n} for n in total],
-        ]) as read,
+        mock.patch.object(tick, "_available_issues", return_value=[issue(n) for n in owned]),
+        mock.patch.object(tick, "gh_json", return_value=[{"number": n} for n in total]) as read,
         mock.patch.object(tick, "_resolve_dispatchable_pickup_label", return_value=None),
     ):
         tick.dispatch_implementers(tick_log=log, authoritative_in_flight=[])
 
-    assert read.call_count == 2
-    count_args = read.call_args_list[1].args
+    read.assert_called_once()
+    count_args = read.call_args.args
     assert count_args[:2] == ("issue", "list")
     assert "--author" not in count_args
     assert count_args[count_args.index("--limit") + 1] == str(tick._ACTIONABLE_QUEUE_SCAN_LIMIT)
@@ -123,7 +121,7 @@ def test_issue_trust_logs_only_provable_bounded_exclusion_count(owned, total, ex
 ])
 def test_issue_trust_count_failure_stays_silent(bad_count):
     log = mock.Mock()
-    with mock.patch.object(tick, "gh_json", side_effect=[[], bad_count]):
+    with mock.patch.object(tick, "gh_json", side_effect=[available_page([]), bad_count]):
         tick.dispatch_implementers(tick_log=log, authoritative_in_flight=[])
     log.log.assert_not_called()
 
@@ -139,10 +137,10 @@ def test_issue_trust_loop_distinguishes_foreign_target_from_quiet_queue(target):
             if "closedByPullRequestsReferences" in args[-1]:
                 return {"closedByPullRequestsReferences": []}
             return foreign[41]
+        if "label=ai:available" in args:
+            assert f"login={tick.TRUSTED_REVIEW_AUTHOR}" in args
+            return available_page([])
         if args[:2] == ("issue", "list"):
-            if "--author" in args:
-                assert args[args.index("--author") + 1] == tick.TRUSTED_REVIEW_AUTHOR
-                return []
             return foreign
         return []
 
@@ -181,7 +179,7 @@ def test_issue_trust_loop_distinguishes_foreign_target_from_quiet_queue(target):
         assert any("labels,state,author" in args for args in reads)
     else:
         notify.assert_called_once()
-        assert any("labels,author" in args for args in reads)
+        assert any("label=ai:available" in args for args in reads)
 
 
 @pytest.mark.parametrize("author", [None, {}, "operator", {"login": 1}, {"login": ""}])
@@ -192,11 +190,13 @@ def test_issue_trust_cadence_stays_warm_on_unreadable_author(author, target):
     def read(*args):
         if "closedByPullRequestsReferences" in args[-1]:
             return {"closedByPullRequestsReferences": []}
-        return candidate if "view" in args else [candidate]
+        if "label=ai:available" in args:
+            return available_page([candidate])
+        return candidate if "view" in args else []
 
     with mock.patch.object(tick, "gh_json", side_effect=read):
         queue = tick._compute_post_dispatch_state(target)[1]
-        assert queue is (None if target else True)
+        assert queue is None
         decision = pipeline.compute_next_wake(
             in_flight_count=0, has_actionable_queue=queue,
         )
@@ -219,7 +219,7 @@ def test_issue_trust_tick_binds_reloaded_login_through_following_cadence(tmp_pat
 
     def read(*args):
         queries.append(args)
-        return []
+        return available_page([]) if "label=ai:available" in args else []
 
     def body(*args, **kwargs):
         # A supported edit during the tick applies only on the NEXT tick.
@@ -239,10 +239,9 @@ def test_issue_trust_tick_binds_reloaded_login_through_following_cadence(tmp_pat
             queries.clear()
             assert tick._run_single_tick_locked(None, "claude", "").exit_code == 0
             tick._observe_loop_state()
-            issue_reads = [args for args in queries if args[:2] == ("issue", "list")]
+            issue_reads = [args for args in queries if "label=ai:available" in args]
             assert len(issue_reads) == 3
-            assert all("--author" in args and args[args.index("--author") + 1] == login
-                       for args in issue_reads)
+            assert all(f"login={login}" in args for args in issue_reads)
 
 
 @pytest.mark.real_gh_helper
@@ -293,6 +292,7 @@ print("" if "-q" in args else json.dumps(payload))
         # This peer only handles gh issue/pr. Keep the GraphQL POST guard
         # intact and model the same empty author-filtered queue for Goals.
         mock.patch.object(tick, "_goal_queue", return_value=[]) as goals,
+        mock.patch.object(tick, "_available_issues", return_value=[]) as available,
         mock.patch.object(tick, "_start_wake_watcher", return_value=None),
         mock.patch.object(tick, "_wait_next_tick", side_effect=wait) as waits,
         mock.patch.object(tick, "_notify_loop_quiescent_stop") as notify,
@@ -306,6 +306,7 @@ print("" if "-q" in args else json.dumps(payload))
         waits.assert_called_once()
         notify.assert_called_once()
     assert goals.call_count == (0 if target else 2)
+    assert available.call_count == (0 if target else 4)
     launch.assert_not_called()
     calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
     assert all("--repo" in args for args in calls)

@@ -23,7 +23,10 @@ uses that directory directly.
 The base SHA is fetched from the configured `base_ref`, or from the canonical
 target's GitHub default branch when the setting is blank. Dispatch pins the
 branch and SHA in its marker; harvest uses that branch when creating the PR.
-After a successful handoff, harvest cleans up the issue scratch directory.
+The [final issue check](../reference/pr-pipeline-internals.md#issue-dispatch)
+uses the controller record outside the worktree to distinguish an unstarted
+lease from a possible spawn. After a successful handoff, harvest cleans up
+the issue scratch directory.
 PR dispatch uses a separate path keyed by the PR number.
 
 **PR worktrees (fix stage)** use `.claude/worktrees/pr-<N>/` detached at the

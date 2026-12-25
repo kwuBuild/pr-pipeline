@@ -2271,6 +2271,7 @@ def _resolve_dispatchable_pickup_label(
       seen its in-flight label, or already dispatched it at *any* stage) —
       free, no read;
     - the label set is unreadable;
+    - for an issue, :func:`_issue_pickup` refuses its live evidence;
     - :func:`pipeline.resolve_pickup_eligibility` refuses it: an in-flight
       label, a human hold, or anything but exactly one pickup label across all
       of the entity's stages.
@@ -2306,6 +2307,9 @@ def _resolve_dispatchable_pickup_label(
             {"in_flight_labels": sorted({ref.label for ref in held_by})},
         )
         return None
+
+    if kind == "issue":
+        return pipeline.LABEL_AVAILABLE if _issue_pickup_admitted(number, tick_log) else None
 
     try:
         lines = gh_text(
@@ -2350,12 +2354,11 @@ _PR_PICKUP_QUERY = """query(
 }"""
 
 
-class PRPickup(NamedTuple):
-    """Whether one PR may start an engine from its pickup label now.
+class Pickup(NamedTuple):
+    """Whether one item may start an engine from its pickup label now.
 
     Attributes:
-        admitted: ``True`` only when the PR is open, passes the shared pickup
-            rule, and the operator's login added its current pickup label.
+        admitted: ``True`` only when the item passes all live pickup checks.
         reason: Empty when ``admitted``; otherwise why it is refused.
         details: The labels or the label actor behind ``reason``, for the log.
     """
@@ -2363,6 +2366,177 @@ class PRPickup(NamedTuple):
     admitted: bool
     reason: str = ""
     details: dict[str, object] | None = None
+
+
+_ISSUE_PICKUP_QUERY = """query IssuePickup(
+    $owner: String!, $name: String!, $number: Int!, $blockers: String, $events: String
+) {
+    repository(owner: $owner, name: $name) {
+        issue(number: $number) {
+            number state repository { nameWithOwner } author { login }
+            labels(first: 100) { totalCount nodes { name } }
+            subIssuesSummary { total }
+            closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {
+                totalCount nodes { number state repository { nameWithOwner } }
+            }
+            issueDependenciesSummary { totalBlockedBy }
+            blockedBy(first: 100, after: $blockers) {
+                totalCount pageInfo { hasNextPage endCursor }
+                nodes { number state stateReason repository { nameWithOwner } }
+            }
+            timelineItems(first: 100, after: $events, itemTypes: [LABELED_EVENT]) {
+                filteredCount pageInfo { hasNextPage endCursor }
+                nodes {
+                    __typename
+                    ... on LabeledEvent {
+                        id createdAt actor { __typename login } label { name }
+                    }
+                }
+            }
+        }
+    }
+}"""
+
+
+def _read_issue_pickup(number: int) -> tuple[dict, list[dict], str]:
+    """Fetch both connections together, advancing their cursors independently.
+
+    A finished connection repeats its final page while the other advances.
+    Refuse a changed page, a repeated cursor or an incomplete event history.
+    The dependency classifier checks the blocker totals after the last page.
+    """
+    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
+    args = ("api", "graphql", "--hostname", "github.com", "-f", f"query={_ISSUE_PICKUP_QUERY}",
+            "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}")
+    cursors: dict[str, str] = {}
+    seen: set[tuple[str, str]] = set()
+    finished: dict[str, dict] = {}
+    pages: list[dict] = []
+    events: list[dict] = []
+    remaining: int | None = None
+    total_blockers = None
+    while True:
+        after = [arg for key, cursor in cursors.items() for arg in ("-f", f"{key}={cursor}")]
+        try:
+            page = gh_json(*args, *after)
+        except subprocess.CalledProcessError as exc:
+            # gh exits nonzero even for GraphQL field errors with partial data.
+            page = json.loads(exc.stdout or "null")
+            if not isinstance(page, dict) or not page.get("errors"):
+                raise
+        issue = page["data"]["repository"]["issue"]
+        if pipeline.github_item_identity(issue) != (TRUSTED_HEAD_REPO.casefold(), number):
+            raise ValueError("issue identity changed")
+        if page.get("errors"):
+            pages.append(page)
+            break
+        summary = issue["issueDependenciesSummary"]["totalBlockedBy"]
+        if "blockers" in finished:
+            if summary != total_blockers:
+                raise ValueError("dependency summary changed during pagination")
+        else:
+            total_blockers = summary
+            pages.append(page)
+        for key, field in (("blockers", "blockedBy"), ("events", "timelineItems")):
+            connection = issue[field]
+            if key in finished:
+                if connection != finished[key]:
+                    raise ValueError("issue changed during pagination")
+                continue
+            nodes, info = connection["nodes"], connection["pageInfo"]
+            if not isinstance(nodes, list) or type(info["hasNextPage"]) is not bool:
+                raise ValueError("invalid issue page")
+            if key == "events":
+                count = connection["filteredCount"]
+                if (type(count) is not int or count < len(nodes)
+                        or (remaining is not None and count != remaining)):
+                    raise ValueError("label event count changed")
+                remaining = count - len(nodes)
+                events.extend(nodes)
+            if not info["hasNextPage"]:
+                finished[key] = connection
+                continue
+            cursor = info["endCursor"]
+            if not nodes or not isinstance(cursor, str) or not cursor or (key, cursor) in seen:
+                raise ValueError("invalid issue cursor")
+            seen.add((key, cursor))
+            cursors[key] = cursor
+        if len(finished) == 2:
+            break
+
+    verdict = pipeline.dependency_verdict(pages)
+    if verdict == "unknown":
+        raise ValueError("incomplete dependency read")
+    if not page.get("errors") and (
+        remaining != 0 or len({event["id"] for event in events}) != len(events)
+        or any(event["__typename"] != "LabeledEvent" or not isinstance(event["id"], str)
+               or not event["id"] for event in events)
+    ):
+        raise ValueError("incomplete label events")
+    return issue, events, verdict
+
+
+def _issue_pickup(number: int) -> Pickup:
+    """One live issue decision for dispatch, launch and all cadence probes.
+
+    Raise ValueError for unknown reads. Dispatch then refuses without writing
+    and cadence cannot count this observation toward a quiet streak.
+    """
+    try:
+        issue, events, verdict = _read_issue_pickup(number)
+        state = issue["state"]
+        trusted = _issue_author_trust(issue)
+        connection = issue["labels"]
+        labels = _pipeline_labels({"labels": connection["nodes"]})
+        children = issue["subIssuesSummary"]["total"]
+        closing = issue["closedByPullRequestsReferences"]
+        prs = closing["nodes"]
+        if (state not in ("OPEN", "CLOSED") or trusted is None or labels is None
+                or type(connection["totalCount"]) is not int
+                or connection["totalCount"] != len(connection["nodes"])
+                or type(children) is not int or children < 0
+                or not isinstance(prs, list) or type(closing["totalCount"]) is not int
+                or closing["totalCount"] != len(prs)
+                or any(pr["state"] != "OPEN" for pr in prs)):
+            raise ValueError("incomplete issue metadata")
+        refs = [pipeline.github_item_identity(pr) for pr in prs]
+    except (AttributeError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("issue pickup read failed") from exc
+    if state != "OPEN" or not trusted:
+        return Pickup(False, "issue closed or author not trusted")
+    pickup = pipeline.resolve_pickup_eligibility(labels, entity="issue", stage="implement")
+    if not pickup.label:
+        return Pickup(False, pickup.reason, {"blocking_labels": list(pickup.blocking)})
+    actor = pipeline.resolve_pickup_label_actor(
+        events, label=pickup.label, operator_login=TRUSTED_REVIEW_AUTHOR,
+    )
+    if actor.unreadable:
+        raise ValueError(actor.reason)
+    if verdict == "unresolvable":
+        return Pickup(False, "unresolvable blocker")
+    if not actor.allowed:
+        return Pickup(False, actor.reason, {"label": pickup.label, "actor": actor.actor})
+    if children:
+        return Pickup(False, "Goal with sub-issues")
+    if refs:
+        repo, pr = refs[0]
+        return Pickup(False, f"open PR {repo}#{pr} closes issue")
+    if verdict == "waiting":
+        return Pickup(False, "waiting for open blocker")
+    return Pickup(True)
+
+
+def _issue_pickup_admitted(
+    number: int, tick_log: TickLog | None, *, engine: str = "", action: str = "skip",
+) -> bool:
+    try:
+        pickup = _issue_pickup(number)
+    except ValueError as exc:
+        pickup = Pickup(False, f"issue pickup unknown: {exc}")
+    if not pickup.admitted and tick_log:
+        tick_log.log(pr=number, phase="dispatch", stage="implement", action=action,
+                     reason=pickup.reason, engine=engine, details=pickup.details)
+    return pickup.admitted
 
 
 def _read_pr_pickup(number: int) -> tuple[str, list[str], list[dict]]:
@@ -2420,7 +2594,7 @@ def _read_pr_pickup(number: int) -> tuple[str, list[str], list[dict]]:
     return state, names, events
 
 
-def _pr_pickup(number: int, *, stage: str = "", pre_label: str = "") -> PRPickup:
+def _pr_pickup(number: int, *, stage: str = "", pre_label: str = "") -> Pickup:
     """Decide from one live read whether a PR may start an engine.
 
     Reviewer and fixer admission, the final check before launch, and every
@@ -2441,12 +2615,12 @@ def _pr_pickup(number: int, *, stage: str = "", pre_label: str = "") -> PRPickup
     """
     state, labels, events = _read_pr_pickup(number)
     if state != "OPEN":
-        return PRPickup(False, f"PR is {state}")
+        return Pickup(False, f"PR is {state}")
     verdict = pipeline.resolve_pickup_eligibility(labels, entity="pr", stage=stage)
     if not verdict.label:
-        return PRPickup(False, verdict.reason, {"blocking_labels": list(verdict.blocking)})
+        return Pickup(False, verdict.reason, {"blocking_labels": list(verdict.blocking)})
     if pre_label and verdict.label != pre_label:
-        return PRPickup(False, "pickup label changed during dispatch",
+        return Pickup(False, "pickup label changed during dispatch",
                         {"blocking_labels": [verdict.label]})
     actor = pipeline.resolve_pickup_label_actor(
         events, label=verdict.label, operator_login=TRUSTED_REVIEW_AUTHOR,
@@ -2454,8 +2628,8 @@ def _pr_pickup(number: int, *, stage: str = "", pre_label: str = "") -> PRPickup
     if actor.unreadable:
         raise ValueError(actor.reason)
     if not actor.allowed:
-        return PRPickup(False, actor.reason, {"label": verdict.label, "actor": actor.actor})
-    return PRPickup(True)
+        return Pickup(False, actor.reason, {"label": verdict.label, "actor": actor.actor})
+    return Pickup(True)
 
 
 def _pr_pickup_admitted(
@@ -2471,7 +2645,7 @@ def _pr_pickup_admitted(
         verdict = _pr_pickup(number, stage=stage, pre_label=pre_label)
     except (subprocess.CalledProcessError, ValueError) as exc:
         cause = "GitHub read failed" if isinstance(exc, subprocess.CalledProcessError) else str(exc)
-        verdict = PRPickup(False, f"cannot prove who added the pickup label: {cause}")
+        verdict = Pickup(False, f"cannot prove who added the pickup label: {cause}")
     if not verdict.admitted and tick_log:
         tick_log.log(
             pr=number, phase="dispatch", stage=stage, action=action,
@@ -4469,6 +4643,72 @@ def _held_result_outcome(
     )
 
 
+def _require_issue_lease(wt_dir: str, lease: dict) -> None:
+    """A changed lease cannot authorize launch or removal of this worktree."""
+    canonical = pipeline.review_reports.canonical
+    if canonical(publication.read(Path(wt_dir, "dispatch.json"))) != canonical(lease):
+        raise ValueError("implementer lease changed during the launch check")
+
+
+def _remove_unstarted_issue(
+    wt_dir: str, lease: dict, tick_log: TickLog | None, *, phase: str,
+) -> None:
+    """Remove only this lease. Failed deletion leaves the controller proof intact."""
+    try:
+        _require_issue_lease(wt_dir, lease)
+        try:
+            removed = _remove_worktree(wt_dir)
+        except OSError:
+            removed = False
+        if not removed:
+            # Git can leave a partially removed tree. Never fall back to
+            # deleting a replacement dispatch or suppress a filesystem error.
+            if os.path.isdir(wt_dir):
+                _require_issue_lease(wt_dir, lease)
+                shutil.rmtree(wt_dir)
+            if not _prune_worktree_metadata(os.path.dirname(wt_dir)):
+                raise OSError("git worktree prune failed")
+        try:
+            os.lstat(wt_dir)
+        except FileNotFoundError:
+            return
+        raise OSError("unstarted worktree still exists")
+    except (OSError, ValueError) as exc:
+        if tick_log:
+            tick_log.log(
+                pr=lease["pr_number"], phase=phase, stage="implement",
+                action="launch_cleanup_failed", reason=str(exc),
+                dispatch_id=lease["dispatch_id"], engine=lease["engine"],
+            )
+
+
+def _unstarted_issue_lease(n: int, wt_dir: str) -> dict | None:
+    """Return the lease only while the controller proves launch was forbidden."""
+    lease = publication.read(Path(wt_dir, "dispatch.json"))
+    if (isinstance(lease, dict) and lease.get("state") == "launching"
+            and "publication" in lease
+            and pipeline.valid_marker(lease, expected_pr=n, expected_stage="implement")
+            and publication.matches_issue_check(os.path.dirname(wt_dir), lease)):
+        return lease
+    return None
+
+
+def _recover_unstarted_issue(n: int, wt_dir: str, tick_log: TickLog | None) -> bool:
+    """Retry a refused or interrupted check before ordinary launch recovery."""
+    try:
+        lease = _unstarted_issue_lease(n, wt_dir)
+        if lease is None:
+            return False
+    except OSError as exc:
+        # A transient read failure cannot establish whether spawn was possible.
+        if tick_log:
+            tick_log.log(pr=n, phase="harvest", stage="implement",
+                         action="launch_cleanup_failed", reason=str(exc))
+        return True
+    _remove_unstarted_issue(wt_dir, lease, tick_log, phase="harvest")
+    return True
+
+
 def _reconcile_one(
     n: int,
     wt_dir: str,
@@ -4510,6 +4750,12 @@ def _reconcile_one(
     # contradictory comment attributing the pipeline's own terminal label to a
     # workflow hold.
     if _resume_terminal_escalation(n, entity, wt_dir, attempts, tick_log):
+        return {
+            "action": "noop", "label": "", "kill": False,
+            "identity": "unknown", "pr_number": n,
+        }
+
+    if config.stage == "implement" and _recover_unstarted_issue(n, wt_dir, tick_log):
         return {
             "action": "noop", "label": "", "kill": False,
             "identity": "unknown", "pr_number": n,
@@ -11776,19 +12022,46 @@ _GOAL_COMMENT_MARKER = "<!-- pr-pipeline:goal-close -->"
 _GOAL_COMMENT_HEADER = _GOAL_COMMENT_MARKER + "\nAll sub-issues are closed.\n\n"
 
 
+_AVAILABLE_QUERY = """query AvailableIssues(
+    $owner: String!, $name: String!, $login: String!, $label: String!, $cursor: String
+) {
+    repository(owner: $owner, name: $name) {
+        issues(first: 100, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC},
+               filterBy: {createdBy: $login, states: [OPEN], labels: [$label]}) {
+            totalCount pageInfo { hasNextPage endCursor }
+            nodes { number title author { login } }
+        }
+    }
+}"""
+
+
 def _goal_queue() -> list[dict]:
-    """Finish the bounded scan before closing anything that could move a page."""
+    return _operator_issue_queue(_GOAL_QUEUE_QUERY)
+
+
+def _available_issues() -> list[dict]:
+    """Collect all pages before a launch can remove a candidate from the queue."""
+    try:
+        return _operator_issue_queue(_AVAILABLE_QUERY, label=pipeline.LABEL_AVAILABLE)
+    except (KeyError, TypeError) as exc:
+        raise ValueError("invalid available issue queue") from exc
+
+
+def _operator_issue_queue(query: str, *, label: str = "") -> list[dict]:
+    """Finish the scan before closing or relabeling anything that could move a page."""
     owner, name = TRUSTED_HEAD_REPO.split("/", 1)
     variables: dict[str, object] = dict(owner=owner, name=name, login=TRUSTED_REVIEW_AUTHOR)
+    if label:
+        variables["label"] = label
     issues: dict[int, dict] = {}
     total = None
     while True:
-        data = discussion_context.request(gh_json, _GOAL_QUEUE_QUERY, variables, "Goal queue")
+        data = discussion_context.request(gh_json, query, variables, "issue queue")
         page = data["repository"]["issues"]
         nodes, info, count = page["nodes"], page["pageInfo"], page["totalCount"]
         if (type(count) is not int or count < 0 or (total is not None and count != total)
                 or not isinstance(nodes, list) or len(nodes) > 100):
-            raise ValueError("invalid or changing Goal queue")
+            raise ValueError("invalid or changing issue queue")
         total = count
         for issue in nodes:
             number = issue["number"]
@@ -11798,9 +12071,12 @@ def _goal_queue() -> list[dict]:
         if len(issues) == total and info["hasNextPage"] is False:
             return list(issues.values())
         cursor = info["endCursor"]
-        if (len(issues) >= total or len(nodes) != 100 or info["hasNextPage"] is not True
-                or not isinstance(cursor, str) or not cursor or cursor == variables.get("cursor")):
-            raise ValueError("incomplete Goal queue")
+        # Keep the Goal scan's full-page requirement. For pickup the
+        # cursor and the final distinct count establish completeness.
+        if (len(issues) >= total or not nodes or (not label and len(nodes) != 100)
+                or info["hasNextPage"] is not True or not isinstance(cursor, str)
+                or not cursor or cursor == variables.get("cursor")):
+            raise ValueError("incomplete issue queue")
         variables["cursor"] = cursor
 
 
@@ -11955,9 +12231,8 @@ def _close_completed_goals(tick_log: TickLog | None) -> None:
 def _log_filtered_issue_count(available: list[object], tick_log: TickLog) -> None:
     """Surface excluded issues using one bounded number-only read.
 
-    A complete operator page lets us subtract identities even when the total
-    page truncates. If both pages truncate, zero is the only provable lower
-    bound: unseen operator issues must not be counted as other authors.
+    The complete operator queue lets us subtract identities even when
+    the number-only page truncates. The result is then a lower bound.
     Failed, malformed, or detectably inconsistent reads produce no count.
     """
     try:
@@ -11966,7 +12241,7 @@ def _log_filtered_issue_count(available: list[object], tick_log: TickLog) -> Non
             "--state", "open", "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
             "--json", "number",
         )
-    except (subprocess.CalledProcessError, ValueError):
+    except (subprocess.CalledProcessError, ValueError, OSError):
         return
 
     def numbers(items: object) -> set[int] | None:
@@ -11991,12 +12266,7 @@ def _log_filtered_issue_count(available: list[object], tick_log: TickLog) -> Non
     capped = len(total_numbers) >= _ACTIONABLE_QUEUE_SCAN_LIMIT
     if not capped and not owned_numbers <= total_numbers:
         return
-    if len(owned_numbers) >= _ACTIONABLE_QUEUE_SCAN_LIMIT:
-        if not capped:
-            return
-        count = 0
-    else:
-        count = len(total_numbers - owned_numbers)
+    count = len(total_numbers - owned_numbers)
     if count or capped:
         qualifier = " or more" if capped else ""
         tick_log.log(
@@ -12059,7 +12329,7 @@ def dispatch_implementers(
             output event, recorded beside ``stall_seconds``.
         only: Resolved ``--only`` scope items, or ``None``. When set, each
             listed issue is read directly in list order and the issue queue
-            is not listed, so an unlisted issue is never read or written.
+            is not listed. Blocker reads never expand dispatch scope.
             Trust and eligibility gates still apply. HARVEST stays global.
     """
     # Target type gate: only dispatch for issue targets.
@@ -12076,10 +12346,8 @@ def dispatch_implementers(
         except (subprocess.CalledProcessError, ValueError):
             return
 
-    # Filter on the server so other authors cannot consume the scan budget.
-    # A targeted or --only run reads its issues directly, including the author:
-    # a listed issue may be older than the bounded queue page, but never
-    # bypasses trust. An unlisted issue is never read.
+    # Filter on the server. Target and --only read their issues directly in
+    # scope order, without bypassing the author or live pickup checks.
     try:
         if target is not None:
             candidate = gh_json(
@@ -12092,15 +12360,11 @@ def dispatch_implementers(
         elif only is not None:
             available = _read_listed_issues(only, tick_log=tick_log)
         else:
-            available = gh_json(
-                "issue", "list",
-                "--label", pipeline.LABEL_AVAILABLE,
-                "--state", "open",
-                "--author", TRUSTED_REVIEW_AUTHOR,
-                "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
-                "--json", "number,title,author",
-            )
-    except (subprocess.CalledProcessError, ValueError):
+            available = _available_issues()
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        if tick_log:
+            tick_log.log(pr=None, phase="dispatch", stage="implement", action="skip",
+                         reason="available issue queue unknown", engine=impl_engine)
         return
 
     if not isinstance(available, list):
@@ -12192,7 +12456,7 @@ def dispatch_implementers(
             issue_body = ""
 
         # Launch
-        _dispatch_one_implementer(
+        launched = _dispatch_one_implementer(
             issue_number=n,
             issue_title=str(title),
             issue_body=issue_body,
@@ -12205,6 +12469,8 @@ def dispatch_implementers(
             stall_seconds=stall_seconds,
             stall_startup_grace_seconds=stall_startup_grace_seconds,
         )
+        if not launched:
+            continue
         dispatched += 1
 
         # Track this new engine in the in-flight set so subsequent
@@ -12338,14 +12604,11 @@ def _dispatch_one_implementer(
     timeout_seconds: int = IMPLEMENTER_TIMEOUT,
     stall_seconds: int = ENGINE_STALL_SECONDS,
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
-) -> None:
+) -> bool:
     """Launch a single implementer engine for one issue.
 
-    Creates a worktree, writes a lease marker, launches ``claude -p``
-    as a subprocess, publishes the full dispatch marker with process
-    identity, and relabels the issue to ``ai:implementing``. On launch
-    failure, the worktree is cleaned up and the issue label is left
-    unchanged.
+    Prepare the worktree and lease, then recheck pickup before either
+    writer route. Return true only after a successful launch and relabel.
 
     Args:
         issue_number: The GitHub issue number.
@@ -12387,13 +12650,13 @@ def _dispatch_one_implementer(
                 reason="existing dispatch marker retains custody",
                 engine=impl_engine,
             )
-        return
+        return False
 
     # Resolve repo root for git operations.
     try:
         checkout_root = git("rev-parse", "--show-toplevel")
     except subprocess.CalledProcessError:
-        return
+        return False
 
     # Resolve against the canonical target, not the checkout's current branch
     # or a potentially stale local remote HEAD. Explicit configuration wins.
@@ -12425,7 +12688,7 @@ def _dispatch_one_implementer(
                 engine=impl_engine,
                 tick_log=tick_log,
             )
-            return
+            return False
         base_ref = name
     try:
         _fetch(checkout_root, base_ref)
@@ -12440,7 +12703,7 @@ def _dispatch_one_implementer(
             engine=impl_engine,
             tick_log=tick_log,
         )
-        return
+        return False
 
     # Create an isolated git worktree at the selected base branch's tip.
     # The canonical branch name must match what harvest uses for
@@ -12465,7 +12728,7 @@ def _dispatch_one_implementer(
             tick_log=tick_log,
             cleanup_dir=wt_dir,
         )
-        return
+        return False
 
     # Resolve every skill the implementer prompt binds against the install that
     # supplies them, before any lease or launch — the same gate the fixer runs.
@@ -12479,7 +12742,7 @@ def _dispatch_one_implementer(
         engine=impl_engine,
         tick_log=tick_log,
     ):
-        return
+        return False
 
     config = pipeline.resolve_config(TRUSTED_HEAD_REPO)
     dispatch_errors = _dispatch_config_errors(config, impl_engine, permission_mode)
@@ -12490,7 +12753,7 @@ def _dispatch_one_implementer(
             reason="invalid dispatch configuration: " + "; ".join(dispatch_errors),
             engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
         )
-        return
+        return False
     verify_tools = tuple(f"Bash({entry})" for entry in config.verify_tools)
     verification_unconfigured = not verify_tools
 
@@ -12520,7 +12783,9 @@ def _dispatch_one_implementer(
         "branch": branch_name, "tree": base_sha,
     }
     try:
-        publication.pin(WT_ROOT, lease_marker)
+        # Establish proof outside scratch *before* a lease can survive a
+        # refusal. A filesystem failure may prevent any writes at refusal.
+        publication.begin_issue_check(WT_ROOT, lease_marker)
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
             json.dumps(lease_marker),
@@ -12534,7 +12799,7 @@ def _dispatch_one_implementer(
                 reason="atomic_write of lease marker raised OSError",
                 engine=impl_engine,
             )
-        return
+        return False
 
     # Build the implementer prompt.
     if verification_unconfigured and tick_log:
@@ -12584,7 +12849,30 @@ def _dispatch_one_implementer(
             tick_log=tick_log,
             cleanup_dir=wt_dir,
         )
-        return
+        return False
+
+    # A refusal precedes both routes' launch-failure handling. The lease
+    # belongs to this call and no process has started.
+    if not _issue_pickup_admitted(
+        issue_number, tick_log, engine=impl_engine, action="launch_refused",
+    ):
+        _remove_unstarted_issue(wt_dir, lease_marker, tick_log, phase="dispatch")
+        return False
+
+    # From the atomic switch to pending onward, a surviving launching
+    # lease is ambiguous. Never spawn while cleanup is still authorized.
+    try:
+        _require_issue_lease(wt_dir, lease_marker)
+        if not publication.matches_issue_check(WT_ROOT, lease_marker):
+            raise ValueError("controller record changed before implementer launch")
+        publication.pin(WT_ROOT, lease_marker)
+    except (OSError, ValueError) as exc:
+        if tick_log:
+            tick_log.log(pr=issue_number, phase="dispatch", stage="implement",
+                         action="lease_write_failed", reason=str(exc),
+                         dispatch_id=dispatch_id, engine=impl_engine)
+        _remove_unstarted_issue(wt_dir, lease_marker, tick_log, phase="dispatch")
+        return False
 
     proc = _launch_write_engine(
         engine_bin=engine_bin,
@@ -12607,7 +12895,7 @@ def _dispatch_one_implementer(
                 stage="implement", reason="Codex launch setup failed; inspect target validation and installed skill catalog",
                 engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
             )
-            return
+            return False
         cleanup_scratch(wt_dir)
         if tick_log:
             tick_log.log(
@@ -12616,7 +12904,7 @@ def _dispatch_one_implementer(
                 reason="target validation, prompt/result setup or subprocess.Popen failed",
                 engine=impl_engine,
             )
-        return
+        return False
 
     _log_skill_context(
         tick_log=tick_log, number=issue_number, stage="implement",
@@ -12645,7 +12933,7 @@ def _dispatch_one_implementer(
     )
     if not marker_ok:
         # Engine was terminated or fallback written; label not flipped.
-        return
+        return False
 
     # Relabel the issue.
     try:
@@ -12684,7 +12972,7 @@ def _dispatch_one_implementer(
                 )
             except subprocess.CalledProcessError:
                 pass
-        return
+        return False
 
     if tick_log:
         tick_log.log(
@@ -12700,6 +12988,7 @@ def _dispatch_one_implementer(
                 **({"permission_policy": pipeline.CODEX_WRITE_POLICY} if impl_engine == "codex" else {}),
             },
         )
+    return True
 
 
 # Receipt kind recording the approved comments that already started a fix.
@@ -14680,8 +14969,8 @@ def _nearest_actionable_engine_deadline() -> float | None:
 
     Scans structurally valid dispatch markers under ``WT_ROOT`` and returns
     ``min(deadline)`` across engines whose identity-authoritative
-    classification is ``live`` or ``launching`` — the same proof harvest and
-    admission require before trusting a marker.
+    classification is ``live`` or ``launching``. An implementer still under the
+    controller's final check occupies a slot but has no engine to supervise.
 
     A marker contributes only while its deadline still requires action. A
     reused PID and both shapes of ``hung`` contribute no deadline because
@@ -14740,6 +15029,16 @@ def _nearest_actionable_engine_deadline() -> float | None:
             )
             if classify_state not in ("live", "launching"):
                 continue
+            if classify_state == "launching" and entry == f"issue-{pr_number}":
+                # Use HARVEST's strict reader and require the same snapshot.
+                # A changed or unreadable binding cannot rule out a launch.
+                try:
+                    lease = _unstarted_issue_lease(pr_number, full)
+                except OSError:
+                    lease = None
+                canonical = pipeline.review_reports.canonical
+                if lease is not None and canonical(lease) == canonical(marker):
+                    continue
             if nearest is None or deadline < nearest:
                 nearest = float(deadline)
     except OSError:
@@ -16152,8 +16451,8 @@ def _observe_loop_state(
     }
 
 
-# One queue read must be able to prove "everything on this page is held"
-# without truncation hiding a dispatchable item on a later page.
+# Only PR pickup queues and the number-only issue diagnostic are bounded.
+# Implementer pickup reads all pages through _available_issues.
 _ACTIONABLE_QUEUE_SCAN_LIMIT = 200
 
 # The dispatch-eligible pre-labels, in dispatch order. Derived from the same
@@ -16169,12 +16468,10 @@ _DISPATCH_ELIGIBLE_QUEUES = tuple(
 
 
 def _queue_page_has_dispatchable(entity: str, label: str) -> bool:
-    """Read one labeled queue page and report whether it has dispatchable work.
+    """Check all operator issues or one bounded PR page for dispatchable work.
 
-    Applies the same eligibility rule as dispatch pickup: items carrying a
-    human hold or an in-flight label do not count. Issue queues are narrowed
-    to the operator on the server, so other authors cannot fill the page and
-    make a permanently undispatchable queue look truncated.
+    Issue dispatch and cadence finish the same paginated query before
+    testing candidates. A partial read cannot prove a quiet queue.
 
     Args:
         entity: ``"issue"`` or ``"pr"``.
@@ -16189,13 +16486,13 @@ def _queue_page_has_dispatchable(entity: str, label: str) -> bool:
         subprocess.CalledProcessError: When the ``gh`` read fails.
         ValueError: When ``gh`` returns malformed JSON.
     """
-    items = gh_json(
-        entity, "list", "--state", "open",
-        "--label", label,
-        "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
-        *(("--author", TRUSTED_REVIEW_AUTHOR) if entity == "issue" else ()),
-        "--json", "labels,author" if entity == "issue" else "number,labels",
-    )
+    if entity == "issue":
+        items = _available_issues()
+    else:
+        items = gh_json(
+            entity, "list", "--state", "open", "--label", label,
+            "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT), "--json", "number,labels",
+        )
     return _any_dispatchable_item(items, entity)
 
 
@@ -16300,8 +16597,8 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
                 if trusted is None:
                     raise ValueError("unknown issue author")
                 actionable = actionable and trusted
-            elif entity == "pr" and actionable:
-                pickup = _pr_pickup(number)
+            if actionable:
+                pickup = _issue_pickup(number) if entity == "issue" else _pr_pickup(number)
                 actionable = pickup.admitted
                 if pickup.reason:
                     detail += f" ({pickup.reason})"
@@ -16391,8 +16688,8 @@ def _observe_only_state(scope: OnlyScope) -> pipeline.TargetCadenceState:
                 if trusted is None:
                     raise ValueError("unknown issue author")
                 dispatchable = trusted
-            elif dispatchable:
-                pickup = _pr_pickup(number)
+            if dispatchable:
+                pickup = _issue_pickup(number) if entity == "issue" else _pr_pickup(number)
                 dispatchable = pickup.admitted
                 if pickup.reason:
                     details[-1] += f" ({pickup.reason})"
@@ -16449,49 +16746,28 @@ def _issue_author_trust(metadata: object) -> bool | None:
 
 
 def _any_dispatchable_item(items: object, entity: str) -> bool:
-    """Return whether a gh list payload contains a dispatchable queue item.
+    """Check the same live pickup policy as dispatch for each candidate.
 
-    Judges each item with :func:`pipeline.resolve_pickup_eligibility` — the
-    same rule the dispatch gate applies — with no stage, because cadence asks
-    whether *any* stage can take the item. Dispatch and cadence must agree
-    exactly: an item cadence counts as work but dispatch permanently refuses
-    holds the loop short of its quiescent stop forever. A PR that passes the
-    rule also gets the live :func:`_pr_pickup` read, so a PR whose pickup label
-    someone else added is not work.
-
-    Args:
-        items: Parsed JSON from ``gh ... list`` containing ``labels`` and,
-            for issues, ``author``, or, for PRs, ``number``.
-        entity: ``"issue"`` or ``"pr"`` — which stage vocabulary applies.
-
-    Returns:
-        ``True`` when at least one item is dispatchable, or when the read
-        cannot prove a fully blocked queue: an unreadable payload shape, or a
-        page at the scan limit that may hide items beyond it (unknown state
-        must stay warm).
-
-    Raises:
-        subprocess.CalledProcessError: When a PR's label-event read fails.
-        ValueError: When that read is incomplete.
+    The issue queue has all pages. A full PR page might hide more work.
+    Failed live reads raise ValueError so the caller keeps cadence warm.
     """
     if not isinstance(items, list):
         return True
-    if len(items) >= _ACTIONABLE_QUEUE_SCAN_LIMIT:
+    if entity == "pr" and len(items) >= _ACTIONABLE_QUEUE_SCAN_LIMIT:
         return True
     for item in items:
         if entity == "issue":
             trusted = _issue_author_trust(item)
             if trusted is None:
+                raise ValueError("unknown issue author")
+            if trusted and _issue_pickup(item["number"]).admitted:
                 return True
-            if not trusted:
-                continue
+            continue
         labels = _pipeline_labels(item)
         if labels is None:
             return True
         if not pipeline.resolve_pickup_eligibility(labels, entity=entity).label:
             continue
-        if entity == "issue":
-            return True
         number = item.get("number")
         if type(number) is not int or _pr_pickup(number).admitted:
             return True

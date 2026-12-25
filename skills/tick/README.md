@@ -717,17 +717,17 @@ The existing human-hold priority applies: `ai:needs-human-decision` is terminal
 even beside another workflow label, including a live engine's label. The reason
 names all observed labels, and stopping does not release the marker.
 
-Non-dispatchable does not mean finished. A target with a planning label, only
-unknown `ai:` labels, no `ai:` label and no closing PR,
-or has conflicting workflow labels reports `not terminal` and continues
-polling. Quiet heartbeats do not stop an unfinished target.
+A positional issue target with an open blocker reports `not terminal` and
+keeps polling. The tick checks the blocker without launching it. A planning
+label, unknown or conflicting workflow labels, or an unlabelled issue with no
+closing PR also leaves the target unfinished. Quiet heartbeats do not stop it.
 Unreadable scope, item, or control-plane state stays on the short poll and
 cannot prove completion. No target check bypasses startup or reconciliation
 failures.
 
 The actionable-queue probe reads only resolved stage scopes, using
-`pipeline.resolve_pickup_eligibility` and the
-[PR label actor gate](#admission-gate-who-added-the-pr-label) just as dispatch
+`pipeline.resolve_pickup_eligibility`, the [issue admission gate](#admission-gate-issue-authors)
+and the [PR label actor gate](#admission-gate-who-added-the-pr-label) just as dispatch
 does. A [pending fixer confirmation](#delayed-fixer-confirmation) also keeps
 work queued until the target is terminal. In-flight count and
 admission capacity remain global. Thus `tick-state` can report an unrelated
@@ -779,10 +779,11 @@ Normal flow of one tick with a list:
    No stage lists its label queue. The implement stage reads each listed
    issue directly. The review and fix stages read each listed or expanded PR
    directly and keep it only when it is open and carries one of the stage's
-   pickup labels, the same selection the queue query makes. So an item
-   outside the bounded 200-item queue page is still found, and an unlisted
-   item receives no read and no write. An unreadable, closed, or mismatched
-   listed item logs a `skip` and is read again next tick. All stages
+   pickup labels. This also finds PRs beyond the 200-item PR queue limit.
+   The [issue admission gate](#admission-gate-issue-authors) reads blockers
+   without adding them to the list. If #5 depends on open #6, `--only '#5'`
+   starts neither issue. An unreadable, closed, or mismatched listed item
+   logs a `skip` and is read again next tick. All stages
    share the one `max_in_flight` cap, so under limited capacity the earlier
    list position wins within a stage. Strict ordering across stages is not
    provided.
@@ -832,6 +833,8 @@ tick. No listed item is dispatchable and this machine has no engine or
 2. **Exhausted stop.** Otherwise the list uses the quiescent table below with
    a quiet streak of its own. An open item with no `ai:` label and no closing
    PR is not dispatchable and not settled, so it ends through this stop.
+   An issue waiting for a blocker also uses this streak. The stop reason
+   names each waiting issue and says `waiting for open blocker`.
 
 Both stops share these rules:
 
@@ -872,6 +875,12 @@ uses the [target completion rule](#target-completion-and-cadence). A list loop
 uses the [dispatch list rule](#dispatch-list---only). The full queue
 exits after the configured number of quiescent heartbeats.
 
+Cadence repeats the [issue admission gate](#admission-gate-issue-authors).
+A queue of waiting issues, Goals, issues with open closing PRs or refused
+labels can go quiet. An unknown read keeps the loop on the short poll. A
+running engine still counts toward occupancy. If a blocker closes while the
+loop is stopped, run `tick --loop` again to pick up newly ready work.
+
 Every tick invocation, looped or one-shot, takes a non-blocking mutex at
 `.claude/worktrees/.tick.lock`. If another tick is running, the new invocation
 exits immediately with code `5`, writes `lock_held` to the tick log when
@@ -881,12 +890,13 @@ one-shot ticks do not. Status reports that identity separately from tick logs.
 
 | State at end of tick | Next wake (shipped default) |
 |---|---|
+| Unknown occupancy, queue or target state | `loop_short_poll_seconds` (270s) |
 | Target scopes terminal or closed | stop immediately; see [target completion](#target-completion-and-cadence) |
 | [Pending fixer confirmation](#delayed-fixer-confirmation) | Cap the active wait at 30s during the first minute, then use the active poll |
-| ≥1 engine in-flight, deadline > 0 | `min(nearest deadline, loop_max_poll_seconds)` (270s) cache-warm poll |
-| ≥1 engine in-flight, deadline lapsed mid-scan | 1s — immediate retry to harvest/escalate |
-| No engine in-flight, queue non-empty | `loop_short_poll_seconds` (270s) cache-warm poll |
-| At `max_in_flight`, saturated | `loop_short_poll_seconds` (270s) |
+| ≥1 in-flight slot, actionable deadline > 0 | `min(nearest deadline, loop_max_poll_seconds)` (270s) cache-warm poll |
+| ≥1 in-flight slot, actionable deadline lapsed mid-scan | 1s — immediate retry to harvest/escalate |
+| ≥1 in-flight slot, no actionable deadline | `loop_max_poll_seconds` (270s) |
+| No in-flight slots, actionable work | `loop_short_poll_seconds` (270s) cache-warm poll |
 | Quiescent (no supervisable engines or actionable work) | `loop_heartbeat_seconds` (1800s) heartbeat |
 | Full queue quiescent for `loop_quiescent_stop_after` (3) consecutive heartbeats | stop + notify |
 | `--only` list settled, no local engine or pending confirmation | stop immediately + notify (`loop_only_stop`); see [dispatch list](#dispatch-list---only) |
@@ -898,17 +908,17 @@ configuration the tick validated at startup. An invocation turned away by the
 mutex paces its retry from the configured short poll when the configuration
 resolves cleanly.
 
-Only a deadline that still requires cadence action paces the loop. Both cadence
-surfaces share one scan, and it counts a marker only when the identity-verified
-classification harvest and admission trust says `live` or `launching`. A reused
-PID, a dead engine, or any `hung` engine contributes no deadline — whether a human
-now owns recovery or a failed termination left the marker under pipeline custody
-for another attempt. Such a marker still occupies a concurrency slot and keeps
-the loop warm, but its deadline is a fixed past timestamp that never becomes less
-overdue. In the failed-termination case a 1s retry cannot accelerate an `EPERM` or
-an already-delivered `SIGKILL`; the wake watcher nudges within 5s after PID and
-group death. The overdue row above is therefore a narrow mid-scan race, not a
-steady-state retry contract.
+Both loop paths scan `live` and `launching` markers for deadlines that still
+require action. If an [implementer lease](../../docs/reference/pr-pipeline-internals.md#issue-dispatch)
+matches the controller's `checking` record, no engine could have started.
+The lease keeps its slot until cleanup succeeds. Its deadline cannot shorten
+the poll, even after expiry. Another engine's deadline can still shorten it.
+If the controller cannot prove the match, the launch deadline still applies.
+
+The scan also excludes reused PIDs, dead engines and `hung` engines. A failed
+termination leaves the slot occupied and the loop warm. Repeating the same
+signal every second cannot resolve an `EPERM` or accelerate an already-delivered
+`SIGKILL`. The wake watcher nudges within 5s after PID and group death.
 
 In `--loop` mode these intervals are an **upper bound**: a wake nudge can start
 the next tick sooner (see [Edge-triggered wake-up](#edge-triggered-wake-up-in---loop-mode)).
@@ -1357,21 +1367,45 @@ Ambiguous historical report formats require a human decision.
 
 ### Admission gate: issue authors
 
-Only issues authored by the configured operator can enter implementation.
-Both dispatch and cadence filter issue queues server-side with
-`gh issue list --author <login> --limit 200`, then check returned author
-metadata. Other authors cannot consume the scan budget or keep an otherwise
-empty loop awake. A targeted run reads its issue directly and applies the same
-predicate; targeting does not grant trust. Unreadable authors are refused at
-dispatch but keep cadence warm because the queue state is unknown.
+Only an issue that the configured operator authored and marked
+`ai:available` can start an implementer. Dispatch and cadence read every page
+of that operator's open `ai:available` issues from GitHub, newest first.
+A positional target and `--only` read the selected issues directly. The same
+checks apply in all modes.
 
-Other authors' issues are skipped without relabeling or escalation. After an
-untargeted dispatch query, one additional number-only query (also capped at
-200) reports `N available issues not authored by the operator.` in the tick
-log under `issue_authors_filtered`. A saturated count read reports `N or more`.
-If the operator page also saturates, only `0 or more` is provable without more
-reads. Failed, malformed, or detectably inconsistent reads produce no count.
-There is no author-widening setting in this release.
+1. Before preparing the worktree, `tick` reads each candidate live. The issue
+   must still be open and pass the [pickup label rules](../../docs/guides/pr-guidelines.md#which-label-wins).
+   The operator must be the user who most recently added `ai:available`.
+   Another login, a bot, a deleted account or a missing event refuses pickup.
+   To confirm a start, the operator can remove the label and add it again.
+2. An issue with sub-issues is a Goal even without `ai:goal`. A Goal or an
+   issue that an open PR already closes cannot start an implementer.
+3. Every blocker must be closed. Any close reason counts, including
+   `NOT_PLANNED` and `DUPLICATE`. An open blocker means `waiting`. If GitHub
+   hides a blocker or the [blocker counts](../../docs/reference/pr-pipeline-internals.md#issue-dispatch)
+   disagree, the verdict is `unresolvable`. Check the token's access and
+   the dependency links.
+4. After preparing the worktree and lease, `tick` repeats the live checks
+   before starting either writer. The tick log records the reason for refusal
+   as `skip` at admission or `launch_refused` at launch. Neither decision
+   changes a label or escalates. A successful launch still moves the issue
+   to `ai:implementing`.
+
+On refusal, `tick` removes the prepared worktree and lease. If removal
+fails, look for `launch_cleanup_failed` and the dispatch ID. A surviving
+lease still occupies a slot. Restore filesystem access and run the tick
+again. HARVEST [retries cleanup](../../docs/reference/pr-pipeline-internals.md#issue-dispatch)
+when the controller record proves that the writer could not have started.
+
+A failed request, incomplete page sequence or malformed response means
+`unknown`. Dispatch skips the issue and cadence stays warm. A partial queue
+read cannot authorize a launch from the pages already read. The next tick
+checks again.
+
+One extra number-only query, capped at 200, lets full-queue dispatch log
+`issue_authors_filtered`. It reports a lower bound when that query fills its
+page. A failed, malformed or inconsistent count produces no estimate and
+does not affect admission.
 
 ### Admission gate: who added the PR label
 
@@ -1836,7 +1870,9 @@ for issue N and `fix-N.json` for PR N. The record contains the dispatch ID.
 It survives scratch cleanup. The next admitted dispatch for that stage and
 item replaces it. The separate `pr-N.json` record tracks branch ownership.
 
-`pending` pins launch inputs. `prepared` pins the validated
+Implementers start at `checking` during the
+[final pickup check](../../docs/reference/pr-pipeline-internals.md#issue-dispatch).
+For both writers, `pending` pins launch inputs. `prepared` pins the validated
 candidate before the push. The controller uses an explicit
 `--force-with-lease=refs/heads/<branch>:<original-head>` and the candidate
 SHA as source. Creation uses an empty expected head. Git must report a new
@@ -2620,10 +2656,10 @@ why they need the bound: a permanently unpostable comment would leave the item
 looking like available work forever, so once the counter reaches the cap the
 label lands unexplained and the miss is logged as `escalation_comment_failed`.
 
-A held escalation also takes its scratch with it. Setup failed before launch, so
-any lease it wrote is a phantom no engine owns — and since a tick harvests before
-it dispatches, leaving one behind would let the next tick reconcile it straight
-to `ai:needs-human-decision` with no comment instead of retrying the post.
+A held setup escalation also removes its scratch. Otherwise, a lease with
+no proof that launch was impossible could cause HARVEST to escalate before
+dispatch retries the post. An [issue pickup refusal](#admission-gate-issue-authors)
+never enters this escalation path.
 
 When the label does land, the counter is cleared so a later cycle for the same
 item starts fresh — except on the ambiguous-marker path, which retains the
@@ -3312,9 +3348,10 @@ label move later. Leaving the item stranded and visible is the safer default;
 relabel only to put the item back in a queue someone will pick up. It frees no
 slot here: no dispatch marker is holding one.
 
-A *valid* marker is still proof and is still acted on: a `launching` lease seen at
-reconcile means the spawn crashed after starting the engine, and that escalates to
-`ai:needs-human-decision` because a paid engine may be alive and unkillable.
+A valid `launching` lease still in pipeline custody normally escalates to
+`ai:needs-human-decision` because a paid engine may be alive without a recorded
+PID. An [implementer lease still under the final check](../../docs/reference/pr-pipeline-internals.md#issue-dispatch)
+has separate proof that launch was impossible. HARVEST retries cleanup instead.
 
 The full rationale, the incident data, and the conditions for revisiting this are
 in [why custody is not inferred](../../docs/architecture/control-plane.md#why-custody-is-not-inferred-and-not-yet-proven).

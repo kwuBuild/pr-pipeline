@@ -699,7 +699,7 @@ Use these log entries to check what a list-scoped tick did:
 |---|---|
 | `only_scope_resolved` | The list was expanded after HARVEST. `details.only` is the parsed list; `details.scope` is the expanded dispatch scope, including each listed issue's open closing PR |
 | `tick_scope_requested` | Logged by every tick that takes the lock, right after `startup_context` and before any startup check. `details.mode` is `full`, `target` (`details.target`), or `only` (`details.only`). A later resolved or unreadable record supersedes it; without one, the tick stopped before resolving its scope and started no engine |
-| `skip` (`listed PR unreadable` / `listed PR is not an open PR with readable labels`, or the issue equivalents) | A listed item could not be read directly, is closed, or returned a malformed payload. It is read again next tick. List ticks never page a label queue, so an unlisted item receives no read and no write |
+| `skip` (`listed PR unreadable` / `listed PR is not an open PR with readable labels`, or the issue equivalents) | A direct read failed, returned a closed item or gave a malformed response. The next tick reads it again. List dispatch reads blockers without adding them to the list. |
 | `only_scope_unreadable` | Expansion failed after HARVEST and stale reconciliation. No engine started; exit `2`; the next tick reads again. `reason` holds the GitHub or validation error |
 | `loop_only_stop` | `--loop` stopped for the list. `--only list settled` in `reason`: every listed item was terminal, held, closed, or handed off on a quiet tick. `--only list exhausted`: the list's quiet streak reached the threshold. Work outside the list may still be queued |
 
@@ -709,19 +709,20 @@ Triage:
 # What scope did each tick request, and did list expansion succeed or fail?
 jq -c 'select(.action=="tick_scope_requested" or .action=="only_scope_resolved" or .action=="only_scope_unreadable") | {ts, action, reason, details}' .claude/worktrees/.tick-log/tick-*.jsonl
 # Why was a listed item not dispatched?
-jq -c 'select(.phase=="dispatch" and (.action=="skip" or .action=="launch_refused"))' .claude/worktrees/.tick-log/tick-*.jsonl
+jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.action=="skip" or .action=="launch_refused")))' .claude/worktrees/.tick-log/tick-*.jsonl
 ```
 
 - A listed item that never launches is ineligible or unreadable: look for its
   `skip` entry (hold, in-flight label, planning label, a stage label that its
-  type cannot carry, untrusted author, a PR pickup label that the operator did
-  not add, admission, or a direct read that failed). `details.blocking_labels`
+  type cannot carry, untrusted author, a pickup label that the operator did
+  not add, a blocker, admission, or a direct read that failed). `details.blocking_labels`
   names the labels that refused it, and `details.actor` names who added a refused
-  pickup label. A `launch_refused` entry means that the PR no longer qualified
+  pickup label. A `launch_refused` entry means that the item no longer qualified
   after worktree setup or that the final read failed. Check `reason` for the
-  cause. The next tick decides again. See the
-  [label actor gate](README.md#admission-gate-who-added-the-pr-label). A listed PR at another stage's pickup label is
-  silently not a candidate for that stage.
+  cause. For `launch_cleanup_failed`, check the error and dispatch ID before
+  retrying. See the [issue gate](README.md#admission-gate-issue-authors) and
+  [PR label actor gate](README.md#admission-gate-who-added-the-pr-label).
+  A stage silently skips a PR that carries another stage's pickup label.
 - A banner that shows `(requested; scope not resolved; no engine started)`
   means the newest tick stopped at startup, target resolution, or harvest
   before it resolved its scope. Check that tick's startup and

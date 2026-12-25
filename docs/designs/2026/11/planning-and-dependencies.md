@@ -175,9 +175,12 @@ GitHub provides these primitives natively:
 `tick` adds three things that GitHub does not provide:
 
 - GitHub counts every closed blocker as done, also one closed as `NOT_PLANNED`
-  or `DUPLICATE`, and `tick` does the same (D19). But a count from
-  `issueDependenciesSummary` cannot show a blocker that the token cannot read.
-  `tick` reads each blocker node (§5.2).
+  or `DUPLICATE`, and `tick` does the same (D19). A restricted token can
+  receive no error and no null node when a blocker is unreadable. GitHub can
+  omit that blocker from both the nodes and `blockedBy.totalCount` while
+  `issueDependenciesSummary.totalBlockedBy` still counts it. See the
+  [operator's recordings](https://github.com/kwuBuild/pr-pipeline/issues/171#issuecomment-8014573857).
+  `tick` compares the nodes with both totals (§5.2).
 - `tick` does not use the `is:blocked` qualifier. The search index can lag
   behind a change, and the qualifier does not work on every endpoint: on
   6 Dec 2026, `gh issue list --search 'is:blocked'` returned this repository's
@@ -409,23 +412,24 @@ cadence counted work that dispatch refuses, the loop would short-poll forever. T
 it shows (§2.4).
 
 **Query.** The dispatch query reads the open `ai:available` issues by the
-trusted author, every page. Today it stops at 200 issues. With 200 newer issues
-that wait for blockers, a ready older issue would never be read, and the full
-page would keep the loop warm forever. Dispatch and cadence read the same
-pages. A read that fails part way counts as `unknown` for cadence. The query
-does not use the `is:blocked` qualifier (§2.3).
+trusted author, every page. A 200-issue limit would let 200 newer waiting
+issues hide a ready older issue and keep the loop warm forever. Dispatch and
+cadence read the same pages. A read that fails part way counts as `unknown`
+for cadence. The query does not use the `is:blocked` qualifier (§2.3).
 
 **Live read.** For each candidate, `tick` reads the issue's `blockedBy` list
 through GraphQL, not through search. It reads every page, with each blocker's
 state and `stateReason`. The same request returns the issue's own state, its
 labels, who added its `ai:available` label (D18), its sub-issue count, and its
-open closing PRs, which dispatch and the launch check
-also use (§5.4). The first matching row decides the verdict:
+open closing PRs (§5.4). Each request includes `blockedBy.totalCount` and
+`issueDependenciesSummary.totalBlockedBy`. After the last page, count distinct
+blockers by repository and issue number. The first matching row decides the
+verdict.
 
 | Live read | Verdict | `ai:available` issue |
 |---|---|---|
 | The request failed: network error, timeout, 5xx, rate limit, or malformed response | `unknown` | Skip. The loop stays warm and never proves quiescence. |
-| The read succeeded, but it cannot account for a blocker: a null node, `FORBIDDEN` or `NOT_FOUND` on a blocker, or fewer nodes than `totalCount` after the last page | `unresolvable` | Skip |
+| A blocker node is null, a blocker returns `FORBIDDEN` or `NOT_FOUND`, or the distinct blocker count, `blockedBy.totalCount` and `issueDependenciesSummary.totalBlockedBy` do not all agree | `unresolvable` | Skip |
 | A blocker is open | `waiting` | Skip |
 | No blocker, or every blocker closed, whatever its reason (D19) | `ready` | Dispatch |
 
@@ -434,8 +438,8 @@ Goals view shows it as Blocked, Not sure, or Readiness unknown (§2.4). For a
 blocker that it cannot read, the operator fixes the access or removes the edge
 on GitHub.
 
-Before the implementation codes this classifier, it records GitHub's real
-response for a blocker that the token cannot read.
+Use the responses from §2.3 as classifier fixtures. They cover both an
+unreadable blocker alone and one beside a readable closed blocker.
 
 ### 5.3 Readiness report (deferred)
 
