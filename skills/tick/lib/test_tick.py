@@ -6370,6 +6370,56 @@ def test_reconcile_one_archives_scratch_after_terminal_engine_kill(
     attempts.clear.assert_called_once_with(42)
 
 
+@pytest.mark.parametrize("engine_state", ["killed", "dead", "markerless"])
+def test_reconcile_one_keeps_issue_attempts_after_terminal_cleanup(
+    tmp_path: Path, engine_state: str,
+) -> None:
+    """Cleaning up a closed issue's scratch must not reset its attempt counter."""
+    from tick import (  # type: ignore[import-untyped]
+        Attempts,
+        _IMPLEMENTER_CONFIG,
+        _reconcile_one,
+    )
+
+    wt_dir = tmp_path / "issue-42"
+    wt_dir.mkdir()
+    if engine_state != "markerless":
+        (wt_dir / "dispatch.json").write_text(json.dumps({
+            "engine": "claude", "stage": "implement", "pr_number": 42,
+            "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
+            "head_sha": "h1", "pre_label": "ai:available",
+            "dispatch_id": "implement-42", "pid": 99999,
+            "start_time": 1000.0, "pgid": 99999, **writer_fields("implement"),
+        }))
+    attempts = Attempts(str(tmp_path), "issue-")
+    attempts.incr(42)
+    attempts.incr(42)
+    alive = engine_state == "killed"
+
+    with (
+        mock.patch("tick.gh_text", return_value="CLOSED"),
+        mock.patch("tick.gh_json", return_value={"labels": []}),
+        mock.patch(
+            "tick.process_control.get_process_start_time",
+            return_value=1000.0 if alive else None,
+        ),
+        mock.patch("tick.process_control.pid_is_alive", return_value=alive),
+        mock.patch("tick._marker_process_group_is_alive", return_value=alive),
+        mock.patch(
+            "tick.process_control.terminate_process_group", return_value=True,
+        ) as terminate,
+    ):
+        decision = _reconcile_one(
+            42, str(wt_dir), _IMPLEMENTER_CONFIG, tick_log=None, attempts=attempts,
+        )
+
+    expected_identity = "matched" if engine_state == "killed" else engine_state
+    assert decision["identity"] == expected_identity
+    assert terminate.called is alive
+    assert not wt_dir.exists()
+    assert attempts.read(42) == 2
+
+
 def test_reconcile_one_retains_custody_on_unknown_identity(
     tmp_path: Path,
 ) -> None:
