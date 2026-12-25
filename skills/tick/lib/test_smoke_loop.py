@@ -678,6 +678,7 @@ def make_loop_repo(tmp_path):
     config = home / "operator.toml"
     config.write_text(
         '[operator]\nlogin="test-owner"\n[repos."example/loop"]\n'
+        'mission_control=false\n'
         'base_ref="main"\nverify_tools=["python -m pytest:*"]\n'
     )
     # Explicit environment keeps credentials and operator overrides out of the

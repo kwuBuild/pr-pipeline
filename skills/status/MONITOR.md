@@ -6,6 +6,9 @@ It cannot start or stop work, change labels, or send instructions to an engine.
 
 ## Start the monitor
 
+`pr-pipeline tick --loop` [starts the monitor](../tick/README.md#mission-control-at-loop-start)
+and prints its address. To start it yourself:
+
 1. Open a terminal in the target repository or a linked worktree. Use the same
    user and process permissions as the tick. Restricted process visibility
    can change what the [engine and loop probes](SNAPSHOT.md) can establish.
@@ -22,6 +25,50 @@ It cannot start or stop work, change labels, or send instructions to an engine.
    and the event reader.
    If another process uses the port, the monitor names the port, suggests
    `--port 0` and exits with status 1 before it reads anything from GitHub.
+
+### Run the monitor in the background
+
+```bash
+~/.claude/pr-pipeline/bin/pr-pipeline monitor --background
+```
+
+This command prints the address and returns. It checks ports 8765 to 8774
+for a page with the same host name, checkout root and repository. It reuses
+a match or starts a page on the first free port. Each discovery request has
+three seconds to receive a complete response. If another process claims a
+port, the launcher checks it once for a matching page before trying the next
+port. Concurrent starts for the same checkout share one background monitor.
+If all ports are busy or the existing background monitor does not respond,
+the command reports a failure. The loop continues.
+
+Use the same starting port on subsequent calls. A nonzero `--port` selects
+a different range of up to ten ports. In background mode, `--port 0` uses
+the default range so that the next launch can find the page.
+
+A background monitor exits one hour after the last view or the end of the
+[recorded loop](LOOP-STATUS.md), whichever is later. An open tab and a
+command that reuses the page count as views. Searches for another checkout
+leave the timer unchanged. A plugin update preserves the timer.
+`--idle-exit SECONDS` changes the hour. A foreground monitor runs until
+Ctrl-C unless you set `--idle-exit`.
+
+To stop a background monitor early, use the port from its printed address
+on the machine running the monitor. Replace `PORT` below with that number.
+Check the command and working directory for the listed process before
+replacing `PID` with its process ID. Stop only your own monitor.
+
+```bash
+lsof -nP -iTCP:PORT -sTCP:LISTEN
+ps -p PID -o command=
+lsof -a -p PID -d cwd
+kill PID
+```
+
+For a remote host, replace `PORT` in both places with the printed port
+and run `ssh -L PORT:127.0.0.1:PORT <host>` locally. Open the printed address
+locally. The monitor rejects requests for any other address or port.
+
+### Launcher and updates
 
 If the launcher rejects `monitor`, refresh the copied launcher with
 `skills/tick/install-launcher.sh` from the current install. For development,
@@ -51,11 +98,12 @@ that checkout, stop the monitor with Ctrl-C and run the launcher again.
 Supply the previous port number to reconnect open tabs.
 
 The server accepts only the printed IPv4 loopback address and port. It serves
-the page at `/` and cached JSON at `/api/state`. Both require GET. Browser
-requests must come from the same origin or direct navigation. There is no
-authentication between local users. Treat the host as trusted and keep the
-port local. The page can contain private issue titles, event messages and
-worktree paths.
+the page at `/` and cached JSON at `/api/state`. Both require GET. Discovery
+requests send the `X-Mission-Control` header and receive only the checkout
+root, repository and host name. Browser requests must come from the same
+origin or direct navigation. There is no authentication between local users.
+Treat the host as trusted and keep the port local. The page can contain
+private issue titles, event messages and worktree paths.
 
 ## Read the page
 

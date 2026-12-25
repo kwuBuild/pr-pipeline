@@ -2497,6 +2497,7 @@ _CONFIG_KEYS = (
     "permission_mode",
     "engine_settings",
     "max_in_flight",
+    "mission_control",
     "impl_engine",
     "impl_model",
     "impl_effort",
@@ -2642,6 +2643,8 @@ class ResolvedConfig:
             dispatch markers may hold at once. At least 1; a malformed value
             lands in :attr:`errors` and this holds the shipped default, which
             the startup gate never runs under.
+        mission_control: Whether the native loop starts the local status page.
+            Advisory, so a missing or malformed value leaves the page off.
         scan_repos: ``None`` when repository scope is unrestricted (the key is
             absent or an empty list — both operator-written states). A tuple
             restricts scope to exactly those repositories; a malformed value
@@ -2726,6 +2729,7 @@ class ResolvedConfig:
     engine_settings: str = ""
     approved_reviewers: tuple[str, ...] = ()
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
+    mission_control: bool = False
     implementer_timeout_seconds: int = IMPLEMENTER_TIMEOUT_SECONDS
     fixer_timeout_seconds: int = FIXER_TIMEOUT_SECONDS
     review_timeout_seconds: int = REVIEW_TIMEOUT_SECONDS
@@ -3351,6 +3355,19 @@ def resolve_config(
                 f"{type(raw).__name__} — keeping the conservative gate"
             )
 
+    # Only a status page depends on this value, so a typo never stops a tick.
+    mission_control = False
+    picked_mission_control = _pick(layers, "mission_control")
+    if picked_mission_control is not None:
+        label, raw = picked_mission_control
+        if isinstance(raw, bool):
+            mission_control = raw
+        else:
+            warnings.append(
+                f"{label} mission_control: expected true or false, got "
+                f"{type(raw).__name__} — the loop will not start Mission Control"
+            )
+
     # checklist_paths names files to *block*, so the empty set is the
     # permissive direction — the opposite of every other list here. An unusable
     # value therefore keeps the entries that are usable (a typo must not
@@ -3513,6 +3530,7 @@ def resolve_config(
         permission_mode=permission_mode,
         engine_settings=engine_settings,
         max_in_flight=max_in_flight,
+        mission_control=mission_control,
         scan_repos=scan_repos,
         errors=tuple(errors),
         warnings=tuple(warnings),

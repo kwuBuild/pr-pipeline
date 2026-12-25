@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import tomllib
 
 import pipeline
 import pytest
@@ -6764,6 +6765,26 @@ def test_resolve_config_drops_blank_list_entries_without_reporting(
 
 
 # --- Operator config: fail-closed settings ---
+
+
+@pytest.mark.parametrize(("body", "expected", "warned"), [
+    ("[defaults]\nmission_control = true\n", True, False),
+    ('[defaults]\nmission_control = true\n[repos."a/b"]\nmission_control = false\n', False, False),
+    ('[defaults]\nmission_control = "yes"\n', False, True),
+    ("", False, False),
+])
+def test_resolve_config_mission_control(monkeypatch, tmp_path, body, expected, warned):
+    """The loop starts the page only for a real ``true``; a typo never stops a tick."""
+    operator_config(monkeypatch, tmp_path, body)
+    config = pipeline.resolve_config("a/b")
+    assert config.mission_control is expected
+    assert any("mission_control" in w for w in config.warnings) is warned
+    assert config.errors == ()
+
+
+def test_packaged_config_starts_mission_control():
+    floor = tomllib.loads((Path(pipeline.__file__).parents[1] / "config.toml").read_text())
+    assert floor["defaults"]["mission_control"] is True
 
 
 def test_resolve_config_allow_touching_fails_closed(

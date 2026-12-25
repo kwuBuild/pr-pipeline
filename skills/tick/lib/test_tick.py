@@ -23185,6 +23185,8 @@ def tick_stage_mocks(tmp_path: Path) -> Iterator[dict[str, mock.MagicMock]]:
     with contextlib.ExitStack() as stack:
         for target, value in (
             ("tick.git", str(tmp_path)),
+            # In-process loops must never detach a collector on the developer's checkout.
+            ("tick._start_mission_control", None),
             ("tick._startup_probe",
              {"gh_found": True, "git_found": True, "codex_found": True}),
             ("tick.read_authoritative_in_flight_labels", []),

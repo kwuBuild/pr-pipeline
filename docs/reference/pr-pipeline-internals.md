@@ -843,6 +843,7 @@ passes the validated startup configuration as a single
 | `max_iterations` | `harvest_reviewers` → `pipeline.harvest_review(threshold=…)`; hold release and all fixer dispatch → `tick._fix_within_budget`, using the [shared round budget](../../skills/tick/README.md#comment-trust-and-incomplete-history) |
 | `transient_cooldown_seconds`, `transient_cooldown_reset_buffer_seconds` | implementer/fixer harvest → `transient_cooldown_until` |
 | `impl_engine`, `impl_model`, `fix_engine`, `fix_model`, `impl_effort`, `fix_effort`, `review_model`, `review_effort` | the implementer, fixer, and reviewer dispatchers |
+| `mission_control` | `_run_single_tick_locked` on the first tick of a native loop, after the startup checks. `_start_mission_control` runs `monitor.py --background` and reports the address. A malformed value is a warning that leaves the page off. |
 | `loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`, `loop_quiescent_stop_after` | `pipeline.compute_next_wake` in the tick body, through `ResolvedConfig.cadence()`; `_run_loop_locked` consumes the returned `TickOutcome.cadence` unchanged |
 
 Dispatch still re-reads `verify_tools` and `engine_settings` before each launch

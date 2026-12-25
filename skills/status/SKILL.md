@@ -162,7 +162,8 @@ makes no other write.
 ## Local web monitor
 
 Run `pr-pipeline monitor` from the target repository for a shared, read-only
-browser view of the stages, alarms, local engines and retained events. See
+browser view of the stages, alarms, local engines and retained events.
+`pr-pipeline tick --loop` starts it automatically and reports its link. See
 [Mission Control](MONITOR.md) for startup, access and evidence limits.
 
 ## Local event feed
