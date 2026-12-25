@@ -34,6 +34,17 @@ def revision(original):
     return revision_for(pipeline.review_reports.handoff(original))
 
 
+@pytest.fixture
+def concise_report(revision):
+    for field in ("revision_summary", "documentation", "remaining_work", "additional_context"):
+        del revision[field]
+    revision.update(verification="No exceptions.",
+                    test_evidence="- `test_retry` — retains the source. Before the fix the retry lost it.")
+    for finding in revision["findings"]:
+        finding["evidence"] = "The source survives a failed post."
+    return revision
+
+
 def test_revisited_head_posts_fresh_findings_and_reaches_cap_once(report):
     history = []
     base = "c" * 40
@@ -140,14 +151,98 @@ def test_invalid_new_report_holds_without_retry_or_legacy_fallback(original, rev
         assert revision["published_head"] not in result["comment_body"]
 
 
-def test_schema_is_built_from_the_report_field_sets():
+def test_schema_is_built_from_the_report_field_sets(concise_report):
     schema = pipeline.fixer_reports.schema()
-    assert set(schema["properties"]) == pipeline.fixer_reports.REQUIRED | {"additional_context"}
+    assert set(schema["properties"]) == set(concise_report)
     assert set(schema["required"]) == pipeline.fixer_reports.REQUIRED
+    assert pipeline.fixer_reports.validation_problem(concise_report) == ""
     assert schema["additionalProperties"] is False
     finding = schema["properties"]["findings"]["items"]
     assert set(finding["properties"]) == set(finding["required"]) == pipeline.fixer_reports.FINDING_FIELDS
     assert schema["properties"]["report_protocol_version"]["const"] == pipeline.fixer_reports.VERSION
+
+
+@pytest.mark.parametrize("change", [
+    {"verification": " "}, {"test_evidence": None}, {"documentation": "Partial earlier report."},
+])
+def test_concise_report_rejects_missing_text_and_mixed_fields(original, concise_report, change):
+    result = harvest_revision(original, dict(concise_report, **change))
+    assert result["validation_reason"]
+    assert result["action"] == "escalate"
+
+
+@pytest.mark.parametrize("state", ["ready", "warning-only"])
+def test_refused_publication_keeps_valid_report_at_live_head(original, concise_report, state):
+    concise_report["dispatch_id"] = "fix-7-publish-123"
+    live = concise_report["pinned_head"]
+    result = harvest_revision(
+        original, concise_report, dispatch_id=concise_report["dispatch_id"], current_head=live,
+        body_revision=state, publication_error="Git rejected publication.",
+    )
+    assert result["action"] == "escalate" and result["label"] == pipeline.LABEL_NEEDS_HUMAN
+    body = result["comment_body"]
+    assert f"head `{live}` → `{live}`" in body and "Git rejected publication." in body
+    assert body == result["rendered_report"] and not result["validation_reason"]
+    assert body.count(concise_report["test_evidence"]) == 1
+    assert all(f["reference"] in body for f in concise_report["findings"])
+    assert "Fixes pushed" not in body and "pr-pipeline:changed" not in body
+    assert "PR body: replaced" not in body and "PR body: preserved" not in body
+    assert "#new-and-changed-tests" not in body
+
+
+@pytest.mark.parametrize("body_revision", ["", "warning-only"])
+@pytest.mark.parametrize("observations", ["", "Replaying a failed post retained the source."])
+def test_unchanged_body_keeps_no_test_reason_and_waiver(original, concise_report, body_revision, observations):
+    concise_report.update(outcome=pipeline.fixer_reports.NO_CHANGE, published_head=concise_report["pinned_head"],
+                          test_evidence=observations, verification="No tests changed. Existing coverage exercises retries.",
+                          verification_waiver=pipeline.VERIFICATION_WAIVER)
+    for finding in concise_report["findings"]:
+        finding["disposition"] = "no-change"
+    result = harvest_revision(original, concise_report, body_revision=body_revision, verification_unconfigured=True,
+                              current_head=concise_report["pinned_head"])
+    assert result["action"] == "recheck"
+    body = result["comment_body"]
+    assert "PR body: replaced" not in body and "Fixes pushed" not in body
+    assert concise_report["verification"] in body and "**Status:** passed" in body
+    assert pipeline.VERIFICATION_WAIVER in body
+    if observations:
+        assert body.count(observations) == 1
+    assert body.count("](#new-and-changed-tests)") == len(concise_report["findings"])
+
+
+@pytest.mark.parametrize("state", ["ready", "conflict"])
+def test_no_test_reason_follows_the_body_write(original, concise_report, state):
+    reason = "No tests changed. The revision only corrects the commit message."
+    concise_report.update(test_evidence="", verification=reason)
+    body = harvest_revision(original, concise_report, body_revision=state)["comment_body"]
+    assert (reason in body) is (state == "conflict")
+    assert ("#new-and-changed-tests" in body) is (state == "ready")
+
+
+@pytest.mark.parametrize("state,escalated", [
+    ("closure-drift", False), ("truncated", False), ("ready", True), ("warning-only", True),
+    ("stale-head", True), ("stale-head", False),
+])
+def test_withheld_evidence_survives_without_publication_claims(original, concise_report, state, escalated):
+    if escalated:
+        concise_report.update(outcome=pipeline.fixer_reports.HUMAN, verification_status="unavailable",
+                              published_head=concise_report["pinned_head"],
+                              verification="Required probe unavailable. The service refused the request.")
+        concise_report["findings"][0]["disposition"] = "unresolved"
+    result = harvest_revision(original, concise_report, body_revision=state,
+                              current_head=concise_report["published_head"])
+    assert result["action"] == ("escalate" if escalated else "recheck")
+    body = result["comment_body"]
+    assert body.count(concise_report["test_evidence"]) == 1
+    assert "PR body: replaced" not in body and "PR body: preserved" not in body
+    assert "#new-and-changed-tests" not in body
+    if state == "stale-head":
+        assert "expected revision head" in body and "head it pushed" not in body
+    if escalated:
+        assert "Fixes pushed" not in body
+        assert concise_report["verification"] in body and "**Status:** unavailable" in body
+    else:
+        assert "PR body: left unchanged" in body
 
 
 def test_structured_report_is_harvested_despite_prose_in_final_message(original, revision):
@@ -352,12 +447,14 @@ def test_resultless_new_fixer_with_unproved_tree_death_cannot_requeue_code(tmp_p
 
 @pytest.mark.parametrize("case", [
     "no-change", "unresolved", "bare", "missing", "duplicate", "oversize",
-    "head-mismatch", "legacy", "empty", "absent", "invalid-utf8", "quota", "prose", "structured-missing",
-    "inflight", "padded-type", "replaced-marker",
+    "head-mismatch", "body-head-mismatch", "legacy", "empty", "absent", "invalid-utf8",
+    "quota", "prose", "structured-missing", "inflight", "padded-type", "replaced-marker",
 ])
 def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report_repo, original, report, case):
     root, env = report_repo
     prepare_fixer(root, env, original, case=case)
+    if case == "body-head-mismatch":
+        (root / "live-body").write_text(STALE_PR_BODY)
     install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
@@ -367,7 +464,15 @@ def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report
         head = subprocess.check_output([env["LOOP_TEST_GIT"], "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
         (root / "published-head").write_text(head)
         legacy_writer_marker(worktree, pre_upgrade=case != "replaced-marker")
-    if case in {"legacy", "replaced-marker"}:
+    if case == "body-head-mismatch":
+        # The file describes the local commit, but the report names a different one.
+        result = json.loads((worktree / "result.json").read_text())
+        proposal = result["structured_output"]
+        (worktree / ".pr-body-revision.md").write_text(fixer_revision_file(
+            REVISED_PR_BODY, dispatch_id=proposal["dispatch_id"], head=proposal["published_head"]))
+        proposal["published_head"] = "c" * 40
+        (worktree / "result.json").write_text(json.dumps(result))
+    elif case in {"legacy", "replaced-marker"}:
         marker = json.loads((worktree / "dispatch.json").read_text())
         del marker["report_protocol_version"], marker["report_transport"]
         (worktree / "dispatch.json").write_text(json.dumps(marker))
@@ -434,6 +539,15 @@ def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report
         if case == "structured-missing":
             assert manifest["validation_reason"] == pipeline.fixer_reports.MISSING_STRUCTURED_REPORT
             assert pipeline.fixer_reports.MISSING_STRUCTURED_REPORT in published[-1]
+        if case in {"head-mismatch", "body-head-mismatch"}:
+            assert "operator recovery" in published[-1] and "## Response to each finding" not in published[-1]
+            assert "## Response to each finding" in manifest_path.with_name("fix-rendered.md").read_text()
+            assert not (root / "published-head").exists()
+            if case == "body-head-mismatch":
+                assert (root / "live-body").read_text() == STALE_PR_BODY
+                assert "different heads" in manifest["validation_reason"]
+            else:
+                assert "new local HEAD" in manifest["validation_reason"]
         if case == "padded-type":
             assert json.loads(source)["is_error"]
             assert not (root / "published-head").exists()
@@ -1155,6 +1269,326 @@ def test_fixer_cli_uses_pinned_protocol_and_full_finding_snapshot(tmp_path, orig
         assert decision["label"] == pipeline.LABEL_REVISED
 
 
+@pytest.mark.parametrize("scenario", ["replace", "concurrent-edit", "refused", "refused-archive"])
+def test_tick_routes_revision_evidence_after_body_check(
+    report_repo, original, report, concise_report, scenario,
+):
+    root, env = report_repo
+    prepare_fixer(root, env, original, template=concise_report)
+    live = root / "live-body"
+    initial = STALE_PR_BODY + "\n## Test coverage\nRevision 1, at an old head."
+    live.write_text(initial)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    authored = json.loads((work / "result.json").read_text())["structured_output"]
+    replacement = REVISED_PR_BODY.split("## Test coverage")[0] + (
+        f"## Test coverage\nProved at: {authored['published_head']}\n"
+        f"### New and changed tests\n{authored['test_evidence']}\n\n"
+        "## Test plan\nNo manual checks remain."
+    )
+    (work / ".pr-body-revision.md").write_text(fixer_revision_file(
+        replacement, dispatch_id=authored["dispatch_id"], head=authored["published_head"]))
+    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    edited = STALE_PR_BODY + "\nOwner correction."
+    if scenario == "concurrent-edit":
+        live.write_text(edited)
+    elif scenario.startswith("refused"):
+        hook = Path(env["LOOP_TEST_REMOTE"]) / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    if scenario == "refused-archive":
+        (work.parent / "7-attempts").write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+        run_with_archive_fault(root, env, "initial")
+    else:
+        run_report_tick(root, env)
+    comment = json.loads((root / "reports.json").read_text())[-1]
+    if scenario.startswith("refused"):
+        assert not (root / "published-head").exists() and live.read_text() == initial
+        assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+        assert "Git rejected publication" in comment
+        if scenario == "refused-archive":
+            assert comment.startswith(pipeline.ESCALATION_MARKER) and "archive" in comment
+        else:
+            assert "PR body: left unchanged" in comment
+        [archived] = (root / ".claude/worktrees/.harvest-evidence").glob("pr-7-*/fix-rendered.md")
+        assert archived.read_text() == comment
+    else:
+        assert (root / "published-head").read_text() == authored["published_head"]
+        if scenario == "concurrent-edit":
+            assert live.read_text() == edited and "edited while the fixer ran" in comment
+        else:
+            assert live.read_text().strip() == replacement
+        wait_for_artifact(work / "completion.json")
+    assert ("PR body: replaced" in comment) is (scenario == "replace")
+    assert comment.count(authored["test_evidence"]) == (0 if scenario == "replace" else 1)
+    assert "Proved at:" not in comment and "No exceptions." not in comment
+    for finding in authored["findings"]:
+        response = comment.split("### " + finding["reference"], 1)[1].split("\n##", 1)[0]
+        for field in ("assessment", "disposition", "evidence", "change"):
+            assert finding[field] in response
+        assert ("](#new-and-changed-tests)" in response) is (scenario == "replace")
+
+
+@pytest.mark.parametrize("fault", ["remote", "candidate", "body-head", "no-change", "prepare-receipt"])
+def test_tick_keeps_fixer_evidence_on_prepublication_failure(
+    report_repo, original, concise_report, fault,
+):
+    root, env = report_repo
+    case = "no-change" if fault == "no-change" else "mixed"
+    prepare_fixer(root, env, original, case=case, template=None if case == "no-change" else concise_report)
+    live = root / "live-body"
+    live.write_text(STALE_PR_BODY)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    source = (work / "result.json").read_bytes()
+    report = json.loads(source)["structured_output"]
+    head = report["published_head"]
+    if case != "no-change":
+        (work / ".pr-body-revision.md").write_text(fixer_revision_file(
+            REVISED_PR_BODY, dispatch_id=report["dispatch_id"], head=head))
+    if fault == "candidate":
+        live.write_text(STALE_PR_BODY + "\nOwner correction.")
+    before = live.read_text()
+    if fault == "prepare-receipt":
+        fail_receipt_write(root, env)
+    else:
+        fail_git_command(env, {
+            "remote": "ls-remote --refs origin refs/heads/fix",
+            "candidate": f"--no-replace-objects cat-file commit {head}",
+            "body-head": f"-C {work} rev-parse HEAD",
+            "no-change": f"-C {work} write-tree",
+        }[fault])
+    attempts = work.parent / "7-attempts"
+    intent = work.parent / ".terminal/pr-7.json"
+    if fault == "remote":
+        attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS - 1))
+        run_report_tick(root, env)
+        assert attempts.read_text() == str(pipeline.MAX_DISPATCH_ATTEMPTS)
+        assert not intent.exists() and json.loads((root / "reports.json").read_text()) == [original]
+    else:
+        attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+    (root / "fail-label").touch()
+    run_report_tick(root, env)
+    assert (root / "fault-injected").exists()
+    assert json.loads((owner_path(root).parent / "fix-7.json").read_text())["status"] == "pending"
+    assert not (root / "published-head").exists() and live.read_text() == before
+    _, posted = json.loads((root / "reports.json").read_text())
+    assert posted.startswith(pipeline.ESCALATION_MARKER)
+    assert all(f["reference"] in posted and f["evidence"] in posted for f in report["findings"])
+    assert "Could not prepare the fixer revision for publication." in posted
+    assert posted.count(report.get("test_evidence", report["verification"])) == 1
+    assert ("edited while the fixer ran" in posted) is (fault == "candidate")
+    assert "PR body: replaced" not in posted and "re-review requested" not in posted
+    assert "#new-and-changed-tests" not in posted and "pr-pipeline:changed" not in posted
+    assert f"→ `{report['pinned_head']}`" in posted
+    assert json.loads(intent.read_text()) == {
+        "dispatch_id": report["dispatch_id"], "stage": "fix", "kind": "cap",
+        "label": pipeline.LABEL_NEEDS_HUMAN, "failures": pipeline.MAX_DISPATCH_ATTEMPTS + 1,
+        "comment_body": posted,
+    }
+    [archive] = (work.parent / ".harvest-evidence").glob("pr-7-*")
+    assert (archive / "fix-rendered.md").read_text() == posted
+    assert (archive / "result.json").read_bytes() == source
+    saved = json.loads((archive / "fix-manifest.json").read_text())
+    assert saved["outcome"] == "escalate" and saved["published_head"] == report["pinned_head"]
+    assert saved["source_sha256"] == pipeline.review_reports.digest(source.decode())
+    assert saved["rendered_sha256"] == pipeline.review_reports.digest(posted)
+    assert not saved["validation_reason"]
+    (root / "fail-label").unlink()
+    run_report_tick(root, env)
+    assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+    assert json.loads((root / "reports.json").read_text()) == [original, posted]
+    assert not intent.exists() and not attempts.exists() and not (root / "published-head").exists()
+
+
+@pytest.mark.parametrize("fault", ["after-push", "takeover"])
+def test_tick_blocks_fixer_cap_without_publication_authority(report_repo, original, report, fault):
+    root, env = report_repo
+    prepare_fixer(root, env, original)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    source = (work / "result.json").read_bytes()
+    attempts = work.parent / "7-attempts"
+    attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+    owner = owner_path(root)
+    before = owner.read_bytes()
+    receipt = owner.parent / "fix-7.json"
+    fail_git_command(env, "ls-remote --refs origin refs/heads/fix", fault=fault)
+    run_report_tick(root, env)
+    assert (root / "fault-injected").exists()
+    assert json.loads((root / "reports.json").read_text()) == [original]
+    assert not (work.parent / ".terminal/pr-7.json").exists()
+    assert attempts.read_text() == str(pipeline.MAX_DISPATCH_ATTEMPTS)
+    assert (work / "dispatch.json").exists() and (work / "result.json").read_bytes() == source
+    assert owner.read_bytes() == before
+    if fault == "takeover":
+        assert (root / "label").read_text() == pipeline.LABEL_REVIEWING
+        assert json.loads(receipt.read_text())["status"] == "pending"
+        assert not (root / "published-head").exists()
+        return
+    assert json.loads(receipt.read_text())["status"] == "prepared"
+    assert (root / "label").read_text() == pipeline.LABEL_FIXING
+    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    del env["FAIL_COMMAND"]
+    run_report_tick(root, env)
+    assert json.loads(receipt.read_text())["status"] == "published"
+    assert len((root / "pushes.jsonl").read_text().splitlines()) == 1
+    assert "re-review requested" in json.loads((root / "reports.json").read_text())[-1]
+    wait_for_artifact(work / "completion.json")
+
+
+@pytest.mark.parametrize("scenario", ["missing", "hidden", "visible", "edit-failed", "oversize"])
+def test_tick_keeps_fixer_evidence_when_body_update_is_blocked(
+    report_repo, original, report, concise_report, scenario,
+):
+    root, env = report_repo
+    if scenario != "hidden":
+        config = Path(env["PR_PIPELINE_CONFIG"])
+        config.write_text(config.read_text().replace('["python -m pytest:*"]', '[]'))
+        concise_report["verification_waiver"] = pipeline.VERIFICATION_WAIVER
+    if scenario == "oversize":
+        # A ready replacement keeps this text out of the original comment.
+        concise_report["test_evidence"] = "界" * 20_000
+    prepare_fixer(root, env, original, template=concise_report)
+    live = root / "live-body"
+    live.write_text(STALE_PR_BODY)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    authored = json.loads((work / "result.json").read_text())["structured_output"]
+    head = authored["published_head"]
+    (work / ".pr-body-revision.md").write_text(fixer_revision_file(
+        REVISED_PR_BODY, dispatch_id=authored["dispatch_id"],
+        head="f" * 40 if scenario == "hidden" else head))
+    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    edited = STALE_PR_BODY + "\nOwner correction."
+    if scenario == "visible":
+        edited = pipeline.with_verification_warning(edited, required=True)
+    elif scenario == "hidden":
+        edited += "\n<!-- " + pipeline.VERIFICATION_WARNING + " -->"
+    elif scenario in {"edit-failed", "oversize"}:
+        edited = STALE_PR_BODY
+        (root / "fail-body").touch()
+    live.write_text(edited)
+    attempts = work.parent / "7-attempts"
+    if scenario == "missing":
+        attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS - 1))
+        run_report_tick(root, env)
+        assert json.loads((root / "reports.json").read_text()) == [original]
+        assert attempts.read_text() == str(pipeline.MAX_DISPATCH_ATTEMPTS)
+        assert (root / "label").read_text() == pipeline.LABEL_FIXING
+        (root / "fail-label").touch()
+    else:
+        attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+    run_report_tick(root, env)
+    assert live.read_text() == edited and (root / "published-head").read_text() == head
+    _, posted = json.loads((root / "reports.json").read_text())
+    [archive] = (work.parent / ".harvest-evidence").glob("pr-7-*/fix-rendered.md")
+    rendered = archive.read_text()
+    assert rendered.count(authored["test_evidence"]) == 1
+    for finding in authored["findings"]:
+        response = rendered.split("### " + finding["reference"], 1)[1].split("\n##", 1)[0]
+        for field in ("assessment", "disposition", "evidence", "change"):
+            assert finding[field] in response
+    assert "#new-and-changed-tests" not in rendered and "PR body: replaced" not in rendered
+    if scenario != "hidden":
+        assert pipeline.VERIFICATION_WAIVER in rendered
+    assert pipeline.review_reports.within_limit(posted)
+    if scenario == "oversize":
+        assert "operator recovery" in posted and "## Response to each finding" not in posted
+    else:
+        assert rendered == posted
+    if scenario == "visible":
+        assert "re-review requested" in posted and "edited while the fixer ran" in posted
+        wait_for_artifact(work / "completion.json")
+        return
+    assert pipeline.ESCALATION_MARKER in posted and pipeline.LABEL_NEEDS_HUMAN in posted
+    assert "re-review requested" not in posted and "pr-pipeline:changed" not in posted
+    assert head in posted and f"Attempts: {pipeline.MAX_DISPATCH_ATTEMPTS + 1}" in posted
+    if scenario in {"missing", "hidden"}:
+        assert "warning" in posted
+        assert ("edited while" if scenario == "missing" else "expected revision head") in posted
+    manifest = json.loads(archive.with_name("fix-manifest.json").read_text())
+    assert manifest["outcome"] == "escalate"
+    assert manifest["rendered_sha256"] == pipeline.review_reports.digest(rendered)
+    assert bool(manifest["validation_reason"]) == (scenario == "oversize")
+    intent = work.parent / ".terminal/pr-7.json"
+    if scenario == "missing":
+        saved = json.loads(intent.read_text())
+        assert saved["kind"] == "cap" and saved["comment_body"] == posted
+        assert (root / "label").read_text() == pipeline.LABEL_FIXING
+        (root / "fail-label").unlink()
+        run_report_tick(root, env)
+    assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+    assert json.loads((root / "reports.json").read_text()) == [original, posted]
+    assert live.read_text() == edited and (root / "fixer-launches").read_text() == "1"
+    assert not intent.exists() and not attempts.exists()
+
+
+@pytest.mark.parametrize("fault", ["initial", "persistent", "terminal", "missing-manifest"])
+def test_tick_requires_current_fixer_archive_before_cap(
+    report_repo, original, concise_report, fault,
+):
+    root, env = report_repo
+    config = Path(env["PR_PIPELINE_CONFIG"])
+    config.write_text(config.read_text().replace('["python -m pytest:*"]', '[]'))
+    concise_report["verification_waiver"] = pipeline.VERIFICATION_WAIVER
+    prepare_fixer(root, env, original, template=concise_report)
+    live = root / "live-body"
+    live.write_text(STALE_PR_BODY)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    source = (work / "result.json").read_bytes()
+    report = json.loads(source)["structured_output"]
+    head = report["published_head"]
+    (work / ".pr-body-revision.md").write_text(fixer_revision_file(
+        REVISED_PR_BODY, dispatch_id=report["dispatch_id"], head=head))
+
+    # A conflict without the required warning leaves a prepared recheck.
+    edited = STALE_PR_BODY + "\nOwner correction."
+    live.write_text(edited)
+    attempts = work.parent / "7-attempts"
+    attempts.write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS - 1))
+    run_report_tick(root, env)
+    [archive] = (work.parent / ".harvest-evidence").glob("pr-7-*")
+    assert (archive / ".prepared").exists()
+    manifest = archive / "fix-manifest.json"
+    assert json.loads(manifest.read_text())["outcome"] == "recheck"
+    assert (root / "published-head").read_text() == head
+
+    (root / "fail-label").touch()
+    run_with_archive_fault(root, env, fault)
+    intent = work.parent / ".terminal/pr-7.json"
+    if fault != "initial":
+        assert not intent.exists()
+        assert json.loads((root / "reports.json").read_text()) == [original]
+        assert (root / "label").read_text() == pipeline.LABEL_FIXING
+        assert attempts.read_text() == str(pipeline.MAX_DISPATCH_ATTEMPTS)
+        assert (work / "dispatch.json").exists() and (work / "result.json").read_bytes() == source
+        run_report_tick(root, env)
+    _, posted = json.loads((root / "reports.json").read_text())
+    assert report["test_evidence"] in posted
+    assert all(f["reference"] in posted for f in report["findings"])
+    assert posted.startswith(pipeline.ESCALATION_MARKER)
+    assert ("archive" if fault == "initial" else "warning") in posted
+    assert "re-review requested" not in posted and "PR body: replaced" not in posted
+    assert posted == json.loads(intent.read_text())["comment_body"]
+    assert posted == (archive / "fix-rendered.md").read_text()
+    saved = json.loads(manifest.read_text())
+    assert saved["outcome"] == "escalate" and saved["published_head"] == head
+    assert saved["rendered_sha256"] == pipeline.review_reports.digest(posted)
+    (root / "fail-label").unlink()
+    run_report_tick(root, env)
+    assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+    assert json.loads((root / "reports.json").read_text()) == [original, posted]
+    assert live.read_text() == edited and (root / "fixer-launches").read_text() == "1"
+    assert not intent.exists() and not attempts.exists()
+
+
 @pytest.mark.parametrize("engine", ["claude", "claude-ds", "codex"])
 def test_real_fixer_launch_pins_protocol_through_adapter_and_reviewer_handoff(report_repo, original, report, engine):
     root, env = report_repo
@@ -1219,6 +1653,69 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "outpu
 
 
 # --- Helpers ---
+
+
+def fail_receipt_write(root, env):
+    """Fail the atomic publication receipt replacement in the harvest process."""
+    (root.parent / "sitecustomize.py").write_text('''
+import os
+from pathlib import Path
+replace = os.replace
+def fail_prepare(src, dst, *args, **kwargs):
+    if Path(dst).name == "fix-7.json":
+        Path("fault-injected").touch()
+        raise OSError("cannot save prepared receipt")
+    return replace(src, dst, *args, **kwargs)
+os.replace = fail_prepare
+''')
+    env["PYTHONPATH"] = str(root.parent)
+
+
+def fail_git_command(env, command, *, fault=""):
+    """Fail one publication check, optionally after a push or a change of custody."""
+    env.update(FAIL_COMMAND=command, GIT_FAULT=fault)
+    git = Path(env["PATH"].split(os.pathsep)[0]) / "git"
+    git.write_text('''#!/bin/sh
+if [ "$*" = "$FAIL_COMMAND" ] && {
+    [ "$GIT_FAULT" != after-push ] || [ -f "$LOOP_TEST_ROOT/published-head" ]
+}; then
+    touch "$LOOP_TEST_ROOT/fault-injected"
+    if [ "$GIT_FAULT" = takeover ]; then
+        printf ai:reviewing > "$LOOP_TEST_ROOT/label"
+    fi
+    exit 128
+fi
+''' + git.read_text())
+
+
+def run_with_archive_fault(root, env, fault):
+    """Interrupt a specific copy in the controller, leaving real archive and replay state."""
+    (root.parent / "sitecustomize.py").write_text(f'''
+import json, shutil, sys
+from pathlib import Path
+if sys.argv[0].endswith("tick.py"):
+    copy = shutil.copy2
+    fault = {fault!r}
+    def copy_evidence(src, dst, *args, **kwargs):
+        source = Path(src)
+        if source.name == "fix-rendered.md":
+            terminal = source.read_text().startswith({pipeline.ESCALATION_MARKER!r})
+            if terminal and fault == "missing-manifest":
+                source.with_name("fix-manifest.json").unlink()
+                Path("fault-injected").touch()
+            if fault == "initial" and not Path("fault-injected").exists():
+                Path("fault-injected").touch()
+                raise OSError("initial rendering unavailable")
+        if source.name == "fix-manifest.json" and (
+            fault == "persistent" or (fault == "terminal" and json.loads(source.read_text())["outcome"] == "escalate")
+        ):
+            Path("fault-injected").touch()
+            raise OSError("manifest unavailable")
+        return copy(src, dst, *args, **kwargs)
+    shutil.copy2 = copy_evidence
+''')
+    run_report_tick(root, dict(env, PYTHONPATH=str(root.parent)))
+    assert (root / "fault-injected").exists()
 
 
 # Inject only after confirm_pr has advanced the real owner record to the candidate.
@@ -1343,7 +1840,7 @@ def adopt_pr(root, env):
                           capture_output=True, text=True, timeout=40)
 
 
-def prepare_fixer(root, env, original, *, engine="claude", case="mixed", managed=True):
+def prepare_fixer(root, env, original, *, engine="claude", case="mixed", managed=True, template=None):
     (root / "reports.json").write_text(json.dumps([original]))
     (root / "label").write_text(pipeline.LABEL_CHANGES_REQUESTED)
     env["LOOP_TEST_STAGE"] = "fix"
@@ -1356,7 +1853,8 @@ def prepare_fixer(root, env, original, *, engine="claude", case="mixed", managed
     if not managed:
         owner_path(root).unlink()
     claude = Path(env["PATH"].split(os.pathsep)[0]) / "claude"
-    template = revision_for(pipeline.review_reports.handoff(original))
+    if template is None:
+        template = revision_for(pipeline.review_reports.handoff(original))
     claude.write_text(f"#!{sys.executable}\n" + f'''import json, os, subprocess, sys
 from pathlib import Path
 root = Path(os.environ["LOOP_TEST_ROOT"])

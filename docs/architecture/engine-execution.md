@@ -327,16 +327,15 @@ shape as the implementer's `.pr-body.md`:
 
 - The engine writes `tick._PR_BODY_REVISION_FILE` (`.pr-body-revision.md`) in
   its worktree root **after its final commit**, and only when the body it was
-  handed no longer describes the candidate commit. Absent is the normal case. The
-  file is not committed.
+  handed no longer describes the candidate commit or its evidence.
+  The [replacement rules](../../skills/tick/README.md#the-pr-body-the-fixer-hands-back)
+  also cover stale proof after a rewrite. The file is not committed.
 - Its first two lines are an envelope. `pr-body-revision: <dispatch_id>` is the
   literal dispatch substitutes into the prompt: the staged tree includes PR files, so an unstamped file is one the branch carried in — a
   stray `git add -A` on an earlier run — and publishing it could overwrite a body
-  a human has since edited. `pr-body-revision-head: <OID>` is the commit the
-  engine created, and the harvest requires it to equal the PR's live head; a
-  dispatch id alone cannot distinguish a file written for the final commit from
-  one written for an intermediate one, which is why the prompt orders the write
-  after the commit.
+  a human has since edited. `pr-body-revision-head: <OID>` identifies the commit
+  the file describes. Harvest checks it against the fixer's local HEAD before
+  controlled publication. It confirms the PR head before editing the body.
 - The read is bounded at the `read` call (`_PR_BODY_REVISION_READ_LIMIT`), not
   after it. A size check that consumes the file first can be exhausted by the
   runaway file it exists to reject. `_PR_BODY_MAX_CHARS` (65,536) is then
@@ -382,14 +381,10 @@ shape as the implementer's `.pr-body.md`:
   not consume a retry attempt. This narrows the unguarded window to one API call
   rather than closing it: GitHub offers no conditional write for unsafe methods,
   so an edit landing inside that call is still overwritten.
-- Every refusal — absent aside — is named in the published fix comment
-  (`- PR body: …`), and each cause carries its own reason rather than sharing
-  one: an unreadable file, an oversized one, and a body that fails the section
-  contract are three different things for the next reviewer to look at. A body
-  silently left alone is indistinguishable from a pipeline that never looked.
-- A failed `gh pr edit` takes the same bound as a failed comment post: no
-  comment, no relabel, scratch and in-flight label retained for the next tick
-  through `_bound_failed_harvest`.
+- The fixer comment identifies the cause of a withheld replacement. If a
+  required warning or an unconfirmed edit blocks re-review, the
+  [body update rules](../../skills/tick/README.md#the-pr-body-the-fixer-hands-back)
+  govern retries and the terminal report.
 
 The implementer needs no envelope, and the reviewer needs no path at all. The
 implementer also writes `.pr-body.md` after its final commit, so its body describes

@@ -4458,10 +4458,7 @@ _BODY_REVISION_NOTES = {
         "left unchanged — the fixer was shown only part of it, so a full "
         "replacement could drop what it never saw"
     ),
-    "stale-head": (
-        "left unchanged — the fixer's revision names a commit other than the "
-        "head it pushed"
-    ),
+    "stale-head": "left unchanged — the revision file does not match the expected revision head",
     "closure-drift": (
         "left unchanged — the fixer's revision changes which issues merging "
         "this PR closes"
@@ -4476,6 +4473,13 @@ _BODY_REVISION_NOTES = {
 _BODY_REVISION_INPUTS = tuple(
     sorted(state for state in _BODY_REVISION_NOTES if state != "not-applied")
 )
+
+
+def _reported_body_revision(state: str, action: str) -> str:
+    """Only rechecks apply a replacement or a controller warning before posting."""
+    if action == "recheck":
+        return state
+    return {"ready": "not-applied", "warning-only": ""}.get(state, state)
 
 
 def render_fix_comment(
@@ -4493,6 +4497,7 @@ def render_fix_comment(
     review_sha256: str = "",
     approved_input_sha256: str = "",
     marker: str = FIX_MARKER,
+    cap_failures: int = 0,
 ) -> str:
     """Render the PR comment recording one finished fixer run.
 
@@ -4527,6 +4532,8 @@ def render_fix_comment(
         review_sha256: Fingerprint of the original review handed to the fixer.
         approved_input_sha256: Controller-pinned source identity for approved input.
         marker: The fixed header string; defaults to :data:`FIX_MARKER`.
+        cap_failures: Failure count for an attempt-cap escalation. These
+            comments use the escalation marker instead of a fixer round.
 
     Returns:
         A Markdown comment body suitable for ``gh pr comment``.
@@ -4541,7 +4548,7 @@ def render_fix_comment(
     before = pinned_head or "unknown"
     after = current_head or "unknown"
     lines = [
-        marker,
+        ESCALATION_MARKER if cap_failures else marker,
         *([f"<!-- pr-pipeline:no-change {no_change_round} -->"] if no_change_round else []),
         *([f"<!-- pr-pipeline:changed {changed_round} -->"] if changed_round else []),
         *([f"<!-- pr-pipeline:fix-review {review_sha256} -->"] if review_sha256 else []),
@@ -4556,6 +4563,8 @@ def render_fix_comment(
     ]
     if action == "escalate" and escalation_reason:
         lines.append(f"- Escalation reason: {escalation_reason}")
+    if cap_failures:
+        lines.append(f"- Attempts: {cap_failures} (cap reached). This **supersedes** any earlier outcome from this run.")
     body_note = _BODY_REVISION_NOTES.get(body_revision)
     if body_note:
         lines.append(f"- PR body: {body_note}")
@@ -5024,6 +5033,8 @@ def decide_fix_harvest(
     report_protocol_version: int | None = None,
     review_handoff: object = None,
     publication_error: str = "",
+    head_mismatch: str = "",
+    cap_failures: int = 0,
     report_transport: str | None = None,
     engine: str = "claude",
 ) -> dict[str, object]:
@@ -5092,6 +5103,7 @@ def decide_fix_harvest(
             verification_unconfigured=verification_unconfigured, body_revision=body_revision,
             approved_input_sha256=approved_input_sha256,
             publication_error=publication_error,
+            head_mismatch=head_mismatch, cap_failures=cap_failures,
             report_transport=report_transport, engine=engine,
         )
     sentinel = parse_fix_result(result_obj)
@@ -5129,11 +5141,7 @@ def decide_fix_harvest(
                 # ``result.json`` — omitting it here loses the run entirely, and
                 # "what was fixed" is what the next reviewer is landing on.
                 engine_report=report,
-                body_revision=(
-                    "" if body_revision == "warning-only" and action != "recheck"
-                    else "not-applied" if body_revision == "ready" and action != "recheck"
-                    else body_revision
-                ),
+                body_revision=_reported_body_revision(body_revision, action),
                 no_change_round=no_change_round,
                 review_sha256=review_sha256,
                 approved_input_sha256=approved_input_sha256,
@@ -5181,6 +5189,8 @@ def _decide_fixer_report(
     verification_unconfigured: bool, body_revision: str, approved_input_sha256: str,
     engine: str,
     publication_error: str = "",
+    head_mismatch: str = "",
+    cap_failures: int = 0,
     report_transport: str | None = None,
 ) -> dict[str, object]:
     report, problem = fixer_reports.parse_result(
@@ -5197,9 +5207,7 @@ def _decide_fixer_report(
             review_sha256=review_sha256, review_handoff=review_handoff,
         ) or fixer_reports.outcome_problem(
             report, current_head=candidate, verification_unconfigured=verification_unconfigured,
-        )
-    if publication_error:
-        problem = publication_error
+        ) or head_mismatch
     # A failed engine run that names a provider limit still escalates this PR,
     # but the limit outlives it: harvest starts that provider's writer cooldown.
     # Only a result the engine itself marked failed is classified, so report
@@ -5213,14 +5221,21 @@ def _decide_fixer_report(
         problem += (f" The engine reported a provider failure (`{failure_class}`); "
                     "later writer dispatch on that provider waits for its cooldown.")
     sentinel = report["outcome"] if report else None
-    recheck = not problem and sentinel in {SENTINEL_FIXES_PUSHED, SENTINEL_NO_CHANGES}
+    # Refusal blocks re-review, but a valid report still belongs in the comment.
+    reason = problem or publication_error
+    recheck = not (reason or cap_failures) and sentinel in {SENTINEL_FIXES_PUSHED, SENTINEL_NO_CHANGES}
     action, label = ("recheck", LABEL_REVISED) if recheck else ("escalate", LABEL_NEEDS_HUMAN)
     dispatch_digest = review_reports.digest(dispatch_id)
+    # An edit that returned an error may have landed. The cap cannot
+    # promise either outcome, so keep the proof and omit the edit claim.
+    if cap_failures and body_revision == "ready":
+        body_revision = ""
+    body_revision = _reported_body_revision(body_revision, action)
     header = render_fix_comment(
-        action=action, label=label, sentinel=sentinel, pinned_head=pinned_head,
-        current_head=candidate if recheck else current_head,
-        escalation_reason=problem or ("The fixer requests a human decision; see its complete explanation." if not recheck else ""),
-        body_revision=body_revision if recheck else ("not-applied" if body_revision == "ready" else body_revision),
+        action=action, label=label, sentinel=sentinel, cap_failures=cap_failures,
+        pinned_head=pinned_head, current_head=candidate if recheck else current_head,
+        escalation_reason=reason or "The fixer requests a human decision. See its complete explanation.",
+        body_revision=body_revision,
         no_change_round=dispatch_digest if recheck and sentinel == SENTINEL_NO_CHANGES else "",
         changed_round=dispatch_digest if controlled and recheck and sentinel == SENTINEL_FIXES_PUSHED else "",
         review_sha256=review_sha256,
@@ -5231,13 +5246,14 @@ def _decide_fixer_report(
               + f"\n<!-- pr-pipeline:fix-dispatch {dispatch_digest} -->\n\n" + rest)
     # Keep the complete rendering for evidence even when the publication bound
     # requires a small human-decision notice instead. Never retry code for prose.
-    rendered = fixer_reports.render(report, header) if report else ""
+    rendered = fixer_reports.render(report, header, body_revision=body_revision, recheck=recheck) if report else ""
     if rendered and not review_reports.within_limit(rendered):
         problem = "Complete revision comment exceeds 60,000 characters or 60,000 UTF-8 bytes."
     if problem:
         action, label = "escalate", LABEL_NEEDS_HUMAN
         body = render_fix_comment(
-            action=action, label=label, sentinel=sentinel, pinned_head=pinned_head, current_head=current_head,
+            action=action, label=label, sentinel=sentinel, cap_failures=cap_failures,
+            pinned_head=pinned_head, current_head=current_head,
             escalation_reason=problem + " Complete source is retained in the harvest-evidence archive; operator recovery is required.",
             review_sha256=review_sha256,
             approved_input_sha256=approved_input_sha256,
@@ -6120,6 +6136,8 @@ def harvest_fix(
     report_protocol_version: int | None = None,
     review_handoff: object = None,
     publication_error: str = "",
+    head_mismatch: str = "",
+    cap_failures: int = 0,
     report_transport: str | None = None,
     engine: str = "claude",
 ) -> HarvestResult:
@@ -6135,6 +6153,9 @@ def harvest_fix(
             push check).
         body_revision: The state the controller reached on the fixer's
             replacement PR body; empty when it offered none.
+        publication_error: Why publication of a valid proposal was refused.
+        head_mismatch: Why the reported commit failed the local head check.
+        cap_failures: Failure count when rendering a terminal fixer response.
         dispatch_id: Fixer marker identity required for no-change completion.
         review_sha256: Original review fingerprint pinned at fixer dispatch.
         verification_unconfigured: Whether dispatch pinned empty verification
@@ -6166,6 +6187,7 @@ def harvest_fix(
         review_sha256=review_sha256,
         approved_input_sha256=approved_input_sha256,
         publication_error=publication_error,
+        head_mismatch=head_mismatch, cap_failures=cap_failures,
         report_transport=report_transport,
     )
     return decision  # type: ignore[return-value]
