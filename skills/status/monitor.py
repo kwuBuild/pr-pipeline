@@ -30,7 +30,7 @@ sys.path.insert(0, str(LIB))
 from pipeline import (
     ENTITY_PICKUP_LABELS, ENTITY_STAGE_LABELS, LABEL_AVAILABLE, LABEL_MAX_ITERATIONS, LABEL_NEEDS_HUMAN,
     LABEL_READY_FOR_HUMAN, LABEL_REVISED, PLANNING_LABELS, STAGE_IN_FLIGHT_LABELS, STAGE_PICKUP_LABELS)
-from status_evidence import decode_artifact, timestamp
+from status_evidence import decode_artifact, is_symlink, timestamp
 
 PY = [sys.executable, "-B"]
 READ_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
@@ -244,7 +244,7 @@ def observations(root):
     try:
         paths = list(root.iterdir())
     except FileNotFoundError:
-        if root.is_symlink():
+        if is_symlink(root):
             raise
         paths = []
     for path in sorted(paths):
@@ -253,7 +253,7 @@ def observations(root):
             continue
         key = ("issue-" if match[1] else "pr-") + match[2]
         try:
-            require(path.is_file() and not path.is_symlink())
+            require(path.is_file() and not is_symlink(path))
             text = path.read_text().strip()
             require(re.fullmatch(r"[0-9]+", text))
             counters[key] = int(text)
@@ -263,9 +263,9 @@ def observations(root):
     for domain in ("claude", "claude-ds", "codex"):
         path = root / ".engine-cooldowns" / (domain + ".json")
         try:
-            require(not path.parent.is_symlink())
+            require(not is_symlink(path.parent))
             path.lstat()
-            require(path.is_file() and not path.is_symlink())
+            require(path.is_file() and not is_symlink(path))
             data = json.loads(path.read_bytes())
             require(set(data) == {"domain", "reason", "until"} and data["domain"] == domain
                     and timestamp(data["until"]) and isinstance(data["reason"], str) and data["reason"])

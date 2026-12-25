@@ -1,6 +1,8 @@
 """Codex write routes retain the controller's existing stage contracts."""
 
+import errno
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -203,6 +205,45 @@ def test_codex_skill_setup_never_follows_target_catalog_outside_worktree(tmp_pat
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize("parent", [".agents", ".agents/skills"])
+def test_codex_skill_setup_stops_when_it_cannot_check_the_catalog(tmp_path, monkeypatch, parent):
+    import native_skills
+
+    install = tmp_path / "install"
+    (install / "one").mkdir(parents=True)
+    (install / "one/SKILL.md").write_text("installed")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / "target" / parent
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside, target_is_directory=True)
+    fail_symlink_check(monkeypatch, link)
+
+    with pytest.raises(OSError, match="lstat failed"):
+        native_skills.prepare_writer(install_root=install, worktree=tmp_path / "target", skills=("one",))
+
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("entry", ["", "one", ".gitignore"])
+def test_codex_skill_retry_stops_when_it_cannot_check_an_existing_entry(tmp_path, monkeypatch, entry):
+    import native_skills
+
+    install = tmp_path / "install"
+    (install / "one").mkdir(parents=True)
+    (install / "one/SKILL.md").write_text("installed")
+    target = tmp_path / "target"
+    native_skills.prepare_writer(install_root=install, worktree=target, skills=("one",))
+    # Replace the entry with a symlink to the original, now outside the worktree.
+    link = target / ".agents/skills/pr-pipeline-one" / entry
+    link.rename(tmp_path / "moved")
+    link.symlink_to(tmp_path / "moved")
+    fail_symlink_check(monkeypatch, link)
+
+    with pytest.raises(OSError, match="lstat failed"):
+        native_skills.prepare_writer(install_root=install, worktree=target, skills=("one",))
+
+
 @pytest.mark.parametrize("snapshot", [
     {"permission_policy": "workspace-write with --approve-for-me"},
     {"permission_mode": "dontAsk", "verify_tools": ["pytest"]},
@@ -230,3 +271,24 @@ def test_fixer_only_override_warns_against_its_recorded_probe(tmp_path, monkeypa
     warning = capsys.readouterr().err
     assert "fixer route codex" in warning and "differs from the route" in warning
     assert "implementer route" not in warning and "permission mode" not in warning
+
+
+# --- Helpers ---
+
+
+def fail_symlink_check(monkeypatch, path):
+    """Make every symlink check of ``path`` fail.
+
+    ``Path.is_symlink()`` reports False, as Python 3.14 does for any OS error.
+    ``os.lstat()`` raises the error. The test then proves the same outcome on
+    every supported version.
+    """
+    real_is_symlink, real_lstat = Path.is_symlink, os.lstat
+
+    def lstat(candidate, **kwargs):
+        if candidate in (path, str(path)):
+            raise OSError(errno.EIO, "lstat failed")
+        return real_lstat(candidate, **kwargs)
+
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self != path and real_is_symlink(self))
+    monkeypatch.setattr(os, "lstat", lstat)

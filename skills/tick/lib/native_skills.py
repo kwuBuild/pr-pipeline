@@ -7,6 +7,8 @@ import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
+from status_evidence import is_symlink
+
 CLAUDE_NAMESPACE = "pr-pipeline"
 REVIEW_SKILLS = (
     "definition-of-done",
@@ -76,7 +78,7 @@ def prepare_writer(*, install_root: Path, worktree: Path, skills: Sequence[str])
         sources[name] = source
     root = worktree / ".agents/skills"
     for directory in (root.parent, root):
-        if directory.is_symlink():
+        if is_symlink(directory):
             raise ValueError("skill catalog must remain inside the worktree")
     root.mkdir(parents=True, exist_ok=True)
     created = []
@@ -90,9 +92,9 @@ def prepare_writer(*, install_root: Path, worktree: Path, skills: Sequence[str])
                 slot.mkdir()
             except FileExistsError:
                 if (
-                    slot.is_symlink() or not slot.is_dir()
-                    or not link.is_symlink() or link.readlink() != source
-                    or ignore.is_symlink() or not ignore.is_file()
+                    is_symlink(slot) or not slot.is_dir()
+                    or not is_symlink(link) or link.readlink() != source
+                    or is_symlink(ignore) or not ignore.is_file()
                     or ignore.read_bytes() != b"*\n"
                 ):
                     raise FileExistsError(f"skill catalog collision: {slot}")
