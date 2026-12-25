@@ -11,12 +11,22 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from conftest import TRUSTED_AUTHOR  # type: ignore[import-untyped]
+
+
+@pytest.fixture
+def only_loop():
+    import tick
+
+    targets = (("issue", 5),)
+    record = tick._publish_loop_record(None, targets)
+    return tick._OnlyLoop(record, targets, threading.Event())
 
 
 # --- CLI parsing ---
@@ -110,6 +120,52 @@ def test_main_forwards_parsed_only_list_to_one_shot_and_loop(tmp_path) -> None:
 
     assert run.call_args.kwargs["only"] == (("pr", 7), ("issue", 5))
     assert loop.call_args.kwargs["only"] == (("issue", 5),)
+
+
+@pytest.mark.parametrize("failure", ["loop.json", "reply"])
+def test_enqueue_timeout_and_retry_on_either_side_of_publication(
+    only_loop, failure, monkeypatch, capsys,
+):
+    import tick
+
+    write = tick.pipeline.atomic_write
+    state = Path(tick._loop_record_path()).parent
+
+    def interrupt(path, data):
+        if Path(path).name == failure:
+            raise OSError("disk full")
+        write(path, data)
+
+    # Drive a boundary during the client's first poll. Let the actual wait
+    # expire without waiting for a production timeout on a failed write.
+    monkeypatch.setattr(tick, "_ENQUEUE_TIMEOUT", 0.1)
+    with mock.patch.object(tick.pipeline, "atomic_write", side_effect=interrupt), \
+         mock.patch.object(tick.time, "sleep", side_effect=lambda _: only_loop.accept_pending()):
+        assert tick._cmd_enqueue(["#6"]) == 2
+    result = capsys.readouterr()
+    assert not result.out and "unconfirmed" in result.err and "retry" in result.err
+    assert "disk full" in result.err and "timed out" in result.err
+    assert not list(state.glob("enqueue-*"))
+    expected = ["#5", "#6"] if failure == "reply" else ["#5"]
+    assert json.loads((state / "loop.json").read_text())["scope"]["targets"] == expected
+
+    with mock.patch.object(tick.time, "sleep", side_effect=lambda _: only_loop.accept_pending()):
+        assert tick._cmd_enqueue(["#6"]) == 0
+    expected = "already queued" if failure == "reply" else "added to the running loop"
+    assert capsys.readouterr().out.strip() == f"#6 {expected}"
+    assert only_loop.targets == (("issue", 5), ("issue", 6))
+
+
+def test_enqueue_rejects_replaced_record_and_malformed_request(only_loop):
+    import tick
+
+    with pytest.raises(ValueError, match="empty element"):
+        only_loop.accept("#6,")
+    replacement = tick._publish_loop_record(None, (("pr", 9),))
+    with pytest.raises(ValueError, match="record changed"):
+        only_loop.accept("#6")
+    assert only_loop.targets == (("issue", 5),)
+    assert json.loads(Path(tick._loop_record_path()).read_text()) == replacement
 
 
 # --- Scope resolution ---
@@ -409,7 +465,7 @@ def test_tick_body_harvests_globally_and_scopes_every_dispatch_stage() -> None:
     for dispatcher in (dr, di, df):
         assert dispatcher.call_args.kwargs["target"] is None
         assert dispatcher.call_args.kwargs["only"] == scope.items
-    observe.assert_called_once_with(scope)
+    observe.assert_called_once_with(scope, feedback=None)
     assert post.call_args.kwargs["only_state"] is observe.return_value
     assert "actionable" in outcome.cadence.reason
 
@@ -562,6 +618,23 @@ def test_observe_only_state_is_tri_state_over_the_resolved_items() -> None:
     assert drained.actionable is False
     assert "pr #9 ai:ready-for-human" in drained.description
     assert unknown.actionable is None
+
+
+def test_enqueue_feedback_uses_the_observed_stage_and_closing_pr(only_loop) -> None:
+    import tick  # type: ignore[import-untyped]
+
+    scope = tick.OnlyScope((("issue", 5),), (("issue", 5), ("pr", 9)), ((5, 9),))
+    with mock.patch("tick.gh_json", side_effect=[
+        {"state": "OPEN", "labels": []},
+        {"state": "OPEN", "labels": [{"name": "ai:reviewing"}]},
+    ]) as reads:
+        tick._observe_only_state(scope, feedback=only_loop.feedback)
+    assert only_loop.accept("#5,pr:9,pr:9") == [
+        "#5 already queued (closing pr:9)",
+        "pr:9 added to the running loop (already reviewing)",
+        "pr:9 already reviewing",
+    ]
+    assert reads.call_count == 2
 
 
 def test_observe_only_state_unknown_author_stays_warm() -> None:

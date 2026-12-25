@@ -4,7 +4,7 @@
 set -uo pipefail
 
 usage() {
-  echo 'Usage: pr-pipeline {tick|status|events|monitor|preflight|labels|adopt} [arguments...]'
+  echo 'Usage: pr-pipeline {tick|enqueue|status|events|monitor|preflight|labels|adopt} [arguments...]'
 }
 
 setup_error() {
@@ -16,7 +16,7 @@ setup_error() {
 
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
-  tick) target=skills/tick/tick.sh ;;
+  tick|enqueue) target=skills/tick/tick.sh ;;
   status) target=skills/status/status.sh ;;
   events) target=skills/status/events.sh ;;
   monitor) target=skills/status/monitor.py ;;
@@ -26,7 +26,9 @@ case "${1:-}" in
   *) usage >&2; exit 2 ;;
 esac
 command_name="$1"
-shift
+if [[ "$command_name" != enqueue ]]; then
+  shift
+fi
 
 if [[ "${PR_PIPELINE_HOME+x}" == x ]]; then
   install_root="$PR_PIPELINE_HOME"

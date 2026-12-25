@@ -78,7 +78,7 @@ path. Missing, disabled, malformed, or ambiguous installs fail with setup
 guidance. Install `claude` and `jq` on PATH. After a plugin upgrade the next
 invocation resolves the new path; an already running tick keeps its loaded code.
 
-When an upgrade adds a subcommand, such as `adopt`, rerun
+When an upgrade adds a subcommand, such as `enqueue` or `adopt`, rerun
 `skills/tick/install-launcher.sh` from the current install to refresh the copied
 launcher's command list. This is the Launcher step of setup; it does not require
 rerunning engine probes or rewriting configuration.
@@ -95,7 +95,8 @@ export PR_PIPELINE_HOME=/absolute/path/to/pr-pipeline
 An empty or relative override is an error. Unset it to return to the plugin
 install. Paths with spaces are supported; quote the value when exporting it.
 The launcher forwards arguments, cwd, signals, and exit status to the existing
-entry points. `tick` accepts all tick subcommands and flags. `status`, `events`,
+entry points. `tick` accepts all tick subcommands and flags.
+[`enqueue`](#add-work-to-a-running-list) extends a native list loop. `status`, `events`,
 `preflight`, `labels` and [`adopt`](#rewrite-authority-and-recovery) select
 their respective scripts. Use
 `~/.claude/pr-pipeline/bin/pr-pipeline --help` for the command list.
@@ -857,8 +858,48 @@ Both stops share these rules:
   accurate "done" signal for a list run. Work outside the list may still be
   queued.
 
-Every cadence reason in a list run starts with `--only <list>:` and the
-observed item states, so the one-shot `/loop` path can report progress.
+Every cadence reason in a list run starts with `--only <list>:`. The one-shot
+`/loop` path can report the observed item states.
+
+### Add work to a running list
+
+From a second terminal in the same local repository, run the following
+command while a native `tick --loop --only` is active. A linked worktree of
+that checkout also works. If the launcher lacks `enqueue`, [refresh it](#quick-start-checklist).
+The running controller must also have started with a version that supports it.
+
+```bash
+~/.claude/pr-pipeline/bin/pr-pipeline enqueue '#205,pr:239'
+```
+
+The command takes one quoted [dispatch list](#dispatch-list---only). The
+controller appends new targets in order at a tick boundary. Repeated targets
+keep their first position, including repeats within one request. For example,
+if the list already includes PR 239, the command prints
+
+```text
+#205 added to the running loop
+pr:239 already queued
+```
+
+An `added` reply confirms list membership. A duplicate succeeds and can
+report a stage such as `#205 already implementing` or the observed closing PR.
+`enqueue` never edits labels or launches workers. The same loop, settings and
+workers continue. Normal approval, trust, holds, stage order and available
+slots govern launch. The extended list applies through review, fixes and
+completion, including when a request arrives during the final tick.
+
+| Exit | Result |
+|---|---|
+| 0 | The controller confirmed each occurrence. Check `status` for current workers. |
+| 1 | Invalid input or no verified local list loop. A one-shot tick, the harness `/loop`, a full queue or a positional target cannot accept additions. |
+| 2 | Outcome unconfirmed. The controller may have accepted the request before the 30-second timeout, an interruption or a lost reply. Check the running loop and retry the same list safely. |
+
+The [wake request](#edge-triggered-wake-up-in---loop-mode) shortens a sleep
+subject to the normal nudge floor. If an addition would change a stopping
+list, the controller reports `stop=false` and runs the extended list immediately.
+Requests never carry into a later invocation. See [loop status](../status/LOOP-STATUS.md)
+for the requested list and the distinction from the last tick's resolved scope.
 
 ### Looped (autonomous polling)
 
@@ -976,8 +1017,9 @@ a sleep into an early tick:
    touch .claude/worktrees/.tick-state/wake-request
    ```
 
-   This is the generic nudge interface for external transports (an operator, a
-   webhook forwarder) — none of them need to know anything about tick internals.
+   This is the generic nudge interface for external transports. Touching the
+   file alone keeps the same list. Use [`enqueue`](#add-work-to-a-running-list)
+   to add issues or PRs.
 3. **Engine stall.** The same watcher poll checks whether a live implementer, fixer,
    or reviewer has stopped *producing*. Its wrapper bumps the mtime of a
    `heartbeat` file beside `result.json` (`review.json` for reviewers) as output
