@@ -576,6 +576,10 @@ def load_prompt_template(
 ) -> str:
     """Load a prompt template file and substitute variables.
 
+    The implementer, reviewer and fixer templates request the same installed
+    report rules through ``{pr_body_contract}``. Only the template can request
+    this include. Substituted issue and PR text stays literal.
+
     Args:
         name: Template name (without .txt extension).
         variables: Dict of placeholder names to values.

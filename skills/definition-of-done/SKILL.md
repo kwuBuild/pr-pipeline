@@ -162,14 +162,12 @@ because each one leaks alone.
    that you did not declare.
 
    For each acceptance criterion, compare the expected outcome with what was
-   actually observed. Record the tested revision, command or probe, relevant
-   result, and evidence location. Inspect outputs or durable effects rather than
-   inferring success from an exit code or a helper call. Name substituted external
-   services, injected lifecycle state, and other limits on what the run proves.
-   Attribute CI and author-supplied results to their source and revision; prose
-   saying "passed" is not an execution record. Retain the relevant output in a
-   location available to the reviewer, or include a concise excerpt and exact
-   reproduction steps. A deleted temporary log is not available evidence.
+   actually observed. Keep the revision, command or probe, result and evidence
+   location in your working record. Inspect outputs or durable effects. Name
+   substituted external services, injected lifecycle state and other limits on
+   what the run proves. Attribute CI and author-supplied results to their source
+   and revision. Give the reviewer the reproduction steps and the observation
+   that establishes the result. Link to retained output when needed.
 
 2. **Shared-boundary sweep.** Search for the boundary symbol that Phase A named,
    and read each result. Fix each one, or defer it and name its owner and its
@@ -198,10 +196,10 @@ because each one leaks alone.
    If you cannot write down a condition that *would* make the claim false, you
    have not tried to disprove it yet.
 
-4. **Applicability record.** Each failure condition is either exercised or
-   recorded as `n/a — <reason>` on one line. A change with no multi-write
-   boundary owes no crash test, and an invented one proves nothing. An
-   applicable condition must not disappear because nobody mentions it.
+4. **Applicability record.** Exercise each applicable failure condition. In
+   your working record, mark each other condition `n/a — <reason>` on one line.
+   For example, a change with no multi-write boundary owes no crash test.
+   Keep these exclusions out of the report.
 
 5. **Scope re-check.** Read `tmp/done-declaration-<branch>.md` again — the file,
    not your memory of it — and compare the final diff with its `Invariant` and
@@ -220,8 +218,8 @@ because each one leaks alone.
    Reconcile every declared acceptance criterion with the observed evidence.
    Required proof that failed, is unavailable, or applies only to an earlier
    affected revision prevents a completion claim: state the missing proof and use
-   the repository's existing incomplete/blocked outcome. Nonessential checks not
-   run remain explicit limitations; they do not automatically block completion.
+   the repository's existing incomplete/blocked outcome. Explain material
+   limits on the claim even when they do not block completion.
 
 ## Keep Verification Proportionate
 
@@ -251,7 +249,7 @@ and that test changes preserve meaningful assertions. Reproduce material gaps
 with targeted probes when permitted; otherwise report the missing evidence and
 its consequence through the existing review outcome. Do not routinely regenerate
 tests or repeat successful CI. Distinguish independently observed results from
-supplied evidence and explain relevant checks not run.
+supplied evidence.
 
 An author's self-review does not supply independent approval. A populated report
 or passing suite does not prove every requirement, and this guidance does not
@@ -271,17 +269,12 @@ moves, do the Phase B steps that the new change touches again, then update those
 lines and `Proved at:`. A format pass touches none of them. A change to the code
 that the claim is about touches step 1 as a minimum.
 
-Name what you reached and what it showed. Each line must name something that a
-reviewer can run again or read again: a command, a path, a symbol, or a call
-site. "Verified end to end" names nothing and is not evidence. Name the call
-sites instead of counting them: a count is stale after the next commit.
-
-Within the existing block, connect acceptance criteria to observed results and
-evidence references, and explain the regression coverage and remaining gaps.
-Use continuation lines or a compact table where useful; do not duplicate the
-same evidence across a second report. Keep the decision readable and link to
-long logs. Preserve the required labels below; no new report field or score is
-needed to express this evidence.
+Connect acceptance criteria to observations and remaining gaps. Name the
+paths, symbols and inputs a reviewer can use to reproduce each claim. Follow
+the [shared report contract](../tick/lib/prompts/pr-body-contract.md#test-evidence)
+for the single test list. In a standalone completion report, put the same
+list beside the block. Link to it from `Disproof (execution)` in Markdown.
+Keep test counts and passing commands out of the block.
 
 ```
 Phase A: <declared before first edit | waived by <owner> — <where recorded>>
@@ -290,13 +283,12 @@ Entry point: <entry point> run in <mode> — <how you drove it>
 Boundary swept: <symbol> — <call sites reached>; deferred: <site> (<owner>, <consequence>)
 Controller proof: <engine obligation> — <controller input/tool/policy/validator that enforces it>
 Disproof (static): <what you swept> — <what it showed>
-Disproof (execution): <production-shaped run> — <what it showed>
+Disproof (execution): <production-shaped run> — <what it showed>. [Tests](#new-and-changed-tests)
 Scope rechecked: <Phase A invariant> — <what the final diff holds against it>
-n/a: <condition> — <why this change has no such boundary>
 Deferred scope: <second invariant found> — <owner or issue>
 ```
 
-Remove the `deferred` part, `Controller proof`, `n/a`, and `Deferred scope` only
+Remove the `deferred` part, `Controller proof` and `Deferred scope` only
 when there is nothing to report. Always keep the other seven lines.
 `Scope rechecked` is one of the seven: a silently absorbed second invariant
 leaves no trace, so "the diff still holds the declared invariant and nothing

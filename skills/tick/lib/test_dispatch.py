@@ -5094,10 +5094,8 @@ def test_implementer_pr_body_carrying_the_definition_of_done_block_is_published(
 ) -> None:
     """The harvest publishes a body whose `## Test coverage` holds the evidence.
 
-    The block is taken from the installed skill itself, so a later change to
-    its shape that the harvest's structural check rejects — a `## ` line, say —
-    fails here instead of silently swapping the engine's body for the generated
-    fallback, which carries no evidence at all.
+    Use the installed template and check for the evidence notice. Harvest
+    preserves the author's text even when the proof is incomplete.
     """
     import pipeline  # type: ignore[import-untyped]
     from tick import _implementation_pr_create_args  # type: ignore[import-untyped]
@@ -5106,6 +5104,10 @@ def test_implementer_pr_body_carrying_the_definition_of_done_block_is_published(
     required_output = skill.split("## Required Output", 1)[1]
     evidence = required_output.split("```", 2)[1].strip()
     assert evidence.startswith("Phase A:"), "the skill's output block moved"
+    execution = next(
+        line for line in evidence.splitlines() if line.startswith("Disproof (execution):")
+    )
+    assert "](#new-and-changed-tests)" in execution
 
     for block in (evidence, "Definition of done: n/a — docs-only wording fix"):
         (tmp_path / ".pr-body.md").write_text(
@@ -5123,6 +5125,7 @@ def test_implementer_pr_body_carrying_the_definition_of_done_block_is_published(
         )
         published = Path(args[args.index("--body-file") + 1]).read_text()
         assert block in published
+        assert "Implementation evidence missing:" not in published
 
 
 def test_reviewer_dispatch_includes_unattended_flags(

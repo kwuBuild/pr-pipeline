@@ -1,19 +1,40 @@
 ### Shared PR report contract
 
-This is the authoritative presentation and closure contract for implementer
-reports and fixer body replacements. The controller includes it in both prompts.
-Authors explain the problem, rationale, structure, impact, and verification in
-natural prose. Give reviewers the details needed to assess the change: the
-behavior, decisions, exact verification, failures, and remaining limitations.
-Do not shorten or discard useful evidence to fit a Markdown layout. Paragraphs,
-nested lists, and useful subsections are allowed.
-`Structure` and `Impact` are content to explain, not required bullet tokens or
-positions. Put limitations, migration notes, branch history, scope decisions,
-and other supporting material in optional `## Additional context`.
+Start with what the reader must act on. Each report has one job.
 
-Use this template. Replace `#N` with the primary issue number and each instruction
-with the authored explanation. Include only verification that was performed;
-name checks that failed or could not run.
+| Report | Reader | Job |
+|---|---|---|
+| PR body | Person merging the PR | Describe the current state of the change, including its impact and limits. |
+| Review comment | PR owner | Give the verdict, findings, independent checks that support or change the verdict, and any missing proof with its consequence. |
+| Fixer comment | Next reviewer | Respond to each finding by reference. Explain the decision and what changed or why it did not. |
+
+State each fact in one place. Link to it everywhere else. Keep the reproduction
+for each claim and the observations from production-shaped runs. Omit command
+logs and accounts of effort such as “read X, inspected Y”.
+
+Implementers and fixers must run all required checks. Passing is the default.
+If a check fails or a required check cannot run, report it once with the reason.
+Do not count tests. Do not list passing commands or checks that did not apply.
+Keep required status fields.
+
+#### Test evidence
+
+The PR body owns one list under `### New and changed tests`. For each new or
+changed test, give its name, the behavior it proves and whether it failed
+before the change. If the earlier result is unknown, explain why. Link to the
+list from finding responses and the definition-of-done block.
+
+Keep entries that still apply to the current PR. If a revision changes no
+tests, say so and explain why in the list. If the PR body stays unchanged,
+put that explanation in the fixer comment instead.
+
+#### PR body template
+
+The template and publication rules below apply only to initial PR bodies and
+fixer replacements. Use paragraphs, nested lists or subsections as needed.
+`Structure` and `Impact` are content to explain, not required bullet tokens or
+positions. Replace `#N` with the primary issue number and the instructions with
+the report.
 
 ```md
 ## Summary
@@ -28,15 +49,17 @@ Explain the decisions and tradeoffs.
 Describe the components, their normal flow, and their impact.
 
 ## Test coverage
-Connect acceptance criteria to observed results and evidence for the tested
-revision. Explain the distinct regression protection and limits. Include required
-completion evidence, reusing that block rather than duplicating it here.
+Put the definition-of-done block or reasoned exemption here.
+
+### New and changed tests
+- `test_name` — <behavior proved>. Before the change, <observed result>.
 
 ## Test plan
-List exact verification commands and results, plus remaining manual checks.
+Report any exceptions to the required checks. Give remaining manual checks
+and their expected outcomes, or state that none remain.
 
 ## Additional context
-Optional: limitations, migration notes, branch history, and scope decisions.
+Optional. Include migration steps or scope limits that affect the merge.
 ```
 
 Authors should include a standalone `Closes #N` line, or a bullet/numbered list

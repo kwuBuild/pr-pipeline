@@ -116,9 +116,7 @@ _ENGINE_EXTRA_CLAUSES: dict[str, list[str]] = {
     "fixer": [],
 }
 
-# Placeholder values that render each credentialed prompt through the production
-# loader. Only the label-authority clause is asserted, so the values need to be
-# well-formed, not realistic.
+# Placeholder values for rendering each prompt through the production loader.
 _PROMPT_RENDER_VARIABLES: dict[str, dict[str, object]] = {
     "implementer": {
         "base_ref": "main", "base_sha": "b" * 40,
@@ -131,6 +129,19 @@ _PROMPT_RENDER_VARIABLES: dict[str, dict[str, object]] = {
         "pr_body_source_file": "pr-body.md",
         "definition_of_done_skill_doc": "some/skill/SKILL.md",
         "definition_of_done_skill_invocation": "pr-pipeline:definition-of-done",
+    },
+    "reviewer": {
+        "pr_number": 2,
+        "base_ref": "main", "base_sha": "b" * 40, "head_sha": "a" * 40,
+        "trusted_head_repo": "example/repo",
+        "trusted_review_author": "operator",
+        "discussion_file": "/fixture/discussion.json",
+        "pr_title": "contract render",
+        "pr_body": "## Summary",
+        "original_review": "findings",
+        "original_finding_references": "Controller finding snapshot.",
+        "fixer_summary": "revision",
+        "report_allowance": 1,
     },
     "fixer": {
         "base_ref": "main", "base_sha": "b" * 40,

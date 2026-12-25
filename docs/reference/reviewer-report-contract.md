@@ -1,6 +1,7 @@
 # Reviewer report contract
 
-Review reports let the owner assess the reviewer's conclusion and evidence.
+Use the [shared report contract](../../skills/tick/lib/prompts/pr-body-contract.md)
+to decide what the PR owner needs to assess the reviewer's conclusion.
 The reviewer supplies the report. The controller validates its structure, pins
 its identity, publishes it, and passes it to the next fixer and reviewer.
 Structural validity does not prove review quality or sufficient business judgment.
@@ -47,7 +48,7 @@ omitted optional properties in retained protocol-2 reports for compatibility.
 | `reasoning` | A concise explanation of the conclusion. A clean review needs an explanation, not an invented finding. |
 | `scope` | The task contract and relevant boundaries examined. Distinguish inspection from execution. The controller supplies the reviewed base ref, diff base, base tip and head. |
 | `findings` | An array, empty for a clean review. Each entry has a unique `id`, `severity` (`blocker`, `major`, `minor`), `location` (empty when not applicable), `explanation` of the trigger and consequence, and supporting `evidence`. Optional `resolution` suggests a fix only when justified. |
-| `verification` | Checks and probes actually performed, relevant commands and outcomes, attributed CI or author evidence, and relevant checks not run with their reasons. Reading a test is not running it. |
+| `verification` | Independent observations that bear on the verdict, attribution for supplied evidence and the consequences of missing proof. Distinguish inspection from execution. |
 | `risks` | Remaining uncertainty, nonblocking concerns, and deferred work with owner/reference when known. State that none were identified when applicable. |
 | `observations` | Optional discussion, tradeoffs, questions, diagrams or titled subsections. Identify observations outside agreed scope. These are not required findings. |
 
@@ -124,10 +125,10 @@ A clean report can be concise:
   "report_protocol_version": 2,
   "verdict": "ready_for_human",
   "reasoning": "The change retains failed-post evidence without changing the successful path.",
-  "scope": "Inspected cleanup callers and executed the failed-post regression.",
+  "scope": "Result cleanup after a comment publication attempt.",
   "findings": [],
-  "verification": "Ran pytest -k failed_post: 2 passed. Author-supplied CI is pending; I did not run the full suite.",
-  "risks": "The regression uses a GitHub double. Real service availability is not tested.",
+  "verification": "With the GitHub double rejecting a comment, the next tick found the saved result and retried. After acceptance, cleanup removed the result.",
+  "risks": "The double cannot establish how the live service handles a lost acknowledgement.",
   "observations": ""
 }
 ```
@@ -145,7 +146,7 @@ A finding can retain the reproduction and omit a speculative fix:
 }
 ```
 
-A blocked reviewer can use `needs_human_decision`, an empty finding array, and
-explain that required production access is unavailable in `reasoning` and
-`verification`. Human review must assess whether the evidence and limitations
-justify the conclusion in each example; length and section presence cannot do so.
+A blocked reviewer can use `needs_human_decision` and an empty finding array.
+Explain the decision in `reasoning` and identify the missing production access
+in `verification`. Human review must assess whether the evidence and limitations
+justify the conclusion in each example.

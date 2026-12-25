@@ -56,6 +56,10 @@ Controller finding snapshot for that exact report:
 {fixer_summary}
 --- END FIXER SUMMARY ---
 
+{pr_body_contract}
+
+### Review instructions
+
 Review exactly the checked-out PR head:
 - Base ref: {base_ref}
 - Diff base SHA (merge-base of base and head): {base_sha}
@@ -72,17 +76,15 @@ fixer report guide follow-up; do not limit the review to the latest fixer commit
 or the files and findings named in that report. Report new blocker or major
 findings anywhere within the PR's task contract, as well as unresolved original
 findings. A previous-head-to-current-head diff can explain the latest revision,
-but cannot replace the full PR diff. Describe the scope actually examined and
-any material gaps in your report. Return only JSON that conforms to the provided
-review output schema.
+but cannot replace the full PR diff. Return only JSON that conforms to the
+provided review output schema.
 
 Use report_protocol_version 2. Explain the verdict and task contract in reasoning
-and scope. Distinguish files inspected from checks executed. In verification,
-give relevant commands/probes and outcomes, attribute supplied CI or author
-evidence, and name relevant checks not run with their reasons. Unknown evidence
-is a valid limitation. If required evidence, access or authority prevents a
-defensible conclusion, use needs_human_decision and explain why; nonessential
-checks not run do not automatically require that outcome.
+and scope. Identify the boundaries examined and any material gaps. In verification,
+distinguish inspection from execution and attribute any CI or author evidence
+you rely on. If missing evidence, access or authority prevents a defensible
+conclusion, use needs_human_decision and explain why. An omitted nonessential
+check alone does not require that outcome.
 
 Assess the acceptance criteria from the governing request against observed
 results and the actual diff. Check the tested revision, evidence source, exercised
@@ -90,9 +92,9 @@ production path, and limits introduced by mocks or injected state. A populated
 report or a test count does not prove the requirement. Evaluate whether added
 tests protect distinct behaviour and whether removed assertions, expanded mocks,
 or skipped tests weaken that protection. Use targeted probes for material gaps
-when permitted; otherwise explain the missing evidence and its consequence in
-verification and the verdict. Do not routinely regenerate tests or repeat
-successful CI. Author self-review is supplied evidence, not independent approval.
+when permitted. Explain missing proof and its effect on the verdict once in
+verification. Do not routinely regenerate tests or repeat successful CI.
+Author self-review is supplied evidence, not independent approval.
 
 When you find a material failure, trace it to the rule it violates and the code
 that owns that rule. Before you write the finding, check the other callers,

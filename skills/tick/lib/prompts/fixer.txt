@@ -139,8 +139,8 @@ Add these required fields:
   `no-change`, or `unresolved`. `change` describes the actual change or concrete
   reason for no change. For a replacement, explain the new contract, tradeoff,
   rejected approach and affected surfaces. Do not omit unresolved findings.
-- `verification`: commands/probes actually run and results, regression coverage,
-  and relevant checks not run with reasons. Include applicable proof evidence.
+- `verification`: link to the PR evidence and give any check exceptions or
+  observations unique to this revision under the shared report contract below.
 - `verification_status`: `passed`, `failed`, or `unavailable`. Use `passed` only
   when every required check passed; waivers do not invent passing checks.
 - `verification_waiver`: empty string unless the configuration below requires

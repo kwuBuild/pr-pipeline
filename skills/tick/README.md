@@ -2169,11 +2169,12 @@ harvest freshness check, in-run access broker, credential grant or sandbox chang
 
 ### Authored implementation reports
 
-The [shared PR report contract](lib/prompts/pr-body-contract.md) owns the template,
-closure parser, presentation variants, and normalization rules. Both author
-prompts receive its exact text. Harvest preserves the title independently of
-body layout and publishes authored prose, evidence, and scope without semantic
-rewriting or invented verification results.
+The [shared PR report contract](lib/prompts/pr-body-contract.md) defines the
+reporting rules for implementers, reviewers and fixers. All three prompts
+receive its exact text. It also owns the PR body template, closure syntax,
+presentation variants and normalization rules. Harvest preserves the title
+independently of body layout and publishes authored prose, evidence and scope
+without semantic rewriting or invented verification results.
 
 | Initial report | Harvest outcome |
 |---|---|
