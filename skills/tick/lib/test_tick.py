@@ -2902,11 +2902,7 @@ def test_verify_codex_bin_returns_path_when_version_meets_minimum() -> None:
     from tick import verify_codex_bin  # type: ignore[import-untyped]
 
     with mock.patch.object(_shutil, "which", return_value="/usr/local/bin/codex"):
-        with mock.patch("subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(
-                args=["/usr/local/bin/codex", "--version"],
-                returncode=0, stdout="codex-cli 0.141.0\n", stderr="",
-            )
+        with mock.patch("codex_version.probe", return_value="codex-cli 0.141.0"):
             result = verify_codex_bin(min_version="codex-cli 0.141.0")
     assert result == "/usr/local/bin/codex"
 
@@ -2918,11 +2914,7 @@ def test_verify_codex_bin_raises_on_version_too_old() -> None:
     from tick import verify_codex_bin  # type: ignore[import-untyped]
 
     with mock.patch.object(_shutil, "which", return_value="/usr/local/bin/codex"):
-        with mock.patch("subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(
-                args=["/usr/local/bin/codex", "--version"],
-                returncode=0, stdout="codex-cli 0.140.0\n", stderr="",
-            )
+        with mock.patch("codex_version.probe", return_value="codex-cli 0.140.0"):
             with pytest.raises(RuntimeError, match="below minimum"):
                 verify_codex_bin(min_version="codex-cli 0.141.0")
 
@@ -2934,11 +2926,7 @@ def test_verify_codex_bin_accepts_newer_version() -> None:
     from tick import verify_codex_bin  # type: ignore[import-untyped]
 
     with mock.patch.object(_shutil, "which", return_value="/usr/local/bin/codex"):
-        with mock.patch("subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(
-                args=["/usr/local/bin/codex", "--version"],
-                returncode=0, stdout="codex-cli 0.142.3\n", stderr="",
-            )
+        with mock.patch("codex_version.probe", return_value="codex-cli 0.142.3"):
             result = verify_codex_bin(min_version="codex-cli 0.141.0")
     assert result == "/usr/local/bin/codex"
 
@@ -2950,11 +2938,7 @@ def test_verify_codex_bin_accepts_exact_minimum_version() -> None:
     from tick import verify_codex_bin  # type: ignore[import-untyped]
 
     with mock.patch.object(_shutil, "which", return_value="/usr/local/bin/codex"):
-        with mock.patch("subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(
-                args=["/usr/local/bin/codex", "--version"],
-                returncode=0, stdout="codex-cli 0.141.0\n", stderr="",
-            )
+        with mock.patch("codex_version.probe", return_value="codex-cli 0.141.0"):
             result = verify_codex_bin(min_version="codex-cli 0.141.0")
     assert result == "/usr/local/bin/codex"
 
@@ -3830,12 +3814,9 @@ def test_verify_codex_bin_uses_shutil_which_not_command_builtin() -> None:
     from tick import verify_codex_bin  # type: ignore[import-untyped]
 
     with mock.patch.object(_shutil, "which", return_value="/usr/local/bin/codex") as which_mock:
-        with mock.patch("subprocess.run") as run_mock:
-            run_mock.return_value = subprocess.CompletedProcess(
-                args=["/usr/local/bin/codex", "--version"],
-                returncode=0, stdout="codex-cli 0.141.0\n", stderr="",
-            )
+        with mock.patch("codex_version.probe", return_value="codex-cli 0.141.0") as probe:
             result = verify_codex_bin(min_version="codex-cli 0.141.0")
+    probe.assert_called_once_with("/usr/local/bin/codex")
     which_mock.assert_called_once_with("codex")
     assert result == "/usr/local/bin/codex"
 
@@ -18671,13 +18652,16 @@ def test_startup_probe_logs_missing_binary_paths(tmp_path: Path) -> None:
     import tick  # type: ignore[import-untyped]
     from tick import main  # type: ignore[import-untyped]
 
+    codex = tmp_path / "codex"
+    codex.write_text('#!/bin/sh\necho "codex-cli 0.177.4"\n')
+    codex.chmod(0o755)
     with mock.patch("tick.git") as git_mock:
         git_mock.return_value = str(tmp_path)
         with mock.patch("shutil.which") as which_mock:
             which_mock.side_effect = lambda name: {
                 "gh": "/opt/homebrew/bin/gh",
                 "git": "/usr/bin/git",
-                "codex": "/usr/local/bin/codex",
+                "codex": str(codex),
             }.get(name)
             with mock.patch("tick.harvest_reviewers", return_value=True):
                 with mock.patch("tick.harvest_implementers", return_value=True):
@@ -18706,7 +18690,7 @@ def test_startup_probe_logs_missing_binary_paths(tmp_path: Path) -> None:
     probe = probe_entries[0]
     assert probe["gh_path"] == "/opt/homebrew/bin/gh"
     assert probe["git_path"] == "/usr/bin/git"
-    assert probe["codex_path"] == "/usr/local/bin/codex"
+    assert probe["codex_path"] == str(codex)
 
 
 # --- tick-state line ---

@@ -21,7 +21,7 @@ bash ${CLAUDE_PLUGIN_ROOT}/skills/setup/setup.sh <subcommand> [arguments]
 | Exit | Meaning |
 |---|---|
 | 0 | Done |
-| 1 | Setup refused a write, or the route probe did not pass; stderr or `detail` says why |
+| 1 | Codex failed its prerequisite check, setup refused a write, or the route probe failed. See `codex_problem`, stderr or `detail`. |
 | 3 | An authoritative read failed or was malformed, or an interpreter is missing |
 
 **The operator decides.** Show each proposal and result, then ask. Never confirm
@@ -35,8 +35,10 @@ not work around it.
    `--impl-engine claude-ds` if the tick will run that engine. Report every
    missing tool: `gh`, `git`, `codex` (the reviewer), `jq` (the dashboard and
    launcher), `claude` (implementers and the probe). Report `route_problem` if
-   present. Continue once the operator installs them or accepts the gap. The
-   reviewer's Codex version check stays with `/pr-pipeline:tick` step 1.
+   present. If `codex_problem` is present, show the
+   [repair instructions](../tick/DEBUG.md#startup-failure-diagnostics) and stop.
+   Rerun prerequisites after repair. For other gaps, continue once the operator
+   fixes or accepts them. Preflight still checks the minimum reviewer version.
 2. **Login.** Run `setup.sh login`, show the login, and ask the operator to
    confirm it. Issue pickup and review admission trust this identity only. If
    they name another login, use theirs.
@@ -75,8 +77,9 @@ not work around it.
    4. Probe the route with exactly the confirmed grants. Run it with Bash
       `dangerouslyDisableSandbox: true`, like the tick: engines launched by the
       tick run outside the session sandbox, so a sandboxed probe would measure a
-      different environment. Tell the operator it makes paid model calls: two
-      per distinct Claude route, or one per Codex write stage.
+      different environment. Tell the operator to expect two paid calls per
+      distinct Claude route or one per Codex write stage. If either writer
+      uses Codex, setup checks its version before the first paid call.
       ```bash
       bash ${CLAUDE_PLUGIN_ROOT}/skills/setup/setup.sh probe <owner/name> [--impl-engine claude|claude-ds|codex] [--impl-model <model>] [--impl-effort <level>] [--fix-engine <engine>] [--fix-model <model>] [--fix-effort <level>] [--review-model <model>] [--review-effort <level>] [--verify-tool '<grant>' ...] [--engine-settings '<json-or-absolute-path>']
       ```
@@ -120,8 +123,9 @@ not work around it.
         interactive settings stay unchanged. A settings `permissions.allow`
         rule that grants `git init` is the other cause; engine settings
         cannot remove it, so the operator must remove it from their settings.
-        `inconclusive` means nothing was measured; fix the cause in `detail`
-        first.
+        `inconclusive` means the stage could not be measured. If the Codex
+        version check failed, show the [repair instructions](../tick/DEBUG.md#startup-failure-diagnostics).
+        Fix the cause in `detail` and rerun the probe.
    6. Preview, then write:
       ```bash
       bash ${CLAUDE_PLUGIN_ROOT}/skills/setup/setup.sh write-config <owner/name> --login <login> --permission-mode <auto|dontAsk> [--verify-tool '<grant>' ...] [--engine-settings '<value>'] [--base-ref <branch>] --dry-run
@@ -178,8 +182,7 @@ repository. See the
 Codex uses its own fixed
 `--approve-for-me` preset; Claude grants, settings, negative control, and
 `dontAsk` remedies do not apply to it. A failed Codex probe blocks adoption,
-including a stage whose CLI cannot launch or whose disposable worktree cannot
-be prepared (`inconclusive`);
-do not substitute a Claude permission mode. See the authoritative
+including a stage whose version check, CLI launch or worktree preparation
+fails (`inconclusive`). Do not substitute a Claude permission mode. See the
 [Codex write-stage contract](../tick/README.md#optional-codex-write-stages)
 for local-probe limits and the required production-controller trial.

@@ -36,23 +36,22 @@ if ! PY="$(pr_pipeline_resolve_python)"; then
   exit 1
 fi
 
-# Resolve the binary by the SAME path dispatch uses (`command -v codex`), then bind
-# every probe below to that absolute path. Preflight and dispatch must verify and launch
-# the identical build, or the sandbox/schema guarantees this gate proves do not transfer
-# to the reviewer the tick actually runs.
-if ! CODEX_BIN="$(command -v codex)" || [[ -z "$CODEX_BIN" ]]; then
+# The Linux and automatic approval probes change cwd. Preserve the launcher
+# and its interpreter, including PATH entries with whitespace or newlines.
+if ! IFS= read -r -d '' PATH < <("$PY" "$SKILL_DIR/lib/codex_version.py" --path); then
+  echo "FAIL: cannot resolve PATH for Codex."
+  exit 1
+fi
+export PATH
+
+# Bind every probe to the first executable on PATH, as in tick startup.
+if ! CODEX_BIN="$(type -P codex)" || [[ -z "$CODEX_BIN" ]]; then
   echo "FAIL: no 'codex' on PATH. Install the Codex CLI before dispatching reviewers."
   exit 1
 fi
 
-# Hard-fail if codex is not runnable at all (e.g. the wrapper package is present
-# but its native binary — `@openai/codex-*` — was never installed). A broken
-# install must abort here with an actionable message, not surface later as a
-# confusing FAIL(a).
-if ! version="$("$CODEX_BIN" --version 2>/dev/null | tr -d '\r')" || [[ -z "$version" ]]; then
-  echo "FAIL: codex is not runnable ('$CODEX_BIN --version' failed or printed nothing)."
-  echo "      Install/repair the Codex CLI (its native '@openai/codex-*' dependency)"
-  echo "      before dispatching reviewers."
+if ! version="$("$PY" "$SKILL_DIR/lib/codex_version.py" "$CODEX_BIN" 2>&1)"; then
+  echo "FAIL: $version"
   exit 1
 fi
 # Hard-fail if installed version is below the minimum. Extract semver from

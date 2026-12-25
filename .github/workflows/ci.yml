@@ -89,12 +89,9 @@ jobs:
       # dispatch path fails for a reason that has nothing to do with the change
       # under review.
       #
-      # A stub is the right shape here, not a real install. The probe only calls
-      # shutil.which -- it never executes the binary -- and the suite already
-      # mocks every actual codex invocation. The separate reviewer-sandbox
-      # job exercises the real CLI without credentials or paid calls.
-      # The `--version` line is here so anything that shells
-      # out for a version check sees a string above the pinned minimum.
+      # Startup runs the resolved codex with --version. The stub returns the
+      # reviewer minimum. The separate reviewer-sandbox job exercises the
+      # real CLI without credentials or paid calls.
       #
       # This is the same PATH-interception seam the process-level smoke harness
       # is designed around: `codex` is resolved by name, so a script earlier on

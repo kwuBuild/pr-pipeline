@@ -366,7 +366,7 @@ for text in [data, diff]:
     result = subprocess.run(cmd, cwd=target, capture_output=True, text=True, timeout=20,
         env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(auth.parent),
                  PR_PIPELINE_HOME=str(Path(__file__).parents[3]),
-                 GH_TOKEN="fixture", PATH=f"{tmp_path}:{os.environ['PATH']}",
+                 GH_TOKEN="fixture", PATH=f"{'..' if case == 'ok' else tmp_path}:{os.environ['PATH']}",
                  PR_PIPELINE_REVIEW_AUTO_APPROVAL="1", PR_PIPELINE_PYTHON=sys.executable))
     expect_paid = case not in ("sandbox-only", "invalid-config", "ambiguous-target")
     assert (tmp_path / "paid").exists() == expect_paid, result.stdout + result.stderr
@@ -417,7 +417,7 @@ Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps(payload))
     codex.chmod(0o755)
     env = dict(os.environ, HOME=str(operator_home), CODEX_HOME=str(auth.parent),
                PR_PIPELINE_REVIEW_AUTO_APPROVAL="0",
-               PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+               PATH="bin" + os.pathsep + os.environ["PATH"],
                PR_PIPELINE_PYTHON=sys.executable)
     proc = subprocess.run(["bash", str(Path(__file__).parents[1] / "preflight.sh")],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20)
