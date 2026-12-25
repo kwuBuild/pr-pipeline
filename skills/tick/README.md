@@ -2957,6 +2957,31 @@ parse human text. In JSON mode, drain both the event stream on stdout and
 See [Event feed contract](../status/EVENTS.md) for event kinds,
 filters, follow/restart behavior, failure handling, and the output schema.
 
+### Mission Control at loop start
+
+[Mission Control](../status/MONITOR.md) is the local read-only status page.
+When `tick --loop` starts, the first tick passes every startup check and then
+runs `monitor --background`. That command reuses a page that already serves
+this checkout, or starts one. The loop then reports the link in two places:
+
+- One line on stderr, for example `tick: Mission Control: http://127.0.0.1:8765`.
+- A `mission_control_ready` tick-log entry. The
+  [milestone watch](#milestone-watch) delivers it as `mission_control`, so the
+  assistant can post the link in chat.
+
+If the page cannot start, the loop prints the reason, logs
+`mission_control_failed` and continues. A loop starts the page once. It does
+not restart a page that you stop. One-shot ticks, including `/loop`
+iterations, never start it.
+
+The page runs separately from the loop, so the link still works after the
+loop ends. See [when a background monitor exits](../status/MONITOR.md#run-the-monitor-in-the-background).
+
+To turn this off, set `mission_control = false` in `[defaults]` or in the
+repository's section of the [operator configuration](#configuration). The
+packaged value is `true`. A value other than `true` or `false` gives a startup
+warning and leaves the page off.
+
 ### Milestone watch
 
 The milestone watch tells the operator when a native-loop run reaches a
@@ -3056,6 +3081,7 @@ milestones once without `--follow` if no ending event was seen.
 
 | Event | Tick-log action | What the assistant reports |
 |---|---|---|
+| `mission_control` | `mission_control_ready`, `mission_control_failed` | The Mission Control link, or the reason that the page did not start. The watch continues. |
 | `launch` | `launch` | Engine started for the item, with stage and model |
 | `terminal` | `notify_terminal_label` | Item and confirmed label. Include the logged reason for `ai:needs-human-decision` or the round count and limit for `ai:max-iterations`, when available. Give the next action and latest review link. Sum reported cost and duration from the item's `result` events in `events --json` or say they are unknown. |
 | `held_result_published` | `held_result_published` | The tick published the held result and finalized its archive. Report the stage and outcome when available. The watch continues. |

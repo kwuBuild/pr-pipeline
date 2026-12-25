@@ -77,7 +77,8 @@ review but has no local worker cannot assume that the reviewer died.
 
 - Multi-repo orchestration (one tick drives one target repository)
 - Autonomous merging (human merge gate always)
-- A persistent daemon (the native loop exits when its stop condition holds)
+- A persistent daemon (the native loop exits when its stop condition holds,
+  and the status page that it starts exits when nobody views it)
 - CAS-style claim logic (single orchestrator)
 - CI integration (read `gh pr checks` but don't replace CI)
 

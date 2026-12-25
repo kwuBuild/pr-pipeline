@@ -155,6 +155,15 @@ engine_settings = ""
 # is a startup error naming this key; the tick never substitutes another cap.
 max_in_flight = 3
 
+# Start Mission Control, the local read-only status page, when `tick --loop`
+# starts, and report its link. A page that already serves this checkout is
+# reused. The page listens on this machine only and reads open GitHub items about
+# once a minute. It exits one hour after the last page view or the end of the
+# loop, whichever is later. Set false for hosts where nobody opens it. One-shot
+# ticks never start it. A value other than true or false gives a warning and
+# leaves the page off.
+mission_control = true
+
 # --- Stage deadlines, stall limits and the review round limit ---
 #
 # Integers only: a boolean, float or string, or a value below the stated

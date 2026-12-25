@@ -10,6 +10,18 @@ Each entry lists the changes users notice and any step that users must do
 after they update. Versions follow [Semantic Versioning](https://semver.org/).
 Before 1.0.0, a minor version can contain breaking changes.
 
+## [Unreleased]
+
+### Added
+
+- `tick --loop` starts Mission Control, the local read-only status page, and
+  reports its link on stderr and in the milestone watch. A page that already
+  serves the checkout is reused. The page exits one hour after its last view
+  or the end of the loop, whichever is later. Set `mission_control = false` in
+  the operator config to turn this off.
+- `pr-pipeline monitor --background` reuses or starts Mission Control, prints
+  its address and returns.
+
 ## [0.4.0] - 2026-12-24
 
 Mission Control, optional Codex writers, planning labels, and one verified

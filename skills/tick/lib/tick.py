@@ -359,6 +359,8 @@ _STALL_EPISODES_LOCK = os.path.join(WT_ROOT, ".tick-state", "stall-episodes.lock
 # in milliseconds; this exists only so a wedged notifier cannot park its
 # caller — which, since stall reporting, includes the wake-watcher thread.
 OPERATOR_NOTIFICATION_TIMEOUT_SECONDS = 10
+# Cap the first tick's total wait across target resolution, discovery and startup.
+MISSION_CONTROL_TIMEOUT_SECONDS = 45
 IMPLEMENTER_TIMEOUT = pipeline.IMPLEMENTER_TIMEOUT_SECONDS
 FIXER_TIMEOUT = pipeline.FIXER_TIMEOUT_SECONDS
 DEFAULT_TRANSIENT_COOLDOWN_SECONDS = pipeline.TRANSIENT_COOLDOWN_SECONDS
@@ -14636,6 +14638,7 @@ def _run_single_tick_locked(
     quiescent_stop_after: int | None = None,
     only: tuple[tuple[str, int], ...] | None = None,
     only_loop: _OnlyLoop | None = None,
+    start_mission_control: bool = False,
 ) -> TickOutcome:
     """Run one tick while the caller owns the tick mutex.
 
@@ -14664,6 +14667,8 @@ def _run_single_tick_locked(
         only_loop: Native controller that checks requests before a final stop.
         only: Parsed ``--only`` list, or ``None``. Forwarded to the tick body,
             which expands it once per tick after HARVEST.
+        start_mission_control: True for the first tick of the in-process loop.
+            The page starts after every startup check has passed.
 
     Returns:
         Exit status and the cadence reported by the completed tick, if any.
@@ -14899,6 +14904,9 @@ def _run_single_tick_locked(
 
     _report_unprobed_route(config, tick_log)
 
+    if start_mission_control and config.mission_control:
+        _start_mission_control(tick_log)
+
     TRUSTED_REVIEW_AUTHOR = trusted_author
     try:
         return _run_tick_body(
@@ -14941,6 +14949,40 @@ def _run_single_tick_locked(
         print(tick_state.format_line(), file=sys.stderr)
         sys.stderr.flush()
         return TickOutcome(TICK_CRASH_EXIT_CODE)
+
+
+def _start_mission_control(tick_log: TickLog | None) -> None:
+    """Start or reuse the local status page and report its address.
+
+    Advisory: the loop runs the same with or without the page, so every
+    failure is reported and none changes the tick. The monitor detaches itself
+    and decides when to exit; the tick keeps no handle on it.
+    """
+    script = Path(__file__).resolve().parents[2] / "status" / "monitor.py"
+    url, reason = "", ""
+    try:
+        started = subprocess.run(
+            [sys.executable, "-B", str(script), "--background"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            check=False, timeout=MISSION_CONTROL_TIMEOUT_SECONDS,
+        )
+        if started.returncode == 0:
+            url = started.stdout.strip()
+        else:
+            lines = started.stderr.strip().splitlines()
+            reason = lines[-1] if lines else f"exit status {started.returncode}"
+    except subprocess.TimeoutExpired:
+        reason = f"no address after {MISSION_CONTROL_TIMEOUT_SECONDS} seconds"
+    except (OSError, ValueError) as exc:
+        reason = type(exc).__name__
+    message = f"Mission Control: {url}" if url else f"Mission Control did not start: {reason}"
+    print(f"tick: {message}", file=sys.stderr, flush=True)
+    if tick_log is not None:
+        tick_log.log(
+            pr=None, phase="startup", stage="",
+            action="mission_control_ready" if url else "mission_control_failed",
+            reason=reason, details={"url": url} if url else None,
+        )
 
 
 def _report_unprobed_route(
@@ -15543,6 +15585,7 @@ def _run_loop_locked(
     # After startup, only full scheduled waits advance the quiet streak.
     # There is no second in-memory streak or post-summary state observation.
     after_heartbeat = True
+    first_tick = True
     last_rc = 0
     watcher = None
     record = None
@@ -15577,7 +15620,9 @@ def _run_loop_locked(
                 unattended=True,
                 quiescent_stop_after=quiescent_stop_after,
                 only=only, only_loop=only_loop,
+                start_mission_control=first_tick,
             )
+            first_tick = False
             last_rc = outcome.exit_code
             if last_rc in (
                 3, TICK_CRASH_EXIT_CODE, UNCONFIGURED_TARGET_EXIT_CODE,

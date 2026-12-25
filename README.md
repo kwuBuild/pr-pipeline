@@ -221,6 +221,9 @@ records each event.
    command with the same target and flags, and keeps the session free. Keep
    the session open while the loop runs.
 
+   The loop also starts [Mission Control](skills/status/MONITOR.md), a local
+   read-only status page, and Claude Code gives you its link.
+
 When launching from Codex, pair the loop with an
 [in-chat milestone watch](skills/tick/README.md#wait-for-a-milestone-in-chat).
 The local reader waits through quiet ticks. Keep the turn open so the
