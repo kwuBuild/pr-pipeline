@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 from collections.abc import Callable
 from typing import Any
 
@@ -22,6 +23,20 @@ def entry_present(path: str | os.PathLike[str]) -> bool | None:
     except OSError:
         return None
     return True
+
+
+def is_symlink(path: str | os.PathLike[str]) -> bool:
+    """Return whether ``path`` is a symlink. Raise when the check fails.
+
+    Use this, not ``Path.is_symlink()``, to guard a read or a write. From
+    Python 3.14 that method returns False for any OS error, so a path that
+    cannot be checked passes the guard. A missing path is not a symlink.
+    """
+    try:
+        mode = os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISLNK(mode)
 
 
 def _decode_evidence(raw: str) -> tuple[Any, bool]:

@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tick" / "lib"))
 
 import labels  # noqa: E402
 import pipeline  # noqa: E402
+from status_evidence import is_symlink  # noqa: E402
 import tick  # noqa: E402
 import codex_write_wrapper  # noqa: E402
 
@@ -644,7 +645,7 @@ def probe_record_path(repo: str) -> Path:
     owner, name = repo.casefold().split("/", 1)
     root = pipeline.operator_config_path().parent / "setup-probes"
     record = root / owner / f"{name}.json"
-    if root.is_symlink() or not record.resolve().is_relative_to(root.resolve()):
+    if is_symlink(root) or not record.resolve().is_relative_to(root.resolve()):
         raise SetupRefused(f"probe record for {repo} resolves outside setup-probes")
     return record
 

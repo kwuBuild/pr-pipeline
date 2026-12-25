@@ -475,6 +475,39 @@ def test_snapshot_health_and_unreadable_counters(target):
         monitor.snapshot({"schema_version": 2, "source_health": {"status": "empty"}})
 
 
+@pytest.mark.parametrize("name, content", [
+    ("issue-1-attempts", "1"),
+    (".engine-cooldowns", None),
+    (".engine-cooldowns/codex.json", '{"domain":"codex","reason":"rate","until":2}'),
+])
+def test_snapshot_reports_state_whose_symlink_check_fails(target, tmp_path, monkeypatch, name, content):
+    real = tmp_path / "real"
+    if content is None:
+        real.mkdir()
+        (real / "codex.json").write_text('{"domain":"codex","reason":"rate","until":2}')
+    else:
+        real.write_text(content)
+    link = target / ".claude/worktrees" / name
+    link.parent.mkdir(parents=True)
+    link.symlink_to(real)
+    fail_symlink_check(monkeypatch, link)
+
+    state = monitor.observations(target / ".claude/worktrees")
+
+    assert not state["cooldowns"] and not any(state["counters"].values())
+    assert ("codex.json" if "cooldowns" in name else name) in state["errors"]
+
+
+def test_snapshot_does_not_report_an_unchecked_root_as_empty(target, tmp_path, monkeypatch):
+    root = target / ".claude/worktrees"
+    root.parent.mkdir(parents=True, exist_ok=True)
+    root.symlink_to(tmp_path / "missing")
+    fail_symlink_check(monkeypatch, root)
+
+    with pytest.raises(OSError, match="lstat failed"):
+        monitor.observations(root)
+
+
 def test_idle_reader_health_and_invalid_records():
     stream = monitor.History("example/consumer")
     now = time.time()
@@ -1529,3 +1562,23 @@ def request(port, path="/", method="GET", **headers):
         return response.status, response.headers, response.read()
     finally:
         client.close()
+
+
+def fail_symlink_check(monkeypatch, path):
+    """Make every symlink check of ``path`` fail.
+
+    ``Path.is_symlink()`` reports False, as Python 3.14 does for any OS error.
+    ``os.lstat()`` raises the error. The test then proves the same outcome on
+    every supported version. ``Path.lstat()`` still works, so a lookup that
+    comes before a guard cannot raise the error in place of that guard.
+    """
+    real_is_symlink, real_lstat = Path.is_symlink, os.lstat
+
+    def lstat(candidate, **kwargs):
+        if candidate in (path, str(path)):
+            raise OSError(errno.EIO, "lstat failed")
+        return real_lstat(candidate, **kwargs)
+
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self != path and real_is_symlink(self))
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(Path, "lstat", lambda self: os.stat(self, follow_symlinks=False))

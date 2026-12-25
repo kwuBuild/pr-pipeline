@@ -668,6 +668,18 @@ def test_probe_record_rejects_a_symlink_outside_evidence_directory(doubles) -> N
     assert not (root.parent / "widget.json").exists()
 
 
+def test_probe_record_stops_when_it_cannot_check_the_evidence_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = pipeline.operator_config_path().parent / "setup-probes"
+    root.parent.mkdir(parents=True)
+    root.symlink_to(tmp_path, target_is_directory=True)
+    fail_symlink_check(monkeypatch, root)
+
+    with pytest.raises(OSError, match="lstat failed"):
+        setup_flow.probe_record_path(REPO)
+
+
 # --- Recording the operator's choice ---
 
 
@@ -1809,6 +1821,24 @@ def test_setup_refuses_to_rebind_stored_model_to_new_engine(doubles, monkeypatch
 
 
 # --- Helpers ---
+
+
+def fail_symlink_check(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Make every symlink check of ``path`` fail.
+
+    ``Path.is_symlink()`` reports False, as Python 3.14 does for any OS error.
+    ``os.lstat()`` raises the error. The test then proves the same outcome on
+    every supported version.
+    """
+    real_is_symlink, real_lstat = Path.is_symlink, os.lstat
+
+    def lstat(candidate: object, **kwargs: object) -> os.stat_result:
+        if candidate in (path, str(path)):
+            raise OSError(errno.EIO, "lstat failed")
+        return real_lstat(candidate, **kwargs)
+
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self != path and real_is_symlink(self))
+    monkeypatch.setattr(os, "lstat", lstat)
 
 
 def isolated_codex_path(tmp_path: Path, doubles: dict[str, Path],
