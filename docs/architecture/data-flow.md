@@ -58,7 +58,7 @@ Each worktree contains pipeline state files:
 │                      #  base_tip_sha (review only: base tip freshness anchor;
 │                      #  base_sha is then the merge-base diff anchor),
 │                      #  fix_round (review only, after a controlled fix or no-change),
-│                      #  publication (new writers only, target, branch and tree),
+│                      #  publication (required for both writers, target, branch and tree),
 │                      #  review_sha256 (fix only: originating review fingerprint)}
 ├── completion.json    # Reviewer-only wrapper exit proof and HARVEST gate
 │                      # Protocol 2 records capture and validity separately
@@ -135,12 +135,12 @@ and consume at most `MAX_DISPATCH_ATTEMPTS`.
 not prove a marker carries the fields recovery acts on. Before any liveness check, kill,
 cleanup, revert, or label transition, the marker is validated by *type, enumeration, and
 identity* (`valid_marker`): it must carry the full provenance set (`engine`, `stage`,
-`pr_number`, `deadline`, `base_ref`, `base_sha`, `head_sha`, `pre_label`) with no unknown
+`pr_number`, `deadline`, `base_ref`, `base_sha`, `head_sha`, `pre_label`, `dispatch_id`) with no unknown
 fields, a known stage-appropriate engine (`codex` for review; `claude`, `claude-ds`, or `codex`
 for implement/fix), a known `stage` matching the directory's PR/stage, a finite
 `deadline`, a `pre_label` that is one of the real pre-dispatch labels
-(`ai:implemented`/`ai:revised`, never an arbitrary or terminal label a revert would
-promote to), and **exactly one**
+(`ai:available` for implementers, `ai:changes-requested` for fixers,
+`ai:implemented` or `ai:revised` for reviewers), and **exactly one**
 ownership signal (a usable `pid` XOR a `launching` state). The optional
 `base_tip_sha` (review markers only; the two-SHA freshness anchor) is likewise
 validated as provenance when present — it must be a canonical 40-hex commit OID,
@@ -148,8 +148,10 @@ since a malformed value would silently degrade the drift guard to the merge-base
 fallback. The optional review-only `fix_round` holds the lowercase 64-hex
 SHA-256 digest of the fixer dispatch ID. Controlled rewrites prefix it with
 `changed:`. No-change rounds retain the bare digest to preserve replay keys.
-The optional `review_sha256` is fix-only and must also be a
-lowercase 64-hex fingerprint; it pins the review handed to that fixer.
+Both writer stages require `publication` with nonempty `repo`, `remote`,
+`branch` and `tree` values. Review markers cannot carry it. A fixer also
+requires the report version and a review handoff whose comment digest
+matches the lowercase 64-hex `review_sha256` fingerprint.
 `approved_input_sha256`, when present, is fix-only, lowercase 64-hex, and requires
 an approved-comment handoff (version 3). It pins the GraphQL source identity
 independently of body text. Harvest preserves it in the controller header;
@@ -278,14 +280,13 @@ machine's dispatch markers. See
 
 ## Sentinel tokens
 
-The implementer emits a literal token in `result.json`. New successful
+The implementer emits a literal token in `result.json`. Successful
 [implementer completions](../../skills/tick/README.md#implementer-completion)
 also identify the verified local commit. A versioned fixer
 report carries an `outcome` field. For Claude structured output, harvest reads
 the report from `structured_output`. For Codex, it parses the whole final
 message in `result` as JSON. The [report transport table](../../skills/tick/README.md#report-transport)
-defines how the dispatch marker selects the source. Legacy fixers without a
-report protocol emit literal tokens.
+defines how the dispatch marker selects the source.
 
 The reviewer is different: its verdict is
 a **typed field in `review.json`**, pinned by `codex exec --output-schema` (see

@@ -7,8 +7,8 @@ import subprocess
 import pytest
 
 import tick
-from conftest import legacy_writer_marker
-from test_pr_metadata import completed_implementer
+from conftest import replace_writer_marker
+from test_pr_metadata import completed_fixer, completed_implementer
 from test_verification_cli import offline_tick, run_tick
 
 
@@ -196,39 +196,49 @@ def test_cli_retry_refreshes_live_evidence_without_duplicates(offline_tick, evid
     assert not wt.exists()
 
 
-@pytest.mark.parametrize("pre_upgrade", [False, True])
-def test_cli_existing_pr_requires_genuine_legacy_dispatch(offline_tick, pre_upgrade):
-    root, state, cfg, env = offline_tick
+@pytest.mark.parametrize("change", ["replaced-marker", "drop-field", "change-id"])
+def test_cli_existing_pr_rejects_replaced_writer_identity(offline_tick, change):
+    root, state, _, env = offline_tick
     wt = completed_implementer(root, env)
-    legacy_writer_marker(wt, pre_upgrade=pre_upgrade)
+    path = wt / "dispatch.json"
+    marker = json.loads(path.read_text())
+    if change == "replaced-marker":
+        replace_writer_marker(wt)
+    elif change == "drop-field":
+        del marker["publication"]
+        path.write_text(json.dumps(marker))
+    else:
+        marker["dispatch_id"] = "impl-7-other"
+        path.write_text(json.dumps(marker))
     (wt / ".pr-body.md").write_text("fix: stale\n\nStale engine report.")
     body = "Human report with hard break.  \n    Indented continuation.\n<!--"
     data = json.loads(state.read_text())
-    data.update(existing_pr=True, body=body, title="Human title",
-                pr_labels=["ai:changes-requested"] if pre_upgrade else [])
+    data.update(existing_pr=True, body=body, title="Human title")
     state.write_text(json.dumps(data))
     run_tick(root, env)
     live = json.loads(state.read_text())
-    if not pre_upgrade:
-        assert live["body"] == body and not live["pr_labels"]
+    assert live["body"] == body and live["title"] == "Human title" and not live["pr_labels"]
+    assert not (root / "published-head").exists()
+    if change == "change-id":
         assert live["labels"] == ["ai:needs-human-decision"]
-        assert (wt / "result.json").exists() and not (root / "published-head").exists()
-        return
-    assert live["body"].startswith("> **Implementation evidence missing:")
-    assert body in live["body"]
-    assert "Stale engine report" not in live["body"]
-    assert live["title"] == "Human title"
-    assert live["pr_labels"] == ["ai:changes-requested"]
-    assert live["labels"] == []
+        assert "inconsistent controller publication record" in live["comments"][-1]
+        assert (wt.parent / ".harvest-evidence/issue-7-impl-7-other/result.json").exists()
+    else:
+        assert live["labels"] == ["ai:implementing"]
+        assert path.exists() and (wt / "result.json").exists()
 
 
 @pytest.mark.parametrize("failure", ["write", "crash", "body", "head", "hold", "labels", "read"])
 def test_cli_existing_notice_failure_retains_custody(offline_tick, failure):
     root, state, cfg, env = offline_tick
     wt = completed_implementer(root, env)
-    legacy_writer_marker(wt)
     data = json.loads(state.read_text())
-    data.update(existing_pr=True, body="Current human report.", fault=failure)
+    data["fail_pr_label"] = True
+    state.write_text(json.dumps(data))
+    run_tick(root, env)
+    data = json.loads(state.read_text())
+    assert data["existing_pr"] and not data["pr_labels"]
+    data.update(fail_pr_label=False, body="Current human report.", fault=failure)
     state.write_text(json.dumps(data))
     inject_github_faults(env)
     cli = Path(tick.__file__).resolve().parent.parent / "tick.sh"
@@ -242,7 +252,7 @@ def test_cli_existing_notice_failure_retains_custody(offline_tick, failure):
     if failure != "crash":
         assert "Implementation evidence missing:" not in live["body"]
     # Resume from the fresh report, including any human edit or landed write.
-    live.update(fault="", pr_labels=[])
+    live.update(fault="", pr_labels=[], head=(root / "published-head").read_text())
     state.write_text(json.dumps(live))
     run_tick(root, env)
     resumed = json.loads(state.read_text())
@@ -254,8 +264,6 @@ def test_cli_existing_notice_failure_retains_custody(offline_tick, failure):
 
 @pytest.mark.parametrize("repair", ["missing", "visible", "hidden"])
 def test_cli_fixer_refreshes_existing_evidence_notice(offline_tick, evidence, repair):
-    from conftest import fixer_harvest_marker, fixer_revision_file
-
     root, state, cfg, env = offline_tick
     original = tick._with_implementation_evidence_notice("## Summary\nCloses #7\nInitial report.\n")
     content = {
@@ -263,19 +271,7 @@ def test_cli_fixer_refreshes_existing_evidence_notice(offline_tick, evidence, re
         "hidden": "<!--\n" + evidence + "-->\n",
     }[repair]
     replacement = original + "\n## Test coverage\n" + content
-    data = json.loads(state.read_text())
-    data.update(labels=[], pr_labels=["ai:fixing"], existing_pr=True, body=original)
-    state.write_text(json.dumps(data))
-    wt = root / ".claude" / "worktrees" / "pr-12"
-    wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(fixer_harvest_marker(
-        pid=99999999, pgid=99999999,
-        pr_body=tick._pr_body_provenance(original, truncated=False).as_marker_field()))
-    (wt / "completion.json").write_text(json.dumps({
-        "dispatch_id": "fix-12-1", "exit_status": 0, "wrapper_pid": 99999999,
-        "start_time": 1234567.0, "result_valid": True}))
-    (wt / "result.json").write_text('{"result":"FIXES_PUSHED_RECHECK_NEEDED"}')
-    (wt / ".pr-body-revision.md").write_text(fixer_revision_file(replacement, head=data["head"]))
+    completed_fixer(offline_tick, original, replacement)
     cli = Path(tick.__file__).resolve().parent.parent / "tick.sh"
     result = subprocess.run(["bash", str(cli), "pr:12"], cwd=root, env=env,
                             capture_output=True, text=True, timeout=30)

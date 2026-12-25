@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from unittest import mock
 
-from conftest import legacy_review
+from conftest import legacy_review, writer_fields
 
 import pytest
 import pipeline
@@ -2700,6 +2700,7 @@ def test_dispatch_one_fixer_escalates_without_review_comment_when_log_is_none(
     wt_dir.mkdir()
     (wt_dir / "dispatch.json").write_text(json.dumps({
         "engine": "claude",
+        **writer_fields("fix"),
         "stage": "fix",
         "pr_number": 99,
         "deadline": 9999999999.0,
@@ -2859,6 +2860,7 @@ def test_publish_marker_failure_retains_custody_while_group_survives(
     proc_mock = mock.MagicMock()
     proc_mock.pid = 12345
     marker: dict[str, object] = {
+        **writer_fields("implement", "agent/issue-7"),
         "engine": "claude", "stage": "implement", "pr_number": 7,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc",
         "head_sha": "abc", "pre_label": "ai:available",
@@ -6133,6 +6135,7 @@ def test_dispatch_one_implementer_skips_when_launching_marker_exists(
     marker_path = wt_dir / "dispatch.json"
     marker_path.write_text(json.dumps({
         "engine": "claude",
+        **writer_fields("implement", "agent/issue-461"),
         "stage": "implement",
         "pr_number": 461,
         "deadline": 9999999999.0,
@@ -6272,6 +6275,7 @@ def test_dispatch_one_implementer_clears_dead_marker_and_proceeds(
     (wt_dir / "dispatch.json").write_text(
         json.dumps({
             "engine": "claude",
+            **writer_fields("implement", "agent/issue-461"),
             "stage": "implement",
             "pr_number": 461,
             "deadline": 1000.0,

@@ -357,7 +357,7 @@ Bash(git log *)
 ```
 
 The controller uses the [publication gate](../architecture/control-plane.md#publication-before-review)
-for new implementations and fixes.
+for all implementations and fixes.
 
 The verification entries are the operator's, not the pipeline's. The packaged
 floor is empty. Dispatch validates and resolves the grants, wraps each in
@@ -368,17 +368,16 @@ per-tick configuration snapshot remains issue #26. Implementer dispatch also
 pins `permission_mode` and the unwrapped `verify_tools` list in that lease.
 Harvest uses these optional fields for the [escalation report](../../skills/tick/README.md#escalation-publication-coverage),
 so the report describes the launch policy even if the operator later edits config.
-Old markers remain valid and report the missing policy as unknown.
+If a valid marker omits the policy, the report shows it as unknown.
 
 A malformed list (including parentheses/newlines in a permission body) is an
 error, never an empty grant. A valid empty list dispatches with a
 `verification_unconfigured` log entry and an explicit completion waiver.
-New fixer reports carry `VERIFICATION_UNCONFIGURED_WAIVER` in their dedicated
-`verification_waiver` field. Implementers and legacy fixers put that exact line
-immediately before the success sentinel, outside legacy finding-summary blocks.
+Fixer reports carry `VERIFICATION_UNCONFIGURED_WAIVER` in their dedicated
+`verification_waiver` field. Implementers put that exact line
+immediately before the success sentinel.
 Harvest validates the waiver against the dispatch marker and stage's outcome,
-never against current config. Legacy markers without the configuration field
-retain their old completion contract. A waiver does not waive required checks.
+never against current config. A waiver does not waive required checks.
 
 The controller prefixes `pipeline.VERIFICATION_WARNING` as a standalone opening
 paragraph at PR creation, outside engine-authored Markdown/HTML context, and
@@ -409,12 +408,12 @@ The reviewer uses a separate scrubbed environment.
 Publication surface: implementer result escalations publish
 `pipeline.render_implementation_escalation_comment`; its fields and limits are
 owned by the [operator report contract](../../skills/tick/README.md#escalation-publication-coverage).
-A new fixer report publishes complete Markdown through `fixer_reports.render`,
+A fixer report publishes complete Markdown through `fixer_reports.render`,
 with only reserved controller-marker syntax neutralized. Both successful and
 human-decision runs archive source and rendered evidence before publication.
 Malformed or oversized reports retain the evidence and publish a concise human
 notice. The [complete fixer report contract](../../skills/tick/README.md#complete-fixer-reports)
-owns validation, size limits, recovery and legacy excerpt compatibility.
+owns validation, size limits and recovery.
 Branch-controlled prose remains task evidence; comment consumers require
 authenticated first-line markers under the
 [comment trust contract](../../skills/tick/README.md#comment-trust-and-incomplete-history).

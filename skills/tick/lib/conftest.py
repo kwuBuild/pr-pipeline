@@ -601,6 +601,42 @@ def ready_issue(monkeypatch):
     monkeypatch.setattr(tick, "_read_issue_pickup", read)
 
 
+@pytest.fixture
+def published_fix(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
+    """Isolate publication when testing report ordering and retry receipts."""
+    import publication
+
+    publisher = mock.Mock(spec=publication.Publisher)
+    publisher.state = {"status": "pending", "candidate": ""}
+    publisher.published.side_effect = lambda head: publisher.state["candidate"] == head
+    publisher.publish.side_effect = lambda head: publisher.state.update(status="published", candidate=head)
+    monkeypatch.setattr("tick.writer_publication", lambda *args: publisher)
+    return publisher
+
+
+@pytest.fixture
+def published_implementation(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
+    """Isolate Git publication in tests of the PR handoff after a verified push."""
+    import publication
+    import tick
+
+    publisher = mock.Mock(spec=publication.Publisher)
+    publisher.state = {"status": "published", "handoff_pr": None}
+    publisher.confirm_pr.return_value = set()
+
+    def check_pr(number, head, *, with_body):
+        item = tick.gh_json("pr", "view", str(number), "--json", "labels,headRefOid,body")
+        labels = tick._pipeline_labels(item)
+        if labels is None:
+            raise ValueError("Unreadable labels")
+        publisher.confirm_pr.return_value = set(labels)
+        return item, set(labels)
+
+    publisher.check_pr.side_effect = check_pr
+    monkeypatch.setattr(tick, "writer_publication", lambda *args: publisher)
+    return publisher
+
+
 # --- Helpers ---
 
 
@@ -677,19 +713,28 @@ available_page = pickup_namespace["available_page"]
 issue_page = pickup_namespace["issue_page"]
 
 
-def legacy_writer_marker(worktree: Path, *, pre_upgrade: bool = True) -> None:
-    """Only a genuine pre-upgrade dispatch lacks a controller record."""
-    import publication
-
+def replace_writer_marker(worktree: Path) -> None:
+    """Replace a current marker without touching the controller's record."""
     path = worktree / "dispatch.json"
     marker = json.loads(path.read_text())
-    if pre_upgrade:
-        publication.dispatch_path(str(worktree.parent), marker).unlink()
     del marker["publication"]
     marker["dispatch_id"] = f'{marker["stage"]}-{marker["pr_number"]}-legacy'
-    if marker["stage"] == "implement":
-        marker["verification_unconfigured"] = False
     path.write_text(json.dumps(marker))
+
+
+def writer_fields(stage: str, branch: str = "fix") -> dict:
+    """Required marker fields shared by writer fixtures."""
+    import pipeline
+
+    if stage == "review":
+        return {}
+    fields = {"publication": {"repo": "example/project", "remote": "origin",
+                              "branch": branch, "tree": "a" * 40}}
+    if stage == "fix":
+        handoff = pipeline.review_reports.comment_handoff("Fix this")
+        fields.update(report_protocol_version=2, review_handoff=handoff,
+                      review_sha256=handoff["comment_sha256"])
+    return fields
 
 
 def publication_remote(root: Path, env: dict[str, str], *, fix: bool) -> None:
@@ -841,6 +886,8 @@ def fixer_harvest_gh(
 
     def fake_gh_json(*args: str) -> object:
         fields = args[args.index("--json") + 1] if "--json" in args else ""
+        if fields == "headRefOid,labels,state":
+            return {"headRefOid": live_head, "labels": [{"name": "ai:fixing"}], "state": "OPEN"}
         if "headRefOid" in fields and "labels" in fields:
             if mutation_read_fails:
                 raise subprocess.CalledProcessError(1, "gh")
@@ -867,7 +914,16 @@ def fixer_harvest_gh(
         calls.append("converge")
         return True
 
+    def check_pr(number, head, *, with_body=False):
+        if not with_body:
+            return {}, {"ai:fixing"}
+        item = fake_gh_json("pr", "view", str(number), "--json", "labels,headRefOid,body")
+        return item, {entry["name"] for entry in item["labels"]}
+
     with contextlib.ExitStack() as stack:
+        publisher = stack.enter_context(mock.patch("tick.writer_publication")).return_value
+        publisher.check_pr.side_effect = check_pr
+        stack.enter_context(mock.patch("tick.git", return_value=live_head))
         stack.enter_context(
             mock.patch("tick.process_control.pid_is_alive", return_value=False),
         )
@@ -897,15 +953,13 @@ def fixer_harvest_scratch(tmp_path: Path) -> tuple[Path, Path]:
     wt_root.mkdir()
     wt_dir = wt_root / "pr-12"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "FIXES_PUSHED_RECHECK_NEEDED"}',
-    )
+    (wt_dir / "result.json").write_text(fixer_result())
     (wt_dir / "completion.json").write_text(fixer_harvest_completion())
     return wt_root, wt_dir
 
 
 def implementer_harvest_decision(work: Path, **overrides: object) -> dict[str, object]:
-    """Write a valid legacy marker and supply its reconciliation snapshot."""
+    """Write a valid implementation marker and supply its reconciliation snapshot."""
     import pipeline
 
     number = int(work.name.removeprefix("issue-"))
@@ -914,7 +968,7 @@ def implementer_harvest_decision(work: Path, **overrides: object) -> dict[str, o
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b" * 40,
         "head_sha": "b" * 40, "pre_label": "ai:available",
         "dispatch_id": f"impl-{number}-1", "pid": 4242, "start_time": 1234567.0,
-        "pgid": 4242, **overrides,
+        "pgid": 4242, **writer_fields("implement", f"agent/issue-{number}"), **overrides,
     }
     assert pipeline.valid_marker(marker, expected_pr=number, expected_stage="implement")
     (work / "dispatch.json").write_text(json.dumps(marker))
@@ -945,11 +999,37 @@ def fixer_harvest_marker(**overrides: object) -> str:
         "engine": "claude", "stage": "fix", "pr_number": 12,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b" * 40,
         "head_sha": "d" * 40, "pre_label": "ai:changes-requested",
+        **writer_fields("fix"),
         "dispatch_id": "fix-12-1", "pid": 4242, "start_time": 1234567.0,
         "pgid": 4242,
     }
     marker.update(overrides)
     return json.dumps(marker)
+
+
+def fixer_result(*, dispatch_id="fix-12-1", pinned="d" * 40, candidate=FIXER_HARVEST_HEAD,
+                 waiver=False, handoff=None, outcome=None) -> str:
+    """Versioned response to the finding in fixer_harvest_marker."""
+    import pipeline
+
+    handoff = handoff or writer_fields("fix")["review_handoff"]
+    changed = pinned != candidate
+    report = {
+        "report_protocol_version": 2, "dispatch_id": dispatch_id,
+        "pinned_head": pinned, "published_head": candidate,
+        "review_sha256": handoff["comment_sha256"],
+        "outcome": outcome or (pipeline.SENTINEL_FIXES_PUSHED if changed else pipeline.SENTINEL_NO_CHANGES),
+        "revision_summary": "Checked the guard.",
+        "findings": [{"reference": handoff["finding_refs"][0],
+                      "disposition": "repair" if changed else "no-change",
+                      "assessment": "Confirmed.", "evidence": "Regression passed.",
+                      "change": "Fixed." if changed else "The current caller already guards this input."}],
+        "verification": "Regression passed.", "verification_status": "passed",
+        "verification_waiver": pipeline.VERIFICATION_WAIVER if waiver else "",
+        "documentation": "Current.", "remaining_work": "Review.",
+    }
+    return json.dumps({"is_error": False, "claude_exit_status": 0,
+                       "report_protocol_version": 2, "result": json.dumps(report)})
 
 
 def fixer_harvest_completion(dispatch_id: str = "fix-12-1") -> str:

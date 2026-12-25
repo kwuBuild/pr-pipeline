@@ -13,7 +13,7 @@ from pathlib import Path
 import pipeline
 import pytest
 
-from conftest import REVISED_PR_BODY, STALE_PR_BODY, fixer_revision_file, legacy_writer_marker, publication_remote
+from conftest import REVISED_PR_BODY, STALE_PR_BODY, fixer_revision_file, replace_writer_marker, publication_remote
 
 from test_smoke_loop import loop_repo, tick_log_text, write_peer  # noqa: F401
 from test_review_reports import (  # noqa: F401
@@ -69,12 +69,13 @@ def test_revisited_head_posts_fresh_findings_and_reaches_cap_once(report):
 
 def test_full_mixed_report_preserves_markdown_and_all_finding_references(original, revision):
     result = harvest_revision(original, revision)
-    assert result["label"] == pipeline.LABEL_REVISED
+    assert result["candidate"] == revision["published_head"]
+    assert not result["label"] and not result["post_comment"]
     for field in ("revision_summary", "verification", "documentation", "remaining_work", "additional_context"):
-        assert revision[field] in result["comment_body"]
+        assert revision[field] in result["rendered_report"]
     for finding in revision["findings"]:
         for field in ("reference", "assessment", "evidence", "change"):
-            assert finding[field] in result["comment_body"]
+            assert finding[field] in result["rendered_report"]
 
 
 @pytest.mark.parametrize("exit_status,completed,valid", [(0, True, True), (1, True, False), (0, False, False), (True, True, False)])
@@ -123,7 +124,7 @@ def test_invalid_new_report_holds_without_retry_or_legacy_fallback(original, rev
     elif defect == "dispatch":
         revision["dispatch_id"] = "another-run"
     elif defect == "head":
-        revision["published_head"] = "c" * 40
+        revision["published_head"] = revision["pinned_head"]
     elif defect == "review":
         revision["review_sha256"] = "0" * 64
     elif defect == "waiver":
@@ -154,9 +155,9 @@ def test_structured_report_is_harvested_despite_prose_in_final_message(original,
     raw = "The PR body replacement is written, which is the last step before the report.\n" + json.dumps(revision)
     result = harvest_revision(original, revision, raw=raw, structured=revision,
                               report_transport=pipeline.fixer_reports.STRUCTURED_TRANSPORT)
-    assert result["label"] == pipeline.LABEL_REVISED
+    assert result["candidate"] == revision["published_head"]
     assert result["action"] == "recheck"
-    assert revision["revision_summary"] in result["comment_body"]
+    assert revision["revision_summary"] in result["rendered_report"]
 
 
 @pytest.mark.parametrize("structured", [None, "text", ["list"]])
@@ -212,7 +213,7 @@ def test_inflight_text_dispatch_ignores_structured_output(original, revision):
     result = harvest_revision(original, revision, raw=raw, structured=revision)
     assert result["label"] == pipeline.LABEL_NEEDS_HUMAN
     assert "Missing or malformed JSON revision report" in result["validation_reason"]
-    assert harvest_revision(original, revision)["label"] == pipeline.LABEL_REVISED
+    assert harvest_revision(original, revision)["candidate"] == revision["published_head"]
 
 
 def test_held_fixer_outcome_reads_structured_report_for_structured_marker(original, revision):
@@ -232,6 +233,7 @@ def test_held_fixer_outcome_reads_structured_report_for_structured_marker(origin
 @pytest.mark.parametrize("change", ["none", "value", "stage", "unversioned"])
 def test_marker_accepts_report_transport_only_for_versioned_fixer(original, change):
     marker = dict(engine="claude", stage="fix", pr_number=7, deadline=9999999999,
+                  publication={"repo": "a/b", "remote": "origin", "branch": "fix", "tree": "a" * 40},
                   base_ref="main", base_sha="b" * 40, head_sha="a" * 40,
                   pre_label=pipeline.LABEL_CHANGES_REQUESTED, dispatch_id="fix-run", state="launching",
                   report_protocol_version=2, review_sha256=pipeline.review_reports.digest(original),
@@ -268,11 +270,11 @@ def test_no_change_round_stays_bound_and_token_quotes_cannot_select_outcome(orig
         finding["disposition"] = "no-change"
     revision["additional_context"] = "```text\nNEEDS_HUMAN_DECISION\nFIXES_PUSHED_RECHECK_NEEDED\n```"
     first = harvest_revision(original, revision, current_head="a" * 40)
-    assert first["label"] == pipeline.LABEL_REVISED
-    assert revision["additional_context"] in first["comment_body"]
+    assert first["candidate"] == revision["pinned_head"] and not first["post_comment"]
+    assert revision["additional_context"] in first["rendered_report"]
     assert first == harvest_revision(original, revision, current_head="a" * 40)
-    token, body = pipeline.latest_fixer_context([comment(first["comment_body"])], trusted_author="test-owner")
-    assert token and body == first["comment_body"]
+    token, body = pipeline.latest_fixer_context([comment(first["rendered_report"])], trusted_author="test-owner")
+    assert token and body == first["rendered_report"]
     assert pipeline.fixer_original_review([comment(original), comment(body)], body, trusted_author="test-owner") == original
 
 
@@ -289,14 +291,7 @@ def test_oversize_preserves_rendered_evidence_and_publishes_small_notice(origina
 def test_controller_markers_are_neutralized_but_fences_survive(original, revision):
     revision["additional_context"] = "```md\n<!-- pr-pipeline:review -->\n```"
     result = harvest_revision(original, revision)
-    assert "```md\n&lt;!-- pr-pipeline:review -->\n```" in result["comment_body"]
-
-
-def test_legacy_inflight_result_keeps_old_gate_and_names_missing_evidence():
-    result = pipeline.harvest_fix(result=json.dumps({"result": pipeline.SENTINEL_FIXES_PUSHED}),
-                                  pinned_head="a" * 40, current_head="b" * 40)
-    assert result["label"] == pipeline.LABEL_REVISED
-    assert "Legacy" in result["comment_body"]
+    assert "```md\n&lt;!-- pr-pipeline:review -->\n```" in result["rendered_report"]
 
 
 def test_held_fixer_outcome_requires_dispatch_binding_not_prose_tokens(original, revision):
@@ -317,6 +312,7 @@ def test_held_fixer_outcome_requires_dispatch_binding_not_prose_tokens(original,
 @pytest.mark.parametrize("defect", ["version", "snapshot", "digest"])
 def test_malformed_new_marker_cannot_select_legacy_completion(original, defect):
     marker = dict(engine="claude", stage="fix", pr_number=7, deadline=9999999999,
+                  publication={"repo": "a/b", "remote": "origin", "branch": "fix", "tree": "a" * 40},
                   base_ref="main", base_sha="b" * 40, head_sha="a" * 40,
                   pre_label=pipeline.LABEL_CHANGES_REQUESTED, dispatch_id="fix-run", state="launching",
                   report_protocol_version=2, review_sha256=pipeline.review_reports.digest(original),
@@ -335,6 +331,7 @@ def test_resultless_new_fixer_with_unproved_tree_death_cannot_requeue_code(tmp_p
     import tick
 
     marker = dict(engine="claude", stage="fix", pr_number=7, deadline=9999999999,
+                  publication={"repo": "a/b", "remote": "origin", "branch": "fix", "tree": "a" * 40},
                   base_ref="main", base_sha="b" * 40, head_sha="a" * 40,
                   pre_label=pipeline.LABEL_CHANGES_REQUESTED, dispatch_id="fix-run",
                   pid=123, pgid=123, start_time=1.0, report_protocol_version=2,
@@ -352,8 +349,8 @@ def test_resultless_new_fixer_with_unproved_tree_death_cannot_requeue_code(tmp_p
 
 @pytest.mark.parametrize("case", [
     "no-change", "unresolved", "bare", "missing", "duplicate", "oversize",
-    "head-mismatch", "legacy", "empty", "absent", "invalid-utf8", "quota", "prose", "structured-missing",
-    "inflight", "padded-type", "replaced-marker",
+    "head-mismatch", "empty", "absent", "invalid-utf8", "quota", "prose", "structured-missing",
+    "padded-type", "replaced-marker",
 ])
 def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report_repo, original, report, case):
     root, env = report_repo
@@ -362,28 +359,14 @@ def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
     wait_for_engine_result(worktree)
-    if case in {"legacy", "inflight", "replaced-marker"}:
-        # Simulate the remote update and dispatch identity of an old engine.
-        head = subprocess.check_output([env["LOOP_TEST_GIT"], "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
-        (root / "published-head").write_text(head)
-        legacy_writer_marker(worktree, pre_upgrade=case != "replaced-marker")
-    if case in {"legacy", "replaced-marker"}:
+    if case == "replaced-marker":
+        replace_writer_marker(worktree)
         marker = json.loads((worktree / "dispatch.json").read_text())
         del marker["report_protocol_version"], marker["report_transport"]
         (worktree / "dispatch.json").write_text(json.dumps(marker))
         result = json.loads((worktree / "result.json").read_text())
         result.pop("report_protocol_version", None)
         result["result"] = pipeline.SENTINEL_FIXES_PUSHED
-        (worktree / "result.json").write_text(json.dumps(result))
-    elif case == "inflight":
-        # A dispatch launched before the schema transport: its marker has no
-        # report_transport and its result holds the report as the final message.
-        marker = json.loads((worktree / "dispatch.json").read_text())
-        del marker["report_transport"]
-        (worktree / "dispatch.json").write_text(json.dumps(marker))
-        result = json.loads((worktree / "result.json").read_text())
-        result["structured_output"]["dispatch_id"] = marker["dispatch_id"]
-        result["result"] = json.dumps(result.pop("structured_output"))
         (worktree / "result.json").write_text(json.dumps(result))
     elif case == "prose":
         # The real stream wrapper kept the result event's structured_output,
@@ -401,19 +384,17 @@ def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report
     run_report_tick(root, env)
     published = json.loads((root / "reports.json").read_text())
     if case == "replaced-marker":
-        assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+        assert (root / "label").read_text() == pipeline.LABEL_FIXING
+        assert not (root / "published-head").exists()
         assert published == [original] and (worktree / "result.json").read_bytes() == source
         assert not (root / "reviewer-argv.json").exists()
         return
     assert len(published) == 2
-    if case in {"no-change", "legacy", "prose", "inflight"}:
+    if case in {"no-change", "prose"}:
         assert "re-review requested" in published[-1]
-        if case == "legacy":
-            assert "Legacy" in published[-1]
-        else:
-            assert "complete evidence " * 300 in published[-1]
-            assert "```sh\npytest -k retry\n```" in published[-1]
-            assert ("<!-- pr-pipeline:no-change " in published[-1]) is (case == "no-change")
+        assert "complete evidence " * 300 in published[-1]
+        assert "```sh\npytest -k retry\n```" in published[-1]
+        assert ("<!-- pr-pipeline:no-change " in published[-1]) is (case == "no-change")
         wait_for_artifact(worktree / "completion.json")
         run_report_tick(root, env)
         if case == "no-change":
@@ -541,7 +522,7 @@ def test_archive_move_failure_keeps_retry_counter_and_original_worktree(report_r
 
 def test_new_pushed_report_cannot_launch_rereview_without_exact_original(report_repo, original, revision):
     root, env = report_repo
-    body = harvest_revision(original, revision)["comment_body"]
+    body = harvest_revision(original, revision)["rendered_report"]
     (root / "reports.json").write_text(json.dumps([body]))
     (root / "label").write_text(pipeline.LABEL_REVISED)
     run_report_tick(root, env)
@@ -1126,11 +1107,8 @@ def test_late_authority_change_prevents_stale_fixer_publication(report_repo, ori
     assert (worktree / "dispatch.json").exists()
 
 
-@pytest.mark.parametrize("controlled", [False, True])
-def test_fixer_cli_uses_pinned_protocol_and_full_finding_snapshot(tmp_path, original, revision, controlled):
-    if controlled:
-        revision["dispatch_id"] = "fix-7-publish-123"
-    head = revision["pinned_head" if controlled else "published_head"]
+def test_fixer_cli_uses_pinned_protocol_and_full_finding_snapshot(tmp_path, original, revision):
+    head = revision["pinned_head"]
     result = tmp_path / "result.json"
     result.write_text(json.dumps({"report_protocol_version": 2, "is_error": False,
                                  "claude_exit_status": 0, "result": json.dumps(revision)}))
@@ -1147,12 +1125,9 @@ def test_fixer_cli_uses_pinned_protocol_and_full_finding_snapshot(tmp_path, orig
     decision = json.loads(proc.stdout)
     assert decision["action"] == "recheck"
     assert revision["revision_summary"] in decision["rendered_report"]
-    if controlled:
-        assert decision["candidate"] == revision["published_head"]
-        assert not decision["post_comment"] and not decision["label"]
-        assert "comment_body" not in decision
-    else:
-        assert decision["label"] == pipeline.LABEL_REVISED
+    assert decision["candidate"] == revision["published_head"]
+    assert not decision["post_comment"] and not decision["label"]
+    assert "comment_body" not in decision
 
 
 @pytest.mark.parametrize("engine", ["claude", "claude-ds", "codex"])

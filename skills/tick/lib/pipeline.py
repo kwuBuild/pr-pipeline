@@ -496,8 +496,8 @@ ESCALATION_MARKER = "<!-- pr-pipeline:escalation -->"
 # An informational notice does not answer or consume a pending fixer input.
 ITERATION_LIMIT_MARKER = "<!-- pr-pipeline:iteration-limit -->"
 
-# Compatibility budget for already-running legacy fixer dispatches only.
-# New runs use fixer_reports.AUTHOR_ALLOWANCE and the shared rendered bound.
+# Budget for the historical unversioned report parser only.
+# Fixer dispatches use fixer_reports.AUTHOR_ALLOWANCE and the shared rendered bound.
 FIX_SUMMARY_BUDGET = 3000
 
 # Slack between the budget the prompt states and the limit the excerpt is cut
@@ -684,12 +684,18 @@ class AdmissionResult:
             closed).
         in_flight_count: Number of engines currently occupying a concurrency slot.
         max_in_flight: The configured ceiling.
+        detail: Diagnostic from the marker scan, including the failing path.
     """
 
     can_dispatch: bool
     reason: str
     in_flight_count: int
     max_in_flight: int
+    detail: str = ""
+
+    @property
+    def log_reason(self) -> str:
+        return f"admission: {self.reason}" + (f": {self.detail}" if self.detail else "")
 
 
 @dataclass(frozen=True)
@@ -4080,20 +4086,17 @@ def held_completion_outcome(stage: str, result_obj: object, *, engine: str = "",
     if stage == "review":
         outcome = validate_review(result_obj, report_protocol_version=report_protocol_version)
     elif stage == "implement":
-        dispatch_id = marker.get("dispatch_id", "")
-        if "-publish-" in dispatch_id:
-            decision = decide_implementation_harvest(
-                result_obj=result_obj, pre_label=marker.get("pre_label", LABEL_AVAILABLE),
-                engine=engine, dispatch_id=dispatch_id,
-                verification_unconfigured=marker.get("verification_unconfigured") is True,
-            )
-            # Escalations may retain a rejected success token for diagnostics.
-            if decision["action"] == "create_pr":
-                return SENTINEL_IMPL_COMPLETE
-            if decision.get("sentinel") == SENTINEL_NEEDS_HUMAN_DECISION:
-                return SENTINEL_NEEDS_HUMAN_DECISION
-            return OUTCOME_UNRECOGNIZED
-        outcome = parse_implementation_result(result_obj)
+        decision = decide_implementation_harvest(
+            result_obj=result_obj, pre_label=marker.get("pre_label", LABEL_AVAILABLE),
+            engine=engine,
+            verification_unconfigured=marker.get("verification_unconfigured") is True,
+        )
+        # Escalations may retain a rejected success token for diagnostics.
+        if decision["action"] == "create_pr":
+            return SENTINEL_IMPL_COMPLETE
+        if decision.get("sentinel") == SENTINEL_NEEDS_HUMAN_DECISION:
+            return SENTINEL_NEEDS_HUMAN_DECISION
+        return OUTCOME_UNRECOGNIZED
     elif stage == "fix":
         if report_protocol_version is not None:
             report, problem = fixer_reports.parse_result(
@@ -4224,14 +4227,12 @@ def decide_implementation_harvest(
     result_obj: object,
     pre_label: str,
     verification_unconfigured: bool = False,
-    dispatch_id: str = "",
     engine: str = "claude",
 ) -> dict[str, object]:
     """Decide the outcome of a finished implementer engine.
 
-    Controlled writers identify the verified commit in their completion.
+    Implementers identify the verified commit in their completion.
     The tick must still publish that exact candidate before creating a PR.
-    Legacy writers already pushed and supplied only a sentinel.
 
     Args:
         result_obj: The parsed ``result.json`` contents (any JSON value).
@@ -4240,7 +4241,6 @@ def decide_implementation_harvest(
             directly since escalation always goes to ``ai:needs-human-decision``).
         verification_unconfigured: Whether dispatch pinned empty verification
             grants; successful completion then requires an explicit waiver.
-        dispatch_id: The marker identity selects the writer contract.
         engine: The dispatched writer route selects the required exit status.
 
     Returns:
@@ -4257,20 +4257,18 @@ def decide_implementation_harvest(
         return {"action": "escalate", "sentinel": sentinel,
                 "label": LABEL_NEEDS_HUMAN, "reason": "missing verification waiver"}
     if sentinel == SENTINEL_IMPL_COMPLETE:
-        if "-publish-" in dispatch_id:
-            if not isinstance(result_obj, dict) or not fixer_reports.writer_succeeded(result_obj, engine=engine):
-                return {"action": "escalate", "sentinel": sentinel, "label": LABEL_NEEDS_HUMAN,
-                        "reason": "Implementer engine did not complete successfully."}
-            # Accept one unambiguous completion, including for evidence-exempt
-            # changes. The PR body and a later HEAD read cannot supply this SHA.
-            lines = result_obj["result"].strip().splitlines()
-            tail = [VERIFICATION_WAIVER, sentinel] if verification_unconfigured else [sentinel]
-            head = re.fullmatch(r"Implementation head: ([0-9a-f]{40})", lines[0])
-            if not head or lines[1:] != tail:
-                return {"action": "escalate", "sentinel": sentinel, "label": LABEL_NEEDS_HUMAN,
-                        "reason": "Expected one Implementation head: <full SHA> line before completion."}
-            return {"action": "create_pr", "sentinel": sentinel, "label": "", "candidate": head[1]}
-        return {"action": "create_pr", "sentinel": sentinel, "label": ""}
+        if not isinstance(result_obj, dict) or not fixer_reports.writer_succeeded(result_obj, engine=engine):
+            return {"action": "escalate", "sentinel": sentinel, "label": LABEL_NEEDS_HUMAN,
+                    "reason": "Implementer engine did not complete successfully."}
+        # Accept one unambiguous completion, including for evidence-exempt
+        # changes. The PR body and a later HEAD read cannot supply this SHA.
+        lines = result_obj["result"].strip().splitlines()
+        tail = [VERIFICATION_WAIVER, sentinel] if verification_unconfigured else [sentinel]
+        head = re.fullmatch(r"Implementation head: ([0-9a-f]{40})", lines[0])
+        if not head or lines[1:] != tail:
+            return {"action": "escalate", "sentinel": sentinel, "label": LABEL_NEEDS_HUMAN,
+                    "reason": "Expected one Implementation head: <full SHA> line before completion."}
+        return {"action": "create_pr", "sentinel": sentinel, "label": "", "candidate": head[1]}
     if sentinel is None:
         transient = _transient_engine_result_decision(result_obj, pre_label)
         if transient is not None:
@@ -5029,31 +5027,18 @@ def decide_fix_harvest(
 ) -> dict[str, object]:
     """Decide the outcome of a finished fixer engine.
 
-    Versioned dispatches validate the complete report and dedicated outcome via
-    ``fixer_reports``. The remaining path preserves legacy completion gates.
-    A legacy fixer emits a sentinel token literally in ``result.json`` and
-    harvest decides: ``recheck`` (fixes committed and pushed,
-    ready for re-review at ``ai:revised``) or ``escalate`` (blocked, missing
-    sentinel, or unparseable output → ``ai:needs-human-decision``).
+    Fixer markers require a versioned report. ``fixer_reports`` validates
+    the outcome and binds it to the dispatch and original review. Like
+    ``create_pr``, a ``recheck`` carries a candidate with no label or comment
+    to post. The controller must verify that candidate before publishing
+    the rendered report and requesting review.
 
-    Like ``create_pr``, a controlled ``recheck`` carries a candidate. The
-    controller must verify it before using the rendered report or labeling
-    the PR. Only older dispatches can rely on head movement alone.
+    A no-change report must justify each finding and preserve the pinned
+    head. Its dispatch token distinguishes the next review round while
+    remaining stable across retries.
 
-    ``NO_CHANGES`` is a separate claim: every reported finding must carry a
-    reasoned no-change decision, with an unchanged pinned head, dispatch
-    identity, and original review fingerprint. Its published token makes the
-    next review a distinct round,
-    while retries of this fixer result retain the same token.
-
-    A candidate has an empty label and no comment to post. After confirmation,
-    tick uses its validated ``rendered_report`` as the comment. For a terminal result
-    the harvest records the run on the PR before flipping the label, so the
-    pushed head, the bounded engine report, and (on an escalation) the reason
-    are auditable from GitHub. Versioned fixers also retain their full
-    evidence locally. The transient ``retry`` outcome posts nothing — it
-    reverts to ``pre_label`` for re-dispatch, so there is no outcome to record
-    yet.
+    The unversioned parser remains available for historical reports.
+    No valid fixer marker can select it.
 
     Args:
         result_obj: The parsed ``result.json`` contents (any JSON value).
@@ -5061,21 +5046,12 @@ def decide_fix_harvest(
             informational — escalation always goes to
             ``ai:needs-human-decision``.
         engine: The dispatched writer route selects the required exit status.
-        pinned_head: The PR head SHA recorded in ``dispatch.json`` at fixer
-            dispatch. Empty disables the push check (markers that predate
-            it, or a caller without marker provenance).
-        current_head: The PR's live head SHA point-read at harvest; empty
-            disables the push check.
-        body_revision: The state the controller reached on the fixer's
-            replacement PR body (see ``tick._fixer_body_revision``). A
-            publishable revision is reported as applied only on ``recheck``:
-            the other outcomes did not necessarily push the head the
-            replacement describes, so the caller leaves the body alone and the
-            comment says so.
-        dispatch_id: Fixer marker identity; required on the no-change path
-            so duplicate publication cannot mint another review round.
-        review_sha256: SHA-256 of the original review handed to the fixer;
-            required on the no-change path so re-review can check coverage.
+        pinned_head: The PR head SHA recorded at fixer dispatch.
+        current_head: The PR's live head SHA at harvest.
+        body_revision: The state of the proposed PR body replacement.
+            Only a confirmed ``recheck`` permits an edit.
+        dispatch_id: Fixer marker identity used to bind the report and round.
+        review_sha256: SHA-256 of the original review handed to the fixer.
         verification_unconfigured: Whether dispatch pinned empty verification
             grants; successful completion then requires an explicit waiver.
 
@@ -5186,10 +5162,9 @@ def _decide_fixer_report(
     report, problem = fixer_reports.parse_result(
         result_obj, report_protocol_version, report_transport, engine=engine,
     )
-    controlled = "-publish-" in dispatch_id
     # A proposal can describe the next commit. An escalation must describe
     # the actual PR, even if the writer supplied a different commit.
-    candidate = (report["published_head"] if controlled and report and report["outcome"] == fixer_reports.PUSHED
+    candidate = (report["published_head"] if report and report["outcome"] == fixer_reports.PUSHED
                  else current_head)
     if report:
         problem = fixer_reports.binding_problem(
@@ -5222,7 +5197,7 @@ def _decide_fixer_report(
         escalation_reason=problem or ("The fixer requests a human decision; see its complete explanation." if not recheck else ""),
         body_revision=body_revision if recheck else ("not-applied" if body_revision == "ready" else body_revision),
         no_change_round=dispatch_digest if recheck and sentinel == SENTINEL_NO_CHANGES else "",
-        changed_round=dispatch_digest if controlled and recheck and sentinel == SENTINEL_FIXES_PUSHED else "",
+        changed_round=dispatch_digest if recheck and sentinel == SENTINEL_FIXES_PUSHED else "",
         review_sha256=review_sha256,
         approved_input_sha256=approved_input_sha256,
     )
@@ -5244,7 +5219,7 @@ def _decide_fixer_report(
         )
     else:
         body = rendered
-    if action == "recheck" and controlled:
+    if action == "recheck":
         return {"action": action, "candidate": candidate, "sentinel": sentinel,
                 "label": "", "post_comment": False, "rendered_report": rendered}
     decision = {"action": action, "label": label, "sentinel": sentinel, "post_comment": True,
@@ -5470,14 +5445,15 @@ def valid_marker(
       guard to the merge-base fallback);
     - ``fix_round`` preserves a fixer's round identity on a *review* marker
       only. Changed revisions prefix the SHA-256 token with ``changed:``;
-    - ``review_sha256``, when present, is a lowercase SHA-256 fingerprint on a
-      *fix* marker only, binding the originating review for coverage checks;
+    - only writers carry ``publication``, required for both stages. Fixers also require
+      a versioned report and the original review handoff;
+    - ``review_sha256`` is required only on *fix* markers and must match the
+      lowercase SHA-256 fingerprint of the original review in the handoff;
     - ``stall_seconds`` (at least 1) and ``stall_startup_grace_seconds`` (at
       least 0), when present, are integers on any stage's marker — the stall
       limits that engine was dispatched under;
-    - ``pre_label`` is one of the real pre-dispatch labels (``ai:implemented`` /
-      ``ai:revised``) — never an arbitrary or terminal label, which reconciliation
-      would otherwise revert to;
+    - ``pre_label`` belongs to ``_VALID_PRE_LABELS_BY_STAGE`` for this stage
+      so reconciliation cannot revert to an arbitrary or terminal label;
     - ``deadline`` is a *finite* number (a string deadline would crash
       ``classify-dispatch``; ``json.loads`` also accepts ``NaN``/``Infinity``, and a
       ``NaN`` deadline makes ``now > deadline`` always false so a live engine could
@@ -5543,14 +5519,12 @@ def valid_marker_observation(
         if not isinstance(value, str) or not value:
             return False
 
-    # New dispatch identities cannot lose their contract and become legacy.
-    publication = obj.get("publication")
-    controlled = isinstance(dispatch_id, str) and "-publish-" in dispatch_id
-    if controlled != ("publication" in obj):
+    writer = stage in {"implement", "fix"}
+    if writer != ("publication" in obj):
         return False
-    if controlled and (
-        stage not in {"implement", "fix"}
-        or (stage == "fix" and "report_protocol_version" not in obj)
+    publication = obj.get("publication")
+    if writer and (
+        (stage == "fix" and "report_protocol_version" not in obj)
         or not isinstance(publication, dict)
         or set(publication) != {"repo", "remote", "branch", "tree"}
         or not all(isinstance(value, str) and value for value in publication.values())
@@ -6073,13 +6047,11 @@ def harvest_implementation(
     pre_label: str = LABEL_AVAILABLE,
     verification_unconfigured: bool = False,
     engine: str = "claude",
-    dispatch_id: str = "",
 ) -> HarvestResult:
     """Decide the outcome of a finished implementer engine.
 
     Args:
         result: JSON string of ``result.json`` contents.
-        dispatch_id: The implementer dispatch identity from the marker.
         pre_label: The issue's label before dispatch.
         verification_unconfigured: Whether dispatch pinned empty verification
             grants; successful completion then requires an explicit waiver.
@@ -6087,19 +6059,15 @@ def harvest_implementation(
     Returns:
         A HarvestResult with ``action``, ``label``, and ``sentinel`` keys.
     """
-    if "-publish-" in dispatch_id:
-        try:
-            result_obj = review_reports.loads(result)
-        except (ValueError, TypeError, RecursionError):
-            return {"action": "escalate", "sentinel": None, "label": LABEL_NEEDS_HUMAN,
-                    "reason": "Malformed implementation result or duplicate JSON field."}
-    else:
-        result_obj = _load_json_string(result, None)
+    try:
+        result_obj = review_reports.loads(result)
+    except (ValueError, TypeError, RecursionError):
+        return {"action": "escalate", "sentinel": None, "label": LABEL_NEEDS_HUMAN,
+                "reason": "Malformed implementation result or duplicate JSON field."}
     if not valid_write_transport(result_obj, engine):
         result_obj = None
     decision = decide_implementation_harvest(
         result_obj=result_obj, engine=engine,
-        dispatch_id=dispatch_id,
         verification_unconfigured=verification_unconfigured,
         pre_label=pre_label,
     )
@@ -6128,14 +6096,11 @@ def harvest_fix(
     Args:
         result: JSON string of ``result.json`` contents.
         pre_label: The PR's label before dispatch.
-        pinned_head: The PR head SHA recorded at fixer dispatch; with
-            ``current_head``, gates the ``FIXES_PUSHED`` claim (empty
-            disables the push check).
-        current_head: The PR's live head SHA at harvest (empty disables the
-            push check).
+        pinned_head: The PR head SHA recorded at fixer dispatch.
+        current_head: The PR's live head SHA at harvest.
         body_revision: The state the controller reached on the fixer's
             replacement PR body; empty when it offered none.
-        dispatch_id: Fixer marker identity required for no-change completion.
+        dispatch_id: Fixer marker identity required for report validation.
         review_sha256: Original review fingerprint pinned at fixer dispatch.
         verification_unconfigured: Whether dispatch pinned empty verification
             grants; successful completion then requires an explicit waiver.
@@ -6408,7 +6373,6 @@ def _cmd_harvest_implementation(args: argparse.Namespace) -> int:
     result_raw = _read_file(args.result)
     decision = harvest_implementation(
         result=result_raw, engine=args.engine,
-        dispatch_id=args.dispatch_id,
         verification_unconfigured=args.verification_unconfigured,
         pre_label=args.pre_label,
     )
@@ -7170,7 +7134,6 @@ def main(argv: list[str] | None = None) -> int:
     p_harvest_impl.add_argument("--result", required=True, help="Path to result.json")
     p_harvest_impl.add_argument("--engine", choices=ENGINE_ROUTES, default="claude",
                                 help="Writer route from dispatch.json")
-    p_harvest_impl.add_argument("--dispatch-id", default="", help="Implementer dispatch identity")
     p_harvest_impl.add_argument("--verification-unconfigured", action="store_true")
     p_harvest_impl.add_argument(
         "--pre-label",

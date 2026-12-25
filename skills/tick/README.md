@@ -1811,8 +1811,8 @@ for configuration checks, push authority and setup evidence.
 
 ### Revision commits and review scope
 
-New implementations and changed fixes publish one current commit. GitHub's
-default squash preview then uses its subject and body. Reviewers assess the
+The controller publishes one current commit for each implementation or changed
+fix. GitHub's default squash preview then uses its subject and body. Reviewers assess the
 entire current diff, including the complete PR after a base advance. The owner
 alone merges. There is no append-only setting.
 
@@ -1849,7 +1849,7 @@ alone merges. There is no append-only setting.
 
 #### Implementer completion
 
-For a new implementation, the writer returns only these lines on success.
+On success, the implementer returns only these lines.
 Replace `<SHA>` with the full lowercase 40-character result of
 `git rev-parse HEAD`. If dispatch pinned `verification_unconfigured=true`,
 insert `VERIFICATION_UNCONFIGURED_WAIVER` between the two lines.
@@ -1860,8 +1860,8 @@ IMPLEMENTATION_COMPLETE
 ```
 
 Harvest requires a successful writer exit and this exact completion even
-when the change qualifies for an evidence exemption. For these dispatches,
-duplicate fields in the terminal stream event or `result.json` invalidate
+when the change qualifies for an evidence exemption. Duplicate fields in
+the terminal stream event or `result.json` invalidate
 the completion, even if the last `result` names a valid commit. A malformed
 final event cannot restore an earlier segment's success. Harvest compares the SHA
 with local HEAD and any prepared or published receipt on every attempt.
@@ -1869,8 +1869,8 @@ Missing or conflicting evidence of the candidate requires an owner decision.
 The PR body's `Proved at:` line describes the checks for reviewers. It
 cannot select a commit for publication.
 
-The dispatch marker selects the exit proof for both controlled implementations
-and versioned fixer reports. Claude and Claude-DS require a zero
+The dispatch marker selects the exit proof for implementers and fixers.
+Claude and Claude-DS require a zero
 `claude_exit_status`. Their results can omit `engine`. An explicit engine must
 match the dispatch. Codex requires `engine="codex"`, a completed turn and a
 zero `engine_exit_status`. All three routes require `is_error=false`.
@@ -1934,10 +1934,13 @@ Git can also exit successfully when the ref is already up to date. That
 result supplies no creation evidence. The controller checks the remote
 head before recording `published` and confirms the open PR before review.
 
-Both writers keep their pre-upgrade contract only when the controller can
-confirm that no dispatch record exists for that stage and item. A conflicting
-record blocks handoff and requires an owner decision. An existing hold stays
-in place and the controller reports the conflicting result as `unrecognized`.
+Every implementer and fixer marker must include `publication` with the
+repository, remote, branch and tree. The dispatch ID identifies the run.
+Its spelling has no effect on publication. A missing field invalidates the
+marker. The tick cannot publish that result and blocks new dispatches in
+the checkout. The [admission diagnostic](DEBUG.md#admission-errors) identifies
+the file to inspect.
+
 Before using either writer's result, harvest checks that `dispatch.json`
 still matches the marker validated during reconciliation. If the marker is
 missing, unreadable, invalid or changed, harvest retains the evidence.
@@ -1970,7 +1973,7 @@ match that passes the open PR, repository, branch, base and head checks.
 No match or multiple matches require an owner decision. This can stop a
 request that never reached GitHub, but avoids creating a replacement PR.
 
-For a controlled handoff, the final PR confirmation must show the expected
+The final PR confirmation must show the expected
 workflow labels. A new PR starts with none. On recovery, harvest compares the
 labels with those observed when it found the PR and checked its notices.
 If they change, harvest retains the issue and result for reconciliation.
@@ -1988,9 +1991,7 @@ owner must determine who created the branch. The controller does not grant
 managed ownership in that case. A published update cannot push
 again. A different head or malformed receipt cannot authorize review.
 Inspect the owner-decision comment and retained evidence
-before redispatching. Dispatches already in flight at upgrade keep their
-original engine permissions and completion checks. They cannot acquire
-controller rewrite authority retroactively.
+before redispatching.
 
 ##### Delayed fixer confirmation
 
@@ -2253,8 +2254,7 @@ endings. Leading controller notices follow the
 Implementation publication also adds a visible **Implementation evidence
 missing** notice when Test coverage has neither the required definition-of-done
 fields nor the explicit Scope exemption. This applies to authored reports,
-generated placeholders, and rediscovered PRs, including legacy handoffs without
-a retained metadata decision. The
+generated placeholders, and rediscovered PRs. The
 [shared report contract](lib/prompts/pr-body-contract.md) defines the accepted
 evidence forms and notice refresh rules. Retry uses the current live body and
 preserves its title, authored content, and workflow labels. A failed or stale
@@ -2295,11 +2295,11 @@ that happens to match:
 | Stamp | A file missing this run's dispatch stamp or head stamp on the first two lines. The staged PR can already contain a file from an earlier run. |
 | Provenance | A marker with no `pr_body` block (written before this path existed, or a PR whose body pinned no closure), or a live body the harvest could not read. Judging such a candidate on its content would report a perfectly good body as malformed. |
 | Truncation | A replacement when the marker records `pr_body.truncated: true`. An older dispatch could supply only a prefix, so a replacement could discard the unseen tail. |
-| Head | A head stamp that is not the PR's live head at harvest. A body written for an intermediate commit describes work that is no longer the tip. |
+| Head | A head stamp that differs from local HEAD. The controller must verify that same commit before editing the PR. |
 | Closures | A body with conflicting primary authority, or whose full set of closing directives (`closes`/`fixes`/`resolves` anywhere in the body, cross-repo and URL forms included) differs from the set pinned at dispatch after supplying a missing primary reference. The controller can prepend the pinned issue with a marked explanation when formatting omits or hides the primary line. Merging acts on every one of them, so a swap, a drop, or an addition changes what the PR does. Read from the body rather than from `closingIssuesReferences`, which GitHub leaves empty for a PR based on a non-default branch. |
 | Presentation | Apply the shared PR report contract. Missing non-control sections add a notice; optional context and custom subsections survive. An empty candidate remains invalid. |
 | Conflict | A live body that no longer matches the digest dispatch recorded — somebody edited it while the fixer ran. A live body that already *equals* the candidate is this run's own landed write, not a conflict, so a retry re-applies it harmlessly. |
-| Outcome | Any result other than `recheck`. An escalated or requeued run may not have pushed the head the replacement describes. |
+| Outcome | Any result other than `recheck`. Only a confirmed revision can authorize a replacement. |
 
 Those gates all read state the harvest captured earlier in the tick. Immediately
 before `gh pr edit`, one more read re-establishes authority against GitHub as it
@@ -2336,13 +2336,13 @@ at all.
 
 ### Transient quota and limit results
 
-Implementer and legacy fixer results without a valid completion sentinel are classified
+Implementer results without a valid completion sentinel are classified
 as transient when the provider reports status 429, a known rate-limit subtype, or
 a known session/usage/quota-limit message. A valid success or
 `NEEDS_HUMAN_DECISION` sentinel remains authoritative even if the surrounding text
 mentions a limit.
 
-A versioned fixer report has no retry path, so a failed fixer run that names a
+A fixer report has no retry path, so a failed fixer run that names a
 provider limit escalates its PR to `ai:needs-human-decision`. The limit still
 applies to queued work: harvest persists the same provider cooldown before its
 late hold and head check, the evidence archive and the terminal transition, and
@@ -2397,7 +2397,7 @@ Only tool names and command strings are included from denial records.
 
 ### Complete fixer reports
 
-New fixer dispatches pin `report_protocol_version=2`, the exact originating
+Fixer dispatches pin `report_protocol_version=2`, the exact originating
 review digest, and the immutable qualified finding references from the reviewer
 report. The shared authenticated-comment reader and legacy-review adapter select
 that review. Ambiguous historical finding boundaries take a human hold before
@@ -2514,11 +2514,6 @@ edit without repeating the review or its comment.
 
 After a report-failure hold, use the existing operator recovery workflow.
 The controller does not launch a report-repair engine.
-
-Only already-running dispatches without a protocol version use legacy sentinel
-and no-change validation. Their comments include a visible legacy-evidence note;
-the old 3,000-character summary and bounded sanitized excerpt remain compatibility
-behavior. A malformed new result can never select that fallback.
 
 ### Comment trust and incomplete history
 

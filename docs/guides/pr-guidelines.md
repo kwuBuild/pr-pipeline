@@ -36,10 +36,10 @@ Stop if the head moved, policy forbids the update or Git rejects the lease.
 Never reset the expectation to a newer SHA. Confirm the published commit and
 sole parent. Retain the revision explanation in the discussion.
 
-Dispatched writers follow their original publication contract. For new
-dispatches, the writer identifies the verified commit in its completion
-and the [controller](../../skills/tick/README.md#revision-commits-and-review-scope)
-publishes it. The owner can [adopt an existing PR](../../skills/tick/README.md#rewrite-authority-and-recovery)
+Dispatched writers commit locally and identify the verified commit in their
+completion. The [controller](../../skills/tick/README.md#revision-commits-and-review-scope)
+checks and pushes it. A no-change fix leaves the original head in place.
+The owner can [adopt an existing PR](../../skills/tick/README.md#rewrite-authority-and-recovery)
 before the first pipeline fix. A message-only fix also requires a full review.
 Each review round assesses
 the complete current PR under the [review scope](../reference/reviewer-report-contract.md#review-scope),

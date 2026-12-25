@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 import tick
+from conftest import writer_fields
 
 
 @pytest.fixture
@@ -69,6 +70,7 @@ def test_snapshot_matches_harvest_and_text(tmp_path, marker, monkeypatch, stage,
     monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: live_start)
     monkeypatch.setattr(tick.process_control, "pid_is_alive", lambda pid: pid_alive)
     monkeypatch.setattr(tick.process_control, "pgid_is_alive", lambda pid: group_alive)
+    marker.update(writer_fields(stage))
     marker.update(stage=stage, pre_label={"implement": "ai:available", "fix": "ai:changes-requested",
                                           "review": "ai:implemented"}[stage])
     worktree = tmp_path / ("issue-7" if stage == "implement" else "pr-7")
@@ -187,6 +189,7 @@ def test_dangling_marker_and_loop_record_are_identifiable_read_failures(tmp_path
 def test_dangling_nested_artifacts_do_not_establish_startup_silence(tmp_path, marker, monkeypatch, stage):
     monkeypatch.setattr(tick.time, "time", lambda: 1300)
     monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
+    marker.update(writer_fields(stage))
     marker.update(stage=stage, pre_label={"review": "ai:implemented", "fix": "ai:changes-requested",
                                           "implement": "ai:available"}[stage])
     path = tmp_path / ("issue-7" if stage == "implement" else "pr-7")
@@ -227,7 +230,7 @@ def test_snapshot_exposes_failed_artifact_reads_without_changing_harvest(
     monkeypatch.setattr(tick.time, "time", lambda: 1300)
     monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
     if path == "result.json":
-        marker.update(stage="fix", pre_label="ai:changes-requested")
+        marker.update(stage="fix", pre_label="ai:changes-requested", **writer_fields("fix"))
     else:
         write_capture_envelope(worktree, marker)
     result = tick._stage_result_file(marker["stage"])

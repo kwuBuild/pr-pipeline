@@ -23,7 +23,7 @@ the complete change. Reviewers use the PR discussion for the revision history.
 4. A no-change response creates no commit and makes no push. Explain the
    decision and verification on the PR. Only the owner can merge.
 
-A dispatched writer follows its original dispatch contract. For new work the
+A dispatched writer commits locally. The
 [controller publishes the commit](../../skills/tick/README.md#revision-commits-and-review-scope).
 
 ## Commit Subject Format

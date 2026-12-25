@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 import tick
+from conftest import writer_fields
 
 
 @pytest.fixture
@@ -43,6 +44,7 @@ def test_unconfirmed_escalation_notifies_before_a_landed_hold(terminal_watch, co
     entity = "issue" if config.stage == "implement" else "pr"
     marker = wt_dir / "dispatch.json"
     marker.write_text(json.dumps({
+        **writer_fields(config.stage, "agent/issue-42" if entity == "issue" else "fix"),
         "engine": "codex" if config.stage == "review" else "claude",
         "stage": config.stage, "pr_number": 42,
         "deadline": 1000.0, "base_ref": "main", "base_sha": "b1",
