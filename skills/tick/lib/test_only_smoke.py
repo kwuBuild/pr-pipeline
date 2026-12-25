@@ -18,14 +18,16 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pipeline
 import pytest
 
 from conftest import PICKUP_SHIM
+from test_review_reports import install_reviewer_shim, report, report_repo  # noqa: F401
 from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM
-from test_smoke_loop import write_peer
+from test_smoke_loop import cadence_lines, loop_repo, scope_item, wait_for, write_peer  # noqa: F401
 
 
 TICK_SH = str(Path(__file__).parents[1] / "tick.sh")
@@ -73,6 +75,210 @@ def only_repo(tmp_path):
             os.killpg(json.loads(marker.read_text())["pid"], signal.SIGKILL)
         except (ProcessLookupError, KeyError, ValueError, PermissionError):
             pass
+
+
+@pytest.fixture
+def operator(only_repo):
+    repo, env = only_repo
+    return repo, env, install_launcher(repo, env)
+
+
+def test_enqueue_wakes_sleeping_loop_and_preserves_workers_and_order(operator):
+    repo, env, launcher = operator
+    write_items(repo, {
+        "issue:5": ["ai:available"], "issue:6": ["ai:available"],
+        "pr:7": ["ai:implemented", "ai:needs-human-decision"],
+        "issue:8": ["ai:proposed", "ai:available"],
+    })
+    root = repo / ".claude/worktrees"
+    record = root / ".tick-state/loop.json"
+    marker = root / "issue-5/dispatch.json"
+    with native_loop(repo, env, launcher) as (loop, stderr):
+        wait_for(lambda: cadence_lines(stderr), loop, stderr, timeout=60)
+        original = json.loads(record.read_text())
+        worker = json.loads(marker.read_text())
+        assert original["pid"] == loop.pid
+        assert original["scope"]["targets"] == ["#5"]
+        assert "stop=false" in cadence_lines(stderr)[0]
+        linked = repo.parent / "linked checkout"
+        subprocess.run(["git", "worktree", "add", "--detach", linked, "HEAD"],
+                       cwd=repo, env=env, check=True, capture_output=True)
+        result = enqueue(linked, env, launcher, "#6, pr:7, #06, #5, #8")
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [
+            "#6 added to the running loop", "pr:7 added to the running loop",
+            "#6 already queued", "#5 already implementing", "#8 added to the running loop",
+        ]
+        targets = ["#5", "#6", "pr:7", "#8"]
+        assert json.loads(record.read_text()) == {
+            **original, "scope": {"mode": "only", "targets": targets},
+        }
+        wait_for(lambda: len(cadence_lines(stderr)) >= 2, loop, stderr, timeout=60)
+        assert loop.poll() is None
+        assert json.loads(marker.read_text()) == worker
+        os.kill(worker["pid"], 0)
+        assert items(repo)["issue:6"] == ["ai:available"]
+        assert any(e["action"] == "only_scope_resolved" and
+                   e["details"] == {"only": targets, "scope": targets} for e in log_entries(repo))
+
+        # Completion frees the only slot. The next eligible addition runs
+        # through normal dispatch and harvest before the extended list stops.
+        (repo / "engine-exit").touch()
+        wait_for(lambda: len(cadence_lines(stderr)) >= 3, loop, stderr, timeout=60)
+        assert items(repo)["issue:8"] == ["ai:proposed", "ai:available"]
+        write_items(repo, {**items(repo), "issue:8": ["ai:needs-human-decision"]})
+        assert loop.wait(timeout=60) == 0, stderr.read_text()
+        assert not record.exists()
+        assert items(repo) == {
+            "issue:5": ["ai:needs-human-decision"], "issue:6": ["ai:needs-human-decision"],
+            "pr:7": ["ai:implemented", "ai:needs-human-decision"],
+            "issue:8": ["ai:needs-human-decision"],
+        }
+        assert [c[3] for c in calls(repo) if c[1:3] == ["issue", "edit"]
+                and c[5] == "ai:implementing"] == ["5", "6"]
+        engines = [c for c in calls(repo) if c[0] == "claude"]
+        assert [c[c.index("--model") + 1] for c in engines] == ["sonnet", "sonnet"]
+        stops = [e for e in log_entries(repo) if e["action"] == "loop_only_stop"]
+        assert len(stops) == 1 and "--only #5,#6,pr:7,#8:" in stops[0]["reason"]
+        assert not (repo / "unexpected").exists()
+
+
+def test_concurrent_enqueue_racing_the_final_tick_extends_scope_once(operator):
+    repo, env, launcher = operator
+    write_items(repo, {"issue:5": ["ai:ready-for-human"], "issue:6": ["ai:available"],
+                       "pr:7": ["ai:needs-human-decision"], "issue:8": ["ai:ready-for-human"]})
+    pause = repo / "pause-startup"
+    pause.touch()
+    state = repo / ".claude/worktrees/.tick-state"
+    clients = []
+    with native_loop(repo, env, launcher, clients) as (loop, stderr):
+        wait_for_file(repo / "paused")
+        # Freeze the watcher as well, so each wake proves submission before
+        # the controller can finish its otherwise terminal first tick.
+        loop.send_signal(signal.SIGSTOP)
+        invalid = enqueue(repo, env, launcher, "#9,")
+        assert invalid.returncode and "empty element" in invalid.stderr
+        assert not (state / "wake-request").exists()
+        for request in ("#6,pr:7", "pr:7,#8"):
+            client = subprocess.Popen([launcher, "enqueue", request], cwd=repo, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            clients.append(client)
+            wait_for_file(state / "wake-request", timeout=10)
+            (state / "wake-request").unlink()
+        pause.unlink()
+        loop.send_signal(signal.SIGCONT)
+        receipts = [client.communicate(timeout=45) for client in clients]
+        assert all(client.returncode == 0 for client in clients), receipts
+        assert [out.splitlines() for out, _ in receipts] == [
+            ["#6 added to the running loop", "pr:7 added to the running loop"],
+            ["pr:7 already queued", "#8 added to the running loop"],
+        ]
+        wait_for(lambda: len(cadence_lines(stderr)) >= 2, loop, stderr, timeout=60)
+        wait_for_file(repo / "engine-started")
+        assert json.loads((state / "loop.json").read_text())["scope"]["targets"] == [
+            "#5", "#6", "pr:7", "#8",
+        ]
+        (repo / "engine-exit").touch()
+        assert loop.wait(timeout=60) == 0, stderr.read_text()
+        assert ["stop=true" in line for line in cadence_lines(stderr)] == [False, False, True]
+        assert len([e for e in log_entries(repo) if e["action"] == "loop_only_stop"]) == 1
+        assert len([c for c in calls(repo) if c[0] == "claude"]) == 1
+
+
+def test_enqueue_issue_and_closing_pr_reaches_one_review_then_fix(report_repo, report):
+    repo, env = report_repo
+    launcher = install_launcher(repo, env)
+    install_reviewer_shim(repo, env, report)
+    env["LOOP_TEST_STAGE"] = "fix"
+    write_peer(Path(env["PATH"].split(os.pathsep)[0]) / "claude", ENGINE_SHIM)
+    (repo / "label").write_text("ai:implemented")
+    targets = repo / "target-items.json"
+    targets.write_text(json.dumps({
+        "issue:5": dict(scope_item(5), closedByPullRequestsReferences=[]),
+        "issue:6": dict(scope_item(6), closedByPullRequestsReferences=[{
+            "number": 7, "id": "PR_7", "url": "https://github.com/example/loop/pull/7",
+            "repository": {"owner": {"login": "example"}, "name": "loop"},
+        }]),
+    }))
+    with native_loop(repo, env, launcher) as (loop, stderr):
+        wait_for(lambda: cadence_lines(stderr), loop, stderr, 60)
+        data = json.loads(targets.read_text())
+        data["issue:5"]["state"] = "CLOSED"
+        targets.write_text(json.dumps(data))
+        result = enqueue(repo, env, launcher, "#6,pr:7")
+        assert result.returncode == 0, result.stderr
+        wait_for(lambda: (repo / "engine-started").exists()
+                 and (repo / "label").read_text() == "ai:fixing", loop, stderr, 90)
+        (repo / "engine-exit").touch()
+        assert loop.wait(timeout=90) == 0, stderr.read_text()
+        assert (repo / "label").read_text() == "ai:needs-human-decision"
+        launches = [(e["stage"], e["pr"]) for e in log_entries(repo) if e["action"] == "launch"]
+        assert sorted(launches) == [("fix", 7), ("review", 7)]
+        assert "--only #5,#6,pr:7:" in cadence_lines(stderr)[-1]
+        assert "stop=true" in cadence_lines(stderr)[-1]
+
+
+def test_killed_controller_cannot_pass_a_pending_request_to_the_next_loop(operator):
+    repo, env, launcher = operator
+    write_items(repo, {"issue:5": ["ai:ready-for-human"], "issue:6": ["ai:available"]})
+    pause = repo / "pause-startup"
+    pause.touch()
+    state = repo / ".claude/worktrees/.tick-state"
+    argv = [launcher, "tick", "--loop", "--only", "#5"]
+    clients = []
+    with native_loop(repo, env, launcher, clients) as (loop, stderr):
+        wait_for_file(repo / "paused")
+        client = subprocess.Popen([launcher, "enqueue", "#6"], cwd=repo, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        clients.append(client)
+        wait_for(lambda: list(state.glob("enqueue-*/request")), loop, stderr, 10)
+        client.send_signal(signal.SIGSTOP)
+        loop.kill()
+        loop.wait()
+        pause.unlink()
+        # Leave the client and its pending request in place over a restart.
+        again = subprocess.run(argv, cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+        assert again.returncode == 0, again.stderr
+        assert list(state.glob("enqueue-*/request"))
+        assert "stop=true" in again.stderr and items(repo)["issue:6"] == ["ai:available"]
+        client.send_signal(signal.SIGCONT)
+        stdout, stderr = client.communicate(timeout=10)
+        assert client.returncode == 2 and "unconfirmed" in stderr and not stdout
+        assert not list(state.glob("enqueue-*"))
+
+
+def test_enqueue_refuses_missing_or_malformed_record_without_starting_a_tick(operator):
+    repo, env, launcher = operator
+    root = repo / ".claude/worktrees"
+    result = enqueue(repo, env, launcher, "#6")
+    assert result.returncode != 0 and "no live" in result.stderr
+    assert not root.exists()
+    state = root / ".tick-state"
+    state.mkdir(parents=True)
+    (state / "loop.json").write_text("{")
+    result = enqueue(repo, env, launcher, "#6")
+    assert result.returncode != 0 and "record_malformed" in result.stderr
+    assert list(state.iterdir()) == [state / "loop.json"]
+    assert not calls(repo)
+
+
+@pytest.mark.parametrize("args,reason", [
+    (["--only", "#5"], "no live"), (["--loop"], "full"), (["--loop", "#5"], "positional"),
+])
+def test_enqueue_refuses_other_running_modes(operator, args, reason):
+    repo, env, launcher = operator
+    write_items(repo, {"issue:5": ["ai:ready-for-human"]})
+    (repo / "pause-startup").touch()
+    with subprocess.Popen([launcher, "tick", *args], cwd=repo, env=env) as loop:
+        try:
+            wait_for_file(repo / "paused")
+            result = enqueue(repo, env, launcher, "#6")
+            assert result.returncode != 0 and reason in result.stderr and "--loop" in result.stderr
+            assert not (repo / ".claude/worktrees/.tick-state/wake-request").exists()
+            assert not [c for c in calls(repo) if c[2:3] in (["edit"], ["comment"])]
+        finally:
+            loop.kill()
+            (repo / "pause-startup").unlink()
 
 
 def test_full_tick_harvests_unlisted_engine_at_capacity_then_dispatches_listed(only_repo):
@@ -400,6 +606,36 @@ def test_startup_failure_banner_names_the_requested_list(only_repo):
 # --- Helpers ---
 
 
+@contextmanager
+def native_loop(repo, env, launcher, clients=()):
+    stderr = repo / "loop.stderr"
+    with stderr.open("w") as log:
+        loop = subprocess.Popen([launcher, "tick", "--loop", "--only", "#5", "--impl-model", "sonnet"],
+                                cwd=repo, env=env, stdout=log, stderr=log)
+    try:
+        yield loop, stderr
+    finally:
+        (repo / "pause-startup").unlink(missing_ok=True)
+        (repo / "engine-exit").touch()
+        for proc in (loop, *clients):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def install_launcher(repo, env):
+    install = Path(__file__).resolve().parents[3]
+    env["PR_PIPELINE_HOME"] = str(install)
+    subprocess.run(["bash", install / "skills/tick/install-launcher.sh"],
+                   cwd=repo, env=env, check=True, capture_output=True)
+    return Path(env["HOME"]) / ".claude/pr-pipeline/bin/pr-pipeline"
+
+
+def enqueue(repo, env, launcher, *args):
+    return subprocess.run([launcher, "enqueue", *args], cwd=repo, env=env,
+                          capture_output=True, text=True, timeout=45)
+
+
 def mark(repo, env):
     result = subprocess.run(["bash", EVENTS_SH, "--mark"], cwd=repo, env=env,
                             capture_output=True, text=True, timeout=30)
@@ -481,6 +717,11 @@ result = None
 if a == ["--version"]:
     print("gh version 2.75.0"); sys.exit(0)
 elif a[0] == "api" and "/labels?" in a[1]:
+    if (root / "pause-startup").exists():
+        import time
+        (root / "paused").touch()
+        while (root / "pause-startup").exists():
+            time.sleep(0.02)
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]
 elif a[:2] == ["api", "graphql"] and any("subIssues(" in arg for arg in a):
     variables = dict(arg.split("=", 1) for arg in a if "=" in arg)

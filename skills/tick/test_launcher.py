@@ -142,6 +142,22 @@ def test_tick_sh_forwards_its_arguments_to_tick_py(tmp_path: Path) -> None:
     ]
 
 
+def test_enqueue_forwards_one_ordered_list_to_tick_py(tmp_path: Path) -> None:
+    pinned = tmp_path / "argv-python"
+    write_stub(pinned, ARGV_ECHO_STUB)
+    launcher = SKILL_DIR / "pr-pipeline.sh"
+    result = run_bash(
+        launcher, "enqueue", " #5, pr:7,#5", cwd=tmp_path,
+        env={"PR_PIPELINE_HOME": str(REPO_ROOT), "PR_PIPELINE_PYTHON": str(pinned)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        str(SKILL_DIR / "lib" / "tick.py"), "enqueue", " #5, pr:7,#5",
+    ]
+    assert "enqueue" in run_bash(launcher, "--help").stdout
+
+
 def test_tick_sh_runs_tick_py_under_a_real_interpreter(tmp_path: Path) -> None:
     """End to end: a side-effect-free subcommand runs with no ``uv`` involved.
 

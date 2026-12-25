@@ -92,7 +92,10 @@ An `--only` list stops on the first quiet tick where every listed item is
 settled (terminal, held, closed, or handed off to its closing PR); otherwise it
 uses its own quiet streak. A quiet observation requires that no listed item is
 dispatchable and that this machine owns no engine, so a list loop never exits
-while it owes a harvest. See the [dispatch list rules](../../skills/tick/README.md#dispatch-list---only).
+while it owes a harvest. Before emitting a stop, the native controller checks
+for [list additions](../../skills/tick/README.md#add-work-to-a-running-list).
+If the list grew, it emits an immediate wake for the new scope. This wake
+does not count as a quiet heartbeat. See the [dispatch list rules](../../skills/tick/README.md#dispatch-list---only).
 The harness `/loop` + `ScheduleWakeup` path has no in-process sleep to interrupt
 and stays purely timer-paced.
 

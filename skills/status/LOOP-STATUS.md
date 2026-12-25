@@ -18,7 +18,7 @@ A lock-refused invocation does not touch the record. A one-shot tick, including
 one scheduled repeatedly by a harness, neither creates nor removes it. A new
 native loop replaces stale evidence only after it owns the lock and handlers.
 
-The loop removes its unchanged record before restoring handlers and releasing
+The loop removes its latest matching record before restoring handlers and releasing
 the lock. It preserves a replacement or unreadable record. Failure to read its
 own process identity or publish the record refuses loop startup with exit 4;
 previous evidence remains. Later startup refusal, normal stop, and SIGINT or
@@ -34,7 +34,7 @@ Version 1 records contain:
 | `invocation_id` | Unique invocation token; cleanup also compares the full record. |
 | `pid` | Positive OS process ID. |
 | `process_start_time` | Epoch seconds from `process_control.get_process_start_time`, the engine identity source. |
-| `recorded_at` | Publication timestamp in epoch seconds. |
+| `recorded_at` | Initial publication timestamp in epoch seconds. |
 | `host` | Local `platform.node()` value; records from a different host cannot verify local identity. |
 | `scope` | Requested scope: `{"mode":"full","targets":[]}`, `{"mode":"target","targets":["#117"]}`, or `{"mode":"only","targets":["#117","pr:118"]}`. |
 
@@ -43,6 +43,26 @@ not a new GitHub query or the latest target expansion. Use tick logs for the
 last resolved dispatch scope. Host names are a locality guard, not a globally
 unique machine identity. Identity verification inherits the platform precision
 of the shared process-start source (seconds on macOS/BSD).
+
+## Additions to a live list
+
+[`pr-pipeline enqueue`](../tick/README.md#add-work-to-a-running-list) checks
+the local process identity and requires mode `only`. Each caller creates a
+private temporary directory under `.tick-state` with the invocation UUID in
+its name. It publishes the complete request by atomic rename, creates
+`wake-request` and waits for the controller's reply in that directory.
+The caller removes its directory on return. A killed caller can leave files
+behind. Each new loop reads only requests for its own UUID.
+
+The controller holds `TickLock` and processes requests serially before a tick
+and before committing a list stop. It checks the current record against the
+one it owns. For an addition it atomically replaces `loop.json`, changing
+only `scope.targets`, then publishes the reply. A lost reply leaves the
+accepted list in effect for that invocation. A duplicate keeps the same
+record. Status can therefore show a longer requested list than the previous
+tick. The next tick records its own list in `tick_scope_requested` and its
+expansion in `only_scope_resolved`. A failed expansion produces
+`only_scope_unreadable`.
 
 ## Shared read-only classifier
 

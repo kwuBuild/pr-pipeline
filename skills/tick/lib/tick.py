@@ -14027,23 +14027,27 @@ def _parse_only_list(raw: str) -> tuple[tuple[str, int], ...]:
             dispatch a different set than the operator asked for, and that
             reads exactly like success.
     """
+    try:
+        return tuple(dict.fromkeys(_only_items(raw)))
+    except ValueError as exc:
+        print(f"tick: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
+def _only_items(raw: str) -> tuple[tuple[str, int], ...]:
+    """Validate the entire list, retaining occurrences for enqueue receipts."""
     resolved: list[tuple[str, int]] = []
     for element in raw.split(","):
         token = element.strip()
-        match = _ONLY_TOKEN.fullmatch(token)
         if not token:
-            print(f"tick: invalid --only list {raw!r}: empty element", file=sys.stderr)
-            raise SystemExit(1)
-        if match is None or int(match.group(2)) <= 0:
-            print(
-                f"tick: invalid --only element {token!r}: use '#N' or 'pr:N' "
-                "with a positive number",
-                file=sys.stderr,
+            raise ValueError(f"invalid --only list {raw!r}: empty element")
+        match = _ONLY_TOKEN.fullmatch(token)
+        number = int(match.group(2)) if match else 0
+        if match is None or number <= 0:
+            raise ValueError(
+                f"invalid --only element {token!r}: use '#N' or 'pr:N' with a positive number"
             )
-            raise SystemExit(1)
-        item = ("issue" if match.group(1) == "#" else "pr", int(match.group(2)))
-        if item not in resolved:
-            resolved.append(item)
+        resolved.append(("issue" if match.group(1) == "#" else "pr", number))
     return tuple(resolved)
 
 
@@ -14332,6 +14336,7 @@ def _run_single_tick_locked(
     unattended: bool = False,
     quiescent_stop_after: int | None = None,
     only: tuple[tuple[str, int], ...] | None = None,
+    only_loop: _OnlyLoop | None = None,
 ) -> TickOutcome:
     """Run one tick while the caller owns the tick mutex.
 
@@ -14357,6 +14362,7 @@ def _run_single_tick_locked(
             setup prompt; an unconfigured target is logged as skipped.
         quiescent_stop_after: Optional test override, applied to the same
             cadence decision the tick reports and the native loop consumes.
+        only_loop: Native controller that checks requests before a final stop.
         only: Parsed ``--only`` list, or ``None``. Forwarded to the tick body,
             which expands it once per tick after HARVEST.
 
@@ -14603,7 +14609,7 @@ def _run_single_tick_locked(
             count_quiescent_heartbeat=count_quiescent_heartbeat,
             config=config,
             quiescent_stop_after=quiescent_stop_after,
-            only=only,
+            only=only, only_loop=only_loop,
         )
     except Exception:
         exc_value = sys.exc_info()[1]
@@ -15059,6 +15065,134 @@ def _cmd_loop_status(argv: list[str]) -> int:
     return 0
 
 
+_ENQUEUE_TIMEOUT = 30
+
+
+def _enqueue_prefix(record: dict) -> str:
+    # Never use untrusted record text as a path or glob pattern.
+    return f"enqueue-{uuid.UUID(record['invocation_id']).hex}-"
+
+
+def _cmd_enqueue(argv: list[str]) -> int:
+    """Submit one list to a verified local loop without entering tick startup."""
+    if len(argv) != 1:
+        print("usage: pr-pipeline enqueue '#N,pr:M'", file=sys.stderr)
+        return 1
+    try:
+        requested = _only_items(argv[0])
+    except ValueError as exc:
+        print(f"enqueue: {exc}", file=sys.stderr)
+        return 1
+    try:
+        repo_root()  # Reject the non-repository fallback used by read-only tools.
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        print("enqueue: run from the target Git repository", file=sys.stderr)
+        return 1
+    status = classify_loop_process()
+    if status["state"] != "running":
+        print(f"enqueue: no live local tick --loop --only verified ({status['reason']})",
+              file=sys.stderr)
+        return 1
+    record = cast(dict, status["record"])
+    mode = record["scope"]["mode"]
+    if mode != "only":
+        description = "full queue" if mode == "full" else "positional target"
+        print(f"enqueue: running loop uses a {description}. Requires tick --loop --only.",
+              file=sys.stderr)
+        return 1
+
+    # Each caller owns its directory, including the reply. A controller
+    # stopping just after publication cannot remove a caller's receipt.
+    try:
+        prefix = f"{_enqueue_prefix(record)}{time.monotonic_ns():020d}-"
+        state = Path(_loop_record_path()).parent
+        with tempfile.TemporaryDirectory(dir=state, prefix=prefix) as directory:
+            path = Path(directory)
+            pipeline.atomic_write(str(path / "request"), _only_text(requested))
+            Path(WAKE_REQUEST_PATH).touch()
+            lines = _wait_for_enqueue(path / "reply", record["invocation_id"])
+            if (not isinstance(lines, list) or len(lines) != len(requested)
+                    or not all(isinstance(line, str) for line in lines)):
+                raise ValueError("invalid controller response")
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"enqueue: outcome unconfirmed ({exc}). Safe to retry the same list.",
+              file=sys.stderr)
+        return 2
+    print(*lines, sep="\n")
+    return 0
+
+
+def _wait_for_enqueue(reply: Path, invocation_id: str) -> object:
+    """Wait for this controller's receipt, never infer success from loop.json."""
+    deadline = time.monotonic() + _ENQUEUE_TIMEOUT
+    while not reply.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out waiting for the controller")
+        time.sleep(0.2)
+        status = classify_loop_process()
+        if (status["state"] != "running"
+                or cast(dict, status["record"])["invocation_id"] != invocation_id):
+            # A final reply can race normal loop cleanup.
+            if not reply.exists():
+                raise ValueError("loop exited or was replaced")
+            break
+    return decode_artifact(reply.read_text())
+
+
+@dataclasses.dataclass
+class _OnlyLoop:
+    """The native controller's mutable list. Each tick gets an immutable snapshot."""
+
+    record: dict[str, object]
+    targets: tuple[tuple[str, int], ...]
+    stop_event: threading.Event
+    feedback: dict[tuple[str, int], str] = dataclasses.field(default_factory=dict)
+
+    def accept_pending(self) -> bool:
+        """Serialize concurrent requests under TickLock. Return whether the list grew."""
+        before = self.targets
+        state = Path(_loop_record_path()).parent
+        for directory in sorted(state.glob(_enqueue_prefix(self.record) + "*")):
+            if self.stop_event.is_set():
+                break
+            path = directory / "request"
+            try:
+                if directory.is_symlink() or path.is_symlink() or not path.is_file():
+                    continue
+                raw = path.read_text()
+                path.unlink()  # A timed-out caller may already have withdrawn it.
+                lines = self.accept(raw)
+                # If this write fails the list still stands. A retry is a no-op.
+                pipeline.atomic_write(str(directory / "reply"), json.dumps(lines))
+            except (OSError, ValueError, RecursionError) as exc:
+                print(f"tick: enqueue could not confirm request: {exc}", file=sys.stderr)
+        return self.targets != before
+
+    def accept(self, raw: str) -> list[str]:
+        """Publish the complete new scope before acknowledging any addition."""
+        requested = _only_items(raw)
+        if decode_artifact(Path(_loop_record_path()).read_text()) != self.record:
+            raise ValueError("loop record changed")
+        updated = dict.fromkeys(self.targets)
+        lines = []
+        for item in requested:
+            if item in updated:
+                message = "already " + self.feedback.get(item, "queued")
+            else:
+                updated[item] = None
+                message = "added to the running loop"
+                if item in self.feedback:  # A PR already in the expanded scope.
+                    message += f" (already {self.feedback[item]})"
+            lines.append(f"{_only_token(item)} {message}")
+        if len(updated) != len(self.targets):
+            scope = {"mode": "only", "targets": [_only_token(i) for i in updated]}
+            data = json.dumps({**self.record, "scope": scope}) + "\n"
+            pipeline.atomic_write(_loop_record_path(), data)
+            self.record["scope"] = scope
+            self.targets = tuple(updated)
+        return lines
+
+
 def _run_loop_locked(
     parsed_target: tuple[str, int] | None,
     impl_engine: str,
@@ -15109,6 +15243,7 @@ def _run_loop_locked(
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
             record = _publish_loop_record(parsed_target, only)
+            only_loop = _OnlyLoop(record, only, stop_event) if only is not None else None
             watcher = _start_wake_watcher(stop_event, wake_event)
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"tick: loop startup failed: {exc}", file=sys.stderr)
@@ -15117,6 +15252,12 @@ def _run_loop_locked(
             # Clear before the tick so a nudge arriving during it is preserved
             # for the next wait instead of being consumed by this iteration.
             wake_event.clear()
+            if only_loop is not None:
+                # Clear first so requests arriving after the directory scan
+                # still wake the next wait. Only this thread changes targets.
+                only_loop.accept_pending()
+                only_loop.feedback.clear()
+                only = only_loop.targets
             outcome = _run_single_tick_locked(
                 parsed_target, impl_engine, model,
                 review_model, review_effort, permission_mode,
@@ -15126,7 +15267,7 @@ def _run_loop_locked(
                 count_quiescent_heartbeat=after_heartbeat,
                 unattended=True,
                 quiescent_stop_after=quiescent_stop_after,
-                only=only,
+                only=only, only_loop=only_loop,
             )
             last_rc = outcome.exit_code
             if last_rc in (
@@ -15160,7 +15301,7 @@ def _run_loop_locked(
                 return last_rc
             # After the first tick, only a full scheduled wait qualifies
             # the next quiet observation. Nudges must not advance the streak.
-            after_heartbeat = timer_expired
+            after_heartbeat = timer_expired and decision.next_wake_seconds > 0
     finally:
         stop_event.set()
         if watcher is not None:
@@ -16315,7 +16456,9 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
     )
 
 
-def _observe_only_state(scope: OnlyScope) -> pipeline.TargetCadenceState:
+def _observe_only_state(
+    scope: OnlyScope, *, feedback: dict[tuple[str, int], str] | None = None,
+) -> pipeline.TargetCadenceState:
     """Read the tri-state dispatch eligibility of a resolved ``--only`` scope.
 
     Uses the scope this tick already resolved for dispatch, so cadence and
@@ -16335,6 +16478,7 @@ def _observe_only_state(scope: OnlyScope) -> pipeline.TargetCadenceState:
 
     Args:
         scope: The scope this tick resolved.
+        feedback: Optional output for duplicate replies, from these same reads.
 
     Returns:
         ``actionable`` is ``True`` when any item is dispatchable, ``False``
@@ -16374,6 +16518,13 @@ def _observe_only_state(scope: OnlyScope) -> pipeline.TargetCadenceState:
             labels = _pipeline_labels(payload)
             if labels is None:
                 raise ValueError("invalid scope item labels")
+            if feedback is not None:
+                active = pipeline.IN_FLIGHT_LABELS.intersection(labels)
+                if len(active) == 1:
+                    feedback[entity, number] = next(iter(active)).removeprefix("ai:")
+                if entity == "issue" and handoffs.get(number) in open_prs:
+                    stage = feedback.get((entity, number), "queued")
+                    feedback[entity, number] = f"{stage} (closing pr:{handoffs[number]})"
             details.append(
                 f"{entity} #{number} {', '.join(sorted(labels)) or 'no ai: label'}",
             )
@@ -16642,6 +16793,7 @@ def _run_tick_body(
     config: pipeline.ResolvedConfig | None = None,
     quiescent_stop_after: int | None = None,
     only: tuple[tuple[str, int], ...] | None = None,
+    only_loop: _OnlyLoop | None = None,
 ) -> TickOutcome:
     """Run the HARVEST → DISPATCH → Summary body of a tick.
 
@@ -16678,6 +16830,7 @@ def _run_tick_body(
             reads its deadlines, stall limits, round limit, cooldowns, fixer
             route and cadence from it. ``None`` — direct callers only — runs
             the shipped defaults with the fixer on the implementer's route.
+        only_loop: Native controller that checks requests before a final stop.
         only: Parsed ``--only`` list, or ``None``. Mutually exclusive with
             ``parsed_target``.
 
@@ -17020,7 +17173,10 @@ def _run_tick_body(
     )
     # The list's cadence observes the scope dispatch just used; it does not
     # expand the list a second time. Occupancy stays global.
-    only_state = _observe_only_state(only_scope) if only_scope is not None else None
+    only_state = None
+    if only_scope is not None:
+        feedback = only_loop.feedback if only_loop is not None else None
+        only_state = _observe_only_state(only_scope, feedback=feedback)
     in_flight_count, has_queue, held_items = _compute_post_dispatch_state(
         parsed_target, target_state=target_state, only_state=only_state,
     )
@@ -17059,6 +17215,13 @@ def _run_tick_body(
         scope_settled=only_state is not None and only_state.terminal,
         **confirmations.pace(cadence),
     )
+
+    # Commit a stop only for the list we observed. Check pending requests
+    # before emitting either summary so neither advertises a premature stop.
+    if decision.stop and only_loop is not None and only_loop.accept_pending():
+        decision = pipeline.CadenceDecision(
+            0, False, f"--only {_only_text(only_loop.targets)}: list extended → wake now",
+        )
 
     _log_tick_summary(
         tick_log, reconcile_ok, tick_state=tick_state, cadence=decision,
@@ -17340,6 +17503,8 @@ if __name__ == "__main__":  # pragma: no cover
         raise SystemExit(_cmd_engine_progress(sys.argv[2:]))
     if sys.argv[1:2] == ["loop-status"]:
         raise SystemExit(_cmd_loop_status(sys.argv[2:]))
+    if sys.argv[1:2] == ["enqueue"]:
+        raise SystemExit(_cmd_enqueue(sys.argv[2:]))
     cli_args = parse_cli_args(sys.argv[1:])
     raise SystemExit(
         main(
