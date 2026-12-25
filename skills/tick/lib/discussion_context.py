@@ -66,6 +66,10 @@ def governing_issues(refs: object) -> list[tuple[str, int]]:
     return result
 
 
+class ReadError(ContextError):
+    """The service failed, so there is no stable evidence to reconcile."""
+
+
 def request(read: Callable[..., Any], query: str, variables: dict[str, object], source: str) -> dict:
     args = ['api', 'graphql', '--hostname', 'github.com', '-f', f'query={query}']
     for key, value in variables.items():
@@ -74,13 +78,13 @@ def request(read: Callable[..., Any], query: str, variables: dict[str, object], 
         response = read(*args)
     except (subprocess.CalledProcessError, ValueError, OSError) as exc:
         # Neither CLI stderr nor GraphQL errors are trusted diagnostic text.
-        raise ContextError(f'{source}: read failed') from exc
+        raise ReadError(f'{source}: read failed') from exc
     if not isinstance(response, dict):
-        raise ContextError(f'{source}: invalid GraphQL response')
+        raise ReadError(f'{source}: invalid GraphQL response')
     if response.get('errors'):
-        raise ContextError(f'{source}: GraphQL errors')
+        raise ReadError(f'{source}: GraphQL errors')
     if not isinstance(response.get('data'), dict):
-        raise ContextError(f'{source}: missing GraphQL data')
+        raise ReadError(f'{source}: missing GraphQL data')
     return response['data']
 
 
@@ -144,13 +148,16 @@ def pages(read: Callable[..., Any], identity: str, kind: str, field: str, fields
             raise ContextError(f'{label}: missing pageInfo')
         if info['endCursor'] is not None and not isinstance(info['endCursor'], str):
             raise ContextError(f'{label}: invalid endCursor')
-        if any(not isinstance(item, dict) for item in connection['nodes']):
+        # Edit history needs the complete sequence, including holes. Its
+        # classifier checks node shape and unique IDs after pagination, so a
+        # bad intermediate edit cannot hide an independently readable creation.
+        if field != 'userContentEdits' and any(not isinstance(item, dict) for item in connection['nodes']):
             raise ContextError(f'{label}: malformed node')
         nodes, cursor = connection['nodes'], info['endCursor']
         if len(nodes) > 100 or (nodes and (not cursor or cursor in seen)) or (
                 not nodes and (info['hasNextPage'] or result)):
             raise ContextError(f'{label}: pagination did not advance')
-        if field != 'closingIssuesReferences':
+        if field not in ('closingIssuesReferences', 'userContentEdits'):
             for item in nodes:
                 key = item.get('id')
                 if not isinstance(key, str) or not key or key in ids:
@@ -297,9 +304,9 @@ def worker_view(history: dict, policy: pipeline.DiscussionPolicy) -> tuple[dict,
     """Build the sole worker view after complete acquisition, without changing history."""
     omitted: Counter[str] = Counter()
 
-    def eligible(record: dict) -> bool:
+    def eligible(record: dict, *, conversation: bool = False) -> bool:
         try:
-            if policy.allows_text(record):
+            if policy.allows_text(record, conversation=conversation):
                 return True
             omitted['author_or_editor'] += 1
         except ValueError:
@@ -308,7 +315,7 @@ def worker_view(history: dict, policy: pipeline.DiscussionPolicy) -> tuple[dict,
 
     def eligible_comments(record: dict) -> list[dict]:
         # Preserve connection order for controller comparisons. Sort only for delivery.
-        return sorted((item for item in record['comments'] if eligible(item)),
+        return sorted((item for item in record['comments'] if eligible(item, conversation=record is raw)),
                       key=lambda item: item['createdAt'])
 
     def governing(record: dict) -> dict:
@@ -327,8 +334,7 @@ def worker_view(history: dict, policy: pipeline.DiscussionPolicy) -> tuple[dict,
         }
 
     raw = history['pr']
-    # PR conversation comments can be control records. Even a removed header
-    # must retain the existing unknown-author and edited-operator failure path.
+    # A version with a removed header must never become ordinary discussion.
     pipeline.trusted_comment_history(raw['comments'], trusted_author=policy.operator)
     pr = governing(raw)
     issues = [governing(issue) for issue in history['issues']]

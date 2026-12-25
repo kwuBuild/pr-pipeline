@@ -85,6 +85,9 @@ and `result` separately. Values are `ok`, `absent` (optional artifact),
 (marker lacks a dispatch ID). Only reviewers use completion envelopes and
 `review.json`. Write stages use `result.json`. A successful stat can observe
 a zero-byte file. Only the shared classifier decides what that means.
+For a [recorded PR timeout](../../docs/architecture/data-flow.md#reviewer-dispatch-marker-lifecycle),
+the classifier skips the result and completion checks. After process death,
+`stale` means there is no accepted output. The controller resumes escalation.
 
 Keep an observed classifier result for diagnosis when a nested read fails.
 A failed heartbeat read makes the progress clock unavailable. A failed envelope

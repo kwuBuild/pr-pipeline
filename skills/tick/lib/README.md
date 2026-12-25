@@ -53,11 +53,10 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 
 # Decide a finished review's outcome (prints a decision JSON object).
 # --comments requires complete history with body and author.login for every entry,
-# as a bare array or {"comments": [...]}. Operator comments must also carry explicit
-# lastEditedAt: null, editor: null, includesCreatedEdit: false from GitHub GraphQL.
-# The I/O caller owns completeness/consistency; the tick compares two complete
-# cursor traversals and validates counts and page boundaries. Unknown/edited input
-# fails. See the operator README's comment trust contract for the full policy.
+# as a bare array or {"comments": [...]}. Operator comments need explicit unedited
+# GraphQL evidence or the full newest-first userContentEdits array for an ordinary
+# edit. The tick checks two complete traversals and resolves any attested originals
+# before calling harvest. See the operator README's comment trust contract.
 # --trusted-author is the operator posting identity already validated by the caller.
 # Two-SHA model: --pinned-base is the base tip snapshot from dispatch.json
 # (base_tip_sha) compared against --current-base for drift; --diff-base-sha is the
@@ -71,8 +70,12 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 # round with an identical SHA triple still posts its own comment.
 # Copy --fix-round from dispatch.json's fix_round when present. A controlled
 # rewrite uses changed:<digest> and a no-change round uses the bare digest.
+# For a versioned review, copy the report version and dispatch ID. Supply
+# the original edit_snapshot when present to reproduce the published header.
 # For a replay with local approved-input receipts, repeat
-# --approved-input-reservation with the SHA-256 fingerprint of each receipt key.
+# --approved-input-reservation with the SHA-256 fingerprint of each budget key.
+# A through:id:ID or through:id:ID:edit:VERSION entry counts as id:ID.
+# Each other key counts as stored.
 # The tick supplies these directly to the Python API. Omitting them models only
 # published history; it cannot reproduce this checkout's silent-attempt budget.
 "$PY" "$PIPELINE" harvest-review \
@@ -82,6 +85,8 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
   --pinned-head <sha> --current-head <sha> \
   [--pinned-base-ref <ref> --current-base-ref <ref>] \
   [--fix-round <fix_round>] \
+  [--report-protocol-version 2 --review-identity <dispatch_id>] \
+  [--edit-snapshot "<edit_snapshot>"] \
   [--approved-input-reservation <sha256-source>] \
   [--pre-label ai:implemented|ai:revised] [--threshold 5]
 
@@ -96,6 +101,7 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
 # omit those options and retain the old bounded no-change block grammar.
 # A controlled no-change result returns the pinned head as its candidate.
 # The review fingerprint pins the original finding set for the coverage check.
+# Copy approved_input_sha256 and edit_snapshot from dispatch.json when present.
 #
 # --body-revision reproduces the comment's PR-body line for a run in which the
 # fixer offered a replacement body (see the tick's `_fixer_body_revision`).
@@ -107,6 +113,7 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
   --result result.json --engine <engine> [--pre-label ai:changes-requested] \
   [--pinned-head <sha> --current-head <sha>] \
   [--dispatch-id <fixer-dispatch-id> --review-sha256 <original-review-sha256>] \
+  [--approved-input-sha256 <source-sha256>] [--edit-snapshot "<edit_snapshot>"] \
   [--report-protocol-version 2 --review-handoff <snapshot.json>] \
   [--verification-unconfigured] \
   [--body-revision <state>]

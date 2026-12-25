@@ -494,13 +494,22 @@ and post-launch label failures where the engine could not be terminated.
 
 Comment-history authority: `tick._comment_history_snapshot` reads the GraphQL
 comment connection with `gh api graphql --paginate --slurp` and validates page
-boundaries, unique IDs, and total counts. `tick._read_comment_history` requires two
-matching complete traversals. `pipeline.trusted_comment_history` validates author,
-body, and explicit unedited provenance before granting operator authority.
+boundaries, unique IDs, and total counts. `tick._confirmed_history` also reads
+`IssueComment.userContentEdits` for eligible edited conversation comments.
+It compares two traversals before selection. `pipeline.comment_edit_conflict`
+checks all versions. `tick._read_comment_history` accepts a conflict only with
+a revision-bound original. `pipeline.trusted_comment_history` and
+`DiscussionPolicy` separate controller authority from eligible discussion.
 `trusted_marker_comments` applies the exact first-line LF/CRLF
 header check used by round counting, review replay, fixer selection, and no-change
 provenance. These paths use the existing per-tick operator identity. Unknown
 history returns before launch, publication, label change, or scratch cleanup.
+Both launch paths verify discussion before fetching the base.
+`tick._existing_marker_blocks_dispatch` also checks history before it escalates
+an ambiguous PR marker or archives previous scratch. `tick._harvest_comment_history`
+protects both PR stages through failure, label recovery, cleanup, held results
+and retries of a recorded terminal decision. A refused PR cannot retry through
+a different path until the next tick.
 The [operator contract](../../skills/tick/README.md#comment-trust-and-incomplete-history)
 owns recovery and historical-round behavior.
 

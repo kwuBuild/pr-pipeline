@@ -54,7 +54,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -1673,11 +1673,81 @@ def validate_review(obj: object, *, report_protocol_version: int | None = None) 
     return verdict  # type: ignore[return-value]
 
 
+def unedited_comment(comment: dict) -> bool:
+    return ("lastEditedAt" in comment and comment["lastEditedAt"] is None
+            and "editor" in comment and comment["editor"] is None
+            and comment.get("includesCreatedEdit") is False)
+
+
+def saved_comment_original(comment: dict) -> str | None:
+    """Identify creation independently of whether later versions survived."""
+    versions = comment.get("userContentEdits")
+    if (comment.get("includesCreatedEdit") is not True
+            or not isinstance(versions, list) or not versions):
+        return None
+    created = _parse_event_time(comment.get("createdAt"))
+    if created is None:
+        return None
+    if len(versions) == 1:
+        # A lone entry tied with the latest edit could be that edit.
+        latest = _parse_event_time(comment.get("lastEditedAt"))
+        if latest is None or latest <= created:
+            return None
+    first = versions[-1]
+    if (isinstance(first, dict) and first.get("editor") == comment.get("author")
+            and first.get("editedAt") == comment["createdAt"]
+            and first.get("deletedAt", True) is None
+            and isinstance(first.get("diff"), str) and first["diff"].strip()):
+        return first["diff"]
+    return None
+
+
+EDITED_PIPELINE_RECORD = "edited pipeline record"
+
+
+def comment_edit_conflict(comment: dict) -> str:
+    """Check GitHub's newest-first saved bodies, including the creation entry.
+
+    The reader checks pagination. Only complete, marker-free versions can
+    clear the history gate. DiscussionPolicy separately checks their editors.
+    """
+    versions = comment.get("userContentEdits")
+    if (comment.get("includesCreatedEdit") is not True
+            or not isinstance(versions, list) or len(versions) < 2):
+        return "missing edit history"
+    previous = _parse_event_time(comment.get("lastEditedAt"))
+    seen = set()
+    for version in versions:
+        if not isinstance(version, dict):
+            return "missing version"
+        identity = version.get("id")
+        timestamp = _parse_event_time(version.get("editedAt"))
+        editor = version.get("editor")
+        if (not isinstance(identity, str) or not identity or identity in seen
+                or timestamp is None or previous is None or timestamp > previous
+                or not isinstance(editor, dict) or not isinstance(editor.get("login"), str)
+                or not _LOGIN_RE.fullmatch(editor["login"])):
+            return "invalid edit provenance"
+        seen.add(identity)
+        previous = timestamp
+        if ("deletedAt" not in version or version["deletedAt"] is not None
+                or not isinstance(version.get("diff"), str) or not version["diff"].strip()):
+            return "deleted or unreadable version"
+    if (versions[0]["diff"] != comment.get("body")
+            or versions[0]["editedAt"] != comment.get("lastEditedAt")
+            or versions[0]["editor"] != comment.get("editor")
+            or saved_comment_original(comment) is None):
+        return "inconsistent edit history"
+    if any(carries_pipeline_marker(version["diff"]) for version in versions):
+        return EDITED_PIPELINE_RECORD
+    return ""
+
+
 def trusted_comment_history(comments: object, *, trusted_author: str) -> list[dict[str, Any]]:
     """Validate complete history and select the existing operator's comments.
 
-    Known foreign authors are ignored. Operator comments require explicit unedited
-    GraphQL provenance; even a removed header must not erase a round. Unknown
+    Known foreign authors are ignored. Operator edits require complete ordinary
+    versions. Even a removed header must not erase a round. Unknown
     authors or malformed entries raise ValueError: discarding them could erase
     genuine historical rounds.
     Callers must retain evidence and stop spend/promotion on that exception.
@@ -1707,9 +1777,8 @@ def trusted_comment_history(comments: object, *, trusted_author: str) -> list[di
             # header. Missing provenance cannot silently remove a genuine round.
             if not {"lastEditedAt", "editor", "includesCreatedEdit"} <= comment.keys():
                 raise ValueError("operator comment has unknown edit provenance")
-            if (comment["lastEditedAt"] is not None or comment["editor"] is not None
-                    or comment["includesCreatedEdit"] is not False):
-                raise ValueError("operator comment is edited or has invalid edit provenance")
+            if not unedited_comment(comment) and (reason := comment_edit_conflict(comment)):
+                raise ValueError(f"edited operator comment: {reason}")
             trusted.append(comment)
     return trusted
 
@@ -1776,11 +1845,16 @@ class DiscussionPolicy:
         return (login.casefold() == self.operator.casefold()
                 or any(login.casefold() == reviewer.casefold() for reviewer in self.approved_reviewers))
 
-    def allows_text(self, record: dict) -> bool:
+    def allows_text(self, record: dict, *, conversation: bool = False) -> bool:
         """Unknown edit provenance raises so required inputs cannot silently disappear."""
         author = record.get("author")
-        return (isinstance(author, dict) and self.allows_login(author.get("login"))
-                and approved_comment_provenance(record))
+        if not isinstance(author, dict) or not self.allows_login(author.get("login")):
+            return False
+        if "userContentEdits" in record or (conversation and not unedited_comment(record)):
+            if reason := comment_edit_conflict(record):
+                raise ValueError(f"unknown edit provenance: {reason}")
+            return all(self.allows_login(edit["editor"]["login"]) for edit in record["userContentEdits"])
+        return approved_comment_provenance(record)
 
 
 def _approved_input_body(body: str) -> bool:
@@ -1790,6 +1864,62 @@ def _approved_input_body(body: str) -> bool:
     if body.startswith((REVIEW_MARKER + "\n", REVIEW_MARKER + "\r\n")):
         body = body[len(REVIEW_MARKER):]
     return bool(body.strip()) and not carries_pipeline_marker(body)
+
+
+def fixer_edit_snapshot(comments: list[dict]) -> str:
+    """Pin the last observed GitHub edit time and every version tied there.
+
+    Initial reviews read in creation order, while re-reviews and fixes
+    read in edit order. A local clock would miss edits before spawn.
+    """
+    edits = [c for c in comments if c.get("userContentEdits")]
+    if not edits:
+        return "none"
+    stamp = max((c["lastEditedAt"] for c in edits), key=_parse_event_time)
+    latest = _parse_event_time(stamp)
+    tied = [approved_input_identity(c) for c in edits if _parse_event_time(c["lastEditedAt"]) == latest]
+    return " ".join([stamp, *tied])
+
+
+def _valid_edit_snapshot(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if value == "none":
+        return True
+    stamp, *pins = value.split(" ")
+    return (_parse_event_time(stamp) is not None and bool(pins)
+            and all(re.fullmatch(r"[a-f0-9]{64}", pin) for pin in pins))
+
+
+def with_edit_snapshot(body: str, snapshot: str) -> str:
+    """Append launch evidence after positional round and report metadata."""
+    if not snapshot:
+        return body
+    if not _valid_edit_snapshot(snapshot):
+        raise ValueError("invalid dispatch edit snapshot")
+    header, separator, rest = body.partition("\n\n")
+    return f"{header}\n<!-- pr-pipeline:edit-snapshot {snapshot} -->{separator}{rest}"
+
+
+def _unseen_edits(edits: list[dict], publication: str) -> list[dict]:
+    """A worker publication clears only edits visible at dispatch."""
+    header = publication.replace("\r\n", "\n").split("\n\n", 1)[0]
+    snapshots = re.findall(r"^<!-- pr-pipeline:edit-snapshot (.+) -->$", header, re.M)
+    if "<!-- pr-pipeline:edit-snapshot" not in header:
+        # Older fixes can establish this only for the pinned source.
+        if header.startswith(FIX_MARKER + "\n"):
+            return [c for c in edits if _answers_earlier_version(c, publication)]
+        return []
+    if len(snapshots) != 1 or not _valid_edit_snapshot(snapshots[0]):
+        raise ValueError("invalid edit snapshot in controller header")
+    if snapshots[0] == "none":
+        return edits
+    stamp, *pins = snapshots[0].split(" ")
+    latest = _parse_event_time(stamp)
+    seen = set(pins)
+    assert latest is not None  # Validated snapshot.
+    return [c for c in edits if (edited := _parse_event_time(c["lastEditedAt"])) is not None
+            and edited >= latest and approved_input_identity(c) not in seen]
 
 
 def fixer_input_comment(
@@ -1803,19 +1933,18 @@ def fixer_input_comment(
     - ``"review"``: an operator comment headed by :data:`REVIEW_MARKER`.
     - ``"approved"``: a comment from the operator or a login in
       ``approved_reviewers``, or their submitted change-request/comment review.
-      It can carry one leading review marker but no controller metadata, and
-      must be newer than the last operator pipeline action. Comments a pipeline
-      action already answered are not selected again.
+      It can carry one leading review marker but no controller metadata.
+      A review or fix leaves edits made during the run pending.
 
-    The newer kind wins: an approved comment after the last pipeline action
-    always follows the latest review. An iteration-limit notice leaves the
+    The newest pending approved input wins over the latest review.
+    An iteration-limit notice leaves the
     pending input in place. Only operator conversation comments
     supply controller metadata; approved inputs supply one finding, C1. An
-    approved comment that somebody else edited is not fixer input.
+    approved comment with an unauthorized editor is not fixer input.
 
     Raises:
         ValueError: The history is malformed, has an unknown author, an edited
-            operator comment, or unknown edit provenance on an approved comment.
+            record, or unknown edit provenance on an approved comment.
 
     Returns:
         ``{"kind": "review" | "approved", "comment": <entry>}`` or ``None``.
@@ -1825,6 +1954,7 @@ def fixer_input_comment(
     policy = DiscussionPolicy(trusted_author, tuple(approved_reviewers))
     review: dict[str, Any] | None = None
     latest_approved: dict[str, Any] | None = None
+    pending_edits: list[dict] = []
     for comment in comments:
         login = comment["author"]["login"]
         body = comment["body"]
@@ -1837,15 +1967,20 @@ def fixer_input_comment(
             # A failed label edit must be able to retry that same pending request.
             if body.startswith((ITERATION_LIMIT_MARKER + "\n", ITERATION_LIMIT_MARKER + "\r\n")):
                 continue
-            latest_approved = None
-            if body == REVIEW_MARKER or body.startswith(
-                (REVIEW_MARKER + "\n", REVIEW_MARKER + "\r\n"),
-            ):
+            action = body.replace("\r\n", "\n").partition("\n")[0]
+            if action in (FIX_MARKER, REVIEW_MARKER, ESCALATION_MARKER):
+                pending_edits = _unseen_edits(pending_edits, body)
+            else:
+                pending_edits.clear()
+            latest_approved = pending_edits[-1] if pending_edits else None
+            if action == REVIEW_MARKER:
                 review = comment
             continue
-        if not policy.allows_text(comment) or not _approved_input_body(body):
+        if not policy.allows_text(comment, conversation=not submitted) or not _approved_input_body(body):
             continue
         latest_approved = comment
+        if comment.get("userContentEdits"):
+            pending_edits.append(comment)
     if latest_approved is not None:
         return {"kind": "approved", "comment": latest_approved}
     if review is not None:
@@ -1868,12 +2003,69 @@ def fixer_input_handoff(body: str, *, kind: str = "review") -> dict:
     return review_reports.comment_handoff(body)
 
 
-def approved_input_identity(comment: dict) -> str:
-    """Fingerprint the immutable GraphQL source ID, independent of body text."""
+def approved_input_key(comment: dict) -> str:
+    """Keep creation receipts compatible and distinguish later saved edits."""
     source_id = comment.get("id")
     if not isinstance(source_id, str) or not source_id:
         raise ValueError("approved input has no source identity")
-    return hashlib.sha256(("id:" + source_id).encode()).hexdigest()
+    versions = comment.get("userContentEdits")
+    if versions:
+        return f"id:{source_id}:edit:{versions[0]['id']}"
+    return "id:" + source_id
+
+
+def approved_input_identity(comment: dict) -> str:
+    return hashlib.sha256(approved_input_key(comment).encode()).hexdigest()
+
+
+def _fix_review_pin(body: str) -> str:
+    header = body.replace("\r\n", "\n").split("\n\n", 1)[0]
+    pins = _FIX_REVIEW_PIN_RE.findall(header)
+    return pins[0] if len(pins) == 1 else ""
+
+
+def _pinned_versions(comment: dict, pin: str, digest: str) -> Iterator[dict]:
+    """Reconstruct only snapshots that match both published fingerprints.
+
+    Before edit IDs, an approved author's own edit also used the bare ID.
+    Search newest first so repeated text cannot prove an unseen edit.
+    The caller checks permission through the matching version.
+    """
+    if not comment.get("id") or not pin or not digest:
+        return
+    bare = approved_input_identity({"id": comment["id"]})
+    if unedited_comment(comment) or comment.get("_input_source") == "review":
+        if pin == bare and review_reports.digest(comment["body"]) == digest:
+            yield comment
+    history = comment.get("_reconciled_history", comment)
+    versions = history.get("userContentEdits")
+    if (history.get("includesCreatedEdit") is not True or not isinstance(versions, list)
+            or saved_comment_original(history) is None):
+        return
+    for index, version in enumerate(versions):
+        if (not isinstance(version, dict) or not isinstance(version.get("diff"), str)
+                or review_reports.digest(version["diff"]) != digest):
+            continue
+        if index == len(versions) - 1:
+            if pin == bare and not unedited_comment(comment):
+                creation = dict(comment, body=version["diff"], lastEditedAt=None,
+                                editor=None, includesCreatedEdit=False)
+                del creation["userContentEdits"]
+                yield creation
+            return
+        if not isinstance(version.get("id"), str):
+            continue
+        if pin != bare and pin != approved_input_identity(dict(comment, userContentEdits=[version])):
+            continue
+        yield dict(history, body=version["diff"], userContentEdits=versions[index:],
+                   lastEditedAt=version.get("editedAt"), editor=version.get("editor"))
+
+
+def _answers_earlier_version(comment: dict, fix: str) -> bool:
+    """Only a provably older pin can leave this authorized edit pending."""
+    versions = _pinned_versions(comment, approved_input_pin(fix), _fix_review_pin(fix))
+    answered = next(versions, None)
+    return answered is not None and approved_input_identity(answered) != approved_input_identity(comment)
 
 
 def approved_input_pin(body: str) -> str:
@@ -2234,6 +2426,7 @@ def decide_review_harvest(
     trusted_author: str,
     report_protocol_version: int | None = None,
     review_identity: str = "",
+    edit_snapshot: str = "",
     approved_input_reservations: Iterable[str] = (),
 ) -> dict[str, object]:
     """Decide the full outcome of harvesting one finished review.
@@ -2283,6 +2476,7 @@ def decide_review_harvest(
             harvest; empty disables the check.
         fix_round: Fixer token pinned with the reviewer's prompt.
             Never derived from the harvest-time comment history.
+        edit_snapshot: Dispatch evidence from :func:`fixer_edit_snapshot`.
 
     Returns:
         A decision mapping with keys: ``action`` (``"promote"`` |
@@ -2369,6 +2563,7 @@ def decide_review_harvest(
     blocking = has_blocking_findings(findings)
     rendered_report = ""
     validation_reason = ""
+    escalation = with_edit_snapshot(ESCALATION_MARKER, edit_snapshot)
     if report_protocol_version is not None:
         validation_reason = review_reports.validation_problem(review_obj)
         if report_protocol_version != review_reports.VERSION:
@@ -2383,6 +2578,7 @@ def decide_review_harvest(
                 audit=(f"**Codex review** (base `{pinned_base_ref}`, diff base "
                        f"`{diff_base_sha or pinned_base}`, base tip `{pinned_base}`, head `{pinned_head}`)"),
             )
+            rendered_report = with_edit_snapshot(rendered_report, edit_snapshot)
             if not review_reports.within_limit(rendered_report):
                 validation_reason = "Complete rendered report exceeds 60,000 characters or UTF-8 bytes."
     if (verdict is None or verdict == "needs_human_decision" or validation_reason
@@ -2399,7 +2595,7 @@ def decide_review_harvest(
             "rounds": rounds,
             "post_comment": False,
             "comment_body": (rendered_report if verdict == "needs_human_decision" and not validation_reason
-                             else ESCALATION_MARKER + "\n\nReview report requires a human decision.\n\n" + validation_reason
+                             else escalation + "\n\nReview report requires a human decision.\n\n" + validation_reason
                              if report_protocol_version is not None else ""),
             "rendered_report": rendered_report,
             "validation_reason": validation_reason,
@@ -2434,7 +2630,7 @@ def decide_review_harvest(
             "sentinel": SENTINEL_BLOCKERS, "verdict": verdict,
             "base_retarget": False, "base_drift": False, "head_drift": False,
             "rounds": rounds, "post_comment": False,
-            "comment_body": ESCALATION_MARKER + "\n\nReview report requires a human decision.\n\n" + reason,
+            "comment_body": escalation + "\n\nReview report requires a human decision.\n\n" + reason,
             "rendered_report": comment_body, "validation_reason": reason,
         }
 
@@ -4492,6 +4688,7 @@ def render_fix_comment(
     changed_round: str = "",
     review_sha256: str = "",
     approved_input_sha256: str = "",
+    edit_snapshot: str = "",
     marker: str = FIX_MARKER,
 ) -> str:
     """Render the PR comment recording one finished fixer run.
@@ -4526,6 +4723,8 @@ def render_fix_comment(
             to a previously reviewed commit on the same base.
         review_sha256: Fingerprint of the original review handed to the fixer.
         approved_input_sha256: Controller-pinned source identity for approved input.
+        edit_snapshot: Latest observed edit time and version pins, or
+            ``none`` for no edits. Empty for dispatches before snapshots.
         marker: The fixed header string; defaults to :data:`FIX_MARKER`.
 
     Returns:
@@ -4583,7 +4782,7 @@ def render_fix_comment(
             "",
             "</details>",
         ])
-    return "\n".join(lines)
+    return with_edit_snapshot("\n".join(lines), edit_snapshot)
 
 
 def latest_fixer_context(
@@ -4618,7 +4817,7 @@ def fixer_original_review(
     """Resolve the exact review fingerprint pinned before the fixer launched.
 
     Never substitute a newer review or an edited copy. Missing provenance or
-    a deleted/edited original returns empty so no-change review fails closed.
+    an unavailable original returns empty so no-change review fails closed.
     The fixer summary requires operator authorship. The original is an operator
     review comment, or an approved input selected by :func:`fixer_input_comment`.
     New approved inputs require both source identity and body fingerprints;
@@ -4631,9 +4830,8 @@ def fixer_original_review(
         return ""
     # Controller metadata precedes the blank line; engine report text cannot
     # supply or override the review fingerprint.
-    header = fixer_summary.replace("\r\n", "\n").split("\n\n", 1)[0]
-    match = re.search(r"^<!-- pr-pipeline:fix-review ([a-f0-9]{64}) -->$", header, re.M)
-    if match is None:
+    digest = _fix_review_pin(fixer_summary)
+    if not digest:
         return ""
     try:
         source_identity = approved_input_pin(fixer_summary)
@@ -4642,31 +4840,39 @@ def fixer_original_review(
     policy = DiscussionPolicy(trusted_author, approved_reviewers)
     if source_identity:
         for comment in comments:
-            if (comment.get("id") and approved_input_identity(comment) == source_identity
-                    and hashlib.sha256(comment["body"].encode()).hexdigest() == match[1]):
+            if not isinstance(comment, dict):
+                continue
+            if "userContentEdits" in comment and comment_edit_conflict(comment):
+                continue  # Unreconciled gaps cannot establish a trusted history.
+            for snapshot in _pinned_versions(comment, source_identity, digest):
                 try:
-                    if policy.allows_text(comment):
-                        return comment["body"]
+                    if policy.allows_text(snapshot, conversation=snapshot.get("_input_source") != "review"):
+                        return snapshot["body"]
                 except ValueError:
-                    return ""
+                    continue
         return ""
     for comment in trusted_marker_comments(
         comments, REVIEW_MARKER, trusted_author=trusted_author,
     ):
         body = comment["body"]
-        if hashlib.sha256(body.encode()).hexdigest() == match[1]:
+        if review_reports.digest(body) == digest:
             return body
     # A legacy body pin still needs an eligible source at this launch. A
     # fingerprint proves the text matches, not who may supply it today.
     for comment in comments:
-        body = comment["body"] if isinstance(comment, dict) else None
-        if (isinstance(body, str) and not carries_pipeline_marker(body)
-                and hashlib.sha256(body.encode()).hexdigest() == match[1]):
-            try:
-                if policy.allows_text(comment):
-                    return body
-            except ValueError:
+        if not isinstance(comment, dict):
+            continue
+        try:
+            if not policy.allows_text(comment, conversation=comment.get("_input_source") != "review"):
                 continue
+            versions = comment.get("userContentEdits")
+            bodies = (v["diff"] for v in versions) if versions else (comment["body"],)
+            for body in bodies:
+                if (not carries_pipeline_marker(body)
+                        and review_reports.digest(body) == digest):
+                    return body
+        except ValueError:
+            continue
     return ""
 
 
@@ -5020,6 +5226,7 @@ def decide_fix_harvest(
     dispatch_id: str = "",
     review_sha256: str = "",
     approved_input_sha256: str = "",
+    edit_snapshot: str = "",
     verification_unconfigured: bool = False,
     report_protocol_version: int | None = None,
     review_handoff: object = None,
@@ -5076,6 +5283,7 @@ def decide_fix_harvest(
             so duplicate publication cannot mint another review round.
         review_sha256: SHA-256 of the original review handed to the fixer;
             required on the no-change path so re-review can check coverage.
+        edit_snapshot: Dispatch evidence from :func:`fixer_edit_snapshot`.
         verification_unconfigured: Whether dispatch pinned empty verification
             grants; successful completion then requires an explicit waiver.
 
@@ -5090,7 +5298,7 @@ def decide_fix_harvest(
             dispatch_id=dispatch_id, pinned_head=pinned_head, current_head=current_head,
             review_sha256=review_sha256, review_handoff=review_handoff,
             verification_unconfigured=verification_unconfigured, body_revision=body_revision,
-            approved_input_sha256=approved_input_sha256,
+            approved_input_sha256=approved_input_sha256, edit_snapshot=edit_snapshot,
             publication_error=publication_error,
             report_transport=report_transport, engine=engine,
         )
@@ -5136,7 +5344,7 @@ def decide_fix_harvest(
                 ),
                 no_change_round=no_change_round,
                 review_sha256=review_sha256,
-                approved_input_sha256=approved_input_sha256,
+                approved_input_sha256=approved_input_sha256, edit_snapshot=edit_snapshot,
             ) + "\n\n" + fixer_reports.LEGACY_NOTE,
         }
         if not head_advanced:
@@ -5178,7 +5386,7 @@ def decide_fix_harvest(
 def _decide_fixer_report(
     *, result_obj: object, report_protocol_version: object, dispatch_id: str,
     pinned_head: str, current_head: str, review_sha256: str, review_handoff: object,
-    verification_unconfigured: bool, body_revision: str, approved_input_sha256: str,
+    verification_unconfigured: bool, body_revision: str, approved_input_sha256: str, edit_snapshot: str,
     engine: str,
     publication_error: str = "",
     report_transport: str | None = None,
@@ -5224,7 +5432,7 @@ def _decide_fixer_report(
         no_change_round=dispatch_digest if recheck and sentinel == SENTINEL_NO_CHANGES else "",
         changed_round=dispatch_digest if controlled and recheck and sentinel == SENTINEL_FIXES_PUSHED else "",
         review_sha256=review_sha256,
-        approved_input_sha256=approved_input_sha256,
+        approved_input_sha256=approved_input_sha256, edit_snapshot=edit_snapshot,
     )
     metadata, rest = header.split("\n\n", 1)
     header = (metadata + "\n" + fixer_reports.COMMENT_MARKER
@@ -5240,7 +5448,7 @@ def _decide_fixer_report(
             action=action, label=label, sentinel=sentinel, pinned_head=pinned_head, current_head=current_head,
             escalation_reason=problem + " Complete source is retained in the harvest-evidence archive; operator recovery is required.",
             review_sha256=review_sha256,
-            approved_input_sha256=approved_input_sha256,
+            approved_input_sha256=approved_input_sha256, edit_snapshot=edit_snapshot,
         )
     else:
         body = rendered
@@ -5330,7 +5538,7 @@ _ALLOWED_MARKER_KEYS = _REQUIRED_MARKER_FIELDS | frozenset(
      "fix_round", "review_sha256", "verification_unconfigured",
      "permission_mode", "verify_tools", "permission_policy", "stall_seconds",
      "stall_startup_grace_seconds", "report_protocol_version", "review_handoff",
-     "approved_input_sha256", "report_transport", "publication"}
+     "approved_input_sha256", "edit_snapshot", "report_transport", "publication"}
 )
 
 # The stall limits an engine was dispatched under, with the minimum
@@ -5470,6 +5678,8 @@ def valid_marker(
       guard to the merge-base fallback);
     - ``fix_round`` preserves a fixer's round identity on a *review* marker
       only. Changed revisions prefix the SHA-256 token with ``changed:``;
+    - ``edit_snapshot``, when present on a review or fix marker, records
+      the most recent saved edits visible at launch or ``none``;
     - ``review_sha256``, when present, is a lowercase SHA-256 fingerprint on a
       *fix* marker only, binding the originating review for coverage checks;
     - ``stall_seconds`` (at least 1) and ``stall_startup_grace_seconds`` (at
@@ -5583,6 +5793,9 @@ def valid_marker_observation(
             return False
         if not re.fullmatch(r"[a-f0-9]{64}", review_sha256):
             return False
+
+    if "edit_snapshot" in obj and (stage not in ("review", "fix") or not _valid_edit_snapshot(obj["edit_snapshot"])):
+        return False
 
     if "approved_input_sha256" in obj:
         identity = obj["approved_input_sha256"]
@@ -5864,8 +6077,9 @@ def reconcile_dispatch(
     Args:
         current_label: The PR/issue's current pipeline label, resolved at harvest.
         marker_valid: Whether a parseable dispatch marker exists for this PR/issue.
-        classify_state: :func:`classify_dispatch` output when ``marker_valid``;
-            an empty string when there is no usable marker.
+        classify_state: :func:`classify_dispatch` output, ``timed_out`` for a
+            dead PR dispatch with a recorded termination decision, or an
+            empty string when there is no usable marker.
         pre_label: The pre-dispatch label recorded in the marker (e.g.
             ``ai:implemented`` for review, ``ai:available`` for implement); the
             re-queue target on a stale revert.
@@ -5894,10 +6108,11 @@ def reconcile_dispatch(
         # on the status dashboard (in-flight label, no live engine).
         return {"action": "noop", "kill": False, "label": ""}
 
-    if classify_state == "launching":
+    if classify_state in ("launching", "timed_out"):
         # The tick handles proven unstarted implementers before this call.
         # A remaining lease can mean a crash after spawn and before PID
-        # publication. Escalate in custody to avoid a second paid launch.
+        # publication. A terminated dispatch has already exhausted its
+        # deadline. Neither permits another paid launch or result harvest.
         if in_custody:
             return {"action": "escalate", "kill": False, "label": LABEL_NEEDS_HUMAN}
         return {"action": "cleanup", "kill": False, "label": ""}
@@ -5966,6 +6181,7 @@ def harvest_review(
     trusted_author: str,
     report_protocol_version: int | None = None,
     review_identity: str = "",
+    edit_snapshot: str = "",
     approved_input_reservations: Iterable[str] = (),
 ) -> HarvestResult:
     """Decide the outcome of harvesting one finished review.
@@ -5989,6 +6205,7 @@ def harvest_review(
         current_base_ref: The PR's live base branch name at harvest (empty
             disables the retarget check).
         fix_round: Fixer token pinned at reviewer dispatch.
+        edit_snapshot: Dispatch evidence from :func:`fixer_edit_snapshot`.
 
     Returns:
         A HarvestResult mapping with action, label, and stage-specific keys.
@@ -6017,6 +6234,7 @@ def harvest_review(
         fix_round=fix_round,
         report_protocol_version=report_protocol_version,
         review_identity=review_identity,
+        edit_snapshot=edit_snapshot,
         approved_input_reservations=approved_input_reservations,
     )
     return result  # type: ignore[return-value]
@@ -6116,6 +6334,7 @@ def harvest_fix(
     dispatch_id: str = "",
     review_sha256: str = "",
     approved_input_sha256: str = "",
+    edit_snapshot: str = "",
     verification_unconfigured: bool = False,
     report_protocol_version: int | None = None,
     review_handoff: object = None,
@@ -6137,6 +6356,7 @@ def harvest_fix(
             replacement PR body; empty when it offered none.
         dispatch_id: Fixer marker identity required for no-change completion.
         review_sha256: Original review fingerprint pinned at fixer dispatch.
+        edit_snapshot: Dispatch evidence from :func:`fixer_edit_snapshot`.
         verification_unconfigured: Whether dispatch pinned empty verification
             grants; successful completion then requires an explicit waiver.
         report_transport: The dispatch marker's ``report_transport``.
@@ -6164,7 +6384,7 @@ def harvest_fix(
         body_revision=body_revision,
         dispatch_id=dispatch_id,
         review_sha256=review_sha256,
-        approved_input_sha256=approved_input_sha256,
+        approved_input_sha256=approved_input_sha256, edit_snapshot=edit_snapshot,
         publication_error=publication_error,
         report_transport=report_transport,
     )
@@ -6327,6 +6547,7 @@ def _cmd_harvest_review(args: argparse.Namespace) -> int:
         fix_round=args.fix_round,
         report_protocol_version=args.report_protocol_version,
         review_identity=args.review_identity,
+        edit_snapshot=args.edit_snapshot,
         approved_input_reservations=args.approved_input_reservation,
     )
     print(json.dumps(decision))
@@ -6426,7 +6647,7 @@ def _cmd_harvest_fix(args: argparse.Namespace) -> int:
         body_revision=args.body_revision,
         dispatch_id=args.dispatch_id,
         review_sha256=args.review_sha256,
-        approved_input_sha256=args.approved_input_sha256,
+        approved_input_sha256=args.approved_input_sha256, edit_snapshot=args.edit_snapshot,
         report_protocol_version=args.report_protocol_version,
         review_handoff=_load_json(args.review_handoff, None) if args.review_handoff else None,
         verification_unconfigured=args.verification_unconfigured,
@@ -7110,6 +7331,7 @@ def main(argv: list[str] | None = None) -> int:
     p_harvest.add_argument("--fix-round", default="", help="Pinned fixer round")
     p_harvest.add_argument("--report-protocol-version", type=int)
     p_harvest.add_argument("--review-identity", default="", help="Pinned reviewer dispatch identity")
+    p_harvest.add_argument("--edit-snapshot", default="", help="Edit snapshot from dispatch.json")
     p_harvest.set_defaults(func=_cmd_harvest_review)
 
     p_validate = sub.add_parser("validate-review", help="Validate a review.json against the schema")
@@ -7193,6 +7415,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_harvest_fix.add_argument("--review-handoff", help="Path to the dispatch-pinned review_handoff JSON")
     p_harvest_fix.add_argument("--verification-unconfigured", action="store_true")
+    p_harvest_fix.add_argument(
+        "--edit-snapshot", default="", help="Edit snapshot from dispatch.json",
+    )
     p_harvest_fix.add_argument(
         "--approved-input-sha256", default="", help="Approved source identity from dispatch.json",
     )

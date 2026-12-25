@@ -43,6 +43,8 @@ if sys.version_info < _PYTHON_FLOOR:  # pragma: no cover - not reached above the
         ">= 3.11 interpreter."
     )
 
+import argparse
+import contextvars
 import dataclasses
 import datetime as dt
 import fcntl
@@ -1013,10 +1015,11 @@ def role_preview(roles: Mapping[str, RoleSettings]) -> dict[str, dict[str, str]]
 
 
 class InvocationSettings:
-    """Retain only role choices and the identity needed to reuse them safely."""
+    """Retain role choices and suppress duplicate notices during one loop."""
 
     def __init__(self) -> None:
         self.repo = ""
+        self.history_notices: set[str] = set()
         self.roles: dict[str, RoleSettings] = {}
 
     def apply(self, repo: str, config: pipeline.ResolvedConfig) -> pipeline.ResolvedConfig:
@@ -1583,8 +1586,8 @@ def _comment_history_snapshot(number: int, *, reviews: bool = False) -> list[dic
 
 
 def _ordered_fixer_inputs(comments: list[dict], reviews: list[dict]) -> list[dict]:
-    """Merge by publication time without modifying the source records."""
-    if not reviews:
+    """Order inputs by publication or verified edit time without mutating them."""
+    if not reviews and not any(entry.get("userContentEdits") for entry in comments):
         return comments
     entries = list(comments)
     for review in reviews:
@@ -1599,7 +1602,7 @@ def _ordered_fixer_inputs(comments: list[dict], reviews: list[dict]) -> list[dic
     # At equal timestamps a controller comment wins: an ambiguous same-second
     # submitted review must not release a hold. Within each connection keep order.
     def order(entry: dict) -> tuple:
-        value = entry.get("createdAt")
+        value = entry.get("lastEditedAt" if entry.get("userContentEdits") else "createdAt")
         try:
             if not isinstance(value, str):
                 raise ValueError
@@ -1610,6 +1613,213 @@ def _ordered_fixer_inputs(comments: list[dict], reviews: list[dict]) -> list[dic
             raise ValueError("fixer input has unknown publication time") from exc
         return timestamp, entry.get("_input_source") != "review"
     return sorted(entries, key=order)
+
+
+def _saved_edits(identity: str) -> list[dict] | dict[str, str]:
+    """Keep a fingerprint of even incomplete pages for revision matching."""
+    digest = hashlib.sha256()
+
+    def read(*args: str) -> object:
+        page = gh_json(*args)
+        digest.update(pipeline.review_reports.canonical(page).encode())
+        return page
+
+    try:
+        return discussion_context.pages(
+            read, identity, "IssueComment", "userContentEdits",
+            "id editedAt deletedAt editor { login } diff",
+        )
+    except discussion_context.ReadError:
+        raise  # A service failure cannot justify a persistent conflict.
+    except discussion_context.ContextError:
+        return {"incomplete": digest.hexdigest()}
+
+
+def _confirmed_history(
+    number: int, policy: pipeline.DiscussionPolicy, *,
+    include_reviews: bool = False, discussion_pr: dict | None = None,
+) -> dict[str, list[dict]]:
+    """Compare raw connections before merging, filtering or restoring records."""
+    def snapshot() -> dict[str, list[dict]]:
+        records = {"comments": _comment_history_snapshot(number)}
+        if include_reviews:
+            reviews = _comment_history_snapshot(number, reviews=True)
+            records["reviews"] = [r for r in reviews if r.get("state") != "PENDING"]
+        for entry in records["comments"]:
+            author = entry.get("author")
+            if (not pipeline.unedited_comment(entry) and isinstance(author, dict)
+                    and policy.allows_login(author.get("login"))):
+                if not all(isinstance(entry.get(key), str) and entry[key]
+                           for key in ("id", "url", "createdAt")):
+                    raise ValueError("missing edited comment identity")
+                entry["userContentEdits"] = _saved_edits(entry["id"])
+        return records
+
+    def matches(left: list[dict], right: list[dict]) -> bool:
+        # Typed JSON distinguishes invalid edit evidence such as 0 from false.
+        canonical = pipeline.review_reports.canonical
+        return len(left) == len(right) and all(
+            canonical(a) == canonical(b) for a, b in zip(left, right)
+        )
+
+    records = snapshot()
+    confirmed = snapshot()
+    if any(not matches(entries, confirmed[field]) for field, entries in records.items()):
+        raise ValueError("comment history changed between complete reads")
+    if discussion_pr is not None:
+        for field, entries in records.items():
+            raw = [{k: v for k, v in entry.items() if k != "userContentEdits"} for entry in entries]
+            if not matches(raw, discussion_pr[field]):
+                raise ValueError("comment history changed since discussion acquisition")
+    return records
+
+
+@dataclasses.dataclass(frozen=True)
+class _CommentConflict:
+    number: int
+    comment: dict
+    reason: str
+
+    @property
+    def revision(self) -> str:
+        # Include every saved version ID. Reverting an edit in the same
+        # second can leave both the visible body and timestamp unchanged.
+        evidence = [TRUSTED_HEAD_REPO, self.number, self.comment]
+        return pipeline.review_reports.digest(pipeline.review_reports.canonical(evidence))
+
+    @property
+    def path(self) -> Path:
+        return Path(_comment_receipt_path(WT_ROOT, "pr", self.number, "history-" + self.revision))
+
+    def notice(self) -> str:
+        option = "--restore" if pipeline.saved_comment_original(self.comment) is not None else "--original-file PATH"
+        return (f"{self.comment['url']} {self.reason}. Check the original, then run "
+                f"~/.claude/pr-pipeline/bin/pr-pipeline tick reconcile-comment pr:{self.number} {self.revision} {option}")
+
+    def decision(self, original: str) -> dict:
+        saved = pipeline.saved_comment_original(self.comment)
+        if not original.strip() or (saved is not None and saved != original):
+            raise ValueError("The original must match the creation version.")
+        return {"revision": self.revision, "original": original,
+                "digest": pipeline.review_reports.digest(self.revision + original)}
+
+    def restored(self) -> dict | None:
+        """Only the attested creation can supply control headers or input."""
+        receipt = publication.read(self.path)
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("original"), str):
+            return None
+        original = receipt["original"]
+        try:
+            if receipt != self.decision(original):
+                return None
+        except ValueError:
+            return None
+        creation = dict(self.comment, body=original, lastEditedAt=None,
+                        includesCreatedEdit=False, editor=None, updatedAt=self.comment["createdAt"])
+        del creation["userContentEdits"]
+        # Only exact source and text pins can use the historical evidence.
+        # Selection, counting and worker discussion see the creation alone.
+        creation["_reconciled_history"] = self.comment
+        return creation
+
+
+def _comment_conflicts(number: int, comments: list[dict]) -> Iterator[tuple[int, _CommentConflict]]:
+    for index, entry in enumerate(comments):
+        if "userContentEdits" in entry and (reason := pipeline.comment_edit_conflict(entry)):
+            yield index, _CommentConflict(number, entry, reason)
+
+
+def _cmd_reconcile_comment(argv: list[str]) -> int:
+    """Record an operator's decision about one confirmed revision. No GitHub writes."""
+    global TRUSTED_HEAD_REPO
+    parser = argparse.ArgumentParser(prog="pr-pipeline tick reconcile-comment")
+    parser.add_argument("pr")
+    parser.add_argument("revision")
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--restore", action="store_true", help="use GitHub's creation version")
+    choice.add_argument("--original-file", type=Path, help="attest the exact original Markdown")
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"pr:[1-9][0-9]*", args.pr):
+        parser.error("expected pr:N")
+    number = int(args.pr[3:])
+    lock = TickLock(TICK_LOCK_PATH)
+    if not lock.acquire():
+        print("Wait for the running tick or loop to stop.", file=sys.stderr)
+        return LOCK_HELD_EXIT_CODE
+    try:
+        target = resolve_target()
+        pipeline.validate_target_context(target, cwd=Path.cwd())
+        TRUSTED_HEAD_REPO = target.repo
+        config = pipeline.resolve_config(target.repo)
+        if (config.errors or not config.repo_configured or not config.login
+                or (config.scan_repos is not None
+                    and not any(pipeline.same_repository(target.repo, name) for name in config.scan_repos))):
+            raise ValueError("Check the target and operator configuration.")
+        policy = pipeline.DiscussionPolicy(config.login, config.approved_reviewers)
+        records = _confirmed_history(number, policy)
+        for _, conflict in _comment_conflicts(number, records["comments"]):
+            if conflict.revision != args.revision:
+                continue
+            original = (pipeline.saved_comment_original(conflict.comment) if args.restore
+                        else args.original_file.read_bytes().decode("utf-8"))
+            if original is None:
+                raise ValueError("Supply the original Markdown with --original-file.")
+            publication.write(conflict.path, conflict.decision(original))
+            print(f"Recorded the original for {conflict.comment['url']}. Rerun the tick.")
+            return 0
+        raise ValueError("No matching conflict. Rerun the tick for the current revision.")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"reconcile-comment: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        lock.release()
+
+
+@dataclasses.dataclass
+class _HistoryObservation:
+    """Only this tick's confirmed conflicts can remove work from cadence."""
+    approved_reviewers: Sequence[str]
+    notices: set[str]
+    held: set[int] = dataclasses.field(default_factory=set)
+    retry: set[int] = dataclasses.field(default_factory=set)
+
+
+_HISTORY: contextvars.ContextVar[_HistoryObservation | None] = contextvars.ContextVar(
+    "comment_history", default=None,
+)
+
+
+def _history_held(number: int) -> bool:
+    observation = _HISTORY.get()
+    return observation is not None and number in observation.held
+
+
+def _report_history(number: int, conflicts: list[tuple[str, str]], *,
+                    phase: str, stage: str, tick_log: TickLog | None) -> None:
+    observation = _HISTORY.get()
+    if observation is not None:
+        if conflicts:
+            observation.held.add(number)
+        else:
+            observation.held.discard(number)
+    for revision, notice in conflicts:
+        if observation is None or revision not in observation.notices:
+            print(f"tick: PR #{number}: {notice}", file=sys.stderr)
+            if observation is not None:
+                observation.notices.add(revision)
+            if tick_log:
+                tick_log.log(pr=number, phase=phase, stage=stage, action="comment_history_refused",
+                             reason=notice, details={"conflict": True})
+    # Dashboard evidence only. A stale notice cannot block the next read.
+    path = Path(WT_ROOT, ".tick-state", "comment-history", f"pr-{number}.json")
+    try:
+        if conflicts:
+            publication.write(path, {"repo": TRUSTED_HEAD_REPO, "pr": number,
+                                     "notices": [notice for _, notice in conflicts]})
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        print(f"tick: PR #{number}: could not refresh comment status", file=sys.stderr)
 
 
 def _read_comment_history(
@@ -1624,41 +1834,37 @@ def _read_comment_history(
     happens to permit progress. This detects observed races; GitHub supplies no
     atomic snapshot spanning reads and subsequent dispatch/publication.
     """
+    # A failed relabel can leave a marker at pickup. DISPATCH must not
+    # retry a refused HARVEST read and retire that marker in the same tick.
+    observation = _HISTORY.get()
+    if observation and (number in observation.held or number in observation.retry):
+        return None
     author = TRUSTED_REVIEW_AUTHOR if trusted_author is None else trusted_author
 
-    def snapshot() -> tuple[dict[str, list[dict]], list[dict], int]:
-        records = {"comments": _comment_history_snapshot(number)}
-        inputs = records["comments"]
-        if include_reviews:
-            reviews = _comment_history_snapshot(number, reviews=True)
-            inputs = _ordered_fixer_inputs(inputs, reviews)
-            records["reviews"] = [r for r in reviews if r["state"] != "PENDING"]
-        trusted = pipeline.trusted_comment_history(inputs, trusted_author=author)
-        if include_reviews:
-            pipeline.fixer_input_comment(inputs, trusted_author=author, approved_reviewers=approved_reviewers)
-        return records, inputs, len(trusted)
-
-    def matches(left: list[dict], right: list[dict]) -> bool:
-        # Compare one record at a time even for oversized histories. Typed JSON
-        # distinguishes invalid edit provenance such as 0 from false.
-        canonical = pipeline.review_reports.canonical
-        return len(left) == len(right) and all(
-            canonical(a) == canonical(b) for a, b in zip(left, right)
-        )
-
     try:
-        records, comments, trusted_count = snapshot()
-        confirmed, confirmed_inputs, _ = snapshot()
-        # Also check the connection order and draft creation times the merge can hide.
-        if confirmed_inputs != comments or any(
-            not matches(entries, confirmed[field]) for field, entries in records.items()
-        ):
-            raise ValueError("comment history changed between complete reads")
-        if discussion_pr is not None and any(
-            not matches(entries, discussion_pr[field]) for field, entries in records.items()
-        ):
-            raise ValueError("comment history changed since discussion acquisition")
-    except (subprocess.CalledProcessError, ValueError) as exc:
+        policy = pipeline.DiscussionPolicy(author, approved_reviewers)
+        records = _confirmed_history(number, policy, include_reviews=include_reviews,
+                                     discussion_pr=discussion_pr)
+        comments = records["comments"]
+        conflicts = []
+        for index, conflict in _comment_conflicts(number, comments):
+            original = conflict.restored()
+            if original is None:
+                conflicts.append((conflict.revision, conflict.notice()))
+            else:
+                comments[index] = original
+        _report_history(number, conflicts, phase=phase, stage=stage, tick_log=tick_log)
+        if conflicts:
+            return None
+        trusted_count = len(pipeline.trusted_comment_history(comments, trusted_author=author))
+        if discussion_pr is not None:
+            discussion_pr["comments"] = comments
+        if include_reviews:
+            comments = _ordered_fixer_inputs(comments, records["reviews"])
+            pipeline.fixer_input_comment(comments, trusted_author=author, approved_reviewers=approved_reviewers)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        if observation:
+            observation.retry.add(number)
         reason = f"comment history unavailable or untrusted: {exc} — retained for retry"
         print(f"tick: PR #{number}: {reason}", file=sys.stderr)
         if tick_log:
@@ -2101,6 +2307,7 @@ def _converge_pipeline_labels(
     stage: str,
     rounds: int | None = None,
     max_iterations: int | None = None,
+    required_pr_custody: tuple[str, str] | None = None,
 ) -> bool:
     """Converge all remote pipeline labels to one target, or none.
 
@@ -2138,9 +2345,9 @@ def _converge_pipeline_labels(
     not by that release; the cap counts markers, never labels.
     """
     try:
-        labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        fields = "state,labels" if required_pr_custody else "labels"
+        current = gh_json(entity, "view", str(number), "--json", fields)
+        labels = _pipeline_labels(current)
     except (subprocess.CalledProcessError, ValueError):
         # ValueError covers malformed/truncated JSON from a zero-exit gh.
         labels = None
@@ -2154,6 +2361,10 @@ def _converge_pipeline_labels(
 
     if labels is None:
         return terminal_failed("label read failed")
+    if required_pr_custody and (
+        current.get("state") != "OPEN" or set(labels).isdisjoint(required_pr_custody)
+    ):
+        return False
 
     expected = [target_label] if target_label else []
     if sorted(set(labels)) == expected:
@@ -3997,14 +4208,17 @@ def _supervisable_occupancy(
         ``supervisable + held`` from reconstructing occupancy in exactly the
         case that keying exists for.
     """
+    # A history conflict can retain a launch lease without a process.
+    # Discount it for cadence only, just as for a workflow hold.
     held_slots = {
         ref for ref in occupied
-        if (ref[0], ref[1]) in human_holds and (ref[0], ref[1]) not in actionable
+        if (ref[0], ref[1]) not in actionable
+        and ((ref[0], ref[1]) in human_holds or (ref[0] == "pr" and _history_held(ref[1])))
     }
     supervisable = occupied - held_slots
     names: list[str] = []
     for kind, number, label in sorted(held_slots):
-        labels = human_holds[(kind, number)]
+        labels = human_holds.get((kind, number), frozenset({"comment history conflict"}))
         preferred = (
             pipeline.LABEL_NEEDS_HUMAN
             if pipeline.LABEL_NEEDS_HUMAN in labels
@@ -4168,14 +4382,14 @@ _WRAPPER_ENVELOPE_STAGES = frozenset({"review"})
 @overload
 def _classify_marker(
     wt_dir: str, marker: dict[str, object], *, result_file: str | None = None,
-    health: None = None,
+    health: None = None, timeout_pending: bool | None = None,
 ) -> tuple[str, str, bool]: ...
 
 
 @overload
 def _classify_marker(
     wt_dir: str, marker: dict[str, object], *, result_file: str | None = None,
-    health: dict[str, str],
+    health: dict[str, str], timeout_pending: bool | None = None,
 ) -> tuple[str | None, str, bool]: ...
 
 
@@ -4185,6 +4399,7 @@ def _classify_marker(
     *,
     result_file: str | None = None,
     health: dict[str, str] | None = None,
+    timeout_pending: bool | None = None,
 ) -> tuple[str | None, str, bool]:
     """Classify a dispatch marker's state from its liveness facts.
 
@@ -4198,6 +4413,7 @@ def _classify_marker(
         result_file: Stage-specific result filename, or ``None`` to check
             the stage's completion evidence for admission scanning.
         health: Optional snapshot sink for the actual reads behind the verdict.
+        timeout_pending: Reuse the controller decision read by reconciliation.
 
     Returns:
         A tuple of ``(classify_state, identity, engine_alive_bool)`` where
@@ -4233,6 +4449,16 @@ def _classify_marker(
                     # that neither the wrapper nor a paid child still owns
                     # custody; make that proof available to reconciliation.
                     identity = "dead"
+
+    # A timeout disqualifies even a late envelope or a nonempty result.
+    # Observers see a dead engine without accepted output. Only reconciliation
+    # decides the workflow action for that dispatch.
+    if timeout_pending is None:
+        timeout_pending = _timeout_pending(wt_dir, marker)
+    # An unreadable record blocks reconciliation, but cannot establish a
+    # timeout or change the capacity reserved by a lease or live engine.
+    if timeout_pending:
+        return ("hung" if pid_alive else "stale"), identity, pid_alive
 
     # Envelope check. Gated on the stage, not just on the file existing: see
     # _WRAPPER_ENVELOPE_STAGES for why a wrapperless stage's envelope is
@@ -4713,6 +4939,52 @@ def _recover_unstarted_issue(n: int, wt_dir: str, tick_log: TickLog | None) -> b
     return True
 
 
+def _timeout_path(wt_dir: str, marker: dict) -> Path:
+    # Keep controller decisions outside the PR checkout. A new dispatch
+    # cannot inherit a timeout, even when it reuses the same scratch path.
+    key = pipeline.review_reports.digest(marker["dispatch_id"])
+    return Path(wt_dir).parent / ".tick-state" / "timeouts" / f"pr-{marker['pr_number']}-{key}.json"
+
+
+def _timeout_record(marker: dict) -> dict:
+    return {"marker_sha256": pipeline.review_reports.digest(pipeline.review_reports.canonical(marker))}
+
+
+def _timeout_pending(wt_dir: str, marker: dict) -> bool | None:
+    """Return None if the timeout record cannot be verified for this marker."""
+    if (marker.get("stage") not in ("review", "fix")
+            or not isinstance(marker.get("dispatch_id"), str)
+            or type(marker.get("pr_number")) is not int):
+        return False
+    missing = object()
+    try:
+        record = publication.read(_timeout_path(wt_dir, marker), missing=missing)
+        if record is missing:
+            return False
+        return True if record == _timeout_record(marker) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _reconcile_marker(
+    wt_dir: str, marker: dict, config: pipeline.StageConfig, tick_log: TickLog | None,
+) -> tuple[str, str, bool]:
+    """Give a controller timeout precedence over evidence left by termination."""
+    pending = _timeout_pending(wt_dir, marker)
+    if pending is None:
+        if tick_log:
+            tick_log.log(pr=marker["pr_number"], phase="harvest", stage=config.stage,
+                         action="corrupt_marker_escalate", dispatch_id=marker["dispatch_id"],
+                         reason="unreadable timeout decision or dispatch marker mismatch")
+        return "unresolved", "unknown", False
+    state, identity, alive = _classify_marker(
+        wt_dir, marker, result_file=config.result_file, timeout_pending=pending,
+    )
+    if pending and not alive:
+        return ("timed_out" if identity == "dead" else "unresolved"), identity, False
+    return state, identity, alive
+
+
 def _reconcile_one(
     n: int,
     wt_dir: str,
@@ -4835,8 +5107,8 @@ def _reconcile_one(
                     "identity": "corrupt", "pr_number": n,
                 }
             assert isinstance(held_marker, dict)
-            held_state, held_identity, held_alive = _classify_marker(
-                wt_dir, held_marker, result_file=config.result_file,
+            held_state, held_identity, held_alive = _reconcile_marker(
+                wt_dir, held_marker, config, tick_log,
             )
             if not held_alive and held_identity == "dead":
                 # Terminal lifecycle does not change the held-death boundary.
@@ -4857,6 +5129,7 @@ def _reconcile_one(
                     ),
                     "held_result_outcome": held_result_outcome,
                     "hold_label": terminal_hold_label,
+                    "edit_snapshot": held_marker.get("edit_snapshot", ""),
                 }
             if held_alive or held_identity != "dead":
                 # Process custody is independent of the item's lifecycle, so
@@ -4977,7 +5250,12 @@ def _reconcile_one(
         # On "unknown", retain the marker so a future tick can re-identify.
         # Gate cleanup on successful kill: a zombie engine with no marker
         # cannot be tracked or re-killed by a future tick.
-        if identity == "matched" and killed:
+        if identity == "dead" or killed:
+            # Termination is independent of GitHub comment availability.
+            # Only the subsequent custody move needs verified history.
+            if entity == "pr" and _harvest_comment_history(n, config.stage, tick_log) is None:
+                return {"action": "noop", "label": "", "kill": False,
+                        "identity": identity, "pr_number": n}
             if _archive_and_cleanup_scratch(
                 wt_root=os.path.dirname(wt_dir),
                 wt_dir=wt_dir,
@@ -4987,21 +5265,8 @@ def _reconcile_one(
                 tick_log=tick_log,
                 stage=config.stage,
                 phase="harvest",
-                failure_reason="retaining terminal scratch after engine kill",
-            ):
-                if attempts is not None and config.worktree_prefix == "pr":
-                    attempts.clear(n)
-        elif identity == "dead":
-            if _archive_and_cleanup_scratch(
-                wt_root=os.path.dirname(wt_dir),
-                wt_dir=wt_dir,
-                kind="issue" if entity == "issue" else "pr",
-                number=n,
-                dispatch_id=_term_dispatch_id or "unknown",
-                tick_log=tick_log,
-                stage=config.stage,
-                phase="harvest",
-                failure_reason="retaining terminal scratch for dead engine",
+                failure_reason=("retaining terminal scratch after engine kill" if killed
+                                else "retaining terminal scratch for dead engine"),
             ):
                 if attempts is not None and config.worktree_prefix == "pr":
                     attempts.clear(n)
@@ -5052,6 +5317,9 @@ def _reconcile_one(
             # metadata when present; fall back to plain directory cleanup for
             # renamed implementer/fixer scratch that is no longer a worktree.
             identity = "markerless"
+            if entity == "pr" and _harvest_comment_history(n, config.stage, tick_log) is None:
+                return {"action": "noop", "label": "", "kill": False,
+                        "identity": identity, "pr_number": n}
             if not _remove_worktree(wt_dir):
                 cleanup_scratch(wt_dir)
             if attempts is not None and config.worktree_prefix == "pr":
@@ -5101,9 +5369,12 @@ def _reconcile_one(
         )
 
         if marker_valid and isinstance(marker, dict):
-            classify_state, identity, engine_alive = _classify_marker(
-                wt_dir, marker, result_file=config.result_file,
+            classify_state, identity, engine_alive = _reconcile_marker(
+                wt_dir, marker, config, tick_log,
             )
+            if classify_state == "unresolved":
+                return {"action": "leave", "label": "", "kill": False,
+                        "identity": identity, "pr_number": n}
 
     # The marker's recorded pre_label is the authority for custody and stale
     # reverts — the config default is only a fallback. Resolve it before the
@@ -5197,6 +5468,7 @@ def _reconcile_one(
                     # know a usable result is waiting in the archive.
                     "held_result_outcome": held_result_outcome,
                     "hold_label": hold_label,
+                    "edit_snapshot": marker.get("edit_snapshot", ""),
                 }
             killed = False
             if classify_state == "hung" and identity == "matched":
@@ -5226,9 +5498,10 @@ def _reconcile_one(
         }
 
     # Every held item returned above, so only hold-free dual labels reach here.
-    recoverable_dual_label = (
-        bool(marker_owned_label)
-        and classify_state in ("live", "hung", "complete")
+    # A timeout must pass the fresh custody check even after an interrupted
+    # relabel. If both labels belong to a later stage, retire only our scratch.
+    recoverable_dual_label = classify_state == "timed_out" or (
+        bool(marker_owned_label) and classify_state in ("live", "hung", "complete")
     )
     # Convergence is a destructive mutation, so it needs the same proof of
     # custody every other destructive path needs: a valid marker for this
@@ -5245,6 +5518,9 @@ def _reconcile_one(
     )
     if _dual_label_needs_escalation:
         if config.strict_dual_label:
+            if entity == "pr" and _harvest_comment_history(n, config.stage, tick_log) is None:
+                return {"action": "noop", "label": "", "kill": False,
+                        "identity": identity, "pr_number": n}
             # Single-mutation convergence. The helper refuses *any* pre-existing
             # hold, so this only proceeds because the hold gate above already
             # proved the item was hold-free; if a human sets one in the race
@@ -5353,6 +5629,19 @@ def _reconcile_one(
     kill_ok = True
     if decision.get("kill") and identity == "matched":
         if marker_valid and isinstance(marker, dict):
+            if entity == "pr" and decision["action"] == "kill_escalate":
+                # Signalling can destroy the only evidence distinguishing a
+                # runaway from an ordinary dead dispatch. Commit the decision
+                # before that point, independently of the comment service.
+                try:
+                    publication.write(_timeout_path(wt_dir, marker), _timeout_record(marker))
+                except OSError as exc:
+                    if tick_log:
+                        tick_log.log(pr=n, phase="harvest", stage=config.stage,
+                                     action="kill_failed", dispatch_id=_marker_dispatch_id,
+                                     reason=f"cannot record timeout before termination: {exc}")
+                    return {"action": "leave", "label": "", "kill": False,
+                            "identity": identity, "pr_number": n}
             kill_ok = _terminate_marker_engine(
                 marker, n, tick_log=tick_log, stage=config.stage,
                 reason="hung engine: terminate_process returned False",
@@ -5370,6 +5659,9 @@ def _reconcile_one(
     result: dict[str, object] = dict(decision)
     result["identity"] = identity
     result["pr_number"] = n
+    if entity == "pr" and (result["action"] == "kill_escalate"
+                           or (classify_state == "timed_out" and result["action"] == "escalate")):
+        result["reconciled_marker"] = pipeline.review_reports.canonical(marker)
     if (marker_valid and config.stage in ("implement", "fix")
             and result["action"] in ("harvest", "report_missing")):
         # The completion and liveness checks apply only to this dispatch.
@@ -5733,6 +6025,8 @@ def _publish_held_result_and_archive(
         comment_body=pipeline.render_held_completion_comment(
             stage=config.stage,
             outcome=outcome,
+            marker=pipeline.with_edit_snapshot(
+                pipeline.ESCALATION_MARKER, str(decision.get("edit_snapshot", ""))),
         ),
         kind=_ESCALATION_COMMENT_KIND,
         target_label=hold_label,
@@ -5828,6 +6122,15 @@ def _log_confirmed_revert(
     )
 
 
+def _harvest_comment_history(number: int, stage: str, tick_log: TickLog | None) -> list[object] | None:
+    """Use the same editor policy for PR results, failures and cleanup."""
+    history = _HISTORY.get()
+    return _read_comment_history(
+        number, phase="harvest", stage=stage, tick_log=tick_log,
+        approved_reviewers=history.approved_reviewers if history else (),
+    )
+
+
 def _execute_reconcile_actions(
     decisions: list[dict[str, object]],
     config: pipeline.StageConfig,
@@ -5849,6 +6152,12 @@ def _execute_reconcile_actions(
 
         # Kill is handled in _reconcile_one for both closed/merged and OPEN
         # hung items (Invariant 4: kill only on proven identity).
+
+        if (entity == "pr" and isinstance(n, int)
+                and action in ("cleanup", "kill_cleanup", "escalate", "revert", "kill_escalate")
+                and _harvest_comment_history(n, config.stage, tick_log) is None):
+            # Retain this dispatch. No transition failed on other items.
+            continue
 
         held_result_outcome = str(decision.get("held_result_outcome", ""))
         if (
@@ -5872,12 +6181,21 @@ def _execute_reconcile_actions(
         if action in ("escalate", "revert", "kill_escalate"):
             if label and isinstance(n, int):
                 if label == pipeline.LABEL_NEEDS_HUMAN:
+                    required_custody = None
+                    if "reconciled_marker" in decision:
+                        wt_dir = os.path.join(wt_root, f"{config.worktree_prefix}-{n}")
+                        marker = _reconciled_marker(wt_dir, decision, config.stage, tick_log)
+                        if marker is None or not _timeout_pending(wt_dir, marker):
+                            reconcile_ok = False
+                            continue
+                        required_custody = (config.in_flight_label, marker["pre_label"])
                     # Escalations converge the full remote set in one mutation.
                     # The helper refuses any pre-existing human hold, so this
                     # can never replace operator custody.
                     if not _converge_pipeline_labels(
                         entity, n, label,
                         tick_log=tick_log, phase="harvest", stage=config.stage,
+                        required_pr_custody=required_custody,
                     ):
                         reconcile_ok = False
                         continue
@@ -6029,7 +6347,7 @@ def harvest_reviewers(
             )
         elif action == "fail":
             n = decision.get("pr_number")
-            if isinstance(n, int):
+            if isinstance(n, int) and _harvest_comment_history(n, "review", tick_log) is not None:
                 failed_ok = _harvest_failed_reviewer(
                     n, wt_root, tick_log=tick_log, attempts=attempts,
                 ) and failed_ok
@@ -6127,17 +6445,32 @@ def _harvest_failed_reviewer(
 
 def _read_dispatch_id(wt_dir: str) -> str:
     """Read a dispatch id for archive correlation, falling back safely."""
-    marker_path = os.path.join(wt_dir, "dispatch.json")
+    return _dispatch_evidence(wt_dir)[0]
+
+
+def _dispatch_evidence(
+    wt_dir: str, *, number: int | None = None, stage: str | None = None,
+) -> tuple[str, str | None]:
+    """Read identity and launch evidence together for terminal retries.
+
+    An absent snapshot is legacy. A present but invalid one cannot authorize
+    a new post. Keep the ID available to detect a superseded intent.
+    """
     try:
-        with open(marker_path) as fh:
-            marker = json.load(fh)
-    except (OSError, json.JSONDecodeError):
-        return "unknown"
-    if isinstance(marker, dict):
-        dispatch_id = marker.get("dispatch_id")
-        if isinstance(dispatch_id, str) and dispatch_id:
-            return dispatch_id
-    return "unknown"
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
+    except OSError:
+        return "unknown", ""
+    if not isinstance(marker, dict):
+        return "unknown", ""
+    dispatch_id = marker.get("dispatch_id")
+    if not isinstance(dispatch_id, str) or not dispatch_id:
+        return "unknown", ""
+    if number is not None and "edit_snapshot" in marker:
+        if (marker.get("stage") != stage
+                or not pipeline.valid_marker(marker, expected_pr=number, expected_stage=stage)):
+            return dispatch_id, None
+        return dispatch_id, marker["edit_snapshot"]
+    return dispatch_id, ""
 
 
 # Controller-owned record of a terminal transition the cap has already decided
@@ -6719,13 +7052,14 @@ def _resume_terminal_escalation(
     present, raw = _read_terminal_intent_record(wt_root, entity, n)
     if not present:
         return False
-    dispatch_id = _read_dispatch_id(wt_dir)
+    intent = _parse_terminal_intent(raw)
+    dispatch_id, edit_snapshot = _dispatch_evidence(
+        wt_dir, number=n, stage=intent.stage if intent else None)
     if _terminal_intent_is_stale(raw, dispatch_id):
         # A different dispatch: the item was re-dispatched after this
         # transition was decided, so the record can never be resumed.
         _clear_terminal_intent(wt_root, entity, n)
         return False
-    intent = _parse_terminal_intent(raw)
     if intent is None:
         # Unreadable or malformed controller state. The transition it records
         # has already published a comment, so ordinary harvest must not run —
@@ -6742,7 +7076,7 @@ def _resume_terminal_escalation(
                 dispatch_id=dispatch_id,
             )
         return True
-    if dispatch_id == "unknown":
+    if dispatch_id == "unknown" or edit_snapshot is None:
         # The marker could not be read, so this intent can be proven neither
         # to belong to the live dispatch nor to be stale. Retiring it on an
         # unprovable read would destroy the recovery owner for a published
@@ -6752,12 +7086,17 @@ def _resume_terminal_escalation(
                 pr=n, phase="harvest", stage=intent.stage,
                 action="terminal_intent_unresolved",
                 reason=(
-                    "dispatch identity unprovable; "
+                    "dispatch identity or edit snapshot unprovable; "
                     "retaining the terminal intent"
                 ),
                 dispatch_id=intent.dispatch_id,
                 details={"kind": intent.kind},
             )
+        return True
+    # Recovery can retry a comment or release custody under a concurrent
+    # hold before ordinary harvest runs. Preserve the prior decision on
+    # refusal so the generic held-result path cannot replace it.
+    if entity == "pr" and _harvest_comment_history(n, intent.stage, tick_log) is None:
         return True
     if intent.kind == "cap" and intent.failures is None:
         # First sight of a pre-upgrade record: rewrite it in the current
@@ -6847,6 +7186,7 @@ def _resume_terminal_escalation(
     hold_label = relabel.hold_label
     if intent.kind == "transient_exhausted":
         _complete_transient_exhaustion(
+            edit_snapshot=edit_snapshot,
             n=n,
             entity=entity,
             wt_dir=wt_dir,
@@ -6879,6 +7219,7 @@ def _resume_terminal_escalation(
         )
     else:
         _complete_terminal_escalation(
+            edit_snapshot=edit_snapshot,
             n=n,
             entity=entity,
             wt_dir=wt_dir,
@@ -6897,6 +7238,7 @@ def _resume_terminal_escalation(
 
 def _complete_terminal_escalation(
     *,
+    edit_snapshot: str,
     n: int,
     entity: str,
     wt_dir: str,
@@ -6922,6 +7264,7 @@ def _complete_terminal_escalation(
         entity: ``"pr"`` or ``"issue"``.
         wt_dir: The item's worktree directory.
         wt_root: The worktree root holding controller-owned state.
+        edit_snapshot: PR edits observed when this dispatch started.
         dispatch_id: The dispatch being escalated.
         stage: The pipeline stage that tripped the cap.
         attempts: Durable attempt counter.
@@ -6983,6 +7326,7 @@ def _complete_terminal_escalation(
         dispatch_id=dispatch_id,
         comment_body=pipeline.render_cap_escalation_comment(
             stage=stage, failures=failures,
+            marker=pipeline.with_edit_snapshot(pipeline.ESCALATION_MARKER, edit_snapshot),
         ),
         kind=_CAP_COMMENT_KIND,
         target_label=pipeline.LABEL_NEEDS_HUMAN,
@@ -7038,6 +7382,7 @@ def _complete_terminal_escalation(
 
 def _complete_transient_exhaustion(
     *,
+    edit_snapshot: str,
     n: int,
     entity: str,
     wt_dir: str,
@@ -7065,6 +7410,7 @@ def _complete_transient_exhaustion(
         entity: ``"pr"`` or ``"issue"``.
         wt_dir: The item's worktree directory.
         wt_root: The worktree root holding controller-owned state.
+        edit_snapshot: PR edits observed when this dispatch started.
         dispatch_id: The dispatch being escalated.
         stage: The pipeline stage that tripped the exhaustion.
         failure_class: The engine failure classification behind the retries.
@@ -7115,6 +7461,7 @@ def _complete_transient_exhaustion(
             failure_class=failure_class,
             attempts=attempt,
             evidence_archived=True,
+            marker=pipeline.with_edit_snapshot(pipeline.ESCALATION_MARKER, edit_snapshot),
         ),
         kind=_ESCALATION_COMMENT_KIND,
         target_label=pipeline.LABEL_NEEDS_HUMAN,
@@ -7331,7 +7678,9 @@ def _bound_failed_harvest(
     if attempts is None:
         return
     if attempts.read(n) >= pipeline.MAX_DISPATCH_ATTEMPTS:
-        dispatch_id = _read_dispatch_id(wt_dir)
+        dispatch_id, edit_snapshot = _dispatch_evidence(wt_dir, number=n, stage=stage)
+        if edit_snapshot is None:
+            return
         wt_root = os.path.dirname(wt_dir)
         # Record the decision before anything remote is attempted, so a failed
         # or interrupted relabel is resumed next tick rather than re-decided.
@@ -7357,6 +7706,7 @@ def _bound_failed_harvest(
                 )
             return
         _complete_terminal_escalation(
+            edit_snapshot=edit_snapshot,
             n=n,
             entity=entity,
             wt_dir=wt_dir,
@@ -7523,7 +7873,7 @@ def _harvest_one_reviewer(
             return
 
     # A failed or incomplete history must never reset the spend valve.
-    comments = _read_comment_history(n, phase="harvest", stage="review", tick_log=tick_log)
+    comments = _harvest_comment_history(n, "review", tick_log)
     if comments is None:
         return
 
@@ -7553,6 +7903,7 @@ def _harvest_one_reviewer(
             threshold=max_iterations,
             report_protocol_version=marker.get("report_protocol_version"),
             review_identity=marker.get("dispatch_id", ""),
+            edit_snapshot=marker.get("edit_snapshot", ""),
             approved_input_reservations=reservations,
         )
     except Exception:
@@ -8533,6 +8884,7 @@ def _start_provider_cooldown(
 
 def _handle_transient_engine_result(
     *,
+    edit_snapshot: str = "",
     entity: str,
     number: int,
     config: pipeline.StageConfig,
@@ -8604,6 +8956,7 @@ def _handle_transient_engine_result(
                 )
             return False
         return _complete_transient_exhaustion(
+            edit_snapshot=edit_snapshot,
             n=number,
             entity=entity,
             wt_dir=wt_dir,
@@ -8647,6 +9000,7 @@ def _handle_transient_engine_result(
                     stage=config.stage,
                     outcome=pipeline.OUTCOME_ATTEMPT_STATE_ERROR,
                     failure_class=failure_class,
+                    marker=pipeline.with_edit_snapshot(pipeline.ESCALATION_MARKER, edit_snapshot),
                 ),
                 kind=_ESCALATION_COMMENT_KIND,
                 target_label=pipeline.LABEL_NEEDS_HUMAN,
@@ -8735,7 +9089,7 @@ def _implementation_handoff_pr(
     return None
 
 
-def _reconciled_writer_marker(
+def _reconciled_marker(
     wt_dir: str, decision: dict[str, object], stage: str, tick_log: TickLog | None,
 ) -> dict | None:
     """Require the exact marker that passed validation and completion checks."""
@@ -8791,7 +9145,7 @@ def _harvest_one_implementer(
     except OSError:
         return  # result missing — leave marker, retry next tick
 
-    marker = _reconciled_writer_marker(wt_dir, decision, "implement", tick_log)
+    marker = _reconciled_marker(wt_dir, decision, "implement", tick_log)
     if marker is None:
         return
 
@@ -9910,7 +10264,7 @@ def _harvest_one_fixer(
         # Parsing fails closed; archive copies the original bytes unchanged.
         result_raw = ""
 
-    marker = _reconciled_writer_marker(wt_dir, decision, "fix", tick_log)
+    marker = _reconciled_marker(wt_dir, decision, "fix", tick_log)
     if marker is None:
         return
     pre_label = marker.get("pre_label", _FIXER_CONFIG.pre_label)
@@ -9957,6 +10311,7 @@ def _harvest_one_fixer(
             dispatch_id=dispatch_id,
             review_sha256=review_sha256,
             approved_input_sha256=marker.get("approved_input_sha256", ""),
+            edit_snapshot=marker.get("edit_snapshot", ""),
             report_protocol_version=marker.get("report_protocol_version"),
             review_handoff=marker.get("review_handoff"),
             report_transport=marker.get("report_transport"),
@@ -10301,6 +10656,7 @@ def _harvest_one_fixer(
 
     elif harvest_action == "retry":
         if not _handle_transient_engine_result(
+            edit_snapshot=marker.get("edit_snapshot", ""),
             entity="pr",
             number=n,
             config=_FIXER_CONFIG,
@@ -10411,6 +10767,11 @@ def harvest_fixers(
     for decision in decisions:
         action = str(decision.get("action", ""))
         if action in ("harvest", "report_missing"):
+            # Recheck history before publication. Keep the report and the
+            # worker's pinned input intact until a conflict is reconciled.
+            number = decision.get("pr_number")
+            if isinstance(number, int) and _harvest_comment_history(number, "fix", tick_log) is None:
+                continue
             try:
                 _harvest_one_fixer(
                     decision, wt_root, tick_log, attempts,
@@ -10599,9 +10960,20 @@ def _existing_marker_blocks_dispatch(
                 dispatch_id=archive_dispatch_id,
             )
 
+    def history_refused() -> bool:
+        # Both queue admission and the final dispatch guard can retire prior
+        # evidence or escalate a damaged marker before launch reads discussion.
+        history = _HISTORY.get()
+        return entity == "pr" and number is not None and _read_comment_history(
+            number, phase="dispatch", stage=stage, tick_log=tick_log,
+            approved_reviewers=history.approved_reviewers if history else (),
+        ) is None
+
     marker_path = os.path.join(wt_dir, "dispatch.json")
     if not os.path.isfile(marker_path):
         if os.path.isdir(wt_dir):
+            if history_refused():
+                return True
             entry = os.path.basename(wt_dir)
             kind = "issue" if entry.startswith("issue-") else "pr"
             try:
@@ -10634,6 +11006,8 @@ def _existing_marker_blocks_dispatch(
 
     def escalate_ambiguous(reason: str) -> bool:
         if entity is None or number is None or not pre_label or not stage:
+            return True
+        if history_refused():
             return True
         # Publish before the label moves, and hold the label when the post does
         # not land. Dispatch is blocked either way — the marker is unread, so
@@ -10708,15 +11082,21 @@ def _existing_marker_blocks_dispatch(
                 )
             return True
         return escalate_ambiguous("dispatch marker structure invalid")
+    if _timeout_pending(wt_dir, marker) is not False:
+        # Only harvest may finish this transition, including when a failed
+        # pickup relabel left the old label eligible for dispatch.
+        return True
     try:
         classify_state, identity, _pid_alive = _classify_marker(
-            wt_dir, marker, result_file=None,
+            wt_dir, marker, result_file=None, timeout_pending=False,
         )
     except Exception:  # noqa: BLE001
         return escalate_ambiguous("dispatch marker classification failed")
     if identity == "mismatched":
         return escalate_ambiguous("dispatch marker PID identity mismatched")
     if classify_state in ("stale", "complete") and identity != "mismatched":
+        if history_refused():
+            return True
         # Archive evidence before cleanup so redispatch doesn't
         # silently destroy forensic state from a prior engine.
         dispatch_id = marker.get("dispatch_id")
@@ -11509,21 +11889,6 @@ def _dispatch_one_reviewer(
         return
 
     try:
-        _fetch(checkout_root, base_ref)
-        base_tip_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
-    except subprocess.CalledProcessError:
-        _escalate_dispatch_setup_failure(
-            entity="pr",
-            number=pr_number,
-            pre_label=pre_label,
-            stage="review",
-            reason=f"failed to fetch base ref {base_ref!r}",
-            engine="codex",
-            tick_log=tick_log,
-        )
-        return
-
-    try:
         head_sha = gh_text(
             "pr", "view", str(pr_number),
             "--json", "headRefOid", "-q", ".headRefOid",
@@ -11534,6 +11899,7 @@ def _dispatch_one_reviewer(
     if not head_sha:
         return
 
+    # A failed base fetch can publish an escalation and replace the pickup label.
     inputs = _read_pr_discussion(
         pr_number, stage="review", engine="codex", tick_log=tick_log,
         policy=pipeline.DiscussionPolicy(trusted_author, approved_reviewers),
@@ -11557,8 +11923,20 @@ def _dispatch_one_reviewer(
             approved_reviewers=approved_reviewers,
         )
         needs_original = bool(fix_round) or pipeline.fixer_reports.is_current_comment(fixer_summary)
-        if ((needs_original and not original_review)
-                or not publication.matches_fixer_handoff(WT_ROOT, pr_number, head_sha, fix_round, original_review)):
+        if needs_original and not original_review:
+            # The authenticated fix is the stable link even for a deleted
+            # source or a historical report that pinned only the body.
+            fixes = pipeline.trusted_marker_comments(
+                fix_comments, pipeline.FIX_MARKER, trusted_author=trusted_author)
+            fix = next(entry for entry in reversed(fixes) if entry["body"] == fixer_summary)
+            notice = (f"{fix.get('url', '')} Cannot verify the pinned fixer input. "
+                      "Check the source history and reviewer permissions, then rerun the tick. "
+                      "If the version cannot be verified, the PR owner must arrange manual review.")
+            revision = pipeline.review_reports.digest(f"{pr_number}:{fixer_summary}")
+            _report_history(pr_number, [(revision, notice)],
+                            phase="dispatch", stage="review", tick_log=tick_log)
+            return
+        if not publication.matches_fixer_handoff(WT_ROOT, pr_number, head_sha, fix_round, original_review):
             if tick_log:
                 tick_log.log(
                     pr=pr_number, phase="dispatch", stage="review", action="skip",
@@ -11575,6 +11953,21 @@ def _dispatch_one_reviewer(
                     tick_log.log(pr=pr_number, phase="dispatch", stage="review", action="skip",
                                  reason="original review finding identity is ambiguous — retained for retry")
                 return
+
+    try:
+        _fetch(checkout_root, base_ref)
+        base_tip_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
+    except subprocess.CalledProcessError:
+        _escalate_dispatch_setup_failure(
+            entity="pr",
+            number=pr_number,
+            pre_label=pre_label,
+            stage="review",
+            reason=f"failed to fetch base ref {base_ref!r}",
+            engine="codex",
+            tick_log=tick_log,
+        )
+        return
 
     # Fetch the PR head so head_sha is available in local objects. This is
     # required both for the policy gate diff and for creating the worktree.
@@ -11705,6 +12098,7 @@ def _dispatch_one_reviewer(
         "base_sha": base_sha,        # merge-base: what Codex diffs against
         "base_tip_sha": base_tip_sha,  # main tip at dispatch: used for drift detection
         "report_protocol_version": pipeline.review_reports.VERSION,
+        "edit_snapshot": pipeline.fixer_edit_snapshot(fix_comments),
         **({"fix_round": fix_round} if fix_round else {}),
         "head_sha": head_sha,
         "pre_label": pre_label,
@@ -11834,6 +12228,7 @@ def _dispatch_one_reviewer(
         "--base-sha", base_sha,
         "--base-tip-sha", base_tip_sha,
         "--report-protocol-version", str(pipeline.review_reports.VERSION),
+        "--edit-snapshot", str(lease_marker["edit_snapshot"]),
         *(["--fix-round", fix_round] if fix_round else []),
         "--head-sha", head_sha,
         "--pre-label", pre_label,
@@ -13009,11 +13404,13 @@ def _approved_input_key(comment: dict) -> str:
     """Identify one approved comment: its GraphQL id, else its fingerprint."""
     comment_id = comment.get("id")
     if isinstance(comment_id, str) and comment_id:
-        return "id:" + comment_id
+        return pipeline.approved_input_key(comment)
     return "sha256:" + hashlib.sha256(comment["body"].encode()).hexdigest()
 
 
-def _consumed_approved_inputs(number: int, *, wt_root: str | None = None) -> set[str] | None:
+def _consumed_approved_inputs(
+    number: int, *, wt_root: str | None = None, raw: bool = False,
+) -> set[str] | None:
     """Read the approved comments that already started a fix on one PR.
 
     Returns ``None`` when the receipt exists but cannot be read or parsed, so a
@@ -13031,7 +13428,12 @@ def _consumed_approved_inputs(number: int, *, wt_root: str | None = None) -> set
         return None
     if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
         return None
-    return set(keys)
+    # A legacy attempt consumes one bare source in the budget even after
+    # we have observed a bound on which version it could have answered.
+    return set(keys) if raw else {
+        key.removeprefix("through:").partition(":edit:")[0] if key.startswith("through:") else key
+        for key in keys
+    }
 
 
 def _approved_input_reservations(number: int, *, wt_root: str | None = None) -> set[str]:
@@ -13046,14 +13448,21 @@ def _record_approved_input(number: int, comment: dict) -> bool:
     """Record that an approved comment started a fix, before the launch.
 
     A fixer can end at ``ai:needs-human-decision`` without posting a comment
-    (for example, the resultless attempt cap in reconcile). The approved comment
-    is then still newer than the last pipeline comment, so this receipt is what
+    (for example, the resultless attempt cap in reconcile). The approved input
+    is then still pending, so this receipt is what
     stops :func:`_resume_answered_holds` from resuming on it again.
     """
-    consumed = _consumed_approved_inputs(number)
+    consumed = _consumed_approved_inputs(number, raw=True)
     if consumed is None:
         return False
-    consumed.add(_approved_input_key(comment))
+    key = _approved_input_key(comment)
+    if key not in consumed and key.startswith("id:") and pipeline.unedited_comment(comment):
+        key = "through:" + key
+    consumed.add(key)
+    return _write_approved_inputs(number, consumed)
+
+
+def _write_approved_inputs(number: int, consumed: set[str]) -> bool:
     path = _comment_receipt_path(WT_ROOT, "pr", number, _APPROVED_INPUT_KIND)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -13061,6 +13470,40 @@ def _record_approved_input(number: int, comment: dict) -> bool:
     except (OSError, ValueError):
         return False
     return True
+
+
+def _already_consumed(number: int, source: dict, consumed: set[str], comments: list) -> bool:
+    """Keep ambiguous legacy holds until a later saved version proves freshness."""
+    key = _approved_input_key(source)
+    if not source.get("id"):
+        return key in consumed
+    bare = "id:" + source["id"]
+    versions = source.get("userContentEdits", [])
+    if key == bare:
+        if bare in consumed and pipeline.unedited_comment(source) and "_reconciled_history" not in source:
+            # Observing an actual unedited comment rules out consumption
+            # of any future edit, even for an old ID-only reservation.
+            _write_approved_inputs(number, (consumed - {bare}) | {"through:" + bare})
+        # Reconciliation can restore creation after a later edit was used.
+        return any(prior.removeprefix("through:") == bare
+                   or prior.removeprefix("through:").startswith(bare + ":edit:")
+                   for prior in consumed)
+    if key in consumed:
+        return True
+    if bare in consumed:
+        if pipeline.review_reports.digest(bare) in pipeline.approved_input_rounds(
+            comments, trusted_author=TRUSTED_REVIEW_AUTHOR,
+        ):
+            # Selection already checked the published source and text pins.
+            return False
+        # The old receipt has no version. Remember this first observation
+        # atomically without inventing a second round. A write failure just
+        # leaves the bare reservation in place for the next tick.
+        _write_approved_inputs(number, (consumed - {bare}) | {"through:" + key})
+        return True
+    previous = {bare + ":edit:" + v["id"] for v in versions[1:-1]}
+    return any(prior.startswith("through:" + bare + ":edit:")
+               and prior.removeprefix("through:") not in previous for prior in consumed)
 
 
 def _fix_within_budget(
@@ -13153,8 +13596,8 @@ def _resume_answered_holds(
     """Return held PRs to the fix queue when an approved reviewer answered.
 
     An ``ai:needs-human-decision`` PR is resumed when its newest fixer input
-    (see :func:`pipeline.fixer_input_comment`) is an approved reviewer's
-    input posted after the last pipeline action. The transition
+    (see :func:`pipeline.fixer_input_comment`) is a pending approved input,
+    including an edit the preceding worker did not see. The transition
     removes ``ai:needs-human-decision`` and adds ``ai:changes-requested`` in
     one edit. Every other case keeps the hold:
 
@@ -13245,11 +13688,11 @@ def _resume_answered_holds(
             continue
         if selected is None or selected["kind"] != "approved":
             continue
-        consumed = _consumed_approved_inputs(number)
+        consumed = _consumed_approved_inputs(number, raw=True)
         if consumed is None:
             log(number, "hold_retained", "hold retained: approved-input receipt unreadable")
             continue
-        if _approved_input_key(selected["comment"]) in consumed:
+        if _already_consumed(number, selected["comment"], consumed, comments):
             log(number, "hold_retained",
                 "hold retained: the newest approved comment already started a fix "
                 "— post a new comment to resume")
@@ -13272,8 +13715,7 @@ def _resume_answered_holds(
         if tick_log:
             tick_log.log(
                 pr=number, phase="dispatch", stage="fix", action="resume",
-                reason=(f"approved reviewer comment newer than the last pipeline "
-                        f"action — {pipeline.LABEL_NEEDS_HUMAN} → "
+                reason=(f"pending approved input — {pipeline.LABEL_NEEDS_HUMAN} → "
                         f"{pipeline.LABEL_CHANGES_REQUESTED}"),
                 details={"author": selected["comment"]["author"]["login"]},
             )
@@ -13611,21 +14053,6 @@ def _dispatch_one_fixer(
         return
 
     try:
-        _fetch(checkout_root, base_ref)
-        base_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
-    except subprocess.CalledProcessError:
-        _escalate_dispatch_setup_failure(
-            entity="pr",
-            number=pr_number,
-            pre_label=pipeline.LABEL_CHANGES_REQUESTED,
-            stage="fix",
-            reason=f"failed to fetch base ref {base_ref!r}",
-            engine=impl_engine,
-            tick_log=tick_log,
-        )
-        return
-
-    try:
         head_sha = gh_text(
             "pr", "view", str(pr_number),
             "--json", "headRefOid", "-q", ".headRefOid",
@@ -13647,6 +14074,31 @@ def _dispatch_one_fixer(
     if not head_ref:
         return
 
+    # Both base fetch and head ref validation can escalate. Confirm the
+    # discussion before either can displace a pending approved request.
+    inputs = _read_pr_discussion(
+        pr_number, stage="fix", engine=impl_engine, tick_log=tick_log,
+        policy=pipeline.DiscussionPolicy(TRUSTED_REVIEW_AUTHOR, approved_reviewers),
+        include_reviews=True,
+    )
+    if inputs is None:
+        return
+
+    try:
+        _fetch(checkout_root, base_ref)
+        base_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
+    except subprocess.CalledProcessError:
+        _escalate_dispatch_setup_failure(
+            entity="pr",
+            number=pr_number,
+            pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+            stage="fix",
+            reason=f"failed to fetch base ref {base_ref!r}",
+            engine=impl_engine,
+            tick_log=tick_log,
+        )
+        return
+
     # Never pass an ambiguous ref to Git or the writer.
     if not _valid_push_head_ref(head_ref):
         _escalate_dispatch_setup_failure(
@@ -13660,23 +14112,11 @@ def _dispatch_one_fixer(
         )
         return
 
-    # The story surface and the contract the review cites are governing inputs
-    # for a revision, and the engine cannot fetch either itself. Read them here,
-    # before anything is created, so a failed or untrustworthy read costs one
-    # skipped dispatch instead of a fixer working from a contract it never saw.
-    inputs = _read_pr_discussion(
-        pr_number, stage="fix", engine=impl_engine, tick_log=tick_log,
-        policy=pipeline.DiscussionPolicy(TRUSTED_REVIEW_AUTHOR, approved_reviewers),
-        include_reviews=True,
-    )
-    if inputs is None:
-        return
     discussion, comments = inputs
     pr_context = _fixer_pr_context(discussion)
 
-    # Fixer input is the latest operator review, or an approved reviewer's
-    # input posted after the last pipeline action. Edit provenance
-    # on an approved comment is validated here; unknown provenance fails closed.
+    # An unanswered approved input takes precedence over the latest
+    # operator review. Unknown provenance fails closed.
     try:
         selected = pipeline.fixer_input_comment(
             comments, trusted_author=TRUSTED_REVIEW_AUTHOR,
@@ -13837,6 +14277,7 @@ def _dispatch_one_fixer(
     # through harvest's comment so re-review cannot substitute a later review.
     lease_marker["review_sha256"] = hashlib.sha256(review_body.encode()).hexdigest()
     lease_marker["review_handoff"] = review_handoff
+    lease_marker["edit_snapshot"] = pipeline.fixer_edit_snapshot(comments)
     if approved_input_sha256:
         lease_marker["approved_input_sha256"] = approved_input_sha256
     lease_marker["report_protocol_version"] = pipeline.fixer_reports.VERSION
@@ -14900,6 +15341,7 @@ def _run_single_tick_locked(
     _report_unprobed_route(config, tick_log)
 
     TRUSTED_REVIEW_AUTHOR = trusted_author
+    history = _HISTORY.set(_HistoryObservation(config.approved_reviewers, invocation.history_notices))
     try:
         return _run_tick_body(
             tick_log, parsed_target, config.impl_engine, config.model,
@@ -14941,6 +15383,8 @@ def _run_single_tick_locked(
         print(tick_state.format_line(), file=sys.stderr)
         sys.stderr.flush()
         return TickOutcome(TICK_CRASH_EXIT_CODE)
+    finally:
+        _HISTORY.reset(history)
 
 
 def _report_unprobed_route(
@@ -15044,6 +15488,8 @@ def _nearest_actionable_engine_deadline() -> float | None:
                 full, marker, result_file=None,
             )
             if classify_state not in ("live", "launching"):
+                continue
+            if classify_state == "launching" and entry == f"pr-{pr_number}" and _history_held(pr_number):
                 continue
             if classify_state == "launching" and entry == f"issue-{pr_number}":
                 # Use HARVEST's strict reader and require the same snapshot.
@@ -16728,6 +17174,9 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
                 raise ValueError("invalid target labels")
             label_text = ", ".join(sorted(labels)) or "no ai: label"
             detail = f"{entity} #{number} {label_text}"
+            if entity == "pr" and _history_held(number):
+                observations.append((False, True, f"{detail} (comment history conflict)"))
+                continue
             if entity == "issue" and not labels and stages["reviewer"] != target:
                 if observed_states.get(stages["reviewer"]) != "OPEN":
                     raise ValueError("closing PR changed state during target observation")
@@ -16835,6 +17284,9 @@ def _observe_only_state(
             details.append(
                 f"{entity} #{number} {', '.join(sorted(labels)) or 'no ai: label'}",
             )
+            if entity == "pr" and _history_held(number):
+                details[-1] += " (comment history conflict)"
+                continue
             settled = settled and _only_item_settled(
                 labels,
                 handed_off=(
@@ -16930,7 +17382,7 @@ def _any_dispatchable_item(items: object, entity: str) -> bool:
         if not pipeline.resolve_pickup_eligibility(labels, entity=entity).label:
             continue
         number = item.get("number")
-        if type(number) is not int or _pr_pickup(number).admitted:
+        if type(number) is not int or (not _history_held(number) and _pr_pickup(number).admitted):
             return True
     return False
 
@@ -17466,6 +17918,9 @@ def _run_tick_body(
     in_flight_count, has_queue, held_items = _compute_post_dispatch_state(
         parsed_target, target_state=target_state, only_state=only_state,
     )
+    if (history := _HISTORY.get()) and history.retry:
+        # Even a terminal-looking human hold may have an unread reply.
+        has_queue = None
     # A pending harvest is actionable without a running engine. A later
     # terminal target observation still takes precedence over that work.
     if confirmations.pending and has_queue is False and not (target_state and target_state.terminal):
@@ -17789,6 +18244,8 @@ if __name__ == "__main__":  # pragma: no cover
         raise SystemExit(_cmd_engine_progress(sys.argv[2:]))
     if sys.argv[1:2] == ["loop-status"]:
         raise SystemExit(_cmd_loop_status(sys.argv[2:]))
+    if sys.argv[1:2] == ["reconcile-comment"]:
+        raise SystemExit(_cmd_reconcile_comment(sys.argv[2:]))
     if sys.argv[1:2] == ["enqueue"]:
         raise SystemExit(_cmd_enqueue(sys.argv[2:]))
     cli_args = parse_cli_args(sys.argv[1:])

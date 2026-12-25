@@ -1313,11 +1313,12 @@ def test_dispatch_one_fixer_sends_and_logs_the_effort(
 
 
 def test_dispatch_one_reviewer_escalates_on_base_fetch_failure(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_dispatch_one_reviewer must fail closed when base-ref fetch fails."""
     from tick import _dispatch_one_reviewer  # type: ignore[import-untyped]
 
+    monkeypatch.setattr("tick.gh_json", reviewer_gh_json({"title": "PR", "body": ""}))
     wt_root = tmp_path / "worktrees"
     wt_root.mkdir()
     repo_root = tmp_path / "repo"
@@ -4186,7 +4187,7 @@ def test_fixer_dispatch_uses_bounded_unattended_flags(
 
 
 def test_fixer_dispatch_rejects_unsafe_head_ref(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A head ref that fails refspec validation must escalate, never launch.
 
@@ -4194,6 +4195,7 @@ def test_fixer_dispatch_rejects_unsafe_head_ref(
     """
     from tick import _dispatch_one_fixer  # type: ignore[import-untyped]
 
+    monkeypatch.setattr("tick.gh_json", fixer_gh_json())
     wt_root = tmp_path / "worktrees"
     wt_root.mkdir()
     repo_root = tmp_path / "repo"
@@ -6161,6 +6163,7 @@ def test_dispatch_one_implementer_skips_when_launching_marker_exists(
     assert marker_path.is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_dispatch_one_fixer_escalates_when_unparseable_marker_exists(
     tmp_path: Path,
 ) -> None:
@@ -6195,7 +6198,7 @@ def test_dispatch_one_fixer_escalates_when_unparseable_marker_exists(
         ("fix", "pr", "ai:changes-requested"),
     ],
 )
-@pytest.mark.usefixtures("ready_issue")
+@pytest.mark.usefixtures("ready_issue", "complete_pr_history")
 def test_dispatch_candidates_escalate_ambiguous_marker_before_admission(
     tmp_path: Path,
     stage: str,
@@ -6315,6 +6318,7 @@ def test_dispatch_one_implementer_clears_dead_marker_and_proceeds(
     assert "dispatch_id" in marker, "fresh marker must replace the dead one"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_dispatch_one_fixer_escalates_when_mismatched_identity(
     tmp_path: Path,
 ) -> None:

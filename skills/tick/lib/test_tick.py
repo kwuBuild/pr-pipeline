@@ -5250,6 +5250,7 @@ def test_reconcile_engine_rejects_json_object_lines_from_wrong_jq(tmp_path: Path
 # --- Adversarial review: B1 — _execute_reconcile_actions with pr_number ---
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_relabels_when_pr_number_present() -> None:
     """_execute_reconcile_actions must call relabel when pr_number is set."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -5279,6 +5280,7 @@ def test_execute_reconcile_actions_relabels_when_pr_number_present() -> None:
     "confirmed", "edit failed", "read failed", "gh unavailable", "malformed",
     "source remains", "target missing", "already at pickup",
 ])
+@pytest.mark.usefixtures("complete_pr_history")
 def test_revert_confirmation_requires_an_observed_label_transition(tmp_path, result):
     import tick
 
@@ -5355,6 +5357,7 @@ def test_execute_reconcile_actions_skips_when_pr_number_missing() -> None:
         relabel_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_cleanup_calls_cleanup_scratch() -> None:
     """_execute_reconcile_actions must call cleanup_scratch for cleanup actions."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -5380,6 +5383,7 @@ def test_execute_reconcile_actions_cleanup_calls_cleanup_scratch() -> None:
         cleanup_mock.assert_called_once()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_archives_retained_reviewer_before_cleanup(
     tmp_path: Path,
 ) -> None:
@@ -5412,6 +5416,7 @@ def test_execute_reconcile_actions_archives_retained_reviewer_before_cleanup(
     assert (archive / "completion.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_retains_scratch_when_archive_fails(
     tmp_path: Path,
 ) -> None:
@@ -5812,6 +5817,7 @@ def test_dispatch_setup_failure_post_failure_terminates_at_the_attempt_cap(
     )
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_cleanup_clears_attempt_counter(
     tmp_path: Path,
 ) -> None:
@@ -6341,6 +6347,7 @@ def test_reconcile_one_retains_scratch_on_mismatched_identity(tmp_path: Path) ->
     assert decision["identity"] == "mismatched"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_scratch_after_terminal_engine_kill(
     tmp_path: Path,
 ) -> None:
@@ -6436,6 +6443,7 @@ def test_reconcile_one_retains_custody_on_unknown_identity(
     attempts.clear.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_terminal_marker_when_pid_is_dead(
     tmp_path: Path,
 ) -> None:
@@ -6480,6 +6488,7 @@ def test_reconcile_one_archives_terminal_marker_when_pid_is_dead(
     assert decision["identity"] == "dead"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_scratch_after_dual_label_escalation(
     tmp_path: Path,
 ) -> None:
@@ -6521,6 +6530,7 @@ def test_reconcile_one_archives_scratch_after_dual_label_escalation(
     assert (archive / "recovery.txt").read_text() == "dual-label evidence"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_dual_label_escalation_uses_single_mutation(
     tmp_path: Path,
 ) -> None:
@@ -6565,6 +6575,7 @@ def test_reconcile_one_dual_label_escalation_uses_single_mutation(
     assert not wt_dir.exists()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_dual_label_escalation_clears_attempts_before_move(
     tmp_path: Path,
 ) -> None:
@@ -6608,6 +6619,7 @@ def test_reconcile_one_dual_label_escalation_clears_attempts_before_move(
     attempts.clear.assert_called_once_with(42)
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_dual_label_escalation_failure_retains_scratch(
     tmp_path: Path,
 ) -> None:
@@ -7524,6 +7536,7 @@ def test_launching_lease_under_a_hold_reclaims_scratch_through_the_executor(
 @pytest.mark.parametrize(
     "hold_label", ["ai:needs-human-decision"],
 )
+@pytest.mark.usefixtures("complete_pr_history")
 def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     tmp_path: Path,
     stage: str,
@@ -7616,6 +7629,7 @@ def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     assert not (wt_dir / "dispatch.json").exists()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_resultless_release_refuses_when_the_hold_departed_before_execution(
     tmp_path: Path,
 ) -> None:
@@ -7675,6 +7689,7 @@ def test_resultless_release_refuses_when_the_hold_departed_before_execution(
     ], "the refusal is operator-visible"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_resultless_release_is_restored_when_the_hold_departs_after_it_lands(
     tmp_path: Path,
 ) -> None:
@@ -7752,6 +7767,7 @@ def test_resultless_release_is_restored_when_the_hold_departs_after_it_lands(
     assert len(restorations) == 1, "the restoration is operator-visible"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_completed_result_is_logged_as_published_after_archive(
     tmp_path: Path,
 ) -> None:
@@ -7845,6 +7861,7 @@ def test_held_completed_result_is_logged_as_published_after_archive(
     }
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_completed_result_is_published_before_release_and_archive(
     tmp_path: Path,
 ) -> None:
@@ -7948,6 +7965,7 @@ def test_held_completed_result_is_published_before_release_and_archive(
     }
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_is_not_published_when_its_evidence_cannot_be_prepared(
     tmp_path: Path,
 ) -> None:
@@ -8069,6 +8087,7 @@ def test_held_result_post_failure_retains_every_source_of_custody(
     assert (wt_dir / "result.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_is_not_logged_as_published_when_archive_finalize_fails(
     tmp_path: Path,
 ) -> None:
@@ -8126,6 +8145,7 @@ def test_held_result_is_not_logged_as_published_when_archive_finalize_fails(
     assert (wt_dir / "dispatch.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_hold_release_failure_retains_scratch_and_archive_for_next_tick(
     tmp_path: Path,
 ) -> None:
@@ -8198,6 +8218,7 @@ def test_hold_release_failure_retains_scratch_and_archive_for_next_tick(
     assert "harvest-evidence archive" in bodies[0]
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_is_not_published_when_the_hold_departed_before_execution(
     tmp_path: Path,
 ) -> None:
@@ -8268,6 +8289,7 @@ def test_held_result_is_not_published_when_the_hold_departed_before_execution(
     assert "before publish" in refusals[0].get("reason", "")
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_custody_move_refuses_when_the_hold_departs_after_the_post(
     tmp_path: Path,
 ) -> None:
@@ -8356,6 +8378,7 @@ def test_held_result_custody_move_refuses_when_the_hold_departs_after_the_post(
     assert "before local custody move" in refusals[0].get("reason", "")
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_release_is_restored_when_the_hold_departs_after_it_lands(
     tmp_path: Path,
 ) -> None:
@@ -8460,6 +8483,7 @@ def test_held_result_release_is_restored_when_the_hold_departs_after_it_lands(
     assert len(restorations) == 1
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_refusal_leaves_a_later_workflow_label_alone(
     tmp_path: Path,
 ) -> None:
@@ -8880,6 +8904,7 @@ def test_converge_pipeline_labels_malformed_json_fails_closed() -> None:
     gh_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_kill_escalate_respects_concurrent_hold() -> None:
     """A hold added after decision blocks the escalation label mutation."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -9559,6 +9584,7 @@ def test_reconcile_one_retains_schema_invalid_marker_with_live_pid(
     assert decision["identity"] == "corrupt"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_schema_invalid_marker_with_dead_pid(
     tmp_path: Path,
 ) -> None:
@@ -9642,6 +9668,7 @@ def test_reconcile_one_retains_sibling_stage_marker_on_terminal_pr(
     assert decision["identity"] == "sibling_stage"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_cleans_markerless_terminal_plain_directory(
     tmp_path: Path,
 ) -> None:
@@ -11078,6 +11105,7 @@ def test_existing_marker_blocks_dispatch_retains_scratch_when_archive_copy_fails
     ],
 )
 @pytest.mark.usefixtures("ready_issue")
+@pytest.mark.usefixtures("complete_pr_history")
 def test_dispatch_escalates_ambiguous_existing_marker_across_stages(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -11132,6 +11160,7 @@ def test_dispatch_escalates_ambiguous_existing_marker_across_stages(
     assert wt_dir.is_dir()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_ambiguous_marker_failed_post_holds_the_label(
     tmp_path: Path,
 ) -> None:
@@ -11175,6 +11204,7 @@ def test_ambiguous_marker_failed_post_holds_the_label(
     assert marker_path.is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_ambiguous_marker_post_failure_terminates_at_the_attempt_cap(
     tmp_path: Path,
 ) -> None:
@@ -11225,6 +11255,7 @@ def test_ambiguous_marker_post_failure_terminates_at_the_attempt_cap(
     assert Attempts(tick.WT_ROOT, "").read(42) == pipeline.MAX_DISPATCH_ATTEMPTS
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_existing_marker_blocks_dispatch_escalates_mismatched_identity(
     tmp_path: Path,
 ) -> None:
@@ -11355,6 +11386,7 @@ def test_classify_marker_treats_empty_result_file_as_absent(
 # --- Round 2: R2-F1 — kill failure gating ---
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_gates_cleanup_on_identity(tmp_path: Path) -> None:
     """cleanup/kill_cleanup actions must skip cleanup on mismatched identity."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -11384,6 +11416,7 @@ def test_execute_reconcile_actions_gates_cleanup_on_identity(tmp_path: Path) -> 
         cleanup_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_cleanup_on_matched_or_unknown(tmp_path: Path) -> None:
     """cleanup actions must proceed on matched or unknown identity."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -14229,6 +14262,7 @@ def test_harvest_one_fixer_rechecks_and_relabels(
         dispatch_id="d-12",
         review_sha256="",
         approved_input_sha256="",
+        edit_snapshot="",
         report_protocol_version=None, review_handoff=None, report_transport=None,
         publication_error="",
     )
@@ -14766,6 +14800,7 @@ def test_harvest_stages_forward_the_tick_tuning(stage: str, tmp_path: Path) -> N
 
     with mock.patch("tick.reconcile_engine", return_value=([decision], True)), \
             mock.patch("tick._execute_reconcile_actions", return_value=True), \
+            mock.patch("tick._comment_history_snapshot", return_value=[]), \
             mock.patch(f"tick._harvest_one_{stage}") as harvest_one:
         harvest = getattr(tick, f"harvest_{stage}s")
         assert harvest(None, None, wt_root=str(tmp_path), **tuning) is True
@@ -21482,6 +21517,7 @@ def test_finalize_terminal_archive_logs_deferred_prune_failure(
     }]
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_stale_redispatch_reclaims_git_worktree_metadata(
     tmp_path: Path,
 ) -> None:
@@ -21723,6 +21759,7 @@ def test_reconcile_one_terminal_valid_marker_retains_custody_while_group_alive(
 
 
 @pytest.mark.parametrize("lifecycle", ["CLOSED", "MERGED"])
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_proven_death_releases_label_before_archive(
     tmp_path: Path,
     lifecycle: str,
@@ -21810,6 +21847,7 @@ def test_terminal_hold_proven_death_releases_label_before_archive(
     attempts.clear.assert_called_once_with(42)
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_release_readback_failure_retains_marker(
     tmp_path: Path,
 ) -> None:
@@ -21875,6 +21913,7 @@ def test_terminal_hold_release_readback_failure_retains_marker(
     assert (wt_dir / "dispatch.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_archive_failure_propagates_after_release(
     tmp_path: Path,
 ) -> None:
@@ -21944,6 +21983,7 @@ def test_terminal_hold_archive_failure_propagates_after_release(
     attempts.clear.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_completed_result_is_published_and_logged_after_archive(
     tmp_path: Path,
 ) -> None:
@@ -22849,7 +22889,9 @@ def capture_comment_bodies(
     The harvest deletes the body file in a ``finally`` block, so the content
     has to be read inside the mock rather than after the call returns.
     """
-    def side_effect(*args: str) -> object:
+    def side_effect(*args: str, **_kwargs: object) -> object:
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return mock.Mock(stdout=json.dumps(comment_pages([])))
         if args[:2] == (entity, "comment"):
             with open(args[4]) as fh:
                 sink.append(fh.read())
@@ -22867,6 +22909,8 @@ def gh_json_head_and_labels(
     label state and makes the resume fail closed.
     """
     def side_effect(*args: str) -> object:
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return comment_pages([])
         if "labels" in args:
             return {"labels": [{"name": name} for name in labels]}
         return {"headRefOid": head}
@@ -22897,6 +22941,8 @@ def label_state_gh_mock(
     calls: list[tuple[object, ...]] = []
 
     def side_effect(*args: str, **_kwargs: object) -> object:
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return mock.Mock(stdout=json.dumps(comment_pages([])))
         calls.append(args)
         if args[:2] == (entity, "comment"):
             with open(args[4]) as fh:
@@ -22938,6 +22984,8 @@ def terminal_gh_mock(
     calls: list[tuple[object, ...]] = []
 
     def side_effect(*args: str, **_kwargs: object) -> object:
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return mock.Mock(stdout=json.dumps(comment_pages([])))
         calls.append(args)
         if args[:2] == (entity, "comment"):
             with open(args[4]) as fh:

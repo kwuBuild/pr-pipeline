@@ -37,6 +37,12 @@ bands to avoid the 300-second prompt-cache boundary.
 | Quiescent: no supervisable engines or actionable work | ~1800s heartbeat |
 | Full queue quiescent for N consecutive heartbeats | stop + notify developer |
 
+A [comment history conflict](../../skills/tick/README.md#reconcile-an-edited-pr-comment)
+settles the affected PR for this tick without moving a label. A retained
+launch lease still counts against admission. Without a process to supervise,
+it contributes no deadline or active poll during the conflict. A failed read
+keeps cadence warm. The dashboard's saved notice never decides eligibility.
+
 The values above are the shipped defaults. Operators tune them per repository
 (`loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`,
 `loop_quiescent_stop_after`); the resolver refuses a configured wake of exactly
@@ -232,10 +238,10 @@ pr:ai:reviewing
     ──[ai:reviewing with missing/corrupt marker]──▶ pr:ai:reviewing   (retained; no proof of custody)
 
 pr:ai:changes-requested
-    ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: latest operator review, or a newer approved comment/submitted review)
+    ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: newest pending approved input, otherwise latest operator review)
 
 pr:ai:needs-human-decision   (no other ai: label except ai:changes-requested, no local marker)
-    ──[unused approved input newer than the last pipeline action, below round cap]──▶ pr:ai:changes-requested   (resume)
+    ──[unused approved input still pending, below round cap]──▶ pr:ai:changes-requested   (resume)
 
 pr:ai:fixing
     ──[harvest: FIXES_PUSHED, publication verified]──▶ pr:ai:revised
@@ -374,7 +380,10 @@ the case that makes this explicit: a failed post there discards the prepared
 archive and burns a durable attempt, so repeated failure terminates at the
 attempt cap instead of retrying the post forever behind a pinned admission slot.
 
-The held completion is bounded by the hold instead of by a counter. It burns no
+For PRs, the [comment history check](../../skills/tick/README.md#reconcile-an-edited-pr-comment)
+precedes setup escalations, failure recovery, held completion publication and
+release. A refusal retains only the affected dispatch. The controller still
+terminates an overdue engine with proven identity. The held completion burns no
 attempt, so a post that never lands keeps its retained marker — and therefore
 its admission slot — indefinitely, with the in-flight label alongside it costing
 nothing. That is sound only because the item is already awaiting a human
@@ -695,9 +704,10 @@ resolves the originating review by that fingerprint from the same comment
 snapshot, and checks its current [eligibility](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
 It supplies both complete bodies inline or by file for independent evaluation.
 The reviewer checks every original finding against the current code, including
-those omitted by the fixer. For new reports and legacy no-change rounds, a
-missing fingerprint or a deleted, edited or ineligible original retains the PR
-for retry. Dispatch skips launch and leaves the label unchanged.
+those omitted by the fixer. For new reports and legacy no-change rounds,
+an unverifiable original stops dispatch and leaves the label unchanged.
+The [recovery notice](../../skills/tick/README.md#reconcile-an-edited-pr-comment)
+links to the fix even if it pinned only the text.
 Legacy fixer markers without this fingerprint cannot complete the no-change
 path. Pushed fixes remain compatible.
 The fingerprint binds the content. The controller checks authorship separately.

@@ -346,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--head-sha", required=True, help="Pinned head SHA")
     p_run.add_argument("--fix-round", default="", help="Pinned fixer round")
+    p_run.add_argument("--edit-snapshot", default="", help="Observed PR edits at dispatch")
     p_run.add_argument("--report-protocol-version", type=int, choices=[pipeline.review_reports.VERSION])
     p_run.add_argument("--pre-label", required=True, help="Pre-dispatch label")
     p_run.add_argument("engine_cmd", nargs=argparse.REMAINDER, help="Engine command after --")
@@ -376,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
         marker_template["base_tip_sha"] = args.base_tip_sha
     if args.fix_round:
         marker_template["fix_round"] = args.fix_round
+    if args.edit_snapshot:
+        marker_template["edit_snapshot"] = args.edit_snapshot
     if args.report_protocol_version is not None:
         marker_template["report_protocol_version"] = args.report_protocol_version
 

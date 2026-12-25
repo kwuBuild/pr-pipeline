@@ -588,6 +588,12 @@ def isolate_pr_pickup(request, monkeypatch):
 
 
 @pytest.fixture
+def complete_pr_history(monkeypatch):
+    """Supply verified empty history to tests of later custody transitions."""
+    monkeypatch.setattr("tick._comment_history_snapshot", lambda number: [])
+
+
+@pytest.fixture
 def ready_issue(monkeypatch):
     """Supply pickup evidence to isolated worktree, launch and custody tests."""
     import tick
@@ -840,6 +846,8 @@ def fixer_harvest_gh(
         return "12" if args[1] == "list" else "OPEN"
 
     def fake_gh_json(*args: str) -> object:
+        if args[:2] == ("api", "graphql"):
+            return comment_pages([])
         fields = args[args.index("--json") + 1] if "--json" in args else ""
         if "headRefOid" in fields and "labels" in fields:
             if mutation_read_fails:

@@ -252,6 +252,16 @@ Debugging notes:
 
 ## Retained scratch recovery
 
+For an overdue PR engine, check `kill_escalate` and `kill_failed` in the
+tick log. The [timeout decision](../../docs/architecture/data-flow.md#reviewer-dispatch-marker-lifecycle)
+lives under `.claude/worktrees/.tick-state/timeouts/`. If the controller
+cannot save it, the process can still be spending. Restore disk space or
+write access and retry promptly. If `corrupt_marker_escalate` reports a
+timeout mismatch, preserve the marker and decision for operator inspection.
+If [comment history](README.md#reconcile-an-edited-pr-comment) blocks the
+label change, resolve the conflict or restore access and rerun the tick.
+Keep the decision with the dispatch through archival.
+
 `retained_scratch` identifies a worktree directory with no live engine.
 Redispatch archives it under `.claude/worktrees/.harvest-evidence/` before cleanup;
 markerless directories use the `retained-markerless` suffix (plus a numeric suffix
@@ -304,9 +314,10 @@ open closing PR is confirmed. A failed lookup is logged as `side_effect_failed`;
 an invalid response shape is logged as `stale_reconcile_skipped`. Both leave the
 label unchanged for the next tick.
 
-A dispatch-bound failed reviewer completion is terminal evidence, not a redispatch
-candidate. HARVEST first archives `completion.json`, then routes the PR from
-`ai:reviewing` to `ai:needs-human-decision`; it must not be redispatched. On archive failure,
+A dispatch-bound failed reviewer completion is terminal evidence.
+Do not redispatch it. Once [comment history](README.md#comment-trust-and-incomplete-history)
+is verified, HARVEST archives `completion.json`, then routes the PR from
+`ai:reviewing` to `ai:needs-human-decision`. On archive failure,
 keep the in-flight label and scratch authoritative. On relabel failure,
 keep both the evidence archive and scratch under pipeline custody; rerun the tick
 after the remote failure clears. If final archive completion fails after relabel,
@@ -674,21 +685,21 @@ Use these tick-log entries to find which branch a PR took:
 | Entry (`stage: fix`) | Meaning | Action |
 |---|---|---|
 | `fixer_input` | The fixer selected an input; admission and launch can still fail. `details.kind` is `review` or `approved`, and `details.author` names the comment author. | None. |
-| `escalate`, reason `no trusted pipeline review comment or approved reviewer comment found — nothing to fix` | No operator review exists, and no approved comment is newer than the last pipeline comment. | Post a PR conversation comment or submit a change-request/comment review from the operator login or `approved_reviewers`. Only one leading review marker is allowed; inline-only threads do not start fixes. |
-| `resume` | A newer approved comment moved the PR from `ai:needs-human-decision` to `ai:changes-requested`. | None; the fixer runs when admission allows. |
+| `escalate`, reason `no trusted pipeline review comment or approved reviewer comment found — nothing to fix` | No operator review exists and no approved input remains pending. | Post a PR conversation comment or submit a change-request/comment review from the operator login or `approved_reviewers`. Only one leading review marker is allowed. Inline threads alone do not start fixes. |
+| `resume` | A pending approved input moved the PR from `ai:needs-human-decision` to `ai:changes-requested`. | The fixer runs when admission allows. |
 | `hold_retained` | The held PR kept its hold: another `ai:` label (known or unknown) other than `ai:changes-requested`, an `ai:changes-requested` that the operator did not add, a local `dispatch.json`, unreadable labels or label events, a PR that closed or lost its hold while `tick` read its comments, a failed relabel, an unreadable `.receipts/pr-<N>-approved-inputs.json`, a newest approved input that already started a fix, or the configured round cap (`ai:max-iterations`). | Remove the named label or resolve the marker; for an already-used comment, post a new comment. A failed read retries next tick. |
-| `comment_history_refused` | History was incomplete, changed between reads, or an approved comment had unknown edit provenance. | Retry; no label changed and no engine started. |
+| `comment_history_refused` | The tick kept the label and any result. | For `details.conflict=true`, [follow the recovery steps](README.md#reconcile-an-edited-pr-comment). Reconcile a changed record or check the pinned input for re-review. Transient read failures retry automatically. |
 
 An unreadable approved-input receipt also emits `hold_retained` at `stage: review`
 and retains the reviewer marker and result. Inspect the receipt before retrying;
 deleting it would erase local silent-attempt accounting. All fixer inputs and
 reviewer harvest use the [shared round budget](README.md#comment-trust-and-incomplete-history).
 
-An approved comment that was posted before the escalation comment does not
-resume the PR: the pipeline already answered it. Post a new comment. A comment
-from a login outside the approved list, or an approved comment that another
-user edited, never starts a fix. Each distinct approved input counts as a
-review round, so the PR can still reach `ai:max-iterations`.
+An answered version cannot resume the PR. A new approved comment or a
+verified later edit can. Check all editors against the approved list.
+For an [ambiguous old receipt](README.md#comment-trust-and-incomplete-history),
+post a new comment. Each distinct approved input counts as a review round,
+so the PR can still reach `ai:max-iterations`.
 
 ## `--only` dispatch lists
 

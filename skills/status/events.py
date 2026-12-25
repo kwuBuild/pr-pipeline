@@ -55,6 +55,7 @@ KINDS = {
     "corrupt_marker_escalate": "attention", "terminal_label_failed": "attention",
     "label_convergence_unverified": "attention",
     "fixer_confirmation_blocked": "attention",
+    "comment_history_refused": "attention",
     "tick_crash": "crash",
     **{action: "startup_failure" for action in STARTUP_FAILURES},
 }
@@ -73,6 +74,7 @@ ATTENTION = {
     "terminal_label_failed": "terminal label not applied",
     "label_convergence_unverified": "terminal label not confirmed",
     "fixer_confirmation_blocked": "cannot verify the published fix",
+    "comment_history_refused": "comment history conflict",
 }
 ATTEMPT_EVENTS = RECOVERIES | {
     *FIXER_CONFIRMATIONS,
@@ -84,9 +86,9 @@ TERMINAL_LABELS = {NEEDS_HUMAN, "ai:ready-for-human", "ai:max-iterations"}
 CURSOR_VERSION = 1
 
 
-def clean(value: object) -> str:
+def clean(value: object, limit: int = 240) -> str:
     """Bound display fields and remove terminal control characters."""
-    return "".join(c if c.isprintable() else " " for c in value)[:240] if isinstance(value, str) else ""
+    return "".join(c if c.isprintable() else " " for c in value)[:limit] if isinstance(value, str) else ""
 
 
 def number(value: object, maximum: float = 253402300799) -> int | float | None:
@@ -119,6 +121,8 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
     if kind is None:
         return None, False
     details = entry.get("details", {})
+    if action == "comment_history_refused" and details.get("conflict") is not True:
+        return None, False
     item = entry.get("pr")
     stage = clean(entry.get("stage"))
     if stage not in {"implement", "review", "fix", ""}:
@@ -251,7 +255,9 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
                         max_iterations=count(details.get("max_iterations")))
         message = f"terminal label: {data['label']}"
     elif kind == "attention":
-        data = {"reason": clean(entry.get("reason")), "source_action": action}
+        # Keep the complete URL and revision-bound recovery command.
+        limit = 512 if action == "comment_history_refused" else 240
+        data = {"reason": clean(entry.get("reason"), limit), "source_action": action}
         if action == "label_convergence_unverified":
             # Include the target in both the message and the episode signature.
             data["reason"] = clean(f"{details['target_label']}: {data['reason']}")
