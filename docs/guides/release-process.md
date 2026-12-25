@@ -69,11 +69,43 @@ Versions follow [Semantic Versioning](https://semver.org/):
    `test_changelog_records_the_manifest_version` fails if step 4 is missing.
    The plugin validation reports one expected warning about the root
    `CLAUDE.md`.
-6. Open the release PR with the subject `chore: release X.Y.Z`. Use the
+6. Before a release that you promote to new users, run the
+   [independence ladder](#independence-ladder) on the release commit.
+7. Open the release PR with the subject `chore: release X.Y.Z`. Use the
    changelog section as the summary.
-7. After the owner merges, [tag the merge commit](#tagging-the-release).
-8. Run the [upgrade smoke test](#upgrade-smoke-test) against the new tag and
+8. After the owner merges, [tag the merge commit](#tagging-the-release).
+9. Run the [upgrade smoke test](#upgrade-smoke-test) against the new tag and
    record the result in a comment on the release PR.
+
+## Independence ladder
+
+The [validation ladder](../../validation/README.md) checks that the pipeline
+works on repositories that are not this one, installed as a plugin. CI runs its
+static stage (L0) and offline versions of the other stages. It cannot run L1 to
+L4: they need a real marketplace install, real GitHub repositories and paid
+engines. Run those from the operator's machine.
+
+You need:
+
+- `claude`, `codex` and `gh`, each signed in.
+- One throwaway repository for the candidate plugin, one for L2 and three for
+  L3. The scripts create the L2 and L3 repositories.
+- A second GitHub account, for the check that the pipeline ignores another
+  person's issue.
+
+Run every stage on the first release that you promote publicly. For a later
+release, choose the stages by what changed:
+
+| Change since the last ladder run | Stages |
+|---|---|
+| Documentation only | None |
+| Skills, manifests or the dashboard | L1 and L4 |
+| Setup, dispatch, harvest or publication | L1, L2 and L4 |
+| Engine arguments, permissions, prompts or bound skills | All, with every L3 target whose writer changed |
+| Issue pickup or author checks | The second-account check |
+
+Record the results on the validation issue or the release PR. If you change the
+candidate after a stage passes, run the affected stages again.
 
 ## Tagging the release
 
