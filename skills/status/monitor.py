@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import errno
+import fcntl
 from functools import partial
 import hashlib
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -15,8 +17,10 @@ import re
 import selectors
 import signal
 import socket
+from socketserver import TCPServer
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -42,6 +46,12 @@ READ_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeEr
 LOCAL_DEADLINE = 12
 UPDATE_INTERVAL = 180
 GITHUB_MAX_AGE = 180
+# A background monitor has no terminal to close. It exits this long after the
+# last page view or the end of the recorded loop, whichever is later.
+IDLE_EXIT = 3600
+DEFAULT_PORT = 8765
+BACKGROUND_PORTS = 10
+BACKGROUND_START_DEADLINE = 10
 OPERATOR_SOURCE = "Operator configuration"
 
 
@@ -70,6 +80,12 @@ def command(args, timeout=LOCAL_DEADLINE, *, stop=None):
 def require(condition):
     if not condition:
         raise ValueError("Invalid observation")
+
+
+def failure(exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        return exc.stderr.decode(errors="replace").strip()
+    return type(exc).__name__
 
 
 def version(data):
@@ -514,15 +530,20 @@ class Collector:
     def resolve(self):
         self.repo = self.run(["bash", TICK / "resolve-target.sh"]).splitlines()[0]
         common = self.run(["git", "rev-parse", "--git-common-dir"]).strip()
-        self.root = Path(common).resolve().parent / ".claude/worktrees"
+        self.common = Path(common).resolve()
+        self.root = self.common.parent / ".claude/worktrees"
+
+    def identity(self):
+        if hasattr(self, "target_error"):
+            return {}
+        return dict(root=str(self.root), repo=self.repo, host=self.host)
 
     def start(self, github_after=0):
         self.github_after = github_after
         try:
             self.resolve()
         except READ_ERRORS as exc:
-            self.target_error = (exc.stderr.decode(errors="replace").strip()
-                                 if isinstance(exc, subprocess.CalledProcessError) else type(exc).__name__)
+            self.target_error = failure(exc)
             return
         self.helpers = snapshot_readers(self.stop, self.root)
         for name, helper in self.helpers.items():
@@ -648,6 +669,14 @@ class Collector:
         state["root"] = str(self.root)
         state["python"] = platform.python_version()
         return project(state, current("GitHub"))
+
+    def loop_running(self):
+        """Report a loop only from a current scan, so a failed reader cannot keep the page open."""
+        with self.lock:
+            source = self.sources.get("Engines", {})
+            loop = (self.values.get("Engines") or {}).get("loop_process") or {}
+            at = max(source.get("at") or 0, source.get("observed") or 0)
+        return loop.get("state") == "running" and time.time() - at <= 15
 
     def close(self):
         self.stop.set()
@@ -1164,6 +1193,11 @@ def project(state, github):
     return state
 
 
+def target_id(identity):
+    # Probes go to unrelated listeners too. Do not send them the checkout path.
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         host = "127.0.0.1:" + str(self.server.server_port)
@@ -1172,15 +1206,19 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get_all("Sec-Fetch-Site", ["none"]) not in (["none"], ["same-origin"])):
             self.send_error(403)
             return
+        probe = self.headers.get("X-Mission-Control")
         if self.path == "/":
             data = self.server.page
             mime = "text/html"
         elif self.path == "/api/state":
-            data = json.dumps(self.server.state(), allow_nan=False).encode()
+            state = self.server.target if probe is not None else self.server.state()
+            data = json.dumps(state, allow_nan=False).encode()
             mime = "application/json"
         else:
             self.send_error(404)
             return
+        if probe is None or probe == target_id(self.server.target):
+            self.server.viewed = time.monotonic()
         self.send_response(200)
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -1241,13 +1279,21 @@ class Updates:
                 self.error = f"Plugin update check failed. Mission Control is still running version {self.current}."
 
 
+class MonitorServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer reverse-resolves the address. Only the numeric loopback
+        # address is valid here, and DNS must not delay startup.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 def listen(port, listener):
     if listener is not None:
         # Inherit the bound port across exec, including a port selected by --port 0.
         sock = socket.socket(fileno=listener)
         sock.set_inheritable(False)
         require(sock.getsockname() == ("127.0.0.1", port))
-        server = ThreadingHTTPServer(sock.getsockname(), Handler, bind_and_activate=False)
+        server = MonitorServer(sock.getsockname(), Handler, bind_and_activate=False)
         server.socket.close()
         server.socket = sock
         server.server_port = port
@@ -1256,22 +1302,156 @@ def listen(port, listener):
         server.server_activate()
         return server
     try:
-        return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        return MonitorServer(("127.0.0.1", port), Handler)
     except OSError as exc:
         if exc.errno != errno.EADDRINUSE:
             raise
         sys.exit(f"Port {port} is already in use. Use --port 0 to select a free port.")
 
 
+def served_target(port, identity, timeout=3):
+    """Return a monitor's identity, None for a free port, or {} for another service."""
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    timer = None
+    try:
+        client.request("GET", "/api/state", headers={"X-Mission-Control": target_id(identity)})
+        # A socket timeout bounds each read. A streaming service can keep
+        # sending bytes forever, so also bound the whole HTTP response.
+        sock = client.sock
+
+        def stop_reading():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The response already closed the socket.
+
+        timer = threading.Timer(deadline - time.monotonic(), stop_reading)
+        timer.start()
+        response = client.getresponse()
+        if response.status != 200:
+            return {}
+        body = response.read(2**26)
+        if time.monotonic() >= deadline:
+            return {}
+        data = json.loads(body)
+        return {key: data[key] for key in identity}
+    except ConnectionRefusedError:
+        return None
+    except (*READ_ERRORS, http.client.HTTPException):
+        return {}
+    finally:
+        if timer is not None:
+            timer.cancel()
+        client.close()
+
+
+def launch(listener, lock, identity, idle_exit):
+    """Hand off the listener and checkout lock. Confirm the page answers before reporting it."""
+    port = listener.getsockname()[1]
+    # The lock descriptor stays open across monitor execs. Reader subprocesses
+    # close unrelated descriptors, so only the monitor keeps the lock alive.
+    with tempfile.TemporaryFile() as log:
+        child = subprocess.Popen([*PY, HERE / "monitor.py", "--port", str(port),
+                                  "--listener", str(listener.fileno()), "--idle-exit", str(idle_exit)],
+                                 pass_fds=(listener.fileno(), lock), stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=log, start_new_session=True)
+        listener.close()
+        # The socket queues this request while the child imports and starts.
+        if served_target(port, identity, BACKGROUND_START_DEADLINE) == identity:
+            return f"http://127.0.0.1:{port}", None
+        if child.poll() is None:
+            terminate(child)
+            return None, f"The monitor did not start within {BACKGROUND_START_DEADLINE} seconds."
+        log.seek(0)
+        lines = log.read(65536).decode(errors="replace").strip().splitlines()
+        return None, lines[-1] if lines else "The monitor exited without output."
+
+
+def background(port, idle_exit):
+    """Print the address of this target's monitor. Start one if none is found."""
+    target = Collector(threading.Event())
+    try:
+        target.resolve()
+        # Linked worktrees share this existing directory. No lock file or
+        # stale PID record is needed, even if a monitor dies during startup.
+        lock = os.open(target.common, os.O_RDONLY)
+    except READ_ERRORS as exc:
+        sys.exit(failure(exc))
+    try:
+        start_background(port or DEFAULT_PORT, idle_exit, lock, target.identity())
+    except OSError as exc:
+        sys.exit(str(exc))
+    finally:
+        os.close(lock)
+
+
+def start_background(port, idle_exit, lock, identity):
+    # Take the lock before discovery. If another launcher owns it, wait for
+    # its page to answer. A slow or unreachable owner must never be duplicated.
+    deadline = time.monotonic() + BACKGROUND_START_DEADLINE
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            owner = True
+        except BlockingIOError:
+            owner = False
+        candidates = []
+        for candidate in range(port, min(port + BACKGROUND_PORTS, 65536)):
+            served = served_target(candidate, identity)
+            if served == identity:
+                print(f"http://127.0.0.1:{candidate}")
+                return
+            if served is None:
+                candidates.append(candidate)
+        if owner:
+            break
+        if time.monotonic() >= deadline:
+            sys.exit("A monitor for this checkout did not answer in the selected port range.")
+        time.sleep(0.1)
+
+    for candidate in candidates:
+        try:
+            listener = socket.create_server(("127.0.0.1", candidate))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            # A bound socket can refuse connections without being free.
+            # Check for a winning monitor once, then try the next candidate.
+            if served_target(candidate, identity) == identity:
+                print(f"http://127.0.0.1:{candidate}")
+                return
+            continue
+        with listener:
+            url, error = launch(listener, lock, identity, idle_exit)
+        if error:
+            sys.exit(error)
+        print(url)
+        return
+    sys.exit("No free port in the Mission Control range.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8765, help="Local port (0 selects a free port)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT,
+                        help="Local port (0 selects a free port, or the default range with --background)")
+    parser.add_argument("--background", action="store_true",
+                        help="Reuse or start a background monitor, print its address and return")
+    parser.add_argument("--idle-exit", type=int, metavar="SECONDS",
+                        help="Exit this long after the last page view when no recorded loop runs "
+                             f"(default: never, or {IDLE_EXIT} with --background)")
+    parser.add_argument("--last-viewed", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--listener", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--github-after", type=float, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--check-update", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
+    if args.idle_exit is not None and args.idle_exit <= 0:
+        parser.error("idle exit must be a positive number of seconds")
+    if args.background:
+        background(args.port, args.idle_exit or IDLE_EXIT)
+        return
     page = HERE.joinpath("monitor.html").read_bytes()
     try:
         current = json.loads((INSTALL / ".claude-plugin/plugin.json").read_bytes())["version"]
@@ -1288,27 +1468,36 @@ def main():
         page_id = hashlib.sha256(page).hexdigest()
         server.page = page.replace(b"__MONITOR_PAGE_ID__", page_id.encode())
         server.timeout = 0.2
+        server.viewed = args.last_viewed if args.last_viewed is not None else time.monotonic()
         updates = Updates(current)
         while not stop.is_set():
             collector = Collector(threading.Event())
             collector.start(args.github_after)
             if "PR_PIPELINE_HOME" not in os.environ:
                 collector.worker(lambda: updates.watch(collector))
+            server.target = collector.identity()
             server.state = lambda: dict(collector.state(), plugin_version=current, page_id=page_id,
                                         update_error=updates.error)
             print(f"http://127.0.0.1:{server.server_port}", flush=True)
             try:
                 while not stop.is_set() and not updates.restart:
                     server.handle_request()
+                    if args.idle_exit:
+                        if collector.loop_running():
+                            server.viewed = time.monotonic()
+                        elif time.monotonic() - server.viewed > args.idle_exit:
+                            stop.set()
             finally:
                 collector.close()
             if not stop.is_set() and updates.restart:
                 args.github_after = collector.github_after
                 server.socket.set_inheritable(True)
+                idle_exit = (["--idle-exit", str(args.idle_exit), "--last-viewed", str(server.viewed)]
+                             if args.idle_exit else [])
                 try:
                     os.execv(updates.restart[0], [*updates.restart, "--port", str(server.server_port),
                                                   "--listener", str(server.fileno()),
-                                                  "--github-after", str(args.github_after)])
+                                                  "--github-after", str(args.github_after), *idle_exit])
                 except OSError:
                     server.socket.set_inheritable(False)
                     updates.restart = None

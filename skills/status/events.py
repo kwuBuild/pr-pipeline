@@ -47,6 +47,7 @@ KINDS = {
     "revert_confirmed": "requeued", "held_result_published": "held_result_published",
     "transient_revert": "retry", "cooldown_skip": "cooldown",
     "engine_stalled": "stalled", "notify_terminal_label": "terminal",
+    "mission_control_ready": "mission_control", "mission_control_failed": "mission_control",
     "loop_quiescent_stop": "stopped", "loop_target_stop": "stopped", "loop_only_stop": "stopped",
     # An escalation decision is logged before its action runs and can be
     # cancelled. It only lends its reason to the confirmed terminal label.
@@ -63,7 +64,7 @@ RECOVERIES = {"requeued", "held_result_published"}
 MILESTONES = {
     *FIXER_CONFIRMATIONS,
     "launch", "terminal", "held_result_published", "attention", "stalled",
-    "stopped", "startup_failure", "crash",
+    "mission_control", "stopped", "startup_failure", "crash",
 }
 LOOP_ENDING = {"stopped", "startup_failure", "crash"}
 ATTENTION = {
@@ -125,7 +126,7 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
         raise ValueError("malformed stage")
     # Only repository-wide events may reach every target. The common record
     # decoder checks a supplied number, but item events also require one.
-    if kind in {"startup_failure", "crash", "stopped"}:
+    if kind in {"startup_failure", "crash", "stopped", "mission_control"}:
         entity, item = "pipeline", None
     elif item is None:
         raise ValueError("missing item identity")
@@ -258,6 +259,10 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
         message = f"needs attention: {ATTENTION[action]}"
         if data["reason"]:
             message += f": {data['reason']}"
+    elif kind == "mission_control":
+        data = {"url": optional_text(details.get("url")), "reason": clean(entry.get("reason"))}
+        message = (f"Mission Control: {data['url']}" if data["url"]
+                   else f"Mission Control did not start: {data['reason'] or 'unknown reason'}")
     elif kind == "_escalation":
         data = {"reason": clean(entry.get("reason"))}
         message = ""

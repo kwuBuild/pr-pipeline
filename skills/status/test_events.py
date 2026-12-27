@@ -149,6 +149,8 @@ def test_events_text_is_readable_and_does_not_claim_intended_actions_succeeded(c
     ("loop_quiescent_stop", {}, "stopped"),
     ("loop_only_stop", {}, "stopped"),
     ("loop_target_stop", {}, "stopped"),
+    ("mission_control_ready", {"url": "http://127.0.0.1:8765"}, "mission_control"),
+    ("mission_control_failed", {}, "mission_control"),
     ("kill_failed", {}, "attention"),
     ("fixer_confirmation_blocked", {}, "attention"),
     ("escalation_comment_retry", {}, "attention"),
@@ -607,6 +609,24 @@ def test_events_milestones_end_after_a_loop_ending_failure(consumer, action):
     result = run_events(consumer, "--follow", "--milestones", "--cursor", cursor)
     assert result.returncode == 0, result.stderr
     assert len(result.stdout.splitlines()) == 1
+
+
+def test_events_milestones_deliver_the_mission_control_link_and_keep_following(consumer):
+    repo, _ = consumer
+    cursor = mark(consumer)
+    failed = row("mission_control_failed", ts=2, dispatch_id="")
+    failed["reason"] = "Port 8765 is already in use."
+    append(repo, "tick-001.jsonl",
+           row("mission_control_ready", ts=1, dispatch_id="", details={"url": "http://127.0.0.1:8765"}),
+           failed, row("launch", stage="implement", number=30, ts=3))
+    result = run_events(consumer, "--milestones", "--cursor", cursor, "--json", "#30")
+    assert result.returncode == 0, result.stderr
+    ready, failure, launch = map(json.loads, result.stdout.splitlines())
+    assert (ready["entity"], ready["number"], ready["details"]["url"]) == ("pipeline", None, "http://127.0.0.1:8765")
+    assert ready["message"] == "Mission Control: http://127.0.0.1:8765"
+    assert failure["details"] == {"url": None, "reason": "Port 8765 is already in use."}
+    assert failure["message"] == "Mission Control did not start: Port 8765 is already in use."
+    assert launch["event"] == "launch"
 
 
 def test_events_milestones_keep_records_after_a_stop_for_the_next_reader(consumer):
