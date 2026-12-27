@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import selectors
 import shutil
@@ -110,6 +111,24 @@ def test_installed_monitor_upgrades_once_and_keeps_port(target, installs, remove
             child.terminate()
             output, _ = child.communicate(timeout=6)
     assert output.splitlines() == [url]
+
+
+def test_installed_monitor_keeps_idle_deadline_across_update(target, installs):
+    _, new = installs
+    # Simulate 65 seconds without a viewer during exec. Only the replacement
+    # monitor sees this offset. The parent's wait still uses the real clock.
+    script = new / "skills/status/monitor.py"
+    script.write_text(script.read_text().replace("time.monotonic()", "(time.monotonic() + 65)"))
+    with subprocess.Popen(["pr-pipeline", "monitor", "--port", "0", "--idle-exit", "60"],
+                          stdout=subprocess.PIPE, text=True) as child:
+        try:
+            url = child.stdout.readline()
+            assert url.startswith("http://127.0.0.1:")
+            select_install(new)
+            output, _ = child.communicate(timeout=30)
+            assert child.returncode == 0 and output == url
+        finally:
+            child.kill()
 
 
 def test_inherited_listener_works_without_acceptconn_and_keeps_waiting_connections(monkeypatch):
@@ -233,6 +252,215 @@ def test_occupied_port_gives_one_line_before_any_collection(target):
     assert len(result.stderr.splitlines()) == 1 and "Traceback" not in result.stderr
     assert port in result.stderr and "--port 0" in result.stderr
     assert not (target.parent / "calls").exists()
+
+
+def test_background_starters_share_one_collector(target):
+    port = free_port()
+    command = ["pr-pipeline", "monitor", "--background", "--port", str(port), "--idle-exit", "5"]
+    starters = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for _ in range(3)]
+    results = [child.communicate(timeout=30) for child in starters]
+    assert results == [(f"http://127.0.0.1:{port}\n", "")] * 3
+    assert b"Mission Control" in request(port)[2]
+    until(lambda: not listening(port))
+    assert (target.parent / "calls").read_text().count("issues?state=open") == 1
+
+
+@pytest.mark.parametrize("start", [8765, 0])
+def test_background_exhaustion_never_launches_outside_the_range(target, monkeypatch, capsys, start):
+    ports = []
+
+    def occupied(port, *args):
+        ports.append(port)
+        return {}
+
+    monkeypatch.setattr(monitor, "served_target", occupied)
+    for _ in range(2):
+        with pytest.raises(SystemExit, match="No free port"):
+            monitor.background(start, 2)
+    assert ports == list(range(8765, 8775)) * 2
+    assert capsys.readouterr().out == ""
+    assert not (target.parent / "calls").exists()
+
+
+def test_background_rechecks_the_winner_after_losing_a_bind(target, monkeypatch, capsys):
+    port = free_port()
+    actual = socket.create_server
+    winner = []
+
+    def race(address, **kwargs):
+        if address == ("127.0.0.1", port) and not winner:
+            page = monitor.listen(port, None)
+            page.target = dict(root=str(target.resolve() / ".claude/worktrees"),
+                               repo="example/consumer", host=platform.node())
+            winner.append(page)
+            threading.Thread(target=page.serve_forever).start()
+        return actual(address, **kwargs)
+
+    monkeypatch.setattr(socket, "create_server", race)
+    try:
+        monitor.background(port, 2)
+        assert winner and capsys.readouterr().out == f"http://127.0.0.1:{port}\n"
+        assert not (target.parent / "calls").exists()
+    finally:
+        for page in winner:
+            page.shutdown()
+            page.server_close()
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_background_checks_slow_and_forwarded_pages(target, local):
+    class Page(monitor.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if local:
+                time.sleep(1.5)
+            data = dict(root=str(target.resolve() / ".claude/worktrees"), repo="example/consumer",
+                        host=platform.node() if local else "other-machine")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(data).encode())
+
+    with monitor.MonitorServer(("127.0.0.1", 0), Page) as page:
+        port = page.server_port
+        worker = threading.Thread(target=page.serve_forever)
+        worker.start()
+        try:
+            result = subprocess.run(["pr-pipeline", "monitor", "--background", "--port", str(port),
+                                     "--idle-exit", "2"], capture_output=True, text=True, timeout=30)
+        finally:
+            page.shutdown()
+            worker.join()
+    assert result.returncode == 0, result.stderr
+    chosen = int(result.stdout.strip().rsplit(":", 1)[1])
+    if local:
+        assert chosen == port
+        assert not (target.parent / "calls").exists()
+    else:
+        assert chosen != port and b"Mission Control" in request(chosen)[2]
+        until(lambda: not listening(chosen))
+
+
+def test_discovery_deadline_bounds_the_whole_response():
+    identity = dict(root="/checkout", repo="example/consumer", host=platform.node())
+    finished = threading.Event()
+
+    class Stream(monitor.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                # Each read makes progress before the socket timeout. The
+                # completed identity still arrives after the probe deadline.
+                for _ in range(80):
+                    self.wfile.write(b" ")
+                    time.sleep(0.05)
+                finished.set()
+                self.wfile.write(json.dumps(identity).encode())
+            except OSError:
+                pass  # The launcher stopped reading.
+
+    with monitor.MonitorServer(("127.0.0.1", 0), Stream) as page:
+        worker = threading.Thread(target=page.handle_request)
+        worker.start()
+        try:
+            assert monitor.served_target(page.server_port, identity, timeout=0.5) == {}
+            assert not finished.is_set(), "discovery waited for the stream to finish"
+        finally:
+            worker.join()
+
+
+def test_background_discovery_only_keeps_the_selected_checkout_alive(target):
+    other = target.parent / "other"
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    subprocess.run(["git", "-C", str(other), "remote", "add", "origin",
+                    "https://github.com/example/consumer.git"], check=True)
+    port = free_port()
+    command = ["pr-pipeline", "monitor", "--background", "--port", str(port), "--idle-exit", "4"]
+    first = subprocess.check_output(command, text=True, timeout=30)
+    second = subprocess.check_output(command, text=True, cwd=other, timeout=30)
+    assert first != second
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        assert subprocess.check_output(command, text=True, cwd=other, timeout=30) == second
+    assert not listening(port)
+    chosen = int(second.strip().rsplit(":", 1)[1])
+    assert listening(chosen)
+    until(lambda: not listening(chosen))
+
+
+def test_monitor_bind_needs_no_reverse_lookup(monkeypatch):
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: pytest.fail("reverse lookup"))
+    with monitor.listen(0, None) as server:
+        assert server.server_port == server.socket.getsockname()[1]
+
+
+def test_background_start_timeout_is_final(target, monkeypatch):
+    attempts = []
+
+    def timeout(*args, **kwargs):
+        attempts.append(args)
+        return None, "The monitor did not start within 10 seconds."
+
+    monkeypatch.setattr(monitor, "launch", timeout)
+    with pytest.raises(SystemExit, match="within 10 seconds"):
+        monitor.background(free_port(), 5)
+    assert len(attempts) == 1
+
+
+def test_background_monitor_is_reused_and_exits_when_idle(target):
+    port = free_port()
+    command = ["pr-pipeline", "monitor", "--background", "--port", str(port), "--idle-exit", "5"]
+    # A captured pipe also proves that the server does not hold its launcher's output open.
+    first, second = (subprocess.run(command, capture_output=True, text=True, timeout=30) for _ in range(2))
+    assert (first.returncode, first.stderr) == (0, "")
+    assert first.stdout == second.stdout == f"http://127.0.0.1:{port}\n"
+    assert b"Mission Control" in request(port)[2]
+    until(lambda: not listening(port))
+    assert not (target / ".claude").exists()
+
+
+@pytest.mark.parametrize("listen", [True, False])
+def test_background_monitor_skips_a_port_that_serves_something_else(target, listen):
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        if listen:
+            occupied.listen()
+        port = occupied.getsockname()[1]
+        result = subprocess.run(["pr-pipeline", "monitor", "--background", "--port", str(port),
+                                 "--idle-exit", "1"], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    chosen = int(result.stdout.strip().rsplit(":", 1)[1])
+    assert chosen != port and b"Mission Control" in request(chosen)[2]
+    until(lambda: not listening(chosen))
+
+
+def test_background_monitor_reports_an_unusable_target(target, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = subprocess.run(["pr-pipeline", "monitor", "--background"], capture_output=True,
+                            text=True, timeout=30)
+    assert result.returncode != 0 and result.stdout == ""
+    assert result.stderr.strip() and "Traceback" not in result.stderr and "usage:" not in result.stderr
+
+
+def test_idle_monitor_waits_for_the_recorded_loop_to_end(target):
+    record = target / ".claude/worktrees/.tick-state/loop.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps(dict(
+        schema_version=1, invocation_id="test", pid=os.getpid(), host=platform.node(),
+        process_start_time=process_control.get_process_start_time(os.getpid()),
+        recorded_at=time.time(), scope=dict(mode="full", targets=[]))))
+    with subprocess.Popen(["pr-pipeline", "monitor", "--port", "0", "--idle-exit", "8"],
+                          stdout=subprocess.PIPE, text=True) as child:
+        try:
+            port = int(child.stdout.readline().strip().rsplit(":", 1)[1])
+            wait_state(port, lambda s: (s.get("loop") or {}).get("state") == "running")
+            with pytest.raises(subprocess.TimeoutExpired):
+                child.wait(timeout=12)
+            record.unlink()
+            assert child.wait(timeout=40) == 0
+        finally:
+            child.kill()
 
 
 def test_two_tabs_share_reads_and_failed_github_is_unknown(server, target):
@@ -1552,6 +1780,20 @@ def wait_state(port, ready):
             return state
         time.sleep(0.05)
     pytest.fail(str(state))
+
+
+def free_port():
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        return probe.getsockname()[1]
+
+
+def listening(port):
+    # Connect without a request, so the check does not count as a page view.
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except ConnectionRefusedError:
+        return False
 
 
 def request(port, path="/", method="GET", **headers):

@@ -12,6 +12,16 @@ Before 1.0.0, a minor version can contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `tick --loop` starts Mission Control, the local read-only status page, and
+  reports its link on stderr and in the milestone watch. A page that already
+  serves the checkout is reused. The page exits one hour after its last view
+  or the end of the loop, whichever is later. Set `mission_control = false` in
+  the operator config to turn this off.
+- `pr-pipeline monitor --background` reuses or starts Mission Control, prints
+  its address and returns.
+
 ### Removed
 
 - Only the controller can publish implementer and fixer commits. A writer

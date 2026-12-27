@@ -60,6 +60,7 @@ def only_repo(tmp_path):
     config = home / "operator.toml"
     config.write_text(
         '[operator]\nlogin="test-owner"\n[repos."example/loop"]\n'
+        'mission_control=false\n'
         'base_ref="main"\nverify_tools=["python -m pytest:*"]\nmax_in_flight=1\n'
     )
     env = {

@@ -479,7 +479,7 @@ def test_skill_md_arms_a_milestone_watch_with_the_native_loop() -> None:
     assert procedure.index(loop) < procedure.index(wait)
     assert "Codex" in procedure and "current chat" in procedure
     assert "ai:max-iterations" in procedure
-    for kind in ("launch", "terminal", "attention", "stalled", "stopped",
+    for kind in ("mission_control", "launch", "terminal", "attention", "stalled", "stopped",
                  "startup_failure", "crash"):
         assert f"`{kind}`" in procedure, kind
     assert "`escalated`" not in procedure
