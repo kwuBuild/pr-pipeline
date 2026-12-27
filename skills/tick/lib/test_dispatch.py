@@ -5013,6 +5013,8 @@ def test_dispatch_one_implementer_prompt_gates_completion_on_definition_of_done(
     assert prompt.index(issue) < phase_a
     assert "start from the issue's `## Done when`" in prompt[phase_a:phase_b]
     assert "corrections and their reasons" in prompt[phase_a:phase_b]
+    assert "choose related cases" in prompt[phase_a:phase_b]
+    assert "check their final effects" in prompt[phase_a:phase_b]
     commit = prompt.index("Prepare one local commit")
     assert phase_a < phase_b < commit, (
         "the prompt must order Phase A, then Phase B, then the commit"
