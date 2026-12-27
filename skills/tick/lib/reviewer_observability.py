@@ -11,6 +11,7 @@ from typing import BinaryIO
 
 from claude_stream_wrapper import ProgressHeartbeat
 from engine_usage import codex_usage, valid_codex_usage
+from status_evidence import regular_opener
 
 _SKILL_NAME_PATTERN = r"[A-Za-z0-9._-]{1,128}"
 _SKILL_NAME_RE = re.compile(_SKILL_NAME_PATTERN)
@@ -207,7 +208,7 @@ def unavailable_observation() -> dict[str, object]:
 def load_observation(path: str | PathLike[str]) -> dict[str, object]:
     """Load only the exact sanitized observation shape used by HARVEST."""
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8", opener=regular_opener) as fh:
             # 64 skill names and one fixed usage record fit comfortably here.
             raw = fh.read(32 * 1024 + 1)
         if len(raw) > 32 * 1024:

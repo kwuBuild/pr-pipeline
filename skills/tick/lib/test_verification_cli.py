@@ -1085,22 +1085,21 @@ if mode == "after_mkdir":
 
     os.mkdir = mkdir
 elif mode in ("torn_copy", "copy_enospc"):
-    real_copy2 = shutil.copy2
+    real_copy = shutil.copyfileobj
 
     # Match the destination by name so a temporary sibling is torn as well.
-    def copy2(src, dst, *args, **kwargs):
-        dst = os.fspath(dst)
-        if "/.harvest-evidence/" in dst and "result.json" in os.path.basename(dst):
-            with open(src, "rb") as fh:
-                data = fh.read()
-            with open(dst, "wb") as fh:
-                fh.write(data[: len(data) // 2])
+    def copy_evidence(src, dst, *args, **kwargs):
+        path = getattr(dst, "name", "")
+        if isinstance(path, str) and "/.harvest-evidence/" in path and "result.json" in os.path.basename(path):
+            data = src.read()
+            dst.write(data[: len(data) // 2])
+            dst.flush()
             if mode == "torn_copy":
                 crash()
             raise OSError(errno.ENOSPC, "No space left on device")
-        return real_copy2(src, dst, *args, **kwargs)
+        return real_copy(src, dst, *args, **kwargs)
 
-    shutil.copy2 = copy2
+    shutil.copyfileobj = copy_evidence
 script = sys.argv[1]
 sys.argv = sys.argv[1:]
 sys.path[0] = os.path.dirname(os.path.abspath(script))

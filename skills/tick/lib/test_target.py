@@ -477,11 +477,12 @@ else:
     "missing", "foreign", "branch", "protected", "default", "hold", "lease-race",
     "stale-pr", "bad-receipt", "wrong-parent", "message", "push-denied", "interrupted",
     "changed-target", "stale-base", "unrelated-head", "managed", "unexpected-field",
-    "missing-owner-on-retry", "bad-record", "missing-confirmation", "numeric-owner", "duplicate-owner",
+    "missing-owner-on-retry", "prepared-target", "bad-record", "missing-confirmation", "numeric-owner", "duplicate-owner",
     "empty-what", "empty-why", "revoked", "unprepared", "malformed", "restored-head",
     "interrupted-rollback", "revoked-before-push", "different-owner",
     "label-removed", "already-revised", "other-review", "pickup",
     "stale-time", "stale-before-push", "stale-owner", "stale-race", "confirm-race", "invalid-json",
+    "terminal-original", "terminal-malformed", "terminal-stale",
 ])
 def test_publication_requires_dispatch_authority_and_exact_receipt(repository, monkeypatch, fault):
     import publication
@@ -532,7 +533,7 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
         path.write_text("{")
     if fault == "unexpected-field":
         publication.write(path, {**publication.read(path), "unexpected": True})
-    if fault == "missing-owner-on-retry":
+    if fault in {"missing-owner-on-retry", "prepared-target"}:
         publication.write(path, {**publication.read(path), "status": "prepared", "candidate": candidate})
     if fault == "bad-record":
         path.write_text("null")
@@ -540,7 +541,7 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
         publication.write(path, {**publication.read(path), "status": "published", "candidate": candidate})
     if fault in {"unprepared", "missing-owner-on-retry"}:
         git(repository, "push", str(bare), candidate + ":refs/heads/feature")
-    if fault == "changed-target":
+    if fault in {"changed-target", "prepared-target"}:
         monkeypatch.setattr(tick, "TARGET_REMOTE", "other")
     if fault == "bad-receipt":
         publication.write(path, {**publication.read(path), "status": "published", "candidate": other})
@@ -600,6 +601,22 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
     monkeypatch.setattr(tick, "git", transport)
     monkeypatch.setattr(tick, "gh_json", github)
 
+    if fault.startswith("terminal-"):
+        # A previous archive pins the original head but lacks a receipt
+        # fingerprint. It cannot authorize an impossible or delayed rewrite.
+        state = {
+            "terminal-original": {"status": "published", "candidate": base},
+            "terminal-malformed": {"status": "prepared", "candidate": "invalid"},
+            "terminal-stale": {"status": "published", "candidate": other, "stale_since": 1},
+        }[fault]
+        saved = {**publication.read(path), **state}
+        publication.write(path, saved)
+        publisher = tick.writer_publication(str(root), str(work), marker)
+        with pytest.raises(publication.Refused):
+            publisher.check_fixer_terminal(base, legacy=True)
+        assert not pushes and publication.read(path) == saved
+        return
+
     def publish():
         publisher = tick.writer_publication(str(root), str(work), marker)
         publisher.publish(candidate)
@@ -630,7 +647,7 @@ def test_publication_requires_dispatch_authority_and_exact_receipt(repository, m
             assert git(bare, "rev-parse", "feature") == base and len(pushes) == 1
     else:
         error = (publication.ConfirmationBlocked
-                 if fault in {"malformed", "bad-record", "invalid-json", "stale-time", "stale-before-push"}
+                 if fault in {"malformed", "bad-record", "invalid-json", "stale-time", "stale-before-push", "prepared-target"}
                  else publication.Refused)
         with pytest.raises(error):
             publish()

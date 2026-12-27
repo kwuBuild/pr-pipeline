@@ -6,7 +6,7 @@ from unittest import mock
 
 import pytest
 
-from conftest import implementer_harvest_decision, writer_harvest_decision
+from conftest import comment_pages, implementer_harvest_decision, writer_harvest_decision
 
 import pipeline
 import tick
@@ -105,13 +105,15 @@ def test_implementer_publication_preserves_custody_and_replays(tmp_path, monkeyp
 
 @pytest.mark.usefixtures("published_fix")
 def test_fixer_escalation_keeps_published_archive_until_relabel_recovers(tmp_path, monkeypatch):
+    from conftest import fixer_harvest_marker, fixer_result
+
     root = tmp_path / "worktrees"
     wt = root / "pr-7"
     wt.mkdir(parents=True)
-    (wt / "dispatch.json").write_text(json.dumps({
-        "dispatch_id": "fix-7", "stage": "fix", "pre_label": "ai:changes-requested",
-    }))
-    (wt / "result.json").write_text('{"result": "Need a decision. NEEDS_HUMAN_DECISION"}')
+    (wt / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7"))
+    (wt / "result.json").write_text(fixer_result(
+        dispatch_id="fix-7", candidate="d" * 40, outcome="NEEDS_HUMAN_DECISION",
+    ))
     attempts = tick.Attempts(str(root))
     attempts.incr(7)
     comments = []
@@ -121,8 +123,13 @@ def test_fixer_escalation_keeps_published_archive_until_relabel_recovers(tmp_pat
         comments.append(Path(args[-1]).read_text())
         return mock.Mock(stdout="https://example.test/comment/1")
 
+    def read(*args):
+        if args[:2] == ("api", "graphql"):
+            return comment_pages([])
+        return {"headRefOid": "d" * 40, "state": "OPEN", "labels": [{"name": "ai:fixing"}]}
+
     monkeypatch.setattr(tick, "gh", post)
-    monkeypatch.setattr(tick, "gh_json", lambda *args: {"labels": [{"name": "ai:fixing"}]})
+    monkeypatch.setattr(tick, "gh_json", read)
     archive = root / ".harvest-evidence" / "pr-7-fix-7"
     decision = writer_harvest_decision(wt)
     with mock.patch.object(tick, "_converge_pipeline_labels", return_value=False):

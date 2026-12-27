@@ -37,6 +37,9 @@ def comment_cli(offline_tick):
         '"isCrossRepository": False, "headRepository": {"nameWithOwner": "example/project"}, '
         '"headRepositoryOwner": {"login": "example"}, '
         '"closingIssuesReferences": [], "comments": s["history"]}')
+    # Dispatch uses nameWithOwner. Publication also verifies the short repository name.
+    source = source.replace('"headRepository": {"nameWithOwner":',
+                            '"headRepository": {"name": "project", "nameWithOwner":')
     # Keep the old REST peer so these regressions also execute on the PR baseline.
     source = source.replace('elif args[:2] == ["pr", "list"]:', '''elif args[0] == "api" and "/comments?" in args[1]:
     if s.get("fail_history"): raise SystemExit(1)

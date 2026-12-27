@@ -9,7 +9,7 @@ from unittest import mock
 
 import pytest
 import tick
-from conftest import writer_fields
+from conftest import comment_pages, writer_fields
 
 
 @pytest.fixture
@@ -289,11 +289,82 @@ def test_missing_optional_artifacts_are_distinct_from_corrupt_envelope(tmp_path,
     assert row["source_health"]["completion"] == "malformed"
     try:
         expected = tick._classify_marker(str(worktree), marker, result_file="review.json")[0]
-    except RecursionError:
+    except tick._UnreadableCompletion as exc:
+        assert isinstance(exc.__cause__, RecursionError)
         assert payload != b"{"  # Only deep input can exhaust the decoder stack.
         expected = None
     assert row["classification"] == expected
     assert row["label"] == "?"
+
+
+@pytest.mark.parametrize("payload", [
+    pytest.param(b"\xff", id="encoding"),
+    pytest.param(b'{"count":' + b"9" * 5000 + b'}', id="integer-limit"),
+    pytest.param(None, id="nested"),
+])
+@pytest.mark.parametrize("mode", ["queue", "held", "admission", "deadline", "stall", "pickup"])
+def test_completion_decoder_failure_stays_with_its_reviewer(
+    tmp_path, marker, monkeypatch, recursive_json, payload, mode,
+):
+    if payload is None:
+        payload = recursive_json.encode()
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000 if pid == 456 else None)
+    monkeypatch.setattr(tick.process_control, "pid_is_alive", lambda pid: pid == 456)
+    monkeypatch.setattr(tick.process_control, "pgid_is_alive", lambda pgid: pgid == 456)
+    for number in (7, 8):
+        directory = tmp_path / f"pr-{number}"
+        directory.mkdir()
+        record = dict(marker, dispatch_id=f"review-{number}", pr_number=number, deadline=9999999999)
+        if number == 8 and mode == "deadline":
+            record.update(pid=456, pgid=456)
+        else:
+            write_capture_envelope(directory, record)
+            (directory / "review.json").write_text("{}")
+        assert tick.pipeline.valid_marker(record, expected_pr=number)
+        (directory / "dispatch.json").write_text(json.dumps(record))
+    bad = tmp_path / "pr-7"
+    completed = bad / "completion.json"
+    good = completed.read_bytes()
+    completed.write_bytes(payload)
+    dispatch = (bad / "dispatch.json").read_bytes()
+
+    def text(*args):
+        if args[1] == "list":
+            return "7\n8"
+        return "CLOSED" if mode == "held" and args[2] == "7" else "OPEN"
+
+    def view(*args):
+        if args[:2] == ("api", "graphql"):
+            return comment_pages([])
+        labels = ["ai:reviewing"]
+        if mode == "held" and args[2] == "7":
+            labels.append("ai:needs-human-decision")
+        return {"state": text(*args), "labels": [{"name": name} for name in labels]}
+
+    monkeypatch.setattr(tick, "gh_text", text)
+    monkeypatch.setattr(tick, "gh_json", view)
+    monkeypatch.setattr(tick, "gh", lambda *a: pytest.fail("unexpected workflow write"))
+    if mode == "pickup":
+        assert tick._existing_marker_blocks_dispatch(
+            str(bad), entity="pr", number=7, stage="review", pre_label="ai:implemented",
+        )
+    elif mode == "admission":
+        result = tick.can_dispatch_now(max_in_flight=2)
+        assert not result.can_dispatch and result.reason == "admission_error"
+        assert tick._compute_post_dispatch_state(("pr", 8))[0] is None
+    elif mode == "deadline":
+        assert tick._nearest_actionable_engine_deadline() == 9999999999
+    elif mode == "stall":
+        assert tick._stalled_engine_identity(str(bad), json.loads(dispatch)) is None
+    else:
+        decisions, ok = tick.reconcile_engine(tick._REVIEWER_CONFIG, None, None)
+        assert ok
+        assert [(d["pr_number"], d["action"]) for d in decisions] == [(7, "leave"), (8, "harvest")]
+        assert not decisions[0]["kill"]
+    assert completed.read_bytes() == payload and (bad / "dispatch.json").read_bytes() == dispatch
+    completed.write_bytes(good)
+    assert tick.can_dispatch_now(max_in_flight=2).can_dispatch
 
 
 def test_versioned_reviewer_admission_cannot_use_stray_write_result(tmp_path, marker, monkeypatch):
@@ -473,11 +544,13 @@ def test_duplicate_json_option_does_not_become_the_worktree_path(capsys):
 
 @pytest.mark.parametrize("payload,error", [
     (b"\xff", UnicodeDecodeError),
-    (b'{"nested": []}', RecursionError),
+    (None, RecursionError),
 ], ids=["invalid-utf8", "decoder-recursion"])
 def test_unparseable_envelope_does_not_relax_harvest_or_stop_observation(
-    tmp_path, marker, monkeypatch, payload, error,
+    tmp_path, marker, monkeypatch, recursive_json, payload, error,
 ):
+    if payload is None:
+        payload = recursive_json.encode()
     monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: 1000)
     path = tmp_path / "pr-7"
     path.mkdir()
@@ -485,19 +558,10 @@ def test_unparseable_envelope_does_not_relax_harvest_or_stop_observation(
     (path / "dispatch.json").write_text(json.dumps(marker))
     (path / "completion.json").write_bytes(payload)
     (path / "review.json").touch()
-    if error is RecursionError:
-        # A deeply nested, unfinished array raises JSONDecodeError on some
-        # interpreters. Exercise the fatal decoder exception independently.
-        original = json.loads
-
-        def decode(raw, **kwargs):
-            if raw == payload.decode():
-                raise RecursionError
-            return original(raw, **kwargs)
-
-        monkeypatch.setattr(json, "loads", decode)
-    with pytest.raises(error):
+    with pytest.raises(tick._UnreadableCompletion) as raised:
         tick._classify_marker(str(path), marker, result_file="review.json")
+    assert isinstance(raised.value.__cause__, error)
+    assert str(path / "completion.json") in str(raised.value)
     result = tick.engine_progress_snapshot(str(tmp_path))
     row, = result["engines"]
     assert result["source_health"]["status"] == "degraded"

@@ -282,40 +282,56 @@ must not be deleted. Reviewer archives must contain `review.json` and
 and confirm the archive before clearing anything. A bundle without `scratch/` is
 an incomplete pre-transition copy, not proof that the source can be removed.
 
-Corrupt or unclassifiable markers retain custody because process identity is
-unknown. When dispatch encounters one on a pickup item, it moves the item to
-`ai:needs-human-decision` without deleting scratch. Inspect the marker and process
-state manually; never relabel for redispatch until custody is resolved.
+A fixer can still need recovery before it has a terminal decision. If
+dispatch reports `unresolved fixer evidence without a readable dispatch marker`,
+inspect `pr-N/dispatch.json`, `result.json` and the
+[publication record](#delayed-fixer-confirmation). A crash can leave only
+the worktree and a pending record before the lease or after a lost report.
+Verify process exit and the remote head with the owner. Restore access to
+the original evidence before retrying. Keep the worktree if its origin
+or the push outcome is uncertain.
 
-`terminal_intent_unresolved` is the same posture for controller state. A
-terminal intent under `.claude/worktrees/.terminal/` is the recovery owner for a
-transition whose comment is already live on the item, so a record that cannot be
-resolved — unreadable, malformed, an unknown `kind`, or a dispatch marker that
-will not read — executes nothing and retires nothing. Ordinary harvest is held
-off for that item while it stands, so it repeats every tick until an operator
-acts; it does not clear on its own:
+Corrupt or unclassifiable markers retain custody because process identity is
+unknown. On a pickup item, dispatch normally moves the item to
+`ai:needs-human-decision` and keeps the scratch. Unresolved fixer evidence,
+a pending fixer decision or an unreadable PR intent blocks this second
+escalation. Inspect the marker and process state. Resolve custody before
+relabeling for redispatch.
+
+A dispatch file with invalid UTF-8, an integer beyond the JSON reader's
+limit or excessive nesting also counts as corrupt. Startup logs
+`retained_scratch` and lets harvest inspect other worktrees. A corrupt
+marker can still block new dispatches with `admission_error`. Preserve
+the original file and check the worker's identity before recovery.
+If the file lookup or read fails, startup records `unreadable dispatch marker`.
+Check access to the directory and file before retrying.
+
+`terminal_intent_unresolved` means the controller cannot confirm a saved
+transition. The intent under `.claude/worktrees/.terminal/` can exist before
+the first comment. An unreadable record, malformed intent, unverified
+dispatch or failed fixer authority check retains the intent and scratch.
+Ordinary harvest waits until the check succeeds or the owner resolves it.
+A PR still at `ai:changes-requested` can belong to that same fixer.
+If the marker or scratch is missing, check the
+[pending decision](README.md#pending-fixer-escalations) and the original
+archive before restoring the dispatch. An unreadable or unverifiable
+decision needs operator inspection.
 
 ```bash
 grep -hE '"action": "(terminal_intent_unresolved|terminal_intent_failed|terminal_relabel_ambiguous|terminal_relabel_held)"' \
   .claude/worktrees/.tick-log/tick-*.jsonl
 ```
 
-Read the intent file and the item's comments together. If the transition it
-records is already visible on GitHub, delete the intent — the item is where the
-intent wanted it. `terminal_intent_failed` is the opposite and needs no cleanup:
-the decision could not be written, so nothing was published and the next tick
-re-decides. `terminal_relabel_ambiguous` is informational — a later actor owned
-the label, automation finished its local custody and left that label alone.
+Compare the intent, dispatch, comments, receipts and live labels. Keep the
+intent through final archive cleanup. A visible comment alone cannot
+confirm a label change. See [fixer recovery](#delayed-fixer-confirmation)
+for a pending fixer write. On `terminal_intent_failed`, the controller
+could not save the decision and retries ordinary harvest on the next tick.
 
-`terminal_relabel_held` is also informational, and is the one that will recur in
-normal operation: a hold arrived while a terminal transition was still pending,
-so the transition can never converge (convergence refuses a hold by design). The
-tick drops only its own in-flight label and finishes local custody, leaving the
-hold to own the item. The published explanation still names the terminal label
-the transition decided — the item is at the operator's hold instead, which means
-the same thing. The alternative is worse: re-attempting the converge every tick
-never finishes local custody, so the dispatch marker stays in the admission
-root and costs one of the `max_in_flight` slots with no engine behind it.
+`terminal_relabel_ambiguous` means a later actor owns the label.
+`terminal_relabel_held` means the controller releases only its own
+in-flight label. In both cases the fixer skips pending comments and
+completes local cleanup. An earlier comment can already be visible.
 
 Stale in-flight labels are reconciled only when the local marker scan and required
 GitHub reads succeed. An `ai:implementing` issue loses that label only after an
@@ -675,13 +691,14 @@ the normal result/envelope for failures. See [skill observations](README.md#skil
 
 ## Delayed fixer confirmation
 
-If a finished fix remains at `ai:fixing`, inspect the tick log and
+If a finished fix remains at `ai:fixing` or `ai:changes-requested`, inspect
+the tick log and
 `.claude/worktrees/.tick-state/publication/fix-N.json` in the target checkout.
 
 1. Match the receipt's dispatch ID to `.claude/worktrees/pr-N/dispatch.json`.
-   Compare the `published` candidate with the local commit, exact Git ref
-   and open PR. Replace the number, remote, branch and repository below
-   with those in the dispatch.
+   Compare the candidate in a `prepared` or `published` receipt with the
+   local commit, exact Git ref and open PR. Replace the number, remote,
+   branch and repository below with those in the dispatch.
 
    ```bash
    git -C .claude/worktrees/pr-42 rev-parse HEAD
@@ -697,14 +714,21 @@ If a finished fix remains at `ai:fixing`, inspect the tick log and
    that the report and label transition also succeeded. On
    `fixer_confirmation_blocked`, check the recorded reason. If the receipt
    or local commit is unreadable, restore access before retrying. Keep the
-   original result and receipt. Ask the owner to investigate missing or
-   inconsistent evidence.
+   original result and receipt. A `prepared` receipt can survive an
+   accepted push, even if the PR still shows the original head. Ask the
+   owner to investigate missing or inconsistent evidence.
 4. A later check can stop the handoff even after confirmation. Inspect the
    live description and comments for writes that already landed. Compare
    `pr-N.json` beside the receipt with the candidate. After confirmation
    the managed head must match it. Ask the owner to resolve a different
    head, destination or ownership record. Respect a hold or transfer to
    another stage.
+5. For a [pending fixer escalation](README.md#pending-fixer-escalations),
+   compare the archived `dispatch.json` and `fix-manifest.json` under
+   `.claude/worktrees/.harvest-evidence/pr-N-DISPATCH_ID/` with the original
+   dispatch and PR head. If the prepared archive is unavailable, restore
+   access to the original evidence. Do not copy current scratch into it.
+   Resume the same tick when the records and live PR agree.
 
 ## Fixer input escalations and resumed holds
 
@@ -957,7 +981,9 @@ If an eligible item cannot start, look for `admission_error` in
 `.claude/worktrees/.tick-log/*.jsonl`. A corrupt marker blocks dispatch
 across the checkout. The skip reason names the affected `dispatch.json`,
 which can belong to a different item. Preserve that file, the worktree and
-any result. Check the stage and compare the marker with the controller's
+any result. Check the file type first. If the path is a pipe or another
+special file, leave it in place and ask the owner to check the worktree.
+For a regular file, check the stage and compare it with the controller's
 [publication record](README.md#rewrite-authority-and-recovery).
 
 Implementers and fixers require `publication`. If the run predates this

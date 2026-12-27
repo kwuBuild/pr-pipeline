@@ -10759,6 +10759,466 @@ def test_engine_looks_finished_ignores_a_wrapperless_engines_own_envelope(
     assert tick._engine_looks_finished(str(wt_dir), reviewer_marker) is True
 
 
+@pytest.mark.parametrize("state", ["pending", "malformed", "unreadable", "relabeled", "archived", "wrong-archive"])
+def test_dispatch_distinguishes_a_missing_fixer_from_a_finished_one(tmp_path, state):
+    """Missing scratch alone cannot prove a pending fixer write is obsolete."""
+    import tick
+
+    record = {"dispatch_id": "fix-7-1", "stage": "fix", "label": "ai:needs-human-decision",
+              "kind": "cap", "failures": 4}
+    if state == "relabeled":
+        record["phase"] = "relabeled"
+    if state in {"archived", "wrong-archive"}:
+        # A release under a hold finishes without recording a relabel.
+        archive = tmp_path / ".harvest-evidence/pr-7-fix-7-1/scratch"
+        archive.mkdir(parents=True)
+        dispatch_id = "fix-7-1" if state == "archived" else "fix-7-2"
+        (archive / "dispatch.json").write_text(json.dumps({"dispatch_id": dispatch_id}))
+    intent = tmp_path / ".terminal/pr-7.json"
+    intent.parent.mkdir()
+    if state == "unreadable":
+        intent.write_bytes(b"\xff")
+    else:
+        intent.write_text("{" if state == "malformed" else json.dumps(record))
+    blocked = tick._existing_marker_blocks_dispatch(
+        str(tmp_path / "pr-7"), entity="pr", number=7,
+        pre_label="ai:changes-requested", stage="fix",
+    )
+    assert blocked == (state not in {"relabeled", "archived"})
+
+
+@pytest.mark.parametrize(("labels", "action"), [
+    (["ai:changes-requested", "ai:fixing", "ai:revised"], "leave"),
+    (["ai:changes-requested", "ai:fixing"], "report_missing"),
+    (["ai:changes-requested", "ai:reviewing"], "leave"),
+    (["ai:reviewing", "ai:revised"], "cleanup"),
+    (["ai:fixing", "ai:needs-human-decision"], "cleanup"),
+])
+def test_missing_fixer_report_checks_custody_before_dual_label_escalation(tmp_path, monkeypatch, labels, action):
+    import tick
+
+    work = tmp_path / "pr-12"
+    work.mkdir()
+    (work / "dispatch.json").write_text(fixer_harvest_marker())
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: None)
+    monkeypatch.setattr(tick.process_control, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(tick.process_control, "pgid_is_alive", lambda pid: False)
+    current = {"state": "OPEN", "labels": [{"name": label} for label in labels]}
+    with mock.patch("tick.gh_text", return_value="OPEN"), mock.patch(
+        "tick.gh_json", return_value=current,
+    ), mock.patch("tick._converge_pipeline_labels") as converge:
+        decision = tick._reconcile_one(12, str(work), tick._FIXER_CONFIG, None)
+    converge.assert_not_called()
+    assert decision["action"] == action
+    assert (work / "dispatch.json").is_file()
+
+
+@pytest.mark.parametrize("labels", [
+    ["ai:fixing"], ["ai:changes-requested", "ai:revised"],
+])
+@pytest.mark.parametrize("artifact", [
+    "result-pipe", "replacement-pipe", "result-link", "replacement-link", "missing", "regular",
+])
+def test_fixer_harvest_continues_past_unreadable_evidence(
+    tmp_path, monkeypatch, published_fix, labels, artifact,
+):
+    """Run through the result and replacement reads before stopping publication."""
+    import tick
+
+    for number in (7, 8):
+        work = tmp_path / f"pr-{number}"
+        work.mkdir()
+        dispatch = f"fix-{number}"
+        (work / "dispatch.json").write_text(fixer_harvest_marker(pr_number=number, dispatch_id=dispatch))
+        if number == 8 or not (artifact.startswith("result") or artifact == "missing"):
+            (work / "result.json").write_text(fixer_result(dispatch_id=dispatch))
+    first = tmp_path / "pr-7"
+    path = first / ("result.json" if artifact.startswith("result") else ".pr-body-revision.md")
+    if artifact.endswith("-pipe"):
+        os.mkfifo(path)
+    if artifact.endswith("-link"):
+        path.symlink_to("missing-file")
+
+    def view(*args):
+        if args[:2] == ("api", "graphql"):
+            return comment_pages([])
+        return {"headRefOid": "d" * 40, "state": "OPEN", "labels": [
+            {"name": name} for name in (labels if args[2] == "7" else ["ai:fixing"])]}
+
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: None)
+    monkeypatch.setattr(tick.process_control, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(tick.process_control, "pgid_is_alive", lambda pgid: False)
+    monkeypatch.setattr(tick, "gh_text", lambda *a: "7\n8" if a[1] == "list" else "OPEN")
+    monkeypatch.setattr(tick, "gh_json", view)
+    monkeypatch.setattr(tick, "gh", lambda *a: pytest.fail("unexpected workflow write"))
+    monkeypatch.setattr(tick, "git", lambda *a: "e" * 40)
+    decide = mock.Mock(wraps=tick.pipeline.harvest_fix)
+    monkeypatch.setattr(tick.pipeline, "harvest_fix", decide)
+    published_fix.check_fixer_replay.side_effect = tick.publication.Held("stop before publication")
+    with bounded_marker_read():
+        assert tick.harvest_fixers(wt_root=str(tmp_path))
+    outcomes = [(call.kwargs["dispatch_id"], call.kwargs["body_revision"], bool(call.kwargs["result"]))
+                for call in decide.call_args_list]
+    assert outcomes[-1] == ("fix-8", "", True)
+    if artifact.startswith("result") or (artifact == "missing" and "ai:revised" in labels):
+        assert outcomes == [("fix-8", "", True)]
+    else:
+        state = "unreadable" if artifact.startswith("replacement") else ""
+        assert outcomes[0] == ("fix-7", state, artifact != "missing")
+    assert (first / "dispatch.json").is_file()
+    if artifact.endswith("-pipe"):
+        assert path.is_fifo()
+    if artifact.endswith("-link"):
+        assert path.is_symlink()
+    published_fix.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["held_fix", "held_review", "held_implement", "review", "implement",
+                                   "completion", "metadata", "decision", "observation"])
+def test_harvest_never_waits_for_a_writer_to_supply_evidence(tmp_path, monkeypatch, role):
+    import tick
+
+    stage = role.removeprefix("held_")
+    config = {"review": tick._REVIEWER_CONFIG, "implement": tick._IMPLEMENTER_CONFIG}.get(
+        stage, tick._FIXER_CONFIG)
+    work = tmp_path / f"{config.worktree_prefix}-7"
+    work.mkdir()
+    marker = json.loads(fixer_harvest_marker(pr_number=7))
+    marker["stage"] = "review" if role == "completion" else config.stage
+    (work / "dispatch.json").write_text(json.dumps(marker))
+    files = {"metadata": work / ".pr-body.md", "completion": work / "completion.json",
+             "observation": work / "review-observation.json",
+             "decision": Path(tick._pr_publication_path(str(work), 7), "decision.json")}
+    path = files.get(role, work / config.result_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    monkeypatch.setattr(tick, "gh_json", lambda *a: pytest.fail("unexpected GitHub read"))
+    with bounded_marker_read():
+        if role.startswith("held_"):
+            assert tick._held_result_outcome(str(work), config) == tick.pipeline.OUTCOME_UNRECOGNIZED
+        elif role == "review":
+            tick._harvest_one_reviewer({"pr_number": 7}, str(tmp_path))
+        elif role == "implement":
+            tick._harvest_one_implementer({"pr_number": 7}, str(tmp_path))
+        elif role == "completion":
+            # A regular entry observed at lookup can change before it opens.
+            stat_artifact = tick._artifact_stat
+            regular = (work / "dispatch.json").stat()
+            monkeypatch.setattr(tick, "_artifact_stat", lambda p, *a: regular if Path(p) == path
+                                else stat_artifact(p, *a))
+            health = {}
+            tick._classify_marker(str(work), marker, result_file="review.json", health=health)
+            assert health["completion"] == "unreadable"
+        elif role == "metadata":
+            with pytest.raises(OSError):
+                tick._read_engine_pr_metadata(str(work), 7)
+        elif role == "decision":
+            with pytest.raises(OSError):
+                tick._implementation_metadata_notice(str(work), 7)
+        else:
+            assert tick.reviewer_observability.load_observation(path)["status"] == "unavailable"
+    assert path.is_fifo()
+
+
+@pytest.mark.parametrize("case", ["attempts", "cooldown", "approved", "receipt", "comment", "revision",
+                                  "intent", "update"])
+def test_harvest_recovery_handles_nonfile_records(tmp_path, monkeypatch, case):
+    import tick
+
+    root = str(tmp_path)
+    receipt = tick._comment_receipt_path(root, "pr", 7, tick._FIX_COMMENT_KIND)
+    intent = tick._terminal_intent_path(root, "pr", 7)
+    if case == "update":
+        assert tick._record_terminal_intent(root, "pr", 7, "dispatch", "fix", kind="cap", failures=4)
+    attempts = tick.Attempts(root)
+    cooldowns = tick.EngineCooldowns(root)
+    path = Path({"attempts": attempts._path(7), "cooldown": cooldowns._path("codex"),
+                 "approved": tick._comment_receipt_path(root, "pr", 7, tick._APPROVED_INPUT_KIND),
+                 "receipt": receipt, "comment": receipt + ".body.txt",
+                 "revision": str(tmp_path / tick._RECEIPT_DIR / "pr-7-body-revision.md"),
+                 "intent": intent + ".tmp", "update": intent + ".tmp"}[case])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    calls = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="fixture"))
+    monkeypatch.setattr(tick, "gh", calls)
+    with bounded_marker_read():
+        if case == "attempts":
+            assert attempts.read(7) == 0
+        elif case == "cooldown":
+            with pytest.raises(OSError):
+                cooldowns.read_active("codex", now=1)
+            with pytest.raises(OSError):
+                cooldowns.start("codex", until=3, reason="fixture")
+        elif case == "approved":
+            assert tick._consumed_approved_inputs(7, wt_root=root) is None
+        elif case == "revision":
+            assert not tick._apply_pr_body_revision(number=7, wt_root=root, body="revision",
+                                                    dispatch_id="dispatch", tick_log=None)
+        elif case == "intent":
+            assert not tick._record_terminal_intent(root, "pr", 7, "dispatch", "fix", kind="cap", failures=4)
+        elif case == "update":
+            assert not tick._update_terminal_intent(root, "pr", 7, phase="relabeled")
+        else:
+            posted = tick._post_harvest_comment(entity="pr", number=7, wt_root=root, dispatch_id="dispatch",
+                                                comment_body="report", kind=tick._FIX_COMMENT_KIND,
+                                                target_label="ai:revised")
+            # An advisory receipt failure does not invalidate a successful post.
+            assert posted == (case == "receipt")
+    assert calls.call_count == int(case == "receipt")
+
+
+@pytest.mark.parametrize("kind", ["source", "changed", "partial", "link", "absent", "regular"])
+def test_harvest_archive_distinguishes_absent_from_nonfile_evidence(tmp_path, monkeypatch, kind):
+    import tick
+
+    work = tmp_path / "pr-7"
+    archive = tmp_path / "archive"
+    work.mkdir()
+    archive.mkdir()
+    source = work / "result.json"
+    target = archive / source.name
+    target.write_bytes(b"last complete result")
+    if kind in ("source", "changed"):
+        os.mkfifo(source)
+    elif kind == "link":
+        source.symlink_to("missing-file")
+    elif kind != "absent":
+        source.write_bytes(b"new result")
+    if kind == "changed":
+        # Lookups see a regular file. Only checking the actual descriptor
+        # can detect the replacement before reading the source.
+        real_stat = os.stat
+        regular = target.stat()
+
+        def stat_at_lookup(path, *args, **kwargs):
+            if isinstance(path, (str, Path)) and Path(path) == source:
+                return regular
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat_at_lookup)
+    if kind == "partial":
+        os.mkfifo(archive / ".result.json.partial")
+    with bounded_marker_read():
+        copied = tick._copy_evidence_file(str(work), str(archive), source.name)
+    assert copied == (kind in ("regular", "absent"))
+    assert target.read_bytes() == (b"new result" if kind == "regular" else b"last complete result")
+
+
+def test_harvest_retry_keeps_old_archive_if_required_input_disappears(tmp_path, monkeypatch):
+    import tick
+
+    work = tmp_path / "issue-42"
+    work.mkdir()
+    source = work / "result.json"
+    source.write_text("current response")
+    archive = tmp_path / ".harvest-evidence/issue-42-impl-42"
+    archive.mkdir(parents=True)
+    (archive / source.name).write_text("last complete copy")
+    copy_file = tick._copy_evidence_file
+
+    def disappear_before_copy(worktree, destination, name, **kwargs):
+        if name == source.name:
+            source.unlink()
+        return copy_file(worktree, destination, name, **kwargs)
+
+    monkeypatch.setattr(tick, "git", lambda *a: "fixture")
+    monkeypatch.setattr(tick, "_copy_evidence_file", disappear_before_copy)
+    assert archive_with_reuse(tmp_path, work) == ""
+    assert not (archive / tick._ARCHIVE_PREPARED_MARKER).exists()
+    assert (archive / source.name).read_text() == "last complete copy"
+
+
+@pytest.mark.parametrize("fault", ["encoding", "depth"])
+def test_harvest_cannot_use_an_unreadable_comment_receipt(tmp_path, monkeypatch, fault):
+    import tick
+
+    receipt = tmp_path / "receipt.json"
+    receipt.write_bytes(b"\xff" if fault == "encoding" else b"[[]]")
+    if fault == "depth":
+        monkeypatch.setattr(tick.json, "load", mock.Mock(side_effect=RecursionError))
+    assert not tick._comment_already_posted(str(receipt), "dispatch", "key")
+
+
+def test_harvest_leaves_an_undecodable_implementation_result(tmp_path, monkeypatch):
+    import tick
+
+    work = tmp_path / "issue-7"
+    work.mkdir()
+    (work / "result.json").write_bytes(b"\xff")
+    (work / "dispatch.json").write_text("original")
+    monkeypatch.setattr(tick, "gh_json", lambda *a: pytest.fail("unexpected GitHub read"))
+    tick._harvest_one_implementer({"pr_number": 7}, str(tmp_path))
+    assert (work / "dispatch.json").read_text() == "original"
+    assert (work / "result.json").read_bytes() == b"\xff"
+
+
+@pytest.mark.parametrize("kind", ["snapshot", "prepared", "metadata", "body"])
+def test_harvest_preserves_work_when_a_staging_path_is_a_pipe(tmp_path, monkeypatch, kind):
+    import tick
+
+    work = tmp_path / "issue-42"
+    work.mkdir()
+    (work / "result.json").write_text("original evidence")
+    archive = tmp_path / ".harvest-evidence/issue-42-impl-42"
+    archive.mkdir(parents=True)
+    path = {"snapshot": archive / ".git-status.txt.partial",
+            "prepared": archive / tick._ARCHIVE_PREPARED_MARKER,
+            "metadata": work / "..pr-metadata-decision.json.partial",
+            "body": work / tick._PR_CREATE_BODY_FILE}[kind]
+    os.mkfifo(path)
+    monkeypatch.setattr(tick, "git", lambda *a: "fixture")
+    with bounded_marker_read():
+        if kind in ("snapshot", "prepared"):
+            assert archive_with_reuse(tmp_path, work) == ""
+        else:
+            with pytest.raises(OSError):
+                tick._implementation_pr_create_args(str(work), 42)
+    assert (work / "result.json").read_text() == "original evidence"
+
+
+def test_recheck_ignores_a_nonfile_advisory_iteration_counter(tmp_path, published_fix):
+    import tick
+
+    root, work = fixer_harvest_scratch(tmp_path)
+    (work / "dispatch.json").write_text(fixer_harvest_marker())
+    counter = root / ".iter/pr-12"
+    counter.parent.mkdir()
+    os.mkfifo(counter)
+    with (
+        bounded_marker_read(),
+        mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}),
+        mock.patch("tick.gh", side_effect=capture_comment_bodies([])),
+        mock.patch("tick._converge_pipeline_labels", return_value=True) as converge,
+        mock.patch("tick.cleanup_scratch") as cleanup,
+    ):
+        tick._harvest_one_fixer(writer_harvest_decision(work), str(root))
+    converge.assert_called_once()
+    cleanup.assert_called_once_with(str(work))
+    assert counter.is_fifo()
+
+
+@pytest.mark.parametrize("filename", ["result.json", "dispatch.json"])
+def test_dispatch_retains_a_fixer_on_a_transient_stat_error(tmp_path, monkeypatch, filename):
+    """An unavailable artifact cannot turn a pending harvest into stale cleanup."""
+    import tick
+
+    work = tmp_path / "pr-12"
+    work.mkdir()
+    marker = work / "dispatch.json"
+    marker.write_text(fixer_harvest_marker())
+    result = work / "result.json"
+    result.write_text(fixer_result())
+    tick.publication.pin(str(tmp_path), json.loads(marker.read_text()))
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: None)
+    monkeypatch.setattr(tick.process_control, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(tick.process_control, "pgid_is_alive", lambda pid: False)
+    stat = os.stat
+    failures = []
+
+    def fail_once(path, *args, **kwargs):
+        if not failures and str(path) == str(work / filename):
+            failures.append(path)
+            raise OSError("temporarily unavailable")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", fail_once)
+    blocked = tick._existing_marker_blocks_dispatch(
+        str(work), entity="pr", number=12, pre_label="ai:changes-requested", stage="fix",
+    )
+    assert failures
+    assert blocked and marker.is_file() and result.is_file()
+    assert not (tmp_path / ".harvest-evidence").exists()
+
+
+@pytest.mark.parametrize("stage", ["review", "fix"])
+@pytest.mark.parametrize("state", [
+    "pending", "prepared", "published", "lost-receipt", "unreadable", "archived", "copied",
+    "suffixed", "unrelated", "new-work",
+])
+def test_markerless_fixer_evidence_survives_pickup_and_terminal_cleanup(tmp_path, stage, state):
+    """Only a completed archive retires the fixer's claim on markerless scratch."""
+    import tick
+
+    work = tmp_path / "pr-12"
+    work.mkdir()
+    marker = json.loads(fixer_harvest_marker())
+    publication = tick.publication
+    receipt = publication.dispatch_path(str(tmp_path), marker)
+    if state == "lost-receipt":
+        (work / "result.json").write_text(fixer_result())
+    elif state == "unreadable":
+        receipt.mkdir(parents=True)
+    elif state == "unrelated":
+        (work / "result.json").write_text('{"repository": "data"}')
+    else:
+        status = "pending" if state == "pending" else "prepared" if state == "prepared" else "published"
+        publication.write(receipt, {
+            "status": status, "dispatch": publication.binding(marker),
+            "candidate": "" if status == "pending" else "e" * 40,
+        })
+    if state in {"archived", "copied", "suffixed", "new-work"}:
+        # A top-level evidence copy can precede a pending PR write.
+        archive = tmp_path / ".harvest-evidence/pr-12-fix-12-1"
+        archive.mkdir(parents=True)
+        (archive / "dispatch.json").write_text(json.dumps(marker))
+        if state != "copied":
+            if state == "suffixed":
+                archive = archive.with_name(archive.name + "-2")
+            scratch = archive / "scratch"
+            scratch.mkdir(parents=True)
+            (scratch / "dispatch.json").write_text(json.dumps(marker))
+            (work / "result.json").write_text(
+                fixer_result(dispatch_id="later") if state == "new-work" else '{"repository": "data"}'
+            )
+
+    config = tick._FIXER_CONFIG if stage == "fix" else tick._REVIEWER_CONFIG
+    def blocked():
+        with mock.patch("tick.gh_json", return_value={
+            "state": "OPEN", "labels": [{"name": config.pre_label}],
+        }), mock.patch("tick._read_comment_history", return_value=[]):
+            return tick._existing_marker_blocks_dispatch(
+                str(work), entity="pr", number=12, pre_label=config.pre_label, stage=stage,
+            )
+
+    if state in {"archived", "suffixed", "unrelated"}:
+        assert not blocked() and not work.exists()
+        return
+    attempts = mock.Mock()
+    with mock.patch("tick.gh_text", return_value="CLOSED"), mock.patch(
+        "tick.gh_json", return_value={"state": "CLOSED", "labels": []},
+    ), mock.patch("tick._remove_worktree") as remove:
+        tick._reconcile_one(12, str(work), config, None, attempts=attempts)
+    remove.assert_not_called()
+    attempts.clear.assert_not_called()
+    assert blocked() and work.is_dir()
+
+
+@pytest.mark.parametrize("stage", ["fix", "review"])
+def test_pr_scratch_stat_error_does_not_skip_the_archive(tmp_path, monkeypatch, stage):
+    """A failed directory read must not let cleanup delete the original work."""
+    import tick
+
+    work = tmp_path / "pr-12"
+    work.mkdir()
+    (work / "dispatch.json").write_text(fixer_harvest_marker())
+    isdir = os.path.isdir
+    failed = []
+
+    def interrupted(path):
+        if not failed and str(path) == str(work):
+            failed.append(path)
+            return False
+        return isdir(path)
+
+    monkeypatch.setattr(os.path, "isdir", interrupted)
+    assert not tick._archive_and_cleanup_scratch(
+        wt_root=str(tmp_path), wt_dir=str(work), kind="pr", number=12,
+        dispatch_id="fix-12-1", stage=stage, phase="harvest", tick_log=None,
+        failure_reason="preserve the interrupted fix",
+    )
+    assert failed and (work / "dispatch.json").is_file()
+
+
 def test_existing_marker_blocks_dispatch_archives_markerless_dir(
     tmp_path: Path,
 ) -> None:
@@ -10939,7 +11399,7 @@ def test_archive_harvest_evidence_failed_copy_keeps_published_contents(
     # A complete archive written before the prepared marker existed.
     (archive / "result.json").write_text('{"result": "full output"}')
 
-    with mock.patch("tick.shutil.copy2", side_effect=torn_copy_then_disk_full):
+    with mock.patch("tick._copy_regular_evidence", side_effect=torn_copy_then_disk_full):
         assert archive_with_reuse(wt_root, wt_dir) == ""
 
     assert (archive / "result.json").read_text() == '{"result": "full output"}'
@@ -11134,7 +11594,7 @@ def test_existing_marker_blocks_dispatch_retains_scratch_when_archive_copy_fails
 
     with mock.patch("tick.process_control.get_process_start_time", return_value=None):
         with mock.patch("tick.process_control.pid_is_alive", return_value=False):
-            with mock.patch("tick.shutil.copy2", side_effect=OSError("read error")):
+            with mock.patch("tick._copy_regular_evidence", side_effect=OSError("read error")):
                 blocked = _existing_marker_blocks_dispatch(str(wt_dir))
 
     assert blocked is True
@@ -11489,6 +11949,155 @@ def test_execute_reconcile_actions_cleanup_on_matched_or_unknown(tmp_path: Path)
 
 
 # --- Round 2: R2-F5 — marker scan validation ---
+
+
+@pytest.mark.parametrize("target", [None, ("pr", 8)], ids=["global", "other-pr"])
+@pytest.mark.parametrize("case", [
+    "directory-denied", "directory-io", "marker-denied", "marker-io",
+    "nonfile", "dangling", "bad-encoding", "absent", "live",
+])
+def test_uncertain_worker_blocks_fixer_and_keeps_cadence_warm(tmp_path, monkeypatch, target, case):
+    """The same on-disk worker must constrain admission and post-dispatch occupancy."""
+    import errno
+    import tick
+
+    work = tmp_path / "pr-12"
+    work.mkdir()
+    marker = work / "dispatch.json"
+    if case == "nonfile":
+        marker.mkdir()
+    elif case == "dangling":
+        marker.symlink_to("missing")
+    elif case == "bad-encoding":
+        marker.write_bytes(b"\xff")
+    elif case != "absent":
+        marker.write_text(fixer_harvest_marker())
+
+    original = os.stat
+
+    def inspect_path(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and case.startswith(("directory-", "marker-")):
+            location, failure = case.split("-")
+            if Path(path) == (work if location == "directory" else marker):
+                code = errno.EACCES if failure == "denied" else errno.EIO
+                raise OSError(code, os.strerror(code), path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", inspect_path)
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    monkeypatch.setattr(tick, "_classify_marker", lambda *a, **k: ("live", "matched", True))
+    monkeypatch.setattr(tick, "gh_json", gh_json_no_holds)
+    monkeypatch.setattr(tick, "gh_text", lambda *a, **k: "8")
+    monkeypatch.setattr(tick, "_resume_answered_holds", lambda **k: [])
+    monkeypatch.setattr(tick, "_resolve_dispatchable_pickup_label", lambda *a, **k: "ai:changes-requested")
+    monkeypatch.setattr(tick, "_pr_pickup_admitted", lambda *a, **k: True)
+    launch = mock.Mock()
+    monkeypatch.setattr(tick, "_dispatch_one_fixer", launch)
+
+    admission = tick.can_dispatch_now(max_in_flight=1)
+    tick.dispatch_fixers(target=target, authoritative_in_flight=[], max_in_flight=1)
+    occupied, queue, held = tick._compute_post_dispatch_state()
+    assert (queue, held) == (False, ())
+    if case == "absent":
+        assert admission.can_dispatch and occupied == 0
+        launch.assert_called_once()
+        assert launch.call_args.kwargs["pr_number"] == 8
+    else:
+        launch.assert_not_called()
+        assert not admission.can_dispatch
+        if case == "live":
+            assert admission.reason == "max_in_flight" and occupied == 1
+        else:
+            assert admission.reason == "admission_error" and occupied is None
+            assert str(work) in admission.detail
+
+
+@pytest.mark.parametrize("stage", ["implement", "fix", "review"])
+@pytest.mark.parametrize("state", ["pipe", "missing", "regular"])
+def test_harvest_does_not_wait_for_a_marker_writer(tmp_path, monkeypatch, stage, state):
+    """The in-flight query can select a worktree even without a regular marker."""
+    import tick
+
+    config = {"implement": tick._IMPLEMENTER_CONFIG, "fix": tick._FIXER_CONFIG,
+              "review": tick._REVIEWER_CONFIG}[stage]
+    entity = config.worktree_prefix
+    work = tmp_path / f"{entity}-7"
+    work.mkdir()
+    marker = work / "dispatch.json"
+    if state == "pipe":
+        os.mkfifo(marker)
+    elif state == "regular":
+        marker.write_text(json.dumps({"dispatch_id": "original"}))
+    (work / "result.json").write_text("retained")
+    intent = Path(tick._terminal_intent_path(str(tmp_path), entity, 7))
+    if stage != "implement" and state != "regular":
+        intent.parent.mkdir(parents=True, exist_ok=True)
+        intent.write_text(json.dumps({"dispatch_id": "original", "stage": stage,
+                                      "label": "ai:needs-human-decision"}))
+    saved = intent.read_bytes() if intent.exists() else None
+    visited = []
+
+    def github(*args):
+        if args[1] == "list":
+            return "7\n8"
+        visited.append(args[2])
+        return "OPEN"
+
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    monkeypatch.setattr(tick, "gh_text", github)
+    monkeypatch.setattr(tick, "gh_json", lambda *a: {"labels": [{"name": config.in_flight_label}]})
+    mutation = mock.Mock(side_effect=AssertionError("unexpected workflow change"))
+    monkeypatch.setattr(tick, "gh", mutation)
+    attempts = mock.Mock()
+    with bounded_marker_read():
+        decisions, ok = tick.reconcile_engine(config, None, None, attempts=attempts)
+        assert tick._read_dispatch_id(str(work)) == ("original" if state == "regular" else "unknown")
+    assert ok and [d["pr_number"] for d in decisions] == [7, 8]
+    assert "8" in visited
+    assert (work / "result.json").read_text() == "retained"
+    if saved is not None:
+        assert intent.read_bytes() == saved and decisions[0]["action"] == "noop"
+    if state == "pipe":
+        assert marker.is_fifo() and decisions[0]["action"] == "noop"
+        assert tick.can_dispatch_now(max_in_flight=2).reason == "admission_error"
+    attempts.clear.assert_not_called()
+    mutation.assert_not_called()
+
+
+@pytest.mark.parametrize("reader", ["hold", "review", "watcher", "reconcile", "intent", "update"])
+def test_worker_recovery_rejects_nonfiles_at_open(tmp_path, monkeypatch, reader):
+    """Even a successful earlier lookup cannot guarantee what open will see."""
+    import pipeline
+    import tick
+
+    root = str(tmp_path)
+    work = tmp_path / "pr-7"
+    work.mkdir()
+    path = (Path(tick._terminal_intent_path(root, "pr", 7))
+            if reader in ("intent", "update") else work / "dispatch.json")
+    path.parent.mkdir(exist_ok=True)
+    os.mkfifo(path)
+    original = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda p: Path(p) == path or original(p))
+    monkeypatch.setattr(tick, "gh_text", lambda *a: "OPEN")
+    monkeypatch.setattr(tick, "gh_json", lambda *a: {"labels": [{"name": "ai:reviewing"}]})
+
+    with bounded_marker_read():
+        if reader == "hold":
+            assert tick._held_result_outcome(str(work), tick._FIXER_CONFIG) == pipeline.OUTCOME_UNRECOGNIZED
+        elif reader == "review":
+            tick._harvest_one_reviewer({"pr_number": 7}, root)
+        elif reader == "watcher":
+            assert list(tick._iter_dispatch_markers(root)) == []
+        elif reader == "reconcile":
+            result = tick._reconcile_one(7, str(work), tick._REVIEWER_CONFIG, None)
+            assert result["identity"] == "unknown"
+            assert result["action"] == "noop" and not result["kill"]
+        elif reader == "intent":
+            assert tick._read_terminal_intent_record(root, "pr", 7) == (True, None)
+        else:
+            assert not tick._update_terminal_intent(root, "pr", 7, phase="relabeled")
+    assert path.is_fifo()
 
 
 def test_scan_marker_identities_rejects_non_finite_deadline(tmp_path: Path) -> None:
@@ -12213,7 +12822,7 @@ def test_harvest_one_implementer_escalates_on_escalate_action(
 
     converge_mock.assert_called_once_with(
         "issue", 7, "ai:needs-human-decision",
-        tick_log=None, phase="harvest", stage="implement",
+        tick_log=None, phase="harvest", stage="implement", verify_fixer=None,
     )
     cleanup_mock.assert_called_once_with(str(wt_dir))
 
@@ -12473,7 +13082,7 @@ def test_harvest_one_implementer_escalates_third_transient_result(
 
     converge_mock.assert_called_once_with(
         "issue", 7, "ai:needs-human-decision",
-        tick_log=tick_log, phase="harvest", stage="implement",
+        tick_log=tick_log, phase="harvest", stage="implement", verify_fixer=None,
     )
     assert "transient-exhausted" in bodies[0]
     assert "quota_or_limit" in bodies[0]
@@ -12506,7 +13115,7 @@ def test_harvest_one_implementer_archives_before_transient_exhaustion_label(
     attempts.incr(7)
     attempts.incr(7)
 
-    with mock.patch("tick.shutil.copy2", side_effect=OSError("disk full")):
+    with mock.patch("tick._copy_regular_evidence", side_effect=OSError("disk full")):
         with mock.patch("tick.relabel") as relabel_mock:
             with mock.patch("tick.cleanup_scratch") as cleanup_mock:
                 _harvest_one_implementer(
@@ -12517,6 +13126,60 @@ def test_harvest_one_implementer_archives_before_transient_exhaustion_label(
     cleanup_mock.assert_not_called()
     assert attempts.read(7) == 2
     assert (wt_dir / "result.json").is_file()
+
+
+@pytest.mark.parametrize("stage", ["implement", "fix"])
+@pytest.mark.parametrize("raw", [
+    pytest.param('{"count":' + "9" * 5000 + "}", id="integer-limit"),
+    pytest.param(None, id="nested"),
+    pytest.param("{", id="truncated"),
+])
+def test_malformed_writer_result_cannot_interrupt_harvest(
+    tmp_path, monkeypatch, published_fix, recursive_json, stage, raw,
+):
+    import tick
+
+    if raw is None:
+        raw = recursive_json
+    log = tick.TickLog.open(str(tmp_path / "logs"))
+    root = tmp_path / "worktrees"
+    config = tick._FIXER_CONFIG if stage == "fix" else tick._IMPLEMENTER_CONFIG
+    harvest = tick.harvest_fixers if stage == "fix" else tick.harvest_implementers
+    for number in (7, 8):
+        work = root / f"{config.worktree_prefix}-{number}"
+        work.mkdir(parents=True)
+        if stage == "fix":
+            (work / "dispatch.json").write_text(fixer_harvest_marker(pr_number=number, dispatch_id=f"fix-{number}"))
+        else:
+            implementer_harvest_decision(work)
+        (work / "result.json").write_text(raw if number == 7 else '{"is_error":true}')
+
+    def view(*args):
+        if args[:2] == ("api", "graphql"):
+            return comment_pages([])
+        return {"headRefOid": "d" * 40, "state": "OPEN", "labels": [{"name": config.in_flight_label}]}
+
+    monkeypatch.setattr(tick.process_control, "get_process_start_time", lambda pid: None)
+    monkeypatch.setattr(tick.process_control, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(tick.process_control, "pgid_is_alive", lambda pgid: False)
+    monkeypatch.setattr(tick, "gh_text", lambda *a: "7\n8" if a[1] == "list" else "OPEN")
+    monkeypatch.setattr(tick, "gh_json", view)
+    monkeypatch.setattr(tick, "gh", lambda *a: pytest.fail("unexpected workflow write"))
+    # Stop at the first persistent effect after classification and telemetry.
+    record = mock.Mock(return_value=False)
+    monkeypatch.setattr(tick, "_record_terminal_intent", record)
+    monkeypatch.setattr(tick, "_archive_harvest_evidence", lambda **k: "")
+    assert harvest(tick_log=log, wt_root=str(root))
+    entries = [json.loads(line) for line in Path(log.path).read_text().splitlines()]
+    summaries = {e["pr"]: e["details"] for e in entries if e["action"] == "engine_result_summary"}
+    assert summaries.keys() == {7, 8}
+    assert summaries[7]["harvest_action"] == "escalate"
+    assert summaries[7]["skill_usage_status"] == "unavailable"
+    assert summaries[7]["skills_used"] == []
+    assert summaries[8]["valid_json"]
+    if stage == "implement":
+        notice = record.call_args_list[0].kwargs["comment_body"]
+        assert "Malformed implementation result" in notice and "No readable engine message." in notice
 
 
 def test_harvest_one_implementer_logs_skills_used(
@@ -12689,7 +13352,7 @@ def test_harvest_one_implementer_retains_scratch_when_evidence_copy_fails(
     )
     decision = implementer_harvest_decision(wt_dir)
 
-    with mock.patch("tick.shutil.copy2", side_effect=OSError("disk full")):
+    with mock.patch("tick._copy_regular_evidence", side_effect=OSError("disk full")):
         with mock.patch("tick.relabel") as relabel_mock:
             with mock.patch("tick.cleanup_scratch") as cleanup_mock:
                 _harvest_one_implementer(
@@ -14347,14 +15010,17 @@ def test_harvest_one_fixer_escalates(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-8"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "NEEDS_HUMAN_DECISION", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-8-1"}))
+    (wt_dir / "result.json").write_text(fixer_result(
+        dispatch_id="fix-8-1", candidate="d" * 40, outcome="NEEDS_HUMAN_DECISION",
+    ))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=8, dispatch_id="fix-8-1"))
 
     decision = writer_harvest_decision(wt_dir)
 
-    with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
+    with (
+        mock.patch("tick.gh_json", return_value=fixer_open_pr()),
+        mock.patch("tick.pipeline.harvest_fix") as harvest_fix,
+    ):
         harvest_fix.return_value = {
             "action": "escalate",
             "label": "ai:needs-human-decision",
@@ -14371,8 +15037,9 @@ def test_harvest_one_fixer_escalates(
 
     converge_mock.assert_called_once_with(
         "pr", 8, "ai:needs-human-decision",
-        tick_log=None, phase="harvest", stage="fix",
+        tick_log=None, phase="harvest", stage="fix", verify_fixer=mock.ANY,
     )
+    assert callable(converge_mock.call_args.kwargs["verify_fixer"])
     cleanup_mock.assert_called_once()
 
 
@@ -15803,6 +16470,9 @@ def test_pre_upgrade_intent_parses_with_a_phase_the_upgrade_did_not_reach() -> N
         ("an unknown stage", {"stage": "deploy"}),
         ("a non-integer cap count", {"failures": "four"}),
         ("a missing cap count", {"failures": None}),
+        ("a cap report outside the fixer", {"comment_body": "untrusted"}),
+        ("a malformed fixer cap report", {"stage": "fix", "comment_body": 7}),
+        ("a recheck in a fixer cap", {"stage": "fix", "comment_body": "<!-- pr-pipeline:fix -->"}),
         ("a forged phase", {"phase": "archived"}),
         ("a swapped terminal label", {"label": "ai:revised"}),
     ],
@@ -16342,15 +17012,11 @@ def test_fixer_escalate_finalize_failure_resumes_next_tick_not_held_replay(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "NEEDS_HUMAN_DECISION", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-7-1",
-        "engine": "claude",
-        "head_sha": "d" * 40,
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(
+        dispatch_id="fix-7-1", candidate="d" * 40, outcome="NEEDS_HUMAN_DECISION",
+    ))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-1"))
+
     attempts = Attempts(str(wt_root))
     tick_log = TickLog.open(str(tmp_path / "logs"))
     decision = writer_harvest_decision(wt_dir)
@@ -16365,7 +17031,7 @@ def test_fixer_escalate_finalize_failure_resumes_next_tick_not_held_replay(
             "post_comment": True,
             "comment_body": "fixer escalated",
         }
-        with mock.patch("tick.gh_json", return_value={"headRefOid": "a" * 40}):
+        with mock.patch("tick.gh_json", return_value=fixer_open_pr()):
             with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
                 with mock.patch("tick._converge_pipeline_labels", return_value=True):
                     with mock.patch(
@@ -16407,6 +17073,40 @@ def test_fixer_escalate_finalize_failure_resumes_next_tick_not_held_replay(
     ]
 
 
+@pytest.mark.parametrize("successor", ["fix", "review", "missing", "corrupt", "mismatch"])
+def test_pending_fixer_intent_needs_a_verified_successor(tmp_path, successor):
+    import publication
+    import tick
+
+    root = tmp_path / "worktrees"
+    work = root / "pr-7"
+    work.mkdir(parents=True)
+    marker = json.loads(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-2"))
+    if successor == "review":
+        marker = {
+            "stage": "review", "engine": "codex", "pr_number": 7,
+            "dispatch_id": "review-7", "pre_label": "ai:revised", "base_ref": "main",
+            "deadline": 9999999999.0, "base_sha": "b" * 40, "base_tip_sha": "b" * 40,
+            "head_sha": "d" * 40, "pid": 42, "pgid": 42, "start_time": 1.0,
+        }
+    elif successor == "corrupt":
+        publication.dispatch_path(str(root), marker).parent.mkdir(parents=True)
+        publication.dispatch_path(str(root), marker).write_text("{")
+    elif successor != "missing":
+        publication.pin(str(root), marker)
+        if successor == "mismatch":
+            marker["base_ref"] = "other"
+    (work / "dispatch.json").write_text(json.dumps(marker))
+    assert tick.pipeline.valid_marker(marker, expected_pr=7)
+    assert tick._record_terminal_intent(
+        str(root), "pr", 7, "fix-7-1", "fix", kind="cap", failures=4,
+    )
+    intent = Path(tick._terminal_intent_path(str(root), "pr", 7))
+    with mock.patch("tick.gh_json", side_effect=AssertionError("unexpected GitHub read")):
+        retained = tick._resume_terminal_escalation(7, "pr", str(work), tick.Attempts(str(root)), None)
+    assert retained == intent.exists() == (successor not in {"fix", "review"})
+
+
 @pytest.mark.usefixtures("published_fix")
 def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
     tmp_path: Path,
@@ -16418,6 +17118,7 @@ def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
     on its own merits. The stale record is retired rather than left to be
     re-evaluated every tick.
     """
+    import publication
     from tick import (  # type: ignore[import-untyped]
         Attempts,
         _harvest_one_fixer,
@@ -16429,7 +17130,9 @@ def test_harvest_one_fixer_ignores_a_terminal_intent_from_an_earlier_dispatch(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-7-2"))
-    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-2"))
+    replacement = fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-2")
+    (wt_dir / "dispatch.json").write_text(replacement)
+    publication.pin(str(wt_root), json.loads(replacement))
 
     intent_path = Path(_terminal_intent_path(str(wt_root), "pr", 7))
     intent_path.parent.mkdir(parents=True, exist_ok=True)
@@ -16541,6 +17244,7 @@ def test_harvest_one_fixer_retires_a_malformed_intent_from_an_earlier_dispatch(
     typed schema has on a re-dispatched item — can never be resumed, so leaving
     it on disk would deadlock the item forever.
     """
+    import publication
     from tick import (  # type: ignore[import-untyped]
         Attempts,
         _harvest_one_fixer,
@@ -16552,7 +17256,9 @@ def test_harvest_one_fixer_retires_a_malformed_intent_from_an_earlier_dispatch(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "result.json").write_text(fixer_result(dispatch_id="fix-7-2"))
-    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-2"))
+    replacement = fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-2")
+    (wt_dir / "dispatch.json").write_text(replacement)
+    publication.pin(str(wt_root), json.loads(replacement))
 
     # No kind, no failure count: unparseable as a typed record, but provably
     # from the previous dispatch.
@@ -16600,14 +17306,10 @@ def test_harvest_one_fixer_cap_escalation_relabels_when_post_fails(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(
-        '{"result": "NEEDS_HUMAN_DECISION", "exit_status": 0}',
-    )
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-7-1",
-        "engine": "claude",
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(
+        dispatch_id="fix-7-1", candidate="d" * 40, outcome="NEEDS_HUMAN_DECISION",
+    ))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-1"))
 
     attempts = Attempts(str(wt_root))
     for _ in range(3):
@@ -16617,8 +17319,9 @@ def test_harvest_one_fixer_cap_escalation_relabels_when_post_fails(
 
     # Every post fails; the escalate branch's own post failure routes straight
     # into the cap, where the escalation post fails too.
-    with mock.patch(
-        "tick.gh", side_effect=subprocess.CalledProcessError(1, "gh"),
+    with (
+        mock.patch("tick.gh_json", return_value=fixer_open_pr()),
+        mock.patch("tick.gh", side_effect=subprocess.CalledProcessError(1, "gh")) as post,
     ):
         with mock.patch(
             "tick._converge_pipeline_labels", return_value=True,
@@ -16627,6 +17330,7 @@ def test_harvest_one_fixer_cap_escalation_relabels_when_post_fails(
                 decision, str(wt_root), tick_log=None, attempts=attempts,
             )
 
+    assert post.call_count == 2
     assert converge_mock.call_args_list[-1].args[:3] == (
         "pr", 7, "ai:needs-human-decision",
     )
@@ -16735,7 +17439,7 @@ def test_harvest_one_fixer_escalates_third_transient_result(tmp_path: Path) -> N
 
     converge_mock.assert_called_once_with(
         "pr", 8, "ai:needs-human-decision",
-        tick_log=tick_log, phase="harvest", stage="fix",
+        tick_log=tick_log, phase="harvest", stage="fix", verify_fixer=None,
     )
     assert "transient-exhausted" in bodies[0]
     assert attempts.read(8) == 0
@@ -16760,21 +17464,10 @@ def test_harvest_one_fixer_archives_evidence_on_escalation(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-8"
     wt_dir.mkdir()
-    (wt_dir / "result.json").write_text(json.dumps({
-        "result": "Blocked. NEEDS_HUMAN_DECISION",
-        "is_error": False,
-    }))
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "claude",
-        "stage": "fix",
-        "pr_number": 8,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "abc",
-        "head_sha": "def",
-        "pre_label": "ai:changes-requested",
-        "dispatch_id": "fix-8-test",
-    }))
+    (wt_dir / "result.json").write_text(fixer_result(
+        dispatch_id="fix-8-test", candidate="d" * 40, outcome="NEEDS_HUMAN_DECISION",
+    ))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=8, dispatch_id="fix-8-test"))
 
     decision = writer_harvest_decision(wt_dir)
     tick_log = TickLog.open(str(tmp_path / "logs"))
@@ -16787,7 +17480,7 @@ def test_harvest_one_fixer_archives_evidence_on_escalation(
         return True
 
     with mock.patch(
-        "tick.gh_json", return_value={"headRefOid": "e" * 40},
+        "tick.gh_json", return_value=fixer_open_pr(),
     ):
         with mock.patch("tick.pipeline.harvest_fix") as harvest_fix:
             harvest_fix.return_value = {
@@ -16873,7 +17566,7 @@ def test_harvest_one_fixer_retains_scratch_when_evidence_copy_fails(
     (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-8-1"}))
     decision = writer_harvest_decision(wt_dir)
 
-    with mock.patch("tick.shutil.copy2", side_effect=OSError("disk full")):
+    with mock.patch("tick._copy_regular_evidence", side_effect=OSError("disk full")):
         with mock.patch("tick.gh"):
             with mock.patch("tick.relabel") as relabel_mock:
                 with mock.patch("tick.cleanup_scratch") as cleanup_mock:
@@ -17082,8 +17775,7 @@ def test_harvest_leaves_the_pr_body_alone_when_the_fixer_wrote_no_revision(
         "stale head",
         fixer_revision_file(REVISED_PR_BODY, head="f" * 40),
         STALE_PR_BODY,
-        "left unchanged — the fixer's revision names a commit other than the "
-        "head it pushed",
+        "left unchanged — the revision file does not match the expected revision head",
     ),
     (
         "summary closure swapped",
@@ -17648,7 +18340,7 @@ def test_harvest_one_reviewer_escalates_after_max_harvest_failures(
     # Now should escalate
     converge_mock.assert_called_once_with(
         "pr", 42, "ai:needs-human-decision",
-        tick_log=None, phase="harvest", stage="review",
+        tick_log=None, phase="harvest", stage="review", verify_fixer=None,
     )
     assert len(bodies) == 1, "the capped escalation must explain itself"
     assert "ai:needs-human-decision" in bodies[0]
@@ -18576,6 +19268,49 @@ def test_log_tick_summary_counts_kill_escalate_as_escalated(tmp_path: Path) -> N
     details = summary[0].get("details")
     assert isinstance(details, dict)
     assert details["escalated"] == 2
+
+
+@pytest.mark.parametrize("target", [None, ("pr", 8)], ids=["global", "other-pr"])
+@pytest.mark.parametrize("operation", ["stat", "open"])
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_tick_reaches_harvest_when_dispatch_is_inaccessible(
+    tmp_path, monkeypatch, target, operation, error,
+):
+    import errno
+    import tick
+
+    marker = tmp_path / "pr-7" / "dispatch.json"
+    marker.parent.mkdir()
+    marker.write_text("{}")
+    api = Path if operation == "stat" else os
+    original = getattr(api, operation)
+    attempts = []
+
+    def fail_marker(path, *args, **kwargs):
+        if path == marker or path == str(marker):
+            attempts.append(path)
+            number = errno.EACCES if error is PermissionError else errno.EIO
+            raise error(number, os.strerror(number))
+        return original(path, *args, **kwargs)
+
+    class ReachedHarvest(Exception):
+        pass
+
+    log = mock.Mock()
+    harvest = mock.Mock(side_effect=ReachedHarvest)
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    monkeypatch.setattr(api, operation, fail_marker)
+    monkeypatch.setattr(tick, "_scan_stalled_engines_safely", lambda seen: None)
+    monkeypatch.setattr(tick, "harvest_reviewers", harvest)
+
+    with pytest.raises(ReachedHarvest):
+        tick._run_tick_body(log, target, "claude")
+
+    assert harvest.call_args.args[1] == target
+    assert [Path(path) for path in attempts] == [marker]
+    [event] = [c.kwargs for c in log.log.call_args_list if c.kwargs["action"] == "retained_scratch"]
+    assert event["reason"] == "unreadable dispatch marker"
+    assert event["details"]["wt_dir"] == str(marker.parent)
 
 
 def test_surface_retained_scratch_dirs_emits_entries(tmp_path: Path) -> None:
@@ -22315,6 +23050,23 @@ def test_loop_uses_the_cap_validated_before_a_mid_tick_config_edit(monkeypatch, 
 # --- Helpers ---
 
 
+@contextlib.contextmanager
+def bounded_marker_read():
+    """Interrupt a blocking read in this test instead of wedging the suite."""
+    import signal
+
+    def timed_out(*_):
+        pytest.fail("controller waited for a special file")
+
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    try:
+        signal.alarm(3)
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def write_cap_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str,
 ) -> None:
@@ -22581,6 +23333,11 @@ def fake_gh_json_terminal_pr_578(*args: str) -> object:
     if args[:3] == ("pr", "view", "578"):
         return {"labels": [{"name": "ai:merged"}], "state": "MERGED"}
     raise AssertionError(f"unexpected gh call: {args}")
+
+
+def fixer_open_pr() -> dict:
+    """The open PR at the managed head in the controlled fixer fixture."""
+    return {"headRefOid": "d" * 40, "state": "OPEN", "labels": [{"name": "ai:fixing"}]}
 
 
 def capture_comment_bodies(

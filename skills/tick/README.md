@@ -1989,7 +1989,9 @@ A fixer checks for `ai:fixing` or its pickup label `ai:changes-requested`
 before the push, description edit, report and label transition. The final
 label check applies to successful fixes and escalations, including refused
 pushes. If a person or another stage takes over, the fixer stops writing.
-A partial transition can finish while a fixer label remains. A PR already at
+The two fixer labels can coexist. Either or both can also coexist with
+`ai:revised` during a partial handoff. No other `ai:` label permits fixer
+publication. Ordinary labels do not affect custody. A PR already at
 `ai:revised` alone needs no further fixer mutation.
 
 If creation was interrupted before the controller saved the number, it
@@ -2046,13 +2048,39 @@ write, the managed head must already match the candidate. A successful
 handoff reports recovery once per dispatch.
 
 On replay, harvest reads the publication record before checking the local
-commit or preparing a description edit. An unreadable record, a failed
-local Git check on a published fix or a result that no longer matches the
-delayed fix stops the handoff. The controller retains the evidence and
-leaves the attempt counter unchanged. A missing record can also follow
-an interrupted push. Before reporting that refusal, the controller checks
-the original ownership and requires the open PR and Git to agree on the
-original or local head. A missing record can never authorize a push or review.
+commit or preparing a description edit. While the receipt is `pending`,
+the controller can rule out a push. A failed Git check or a failure to
+save the prepared receipt uses the [bounded fixer retries](#the-pr-body-the-fixer-hands-back).
+Once the receipt is `prepared`, Git may have accepted the push. Before
+reporting a refusal, the controller must verify the target, original
+ownership and fixer custody. Both the exact Git ref and the open PR must
+still show the original head. A local validation failure or an unreadable
+ref cannot establish that the push failed. While the outcome is uncertain,
+harvest retains the evidence and leaves the attempt counter unchanged,
+even at the limit. The same rule applies to an unreadable record or a
+result that no longer matches the prepared or delayed fix.
+
+Only harvest can settle a versioned fixer dispatch. Even if the engine
+has stopped and `result.json` is missing, empty or unreadable, dispatch
+must leave the worktree and publication record in place. The same rule
+applies while the PR still has `ai:changes-requested` by itself or with
+other [fixer labels](#rewrite-authority-and-recovery). A partial transition
+cannot bypass confirmation by escalating the label conflict. If a fixer
+label coexists with another stage's claim, the missing-report decision
+waits until custody is clear. A hold or completed transfer still permits
+the normal release and archive.
+
+Harvest opens the result and any replacement PR body as regular files.
+An absent replacement means the fixer did not propose a new body. A pipe
+or a broken link is unreadable. The controller does not wait for a writer
+or treat that entry as absent. It keeps the affected evidence for retry
+and continues to the next item. The archive must copy each required file
+before it can record that preparation is complete.
+
+A missing record can also follow an interrupted push. Before reporting
+that refusal, the controller checks the original ownership and requires
+the open PR and Git to agree on the original or local head. A missing
+record can never authorize a push or review.
 
 The same protection applies if a check fails after confirmation. A hold or
 transfer takes precedence. Otherwise `fixer_confirmation_blocked` explains
@@ -2060,6 +2088,46 @@ the refusal. Loss of authority cannot trigger a cap escalation, even if
 earlier failures exhausted the attempt counter. A failed write still counts
 when the controller can verify authority again. Follow the
 [recovery guidance](DEBUG.md#delayed-fixer-confirmation).
+
+##### Pending fixer escalations
+
+The controller saves the terminal decision before its first post. The
+prepared archive binds that decision to the dispatch and PR head.
+`fix-manifest.json` also records `authority_sha256`, a fingerprint of the
+dispatch, head, publication receipt and ownership record at the decision.
+
+Dispatch records the marker before it changes the pickup label. If that
+change fails, the same fixer can still own the PR under
+`ai:changes-requested`. A pending escalation cannot explain a second
+label of `ai:revised`. Harvest keeps both labels and the saved decision
+until custody is clear.
+Once harvest saves a decision, the loss of the marker or scratch alone
+cannot cancel it. After scratch cleanup, a recorded relabel or matching
+archived dispatch lets a later pickup proceed.
+
+Before each pending post, final retry or terminal label change, harvest
+checks the original archive, current dispatch and publication records.
+It verifies the open PR, repository, branches, saved head and fixer labels.
+A terminal label edit uses the labels from that same PR read. GitHub can
+still change after the check and before the write.
+The [publication state](#delayed-fixer-confirmation) determines which Git
+and ownership checks apply. With a pending receipt there was no controller
+push. A change to Git alone can remain invisible while GitHub still shows
+the saved head. If the receipt is missing after an interrupted push, Git
+and the open PR must agree on the saved head before a refusal can proceed.
+
+A refusal can describe missing permission. A change to the original records
+still stops that refusal. Older archives without the fingerprint require
+a matching dispatch receipt and proof of managed ownership. A comment receipt suppresses only a duplicate post.
+
+If a check fails, the controller retains the decision for recovery.
+A different dispatch ID in scratch alone cannot retire a pending decision.
+A valid review marker can supersede it. A new fixer also needs a matching
+dispatch record under controller custody.
+
+A completed handoff or a later workflow owner ends pending publication.
+A hold permits only release of the fixer's in-flight label. These outcomes
+still allow local cleanup.
 
 ### Prompt-bound skills (`skill_unresolved`)
 
@@ -2293,18 +2361,20 @@ meaning or quality of the evidence or grants approval.
 
 ### The PR body the fixer hands back
 
-The fixer is instructed to leave GitHub metadata writes to the controller. It
-writes a full replacement to `.pr-body-revision.md` in its worktree root and
-lets the harvest publish it — the same engine-writes-file, controller-applies-it
-shape as the implementer's `.pr-body.md`. Leaving the file absent is the normal
-case and the prompt says so; it is written only when the body no longer describes
-the candidate commit.
+The fixer checks the PR body against the final local commit. If the change
+description or evidence is stale, it writes a full replacement to
+`.pr-body-revision.md` in its worktree root. An earlier `Proved at:` head or
+changed test makes the evidence stale. The replacement follows the
+[shared report contract](lib/prompts/pr-body-contract.md) and describes only
+the current head. Revision history belongs in the discussion. The fixer leaves
+the file absent for a no-change outcome, a current body or incomplete input.
+Only the controller writes GitHub metadata.
 
-For a present candidate, harvest retains the original `.pr-body-revision.md`
-and its classification in `.pr-publications/pr-<N>-<dispatch-id>/` before any
-body publication or scratch cleanup. A retention failure keeps custody for bounded
-retry. An absent candidate remains normal and never selects an implementation
-placeholder.
+Before a body edit, harvest retains the original `.pr-body-revision.md`
+and its classification in `.pr-publications/pr-<N>-<dispatch-id>/`.
+A retention failure keeps custody for bounded retry. If preparation
+stops before this step, look for the file in the harvest evidence archive
+after escalation. An absent candidate never selects an implementation placeholder.
 
 The file carries a two-line envelope before the body. The first line binds it to
 the **dispatch** (`pr-body-revision: <dispatch id>`), the second to the **commit**
@@ -2322,9 +2392,9 @@ that happens to match:
 |---|---|
 | Size | A file past `_PR_BODY_MAX_CHARS` (65,536), measured in characters *and* in UTF-8 bytes — GitHub does not document which it counts, so the stricter reading wins. The bound is applied to the `read` call, not to the string it returns, so a runaway engine file cannot exhaust the tick before being classified. A file present but unreadable is its own verdict again: neither is reported as a malformed body. |
 | Stamp | A file missing this run's dispatch stamp or head stamp on the first two lines. The staged PR can already contain a file from an earlier run. |
+| Head | A head stamp that differs from local HEAD. The controller must verify that same commit before editing the PR. |
 | Provenance | A marker with no `pr_body` block (written before this path existed, or a PR whose body pinned no closure), or a live body the harvest could not read. Judging such a candidate on its content would report a perfectly good body as malformed. |
 | Truncation | A replacement when the marker records `pr_body.truncated: true`. An older dispatch could supply only a prefix, so a replacement could discard the unseen tail. |
-| Head | A head stamp that differs from local HEAD. The controller must verify that same commit before editing the PR. |
 | Closures | A body with conflicting primary authority, or whose full set of closing directives (`closes`/`fixes`/`resolves` anywhere in the body, cross-repo and URL forms included) differs from the set pinned at dispatch after supplying a missing primary reference. The controller can prepend the pinned issue with a marked explanation when formatting omits or hides the primary line. Merging acts on every one of them, so a swap, a drop, or an addition changes what the PR does. Read from the body rather than from `closingIssuesReferences`, which GitHub leaves empty for a PR based on a non-default branch. |
 | Presentation | Apply the shared PR report contract. Missing non-control sections add a notice; optional context and custom subsections survive. An empty candidate remains invalid. |
 | Conflict | A live body that no longer matches the digest dispatch recorded — somebody edited it while the fixer ran. A live body that already *equals* the candidate is this run's own landed write, not a conflict, so a retry re-applies it harmlessly. |
@@ -2348,13 +2418,36 @@ that lands after the last body read can still be overwritten.
 
 The edit lands before the fix comment, and therefore before `ai:revised` — the
 label that invites the next reviewer must never arrive over a handoff the
-pipeline knew was stale. A failed `gh pr edit` takes the same bound as a failed
-comment post: no comment, no relabel, scratch retained for the next tick.
+pipeline knew was stale. Below the attempt cap, a failed `gh pr edit` retains
+scratch and the in-flight label for retry. A withheld replacement normally
+leaves the live body intact and the fixer comment explains why. If a required
+verification warning is missing or hidden, harvest also withholds re-review
+and retries. A visible warning allows the usual conflict report.
 
-Every refusal is named in the published comment as `- PR body: left unchanged —
-<reason>`; only an absent file is silent. A body quietly left alone reads exactly
-like a pipeline that never looked at it, and the next reviewer cannot tell the
-difference. The tick log records the same verdict as `pr_body_revision`, and an
+If publication preparation, archival, a body update or a re-review comment
+fails through the attempt cap, harvest checks the live PR head and workflow
+ownership again. With authority to proceed, it renders a valid
+[fixer report](#complete-fixer-reports) as a human escalation against
+the live head. It includes the findings,
+inline evidence and reason for stopping. A failed edit can leave its result
+uncertain, so the escalation makes no claim about that write.
+
+Harvest must save both the terminal rendering and its manifest, even when a
+previous tick prepared the archive. If either write fails, harvest retains
+the source and in-flight label for retry without recording an intent or
+posting a comment. Once both writes succeed, harvest saves the exact comment
+in the terminal intent before the best-effort post. A retry after a failed
+relabel uses that comment and its receipt under the
+[pending escalation checks](#pending-fixer-escalations).
+
+An escalation already has a saved response. If posting it fails at the cap,
+harvest retries the exact response once with the same receipt key, including
+when resuming a saved escalation. If the re-review comment already landed
+but the label edit failed, the cap notice explains the new terminal label
+without repeating the findings. Both paths use the
+[best-effort post at the cap](#escalation-publication-coverage).
+
+The tick log records the body classification as `pr_body_revision` and an
 abandoned write as `pr_body_revision_withheld`.
 
 The implementer needs no envelope of its own. It also writes `.pr-body.md` after
@@ -2477,19 +2570,33 @@ marker makes the marker invalid.
 The report repeats the dispatch ID, pinned head, published head and
 original review fingerprint. Its dedicated `outcome` field selects the result;
 completion tokens inside prose or code examples have no control authority.
-The report fields are defined once in `lib/fixer_reports.py` (the same sets
-build the schema and the validator) and explained in the fixer prompt: revision summary, one assessment/disposition/evidence/change-or-reason
-per finding, verification and status, PR/documentation updates, remaining work,
-and optional Additional context. Prose can contain paragraphs, lists, code fences
-and subsections. Mechanical validation checks identity, coverage and completeness;
-it does not judge the correctness of a rationale or grant independent approval.
+The [fixer prompt](lib/prompts/fixer.txt) asks for one assessment, disposition,
+evidence and change or reason per finding. When requesting re-review, harvest
+links each response to the [PR test list](lib/prompts/pr-body-contract.md#test-evidence)
+in the replacement or the unchanged body. A controller warning alone leaves the
+authored body unchanged. In that case, as with no edit, the comment also keeps
+new observations from `test_evidence`. If harvest withholds a proposed replacement
+or escalates, the comment omits the links and keeps the new evidence inline.
+
+`verification` must contain text. Report failures and unavailable required checks
+with reasons. If no test changed, explain why. Harvest shows that explanation
+in the comment when the body stays unchanged. Otherwise the replacement's test
+list owns it. With changed tests and no exceptions, use `No exceptions.`.
+The comment keeps the verification status and any required waiver.
+
+`lib/fixer_reports.py` defines the schema for new dispatches. Harvest also
+accepts complete earlier v2 reports on both transports, preserving their
+revision summary, documentation, remaining work and optional additional context.
+Mechanical validation checks identity, coverage and completeness. Independent
+review judges the reasoning and the accuracy of the evidence.
 
 | Complete report state | Harvest disposition |
 |---|---|
 | All expected findings resolved, at least one repair/replacement, verification passed, and controller confirms the intended published commit | Publish the complete report and request independent re-review at `ai:revised`. |
 | All expected findings have evidence-backed no-change dispositions, verification passed, and pinned head is unchanged | Publish the complete report and request independent re-review without a commit. |
 | Human-decision outcome, including unresolved findings, unavailable verification or partial pushes | Publish the complete explanation and take `ai:needs-human-decision`. |
-| Missing, duplicate or unknown references; malformed/incomplete report; contradictory outcome/head; oversized comment | Archive complete source and validation reason, publish a concise human-decision notice and hold. Never rerun implementation to repair prose. |
+| Valid report, but the controller refuses the proposed update | Leave the body unchanged. Post the complete escalation with the live head, refusal reason and finding responses, subject to the same size limit. |
+| Missing, duplicate or unknown references, malformed or incomplete report, contradictory outcome or head (including a reported commit that differs from local HEAD), or oversized comment | Archive complete source and validation reason, publish a concise human-decision notice and hold. Never rerun implementation to repair prose. |
 | Published fix awaiting confirmation or lacking current authority | Retain custody and follow the [confirmation rules](#delayed-fixer-confirmation). |
 | Archive, comment, body-update or label failure | Retain source, marker and attempts; retry publication under the existing bounded custody rules. |
 
@@ -2500,6 +2607,13 @@ comment, including controller metadata, must fit both 60,000 characters and
 60,000 UTF-8 bytes. Harvest preserves Markdown/code fences and neutralizes only
 reserved controller-marker openers. It never truncates or splits a new report.
 Oversized source and the full attempted rendering remain in the evidence archive.
+
+An owner edit after a push can make a proposed replacement unsafe. Moving
+the test evidence back into the comment can then exceed the limit. If a
+valid report names the commit in a `prepared` or `published` receipt,
+harvest [checks the earlier push](#delayed-fixer-confirmation) before it
+posts a short recovery notice. It preserves the owner edit and the full
+evidence. An oversized comment cannot start a push or request re-review.
 
 Every new run archives `fix-rendered.md`, `fix-manifest.json`, dispatch/prompt
 evidence and complete scratch before cleanup. It preserves `result.json` when
@@ -2690,8 +2804,8 @@ transition except where the table states a bounded or best-effort exception:
 | protocol 2 reviewer human-decision, invalid, or oversized result → `ai:needs-human-decision` | yes, and bounded | source and manifest retained; notice and terminal transition retried |
 | reviewer requests changes at the limit → `ai:max-iterations` | yes, and bounded | retry the missing verdict or limit notice before relabeling. Repeated failures reach the harvest attempt cap. |
 | direct fixer admission or answered hold at the limit → `ai:max-iterations` | yes, and bounded | keep the pending input and retry the notice. Exhaustion or an unwritable attempt counter permits the label and logs `escalation_comment_failed`. |
-| fixer `recheck` → `ai:revised` | yes | label held, scratch retained, retried next tick |
-| fixer `escalate` → `ai:needs-human-decision` | yes | same |
+| fixer `recheck` → `ai:revised` | yes, and bounded | retain scratch and label for retry. At the cap, escalate with the withheld response. |
+| fixer `escalate` → `ai:needs-human-decision` | yes, and bounded | retry the archived response. At the cap, the final post is best effort. |
 | transient retries exhausted → `ai:needs-human-decision` | yes, and bounded | label held; the failure burns an attempt, so repeated failure walks into the cap |
 | hold beside a completed result → in-flight label released, hold retained | yes, bounded by the hold itself | nothing moves; marker, result, scratch, and attempts retained, retried next tick |
 | dispatch setup failure → `ai:needs-human-decision` | yes, and bounded | label held at the pickup label and the scratch removed — no engine ran, and a retained lease would be reconciled to the terminal label next tick; the failure burns an attempt |
@@ -2750,11 +2864,12 @@ attempt-cap, transient, held-result, and setup escalation comments),
 `_close_goal` (the [sub-issue list before Goal closure](#goal-closure),
 including in-place corrections through GraphQL).
 `_publish_dispatch_escalation` serves setup failures,
-review-policy checks, and ambiguous markers. `_complete_terminal_escalation`
-owns the attempt-cap comment; `_complete_transient_exhaustion` owns transient
-exhaustion, and `_handle_transient_engine_result` publishes counter-write failures;
-`_publish_held_result_and_archive` owns held results. These paths already explain their outcomes and need no additional
-report in this change.
+review-policy checks and ambiguous markers. `_complete_terminal_escalation`
+posts new attempt-cap decisions. `_complete_escalate_transition` owns a
+saved fixer escalation through the final post at the cap.
+`_complete_transient_exhaustion` owns transient exhaustion.
+`_handle_transient_engine_result` publishes counter-write failures.
+`_publish_held_result_and_archive` owns held results.
 
 Implementer reports reuse the terminal intent and controller-owned receipt. A
 failed label update or archive move resumes the same report without reposting a
@@ -3212,6 +3327,8 @@ ls "$LOG_DIR"/tick-$(date +%Y%m%d)*.jsonl 2>/dev/null | wc -l
 
 Status reads the existing audit log. Dispatch `skill_context` rows record
 `requested_skills` and `available_skills`; availability is not proof of use.
+If a writer result cannot be decoded, skill use is unavailable. The
+summary uses the same decoded result for usage and skill reporting.
 Claude `engine_result_summary` rows retain `skills_used` and `skill_usage_status`.
 The collector records at most 64 names from native calls with matching successful
 tool results. Older wrappers recorded attempted calls, so historical rows must
@@ -3470,8 +3587,22 @@ known engine artifacts and git diagnostic snapshots to:
 .claude/worktrees/.harvest-evidence/<kind>-<number>-<dispatch-id>/
 ```
 
-Markerless interrupted-harvest directories use the suffix `retained-markerless`;
-later incidents for the same item receive a numeric suffix instead of overwriting
+Before a [terminal decision](#pending-fixer-escalations), the PR worktree
+can lose `dispatch.json` while a fixer still needs recovery. A versioned
+report or manifest in that worktree blocks replacement and a separate
+escalation over a damaged dispatch marker. So does a local
+fixer publication record unless the matching dispatch has reached
+`scratch/` in a completed archive. A copied marker at the archive root
+alone cannot prove release. A failed file lookup also retains the work.
+See [retained scratch recovery](DEBUG.md#retained-scratch-recovery).
+
+When no worktree or pending decision remains, the publication record
+alone cannot block a later pickup. It survives a normal handoff and operators
+can prune completed archives. The controller cannot distinguish that
+case from external deletion of the entire worktree before a decision.
+
+Other markerless directories use the suffix `retained-markerless` when archived.
+Later incidents for the same item receive a numeric suffix instead of overwriting
 the first bundle. Every completed archive moves the full original directory under
 `scratch/`, preserving untracked or unknown recovery files as well as the copied
 top-level evidence. Archives include implementer/fixer `result.json` and reviewer
@@ -3513,6 +3644,11 @@ On archive failure, the in-flight label and scratch remain authoritative. On rel
 failure, the evidence archive and scratch remain in pipeline custody so a later tick
 can retry the terminal transition without launching another reviewer.
 
+If invalid UTF-8, an oversized integer or excessive nesting prevents
+decoding `completion.json`, harvest retains the valid reviewer marker and
+continues with other items. Dispatch cannot confirm the free slots and
+starts no new worker until the completion can be classified.
+
 An unreadable or unclassifiable marker is never deleted because the engine's
 identity is uncertain. If the item is selected from a pickup label, dispatch moves
 it to `ai:needs-human-decision` and retains the marker for inspection instead of
@@ -3520,7 +3656,9 @@ skipping it forever. That judgement is stage-scoped: one item has one scratch
 directory, so a fix-stage dispatch can find a reviewer's marker there. A marker
 that is structurally valid for the item but records another stage is that
 stage's custody — dispatch skips and logs it, and only a marker this stage could
-have written is treated as corrupt. Stale in-flight labels without a local marker are handled
+have written is treated as corrupt. Unresolved fixer evidence or a pending
+fixer decision blocks an escalation over a damaged marker.
+Stale in-flight labels without a local marker are handled
 separately and never relabelled — see
 [Markerless in-flight items](#markerless-in-flight-items--why-the-tick-leaves-them-alone).
 The sweep point-reads each item only to log an accurate `stale_label_retained`;
@@ -3644,9 +3782,9 @@ a reviewer (Codex).
      described in [Escalation publication coverage](#escalation-publication-coverage).
    - Reviewer: reads `review.json`, detects base/head drift, posts review comment,
      enforces idempotent replay, transitions labels.
-   - Fixer: reads `result.json`, posts the fixer-run comment (head before → after,
-     outcome, bounded engine excerpt, and — on an escalation — the escalation
-     reason), transitions to `ai:revised`, bumps the iteration cache. The post
+   - The fixer harvest reads `result.json`, publishes the
+     [fixer report](#complete-fixer-reports) and applies the outcome label.
+     A re-review request also advances the iteration cache. The post
      gates the relabel, and a **controller-owned** receipt under
      `WT_ROOT/.receipts/`, keyed to the run's `dispatch_id` *and* the decision it
      published, keeps a retried harvest from double-posting without letting a
