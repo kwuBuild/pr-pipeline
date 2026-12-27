@@ -196,8 +196,10 @@ Point to the smallest relevant planning or architecture context. Do not require 
 Keep verifiable criteria even for an exempt change. Include the
 [Phase A declaration](../../skills/definition-of-done/SKILL.md#phase-a--declare-the-contract-before-you-edit)
 or the [reason for exemption](../../skills/definition-of-done/SKILL.md#scope).
-Mark assumptions about the code for the implementer to check. Leave the
-checkout baseline to the implementer. Remove the template instructions.
+Name the user outcome, affected consumers and known failure outcomes.
+Say how to observe each result, including any valid exception. Mark
+assumptions about the code for inspection. The implementer chooses the cases
+and records the checkout baseline. Remove the template instructions.
 
 #### Out of scope
 
