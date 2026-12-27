@@ -4991,6 +4991,7 @@ def test_dispatch_one_implementer_prompt_gates_completion_on_definition_of_done(
     wt_root.mkdir()
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
+    issue = "## Done when\n\nClaim: Preserve the icon.\nEntry: legacy export"
 
     with mock.patch("tick.WT_ROOT", str(wt_root)):
         with mock.patch("tick.git", side_effect=bare_implementer_git(repo_root)):
@@ -5001,6 +5002,7 @@ def test_dispatch_one_implementer_prompt_gates_completion_on_definition_of_done(
                         _dispatch_one_implementer(
                             issue_number=461,
                             issue_title="PWA icons",
+                            issue_body=issue,
                             tick_log=None,
                         )
 
@@ -5008,6 +5010,9 @@ def test_dispatch_one_implementer_prompt_gates_completion_on_definition_of_done(
     doc = pipeline.skill_doc_path("definition-of-done")
     phase_a = prompt.index(f"Before your first edit, invoke `pr-pipeline:definition-of-done` through the native Skill tool (installed source `{doc}`) and run its Phase A")
     phase_b = prompt.index("before you commit, run the skill's Phase B")
+    assert prompt.index(issue) < phase_a
+    assert "start from the issue's `## Done when`" in prompt[phase_a:phase_b]
+    assert "corrections and their reasons" in prompt[phase_a:phase_b]
     commit = prompt.index("Prepare one local commit")
     assert phase_a < phase_b < commit, (
         "the prompt must order Phase A, then Phase B, then the commit"
