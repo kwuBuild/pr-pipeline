@@ -6,7 +6,14 @@ Updated: 2026-07-01 (dispatch phases implemented, operator guide updated)
 
 ## Quick-start checklist
 
-**Trust domain:** The tick invocation must use `dangerouslyDisableSandbox: true`.
+**Codex.** Follow the [Codex quick start](../../README.md#install-in-codex).
+Use the same host permissions for setup probes, preflight and tick. The
+controller needs Git and GitHub access, writable worktrees and operator state,
+and permission to inspect and stop its child processes. If the session sandbox
+blocks these operations, request host approval for the command. Keep the
+[Codex writer policy](#optional-codex-write-stages) in effect.
+
+**Claude Code trust domain.** The tick invocation must use `dangerouslyDisableSandbox: true`.
 The Bash tool's command-pattern allowlist and the OS-level sandbox (macOS
 `sandbox-exec`) are separate concerns — subprocesses bypass the allowlist
 (spawned from Python, not the Bash tool) but inherit the OS-level sandbox.
@@ -20,7 +27,7 @@ Scope: the tick process and its children, not the entire session.
 The orchestrator is a single Python process (`lib/tick.py`); the skill's
 `SKILL.md` is a lean operator SOP. See the [control plane](../../docs/architecture/control-plane.md) for scheduling and custody decisions.
 
-**Installing.** The repository is its own plugin marketplace, so there is no
+**Installing in Claude Code.** The repository is its own plugin marketplace, so there is no
 separate registry to add:
 
 ```
@@ -72,7 +79,15 @@ version cache; it does not write pipeline configuration or target repositories.
 Run the commands below from the target checkout after that installation step.
 Adding `~/.claude/pr-pipeline/bin` to PATH is optional.
 
-The launcher queries `claude plugin list --json` on every invocation and requires
+**Codex terminal use.** Export `PR_PIPELINE_HOME` in the terminal using
+the absolute plugin root printed by the setup skill. It is the path before
+`/skills/setup/SKILL.md` in the installed skill location. Use this override
+for all launcher commands below, including the milestone watch. Refresh the
+path in a new session after upgrades. The launcher and operator config keep
+their existing locations under `~/.claude/pr-pipeline` even on Codex-only hosts.
+
+**Claude Code terminal use.** Without that override the launcher queries
+`claude plugin list --json` on every invocation and requires
 one enabled `pr-pipeline@pr-pipeline` record with an existing absolute install
 path. Missing, disabled, malformed, or ambiguous installs fail with setup
 guidance. Install `claude` and `jq` on PATH. After a plugin upgrade the next
@@ -84,9 +99,9 @@ launcher's command list. This is the Launcher step of setup; it does not require
 rerunning engine probes or rewriting configuration.
 
 `CLAUDE_PLUGIN_ROOT` is substituted only in plugin skill content, not in this
-file or a separate terminal. No install-root export is needed for these shell
-commands. Development from a checkout remains supported through an explicit
-absolute override, which bypasses plugin discovery:
+file or a separate terminal. Claude plugin users need no install-root export.
+Development from a checkout remains supported through an explicit absolute
+override, which bypasses plugin discovery:
 
 ```bash
 export PR_PIPELINE_HOME=/absolute/path/to/pr-pipeline

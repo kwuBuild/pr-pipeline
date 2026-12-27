@@ -7,10 +7,24 @@ configuration intact, and that has a changelog entry to explain it.
 ## How an update reaches users
 
 The repository is its own plugin marketplace. There is no registry, upload, or
-build step. The normal sequence is:
+build step. Claude Code and Codex both install the repository root.
+The release PR sets the same version in `.claude-plugin/plugin.json` and
+the portable `plugin.json`. Leave both marketplace entries unversioned.
+`test_codex_marketplace_ships_the_same_plugin` checks the Codex catalog
+and version against the Claude plugin. Keep the marketplace name
+`pr-pipeline` on both hosts. Codex also recognizes the Claude marketplace
+as a fallback, and a different name changes the installed plugin ID.
 
-1. A release PR changes `version` in `.claude-plugin/plugin.json` and adds the
-   matching `CHANGELOG.md` section. The owner merges it to `main`.
+For Codex, refresh the marketplace with `codex plugin marketplace upgrade pr-pipeline`
+and run `codex plugin add pr-pipeline@pr-pipeline`. Check the enabled version with
+`codex plugin list --marketplace pr-pipeline --json`. Start a new session in a
+different checkout and verify that `pr-pipeline:setup`, `pr-pipeline:tick` and
+`pr-pipeline:status` resolve from the updated install. Refresh the
+[terminal override](../../skills/tick/README.md#quick-start-checklist).
+
+For Claude Code, follow these steps.
+
+1. The release PR also adds the matching `CHANGELOG.md` section. The owner merges it to `main`.
 2. A user refreshes the catalog and updates the plugin:
    ```
    /plugin marketplace update pr-pipeline
@@ -31,7 +45,7 @@ The update keeps the user's state:
 | State | Location | After an update |
 |---|---|---|
 | Operator configuration | `~/.claude/pr-pipeline/config.toml` | Unchanged; it is outside the install |
-| Launcher | `~/.claude/pr-pipeline/bin/pr-pipeline` | Resolves the new install on its next call |
+| Launcher | `~/.claude/pr-pipeline/bin/pr-pipeline` | Claude discovery updates automatically. Refresh the Codex override. |
 | Running `tick --loop` | Process memory | Runs the old code until restarted |
 | Labels and dispatch markers | Target repositories | Unchanged |
 
@@ -54,7 +68,7 @@ Versions follow [Semantic Versioning](https://semver.org/):
    ```
    If no tag exists yet, list the full history of `origin/main`.
 2. Create a release branch from `origin/main`.
-3. Set `version` in `.claude-plugin/plugin.json`.
+3. Set `version` in both plugin manifests as described above.
 4. Add a `## [X.Y.Z] - YYYY-MM-DD` section to the top of `CHANGELOG.md`. Use the
    planned merge date. Group the entries under `Added`, `Changed`, `Fixed`, or
    `Removed`. Always write an `Upgrade steps` subsection, even if it says
@@ -93,6 +107,7 @@ SHA="$(gh pr view "$PR" --json state,mergeCommit -q 'select(.state == "MERGED") 
 test -n "$SHA" \
   && git merge-base --is-ancestor "$SHA" origin/main \
   && test "$(git show "$SHA:.claude-plugin/plugin.json" | jq -r .version)" = "$VERSION" \
+  && test "$(git show "$SHA:plugin.json" | jq -r .version)" = "$VERSION" \
   && git show "$SHA:CHANGELOG.md" | grep -q "^## \[$VERSION\]" \
   && git tag -a "v$VERSION" "$SHA" -m "pr-pipeline $VERSION" \
   && git push origin "v$VERSION"

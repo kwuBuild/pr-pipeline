@@ -8,7 +8,7 @@
 
 You scope it. Agents ship it. You merge it.
 
-Build your own AI software factory on GitHub. pr-pipeline is a Claude Code
+Build your own AI software factory on GitHub. pr-pipeline is a Codex and Claude Code
 plugin that turns each issue you hand it into a reviewed pull request. Claude
 Code writes the change by default. Codex reviews it. The selected writer answers the review, round
 after round, until the pull request is ready for you to merge. Every step happens on GitHub, where you can follow it and step in. A
@@ -131,7 +131,7 @@ or changes that must deploy without a human review.
 
 - **Native CLI logins.** Codex is required for review. Claude Code authentication
   is also required when a write stage uses a Claude route.
-- **Your machine.** It runs from a Claude Code session or a terminal that
+- **Your machine.** It runs from a Codex session, a Claude Code session or a terminal that
   stays open while the loop runs. It is not a hosted service.
 - **One operator.** Only issues and pull requests that your GitHub login wrote
   enter the pipeline, so a stranger's issue can never start an agent.
@@ -167,7 +167,7 @@ puts a second provider's review between the code and you.
 ## Requirements
 
 - macOS or Linux. CI tests both. Windows is not tested.
-- [Claude Code](https://code.claude.com/docs), with its CLI `claude` on `PATH`.
+- [Claude Code](https://code.claude.com/docs) with `claude` on `PATH` if you use the Claude plugin or a Claude writer.
 - [Codex CLI](https://github.com/openai/codex) `codex` on `PATH`.
 - [GitHub CLI](https://cli.github.com/) `gh`, logged in to an account with
   write access to the target repository. The tick checks Git read access at
@@ -180,6 +180,30 @@ Desktop notifications appear only on macOS. On Linux, the tick log still
 records each event.
 
 ## Quick start
+
+### Install in Codex
+
+Use a Codex CLI with `codex plugin add` support (tested with 0.180.0).
+Run these commands once per Codex home.
+
+```bash
+codex plugin marketplace add kwuBuild/pr-pipeline
+codex plugin add pr-pipeline@pr-pipeline
+```
+
+Open a new Codex session in the target checkout. Ask it to “Use
+`pr-pipeline:setup` for this repository with Codex for both implementation
+and fixes.” Repeat setup for each target. Confirm the login, labels and
+verification commands. Setup tests each writer with a paid probe. Codex
+writers require [auto permission mode](skills/tick/README.md#optional-codex-write-stages).
+The plugin installation grants no additional host permissions.
+
+Ask for `pr-pipeline:status` to inspect the queue. To start work, ask for
+`pr-pipeline:tick` with an eligible issue number and specify whether to run
+once or loop. The [operator guide](skills/tick/README.md#quick-start-checklist)
+explains process access and how to use the launcher from a terminal.
+
+### Install in Claude Code
 
 1. Install the plugin. This repository is its own plugin marketplace.
 

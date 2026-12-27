@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "pr-pipeline",
+  "version": "0.4.0",
+  "description": "Turn GitHub issues into pull requests with automated implementation, independent Codex review and revision."
+}

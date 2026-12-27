@@ -1441,6 +1441,18 @@ def test_prereqs_names_every_missing_host_tool(doubles, monkeypatch, tmp_path) -
     assert set(report["found"]) == {"gh", "git"}
 
 
+def test_prereqs_only_require_claude_for_claude_writers(doubles) -> None:
+    result = run_setup_public("prereqs", "--impl-engine", "codex")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert "claude" not in report["found"]
+    assert "claude" not in report["missing"]
+
+    mixed = run_setup_public("prereqs", "--impl-engine", "codex", "--fix-engine", "claude")
+    assert mixed.returncode == 0, mixed.stderr
+    assert "claude" in json.loads(mixed.stdout)["found"]
+
+
 def test_prereqs_checks_npm_launcher_with_requested_path(tmp_path) -> None:
     """The same launcher has an arm64 native package but no x64 package."""
     codex = tmp_path / "codex"

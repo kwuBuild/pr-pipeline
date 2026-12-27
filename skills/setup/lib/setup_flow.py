@@ -1227,7 +1227,9 @@ def _python_proposals(text: str, names: set[str]) -> list[str]:
 HOST_TOOLS = ("gh", "git", "codex", "jq", "claude")
 
 
-def check_prereqs(path: str | None = None, impl_engine: str = "claude") -> dict[str, object]:
+def check_prereqs(
+    path: str | None = None, impl_engine: str = "claude", fix_engine: str = "",
+) -> dict[str, object]:
     """Distinguish a broken Codex from a missing tool and report all gaps."""
     found: dict[str, str] = {}
     missing: list[str] = []
@@ -1236,7 +1238,10 @@ def check_prereqs(path: str | None = None, impl_engine: str = "claude") -> dict[
         path = codex_version.anchored_path(path)
     except RuntimeError as exc:
         report["codex_problem"] = str(exc)
+    writers = {impl_engine, fix_engine or impl_engine}
     for name in HOST_TOOLS:
+        if name == "claude" and writers == {"codex"}:
+            continue
         if name == "codex" and "codex_problem" in report:
             continue
         launcher = shutil.which(name, path=path)
@@ -1250,7 +1255,7 @@ def check_prereqs(path: str | None = None, impl_engine: str = "claude") -> dict[
                 report["codex_problem"] = str(exc)
                 continue
         found[name] = launcher
-    if impl_engine == "claude-ds":
+    if "claude-ds" in writers:
         try:
             tick._resolve_engine("claude-ds")
         except RuntimeError as exc:
@@ -1368,6 +1373,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("login", help="report the authenticated GitHub login")
     prereqs = commands.add_parser("prereqs", help="check Codex and report missing host tools")
+    prereqs.add_argument("--fix-engine", default="", choices=("", *pipeline.ENGINE_ROUTES))
     prereqs.add_argument("--impl-engine", default="claude", choices=pipeline.ENGINE_ROUTES)
     for name in ("inspect", "labels"):
         commands.add_parser(name).add_argument("repo")
@@ -1422,7 +1428,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         _emit({"login": _gh("api", "user", "--jq", ".login").strip()})
         return 0
     if args.command == "prereqs":
-        report = check_prereqs(impl_engine=args.impl_engine)
+        report = check_prereqs(impl_engine=args.impl_engine, fix_engine=args.fix_engine)
         _emit(report)
         return 1 if "codex_problem" in report else 0
     if args.command == "inspect":

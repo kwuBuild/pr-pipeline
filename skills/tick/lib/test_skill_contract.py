@@ -2062,6 +2062,18 @@ def test_marketplace_manifest_makes_this_repository_its_own_source() -> None:
     )
 
 
+def test_codex_marketplace_ships_the_same_plugin() -> None:
+    catalog = json.loads((REPO_ROOT / ".agents/plugins/marketplace.json").read_text())
+    assert catalog["name"] == json.loads(MARKETPLACE_MANIFEST.read_text())["name"]
+    entry, = catalog["plugins"]
+    assert entry["source"] == {"source": "local", "path": "./"}
+    assert "version" not in entry
+    manifest = json.loads((REPO_ROOT / "plugin.json").read_text())
+    assert manifest["name"] == entry["name"] == PLUGIN_NAME
+    assert manifest["version"] == json.loads(PLUGIN_MANIFEST.read_text())["version"]
+    assert manifest["$schema"] == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+
+
 def test_plugin_manifest_is_the_only_version_field() -> None:
     """``plugin.json`` holds the one version that installed users update to.
 
