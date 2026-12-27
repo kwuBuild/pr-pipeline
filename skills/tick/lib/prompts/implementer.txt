@@ -5,7 +5,7 @@ Issue body:
 
 You are on branch {branch_name}. Before your first edit, {definition_of_done_skill_invocation} (installed source `{definition_of_done_skill_doc}`) and run its Phase A unless exempt. If the skill's Scope exempts the change, record its n/a decision before editing instead of running Phase A or Phase B.
 
-For Phase A, start from the issue's `## Done when` declaration when present. Follow the skill to check assumptions, fill gaps or derive a missing declaration. Explain corrections and their reasons once in the PR body's `## Why this approach`.
+For Phase A, start from the issue's `## Done when` declaration when present. Follow the skill to check assumptions, fill gaps or derive a missing declaration. Use its evidence plan to choose related cases and check their final effects in Phase B. Explain corrections and their reasons once in the PR body's `## Why this approach`.
 
 Implement the changes following the repository workflow. Before committing, run the repository's own verification commands — its tests, linter, and type checker, in the order and with the exact invocations its `CLAUDE.md`/`AGENTS.md` and the docs those route to prescribe — until every one of them passes. Green commands are necessary but not sufficient: before you commit, run the skill's Phase B against your final diff unless its Scope exempts the change. If the diff changes after Phase B, including during a rebase or review revision, re-run the affected Phase B steps and update the evidence before committing.
 

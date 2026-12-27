@@ -103,9 +103,23 @@ their reasons once under `## Why this approach`. Keep the Phase B block intact.
 5. **Acceptance and evidence plan.** Derive observable acceptance criteria from
    the request and governing requirements, including relevant failure outcomes.
    Name their source, the existing checks that cover them, and the missing proof.
-   Choose the smallest set of checks that can establish the claim through its
-   real boundaries. Do not weaken a requirement to fit the implementation; resolve
-   a genuine scope change against the governing request before continuing.
+   Trace the rule from the source of valid inputs through the code that owns
+   the decision to each observable effect. Look for other callers, modes,
+   stored states and recovery paths that could bypass the rule.
+
+   For a rule with a finite set of conditions, start with a valid example
+   from a trusted producer or an independent specification. Derive the
+   expected result independently of the code under test. Change one condition
+   at a time, then combine conditions that can affect the result together.
+   For example, check what a cache returns after access is revoked and
+   what it returns to a user who still has access. Include a valid control
+   and, where relevant, valid exceptions and supported older inputs.
+
+   For other work, choose checks suited to the risk, such as a second
+   caller that relies on the same rule. In `Proof plan`, record the smallest
+   set of cases that covers the risks and why you chose them. Use the
+   project's guidance, fixtures and commands. Do not weaken a requirement
+   to fit the implementation.
 
 Write the result to `tmp/done-declaration-<branch>.md`, with each `/` in the
 branch name replaced by `-`, so that the name stays one file instead of a nested
@@ -143,6 +157,9 @@ matches the tree from the launch prompt, and `git diff --quiet --` finds no
 unstaged changes. Record the source head, tree, checks and full status in Phase A.
 Use this verified input for the before-change run. Stop if a check fails.
 
+For a repair, reproduce the reported failure after recording the declaration
+and before changing the implementation. Keep the result for Phase B.
+
 A missing Phase A fails the definition of done, and disclosure is not an exit
 from it. Two exits keep the contract, and both are visible in the Phase B
 output:
@@ -177,9 +194,14 @@ because each one leaks alone.
    between the two runs is either one that the claim predicts or a second change
    that you did not declare.
 
+   Exercise the selected cases through the affected entry points. Check the
+   final effect, including any write that must not occur. When recovery is
+   in scope, interrupt the operation and check both the saved state and the
+   next action after restart. Verify that valid behavior still works.
+
    For each acceptance criterion, compare the expected outcome with what was
-   actually observed. Keep the revision, command or probe, result and evidence
-   location in your working record. Inspect outputs or durable effects. Name
+   actually observed. Keep the cases, revision, command or probe, result,
+   evidence location and any gaps in your existing working record. Name
    substituted external services, injected lifecycle state and other limits on
    what the run proves. Attribute CI and author-supplied results to their source
    and revision. Give the reviewer the reproduction steps and the observation

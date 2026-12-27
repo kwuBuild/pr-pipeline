@@ -2061,8 +2061,9 @@ verification requirements, publication and recovery rules.
 The implementer prompt binds `definition-of-done` the same way. Before editing,
 the implementer follows [Phase A](../definition-of-done/SKILL.md#phase-a--declare-the-contract-before-you-edit)
 to check the issue's `## Done when` declaration or derive one when absent.
-The PR explains corrections under `## Why this approach`. The implementer
-runs Phase B before committing.
+The implementer selects related cases in the proof plan and verifies their
+effects in [Phase B](../definition-of-done/SKILL.md#phase-b--prove-the-contract-before-you-hand-it-on)
+before committing. The PR explains corrections under `## Why this approach`.
 If the skill exempts the change, the engine records that decision before editing
 instead of running either phase. After a relevant edit, rebase, or revision, it
 re-runs the affected Phase B steps and updates the evidence before committing.
