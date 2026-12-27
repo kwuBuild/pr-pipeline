@@ -1964,6 +1964,24 @@ def test_issue_declaration_matches_phase_a_without_a_checkout_baseline() -> None
     assert "Definition of done: n/a" in done
 
 
+def test_related_cases_connect_the_issue_outcome_to_the_observed_effect() -> None:
+    """Keep the planner's scope and the implementer's proof in the existing handoff."""
+    guide = GUIDELINES.read_text().split("#### Done when", 1)[1].split("#### Out of scope", 1)[0]
+    planning = " ".join(guide.split())
+    for requirement in ("affected consumers", "failure outcomes", "implementer chooses the cases"):
+        assert requirement in planning
+
+    phase_a, phase_b = DONE_SKILL.read_text().split("## Phase A", 1)[1].split("## Phase B", 1)
+    step = phase_a.split("**Acceptance and evidence plan.**", 1)[1]
+    plan = " ".join(step.split("Write the result", 1)[0].split())
+    for requirement in ("trusted producer", "independent specification", "one condition at a time",
+                        "combine conditions", "valid exceptions", "supported older inputs"):
+        assert requirement in plan
+    execution = " ".join(phase_b.split("**Shared-boundary sweep.**", 1)[0].split())
+    for requirement in ("final effect", "after restart", "gaps"):
+        assert requirement in execution
+
+
 def test_definition_of_done_cites_no_work_item_number() -> None:
     """``definition-of-done`` must describe its evidence, not reference it.
 
