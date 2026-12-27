@@ -6370,6 +6370,77 @@ def test_reconcile_one_archives_scratch_after_terminal_engine_kill(
     attempts.clear.assert_called_once_with(42)
 
 
+@pytest.mark.parametrize("identity", ["matched", "dead", "markerless"])
+def test_harvest_implementers_keeps_issue_attempts_after_terminal_cleanup(
+    tmp_path: Path, identity: str,
+) -> None:
+    """Harvesting a closed issue's scratch must not reset its attempt counter.
+
+    Reconciliation and the executor can each clear the counter, so this runs
+    both through the production harvester and pins the decision between them.
+    """
+    import tick  # type: ignore[import-untyped]
+
+    has_marker = identity != "markerless"
+    wt_dir = tmp_path / "issue-42"
+    wt_dir.mkdir()
+    (wt_dir / "recovery.txt").write_text("unfinished work")
+    if has_marker:
+        (wt_dir / "dispatch.json").write_text(json.dumps({
+            "engine": "claude", "stage": "implement", "pr_number": 42,
+            "deadline": 9999999999.0, "base_ref": "main", "base_sha": "b1",
+            "head_sha": "h1", "pre_label": "ai:available",
+            "dispatch_id": "implement-42", "pid": 99999,
+            "start_time": 1000.0, "pgid": 99999, **writer_fields("implement"),
+        }))
+    attempts = tick.Attempts(
+        str(tmp_path), tick._IMPLEMENTER_CONFIG.attempts_key_prefix,
+    )
+    attempts.incr(42)
+    attempts.incr(42)
+
+    def fake_gh_text(*args: str) -> str:
+        if args[:2] == ("issue", "list"):
+            # Without a marker, only the open-issue list can name the item.
+            # The issue then closes before its state is read.
+            return "" if has_marker else "42"
+        assert args[:3] == ("issue", "view", "42"), args
+        return "CLOSED"
+
+    with (
+        mock.patch("tick.gh_text", side_effect=fake_gh_text),
+        mock.patch(
+            "tick.gh_json", side_effect=stub_gh_json(labels=["ai:implementing"]),
+        ),
+        mock.patch(
+            "tick.process_control.get_process_start_time",
+            return_value=1000.0 if identity == "matched" else None,
+        ),
+        mock.patch(
+            "tick.process_control.terminate_process_group", return_value=True,
+        ) as terminate,
+        mock.patch(
+            "tick._execute_reconcile_actions", wraps=tick._execute_reconcile_actions,
+        ) as execute,
+    ):
+        ok = tick.harvest_implementers(wt_root=str(tmp_path))
+
+    assert ok is True
+    execute.assert_called_once()
+    assert execute.call_args.args[0] == [{
+        "action": "noop", "label": "", "kill": False,
+        "identity": identity, "pr_number": 42,
+    }]
+    assert terminate.called is (identity == "matched")
+    assert not wt_dir.exists()
+    archived = (
+        tmp_path / ".harvest-evidence" / "issue-42-implement-42" / "scratch"
+        / "recovery.txt"
+    )
+    assert archived.exists() is has_marker
+    assert attempts.read(42) == 2
+
+
 def test_reconcile_one_retains_custody_on_unknown_identity(
     tmp_path: Path,
 ) -> None:
