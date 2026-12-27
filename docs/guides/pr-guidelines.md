@@ -109,7 +109,7 @@ Use this section when creating GitHub issues manually or drafting issue breakdow
 
 Issue descriptions must include these sections:
 
-```md
+````md
 ## Summary
 - What needs to be built.
 
@@ -131,11 +131,25 @@ Issue descriptions must include these sections:
 - Planning, architecture, prior issues, or review notes.
 
 ## Done when
-- Acceptance criteria.
+- [ ] <Observable result and conditions for success>
+
+Replace the declaration with `Definition of done: n/a — <reason>` only
+when the change makes no runtime or workflow claim.
+
+```text
+Claim:      <what will be true>
+Entry:      <user or operator entry point and authoritative mode>
+Invariant:  <rule that must hold and who enforces it>
+Boundary:   <shared decision or operation affected>
+Controller: <required inputs, tools, policy and validator, or n/a if no engine>
+Acceptance: <source of the criteria above>
+Proof plan: <existing checks and missing evidence>
+Excluded:   <what this change leaves alone>
+```
 
 ## Out of scope
 - Explicit boundaries.
-```
+````
 
 ### Issue section intent
 
@@ -179,7 +193,11 @@ Point to the smallest relevant planning or architecture context. Do not require 
 
 #### Done when
 
-Define acceptance criteria that can be verified locally or in review.
+Keep verifiable criteria even for an exempt change. Include the
+[Phase A declaration](../../skills/definition-of-done/SKILL.md#phase-a--declare-the-contract-before-you-edit)
+or the [reason for exemption](../../skills/definition-of-done/SKILL.md#scope).
+Mark assumptions about the code for the implementer to check. Leave the
+checkout baseline to the implementer. Remove the template instructions.
 
 #### Out of scope
 

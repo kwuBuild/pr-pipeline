@@ -41,6 +41,10 @@ That line is the full alternative contract: one decision, made in the open, that
 a reviewer can check against the diff. If the answer is unclear, the change
 makes a claim. Run both phases.
 
+Check any exemption in the issue against the requested change. If it is
+incorrect, run both phases and record the correction in Phase A. A valid
+exemption still leaves the issue's acceptance criteria in force.
+
 This skill controls **whether you proved the claim**. It does not control **how
 you write the proof** — which composition root a test calls, what to assert. The
 repository owns that, in its `CLAUDE.md` or `AGENTS.md` or in a skill that it
@@ -56,6 +60,18 @@ that a successful guidance exercise proves a runtime enforcement mechanism.
 
 Do Phase A after you understand the task and before the first edit. It is the
 only cheap moment to find a scope error.
+
+Start with the declaration in the issue's `## Done when` section. Carry it
+into the working file below. Check each line against the request and the
+code. For each correction, record the original assumption, what replaces
+it and the evidence for the change. Derive missing fields from the request
+and project guidance. Derive all fields this way if there is no declaration
+or no issue. Use one working declaration and record the actual checkout
+baseline yourself.
+
+Preserve the agreed outcome. If the work requires a different outcome, stop
+for an owner decision. When preparing the PR body, summarize corrections and
+their reasons once under `## Why this approach`. Keep the Phase B block intact.
 
 1. **Production entry point and mode.** Name the entry point that a user or an
    operator reaches: the HTTP route, the worker loop, the command, or the

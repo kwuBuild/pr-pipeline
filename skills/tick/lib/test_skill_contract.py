@@ -1952,6 +1952,18 @@ def test_no_shipped_surface_names_the_incubation_checkout() -> None:
     )
 
 
+def test_issue_declaration_matches_phase_a_without_a_checkout_baseline() -> None:
+    """The planner supplies the contract. Only the implementer knows the baseline."""
+    template = GUIDELINES.read_text().split("### Issue body template", 1)[1]
+    done = template.split("## Done when", 1)[1].split("## Out of scope", 1)[0]
+    phase_a = DONE_SKILL.read_text().split("## Phase A", 1)[1].split("## Phase B", 1)[0]
+    declaration = phase_a.split("Baseline status:", 1)[1].split("```", 1)[0]
+    fields = re.findall(r"^([A-Za-z ]+):", declaration, re.MULTILINE)
+    assert "Acceptance" in fields and "Proof plan" in fields
+    assert re.findall(r"^([A-Za-z ]+):", done, re.MULTILINE) == fields
+    assert "Definition of done: n/a" in done
+
+
 def test_definition_of_done_cites_no_work_item_number() -> None:
     """``definition-of-done`` must describe its evidence, not reference it.
 
