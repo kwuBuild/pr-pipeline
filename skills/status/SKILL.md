@@ -5,6 +5,15 @@ description: Show a read-only PR-pipeline dashboard — in-flight review/fix eng
 
 # PR Pipeline Status
 
+**In Codex**, use the absolute path Codex supplied for this skill. Remove
+`/skills/status/SKILL.md` to get the install root. Replace every literal
+`${CLAUDE_PLUGIN_ROOT}` below with that root and shell-quote the resulting
+script path. For launcher commands set `PR_PIPELINE_HOME` to the same root
+on each invocation. Never infer the install from the target checkout.
+Treat `/pr-pipeline:<name>` as the installed `pr-pipeline:<name>` skill.
+Use Codex's own permission controls for process, filesystem and network
+access. Claude Bash options apply only in Claude Code.
+
 Read-only dashboard for the PR pipeline driven by the `pr-pipeline:tick` skill. It
 makes **no writes** — it never edits labels, dispatches engines, or touches markers —
 so it is safe to run at any time, including in a `watch` pane while a tick or
@@ -40,7 +49,7 @@ It reads only the state sources the pipeline externalizes:
 ## Run
 
 Run with the **target repository** as the working directory: the dashboard reads
-pipeline *state* from there, while `${CLAUDE_PLUGIN_ROOT}` — already resolved to
+pipeline *state* from there, while `${CLAUDE_PLUGIN_ROOT}` — resolved by Claude Code to
 the absolute path of this pipeline's install — is where its *code* lives.
 
 ```bash

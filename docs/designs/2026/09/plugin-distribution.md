@@ -1,7 +1,7 @@
 # Plugin Distribution Design
 
 Design for turning `pr-pipeline` from a repository that operates on itself into a
-Claude Code plugin that one operator installs once and points at many
+plugin for Claude Code and Codex that one operator installs once and points at many
 repositories they do not own.
 
 This design defines the target experience, trust boundaries and publication
@@ -14,7 +14,8 @@ and [hardening](https://github.com/kwuBuild/pr-pipeline/issues/149) on GitHub.
 
 The starting point was a Git clone with install-relative configuration and self-hosted assumptions.
 
-The target is an ordinary plugin install:
+Both hosts share the [installation and setup flow](../../../../README.md#quick-start).
+The original Claude Code example follows.
 
 ```
 /plugin marketplace add kwuBuild/pr-pipeline
@@ -649,6 +650,14 @@ is nobody to answer, so unattended operation skips that repository with a
 
 ### Manifests
 
+Codex and Claude Code must load the same `skills/` tree from the same commit.
+Use the same plugin and marketplace names to preserve existing installations
+when Codex switches from Claude compatibility discovery to its own catalog.
+
+- Codex reads the portable `plugin.json` at the repository root and discovers
+  `skills/` there. Its catalog at `.agents/plugins/marketplace.json` selects
+  that root with the local source path `./`.
+
 - `.claude-plugin/plugin.json` at the repository root, with `"skills": "./skills"`.
 - `.claude-plugin/marketplace.json` at the repository root, plugin
   `source: "./"` — the repository is its own marketplace, so
@@ -671,7 +680,16 @@ as `_gstack-command`. The directory wins, so the rename was load-bearing rather
 than cosmetic. `test_each_published_skill_is_invoked_by_its_directory_name`
 keeps the two equal so the ordering stops mattering.
 
-### `$PR_PIPELINE_HOME` → `${CLAUDE_PLUGIN_ROOT}`
+### Install path by host
+
+Codex gives the agent the absolute path of each loaded skill. The agent
+derives the install root from that path and substitutes it into the shared
+commands. The agent supplies the same root as `PR_PIPELINE_HOME` for launcher
+calls. This keeps operator commands independent of the target checkout and
+avoids guessing which cached version is enabled. After an upgrade, refresh
+the terminal override from the newly loaded skill.
+
+#### Claude Code discovery
 
 An operator cannot know the cache path to export, so the commands a skill tells
 an agent to run move to `${CLAUDE_PLUGIN_ROOT}`. `PR_PIPELINE_HOME` is retained
@@ -929,9 +947,8 @@ plugin code is the code that runs**. A marketplace refresh completing is not
 evidence of either, and refreshing the marketplace is a different operation from
 updating the installed plugin, so the procedure is explicit:
 
-1. Bump the version in `.claude-plugin/plugin.json`. That field, with the
-   marketplace metadata, is the update key — a standalone `VERSION` file is a
-   human-readable mirror and must be generated from it, never the source.
+1. Bump both manifests together. Follow the [release process](../../../guides/release-process.md#how-an-update-reaches-users)
+   for each host. Steps 2–4 below describe Claude Code.
 2. `/plugin marketplace update <marketplace>` to refresh the catalog.
 3. `/plugin update pr-pipeline` — the qualified update of the installed plugin.
 4. Start a **fresh session**. A session already running holds a stale
@@ -945,7 +962,7 @@ still the old cache entry, the marker says so.
 ## 11. Distribution
 
 - Root `README.md` leading with the install commands and the setup step.
-- `CHANGELOG.md` tied by contract tests to the sole version field in `plugin.json`.
+- `CHANGELOG.md` tied by contract tests to the shared release version in both manifests.
 - A CI job validating the plugin manifests, so a malformed `plugin.json` fails
   here rather than on an adopter's machine.
 

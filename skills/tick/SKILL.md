@@ -5,7 +5,7 @@ description: Run one PR-pipeline tick: harvest finished implementer, reviewer, a
 
 # PR Pipeline Tick
 
-Run from the **target repo** root; `${CLAUDE_PLUGIN_ROOT}` is this pipeline's install path, already resolved below (code from the install, state from the target). Running from a development checkout instead, substitute the checkout path — see README "Where the pipeline lives".
+Run from the **target repo** root. Claude Code expands `${CLAUDE_PLUGIN_ROOT}` below. In Codex, strip `/skills/tick/SKILL.md` from this skill's absolute path, substitute that root for the placeholder, quote script paths and set `PR_PIPELINE_HOME` to that root for launcher calls. Use Codex permissions and installed `pr-pipeline:<name>` skills. For development substitute the pipeline checkout path. See README "Where the pipeline lives".
 
 Labels are the source of truth; each tick runs HARVEST before DISPATCH. Usage and observability: `README.md`; debugging, invariants, recovery: `DEBUG.md`. Before the first tick on each target, run `/pr-pipeline:setup` for it: setup confirms the operator login, provisions the label vocabulary, probes the engine route, and writes the repository's `[repos."owner/name"]` section.
 

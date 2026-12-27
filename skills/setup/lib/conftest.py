@@ -35,6 +35,7 @@ def isolate_operator_state(
     home = tmp_path_factory.mktemp("operator-home")
     claude_home = home / ".claude"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
     monkeypatch.setenv(
         "PR_PIPELINE_CONFIG", str(claude_home / "pr-pipeline" / "config.toml"),

@@ -5,12 +5,21 @@ description: Point pr-pipeline at a GitHub repository - confirm the operator log
 
 # PR Pipeline Setup
 
+**In Codex**, use the absolute path Codex supplied for this skill. Remove
+`/skills/setup/SKILL.md` to get the install root. Replace every literal
+`${CLAUDE_PLUGIN_ROOT}` below with that root and shell-quote the resulting
+script path. For launcher commands set `PR_PIPELINE_HOME` to the same root
+on each invocation. Never infer the install from the target checkout.
+Treat `/pr-pipeline:<name>` as the installed `pr-pipeline:<name>` skill.
+Use Codex's own permission controls for process, filesystem and network
+access. Claude Bash options apply only in Claude Code.
+
 Setup turns an installed plugin into a pipeline pointed at named repositories.
 It is the only writer of `~/.claude/pr-pipeline/config.toml`
 (`$CLAUDE_CONFIG_DIR/pr-pipeline/config.toml` when that is set). It reads each
 target through the GitHub API and never writes into a target repository.
 
-Run every command below as written; `${CLAUDE_PLUGIN_ROOT}` is already
+In Claude Code, `${CLAUDE_PLUGIN_ROOT}` is already
 resolved. From a development checkout, substitute the checkout path. Each
 subcommand prints one JSON object on stdout.
 
@@ -31,10 +40,13 @@ not work around it.
 
 ## Procedure
 
-1. **Host prerequisites.** Run `setup.sh prereqs`, adding
-   `--impl-engine claude-ds` if the tick will run that engine. Report every
+1. **Host prerequisites.** Run `setup.sh prereqs`, passing the
+   requested `--impl-engine` and `--fix-engine` when known. The default is
+   Claude with a matching fixer. For Codex-only use, pass `--impl-engine codex
+   --fix-engine codex` here and to the probe. Recheck prerequisites if the
+   selected routes change after inspection. Report every
    missing tool: `gh`, `git`, `codex` (the reviewer), `jq` (the dashboard and
-   launcher), `claude` (implementers and the probe). Report `route_problem` if
+   launcher), `claude` (only for Claude-family writers). Report `route_problem` if
    present. If `codex_problem` is present, show the
    [repair instructions](../tick/DEBUG.md#startup-failure-diagnostics) and stop.
    Rerun prerequisites after repair. For other gaps, continue once the operator
@@ -74,10 +86,10 @@ not work around it.
       allows arguments. A grant permits a command. It is not evidence that
       verification ran. The operator confirms or edits the list, which may be
       empty.
-   4. Probe the route with exactly the confirmed grants. Run it with Bash
-      `dangerouslyDisableSandbox: true`, like the tick: engines launched by the
-      tick run outside the session sandbox, so a sandboxed probe would measure a
-      different environment. Tell the operator to expect two paid calls per
+   4. Probe the route with exactly the confirmed grants. Use the same
+      permissions as the tick so the probe measures the dispatch environment.
+      In Claude Code use Bash `dangerouslyDisableSandbox: true`.
+      Tell the operator to expect two paid calls per
       distinct Claude route or one per Codex write stage. If either writer
       uses Codex, setup checks its version before the first paid call.
       ```bash
@@ -146,7 +158,8 @@ not work around it.
       the grants. Deadlines, stall limits, the round limit and
       cadence keep their shipped defaults unless the operator edits them (tick
       README "Deadlines, stall limits, routing and cadence").
-5. **Deny rules.** Run `setup.sh deny-rules` and show the rules. Under `auto`
+5. **Deny rules.** Skip this step if all configured writers use Codex.
+   These rules apply only to Claude. Run `setup.sh deny-rules` and show the rules. Under `auto`
    the engine allowlist is not a ceiling, so force-push, remote-branch
    deletion, forced refspecs, and mirror/prune pushes can reach the
    classifier. The rules go into the operator's Claude user settings, so they
@@ -156,6 +169,9 @@ not work around it.
    the rules only on an explicit yes: `setup.sh deny-rules --install`.
 6. **Launcher.** Run `bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/install-launcher.sh`.
    It installs `~/.claude/pr-pipeline/bin/pr-pipeline` for shell use.
+   In Codex, give the operator a shell-quoted `export PR_PIPELINE_HOME=...`
+   with this install root. Refresh it after plugin updates. Without the
+   override the launcher looks for the Claude plugin.
 7. **Report** for each repository: login, default branch, labels created and
    unknown `ai:` labels, grants, route and probe outcome, recorded
    `permission_mode`. Also report the deny-rule decision and the launcher path.
