@@ -1313,11 +1313,12 @@ def test_dispatch_one_fixer_sends_and_logs_the_effort(
 
 
 def test_dispatch_one_reviewer_escalates_on_base_fetch_failure(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_dispatch_one_reviewer must fail closed when base-ref fetch fails."""
     from tick import _dispatch_one_reviewer  # type: ignore[import-untyped]
 
+    monkeypatch.setattr("tick.gh_json", reviewer_gh_json({"title": "PR", "body": ""}))
     wt_root = tmp_path / "worktrees"
     wt_root.mkdir()
     repo_root = tmp_path / "repo"
@@ -1545,7 +1546,9 @@ def test_dispatch_one_fixer_escalates_on_worktree_creation_failure(
             raise subprocess.CalledProcessError(1, ["git", "worktree", "add"])
         raise AssertionError(f"unexpected git call: {args!r}")
 
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
+    with mock.patch("tick.WT_ROOT", str(wt_root)), mock.patch(
+        "tick._pr_workflow", return_value=("OPEN", ["ai:needs-human-decision"]),
+    ):
         with mock.patch("tick.git") as git_mock:
             git_mock.side_effect = git_side_effect
             with mock.patch("tick.gh_text") as gh_text_mock:
@@ -2515,7 +2518,9 @@ def test_dispatch_one_reviewer_escalates_when_pr_touches_review_policy(
             args=["gh", *args], returncode=0, stdout="",
         )
 
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
+    with mock.patch("tick.WT_ROOT", str(wt_root)), mock.patch(
+        "tick._pr_workflow", return_value=("OPEN", ["ai:needs-human-decision"]),
+    ):
         with mock.patch("tick.git") as git_mock:
             git_mock.return_value = str(repo_root)
             with mock.patch("tick.gh_text") as gh_text_mock, mock.patch(
@@ -4188,7 +4193,7 @@ def test_fixer_dispatch_uses_bounded_unattended_flags(
 
 
 def test_fixer_dispatch_rejects_unsafe_head_ref(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A head ref that fails refspec validation must escalate, never launch.
 
@@ -4196,6 +4201,7 @@ def test_fixer_dispatch_rejects_unsafe_head_ref(
     """
     from tick import _dispatch_one_fixer  # type: ignore[import-untyped]
 
+    monkeypatch.setattr("tick.gh_json", fixer_gh_json())
     wt_root = tmp_path / "worktrees"
     wt_root.mkdir()
     repo_root = tmp_path / "repo"
@@ -4887,7 +4893,9 @@ def test_dispatch_one_fixer_escalates_when_the_install_lacks_a_bound_skill(
             Path(args[-2]).mkdir(parents=True, exist_ok=True)
         return str(repo_root)
 
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
+    with mock.patch("tick.WT_ROOT", str(wt_root)), mock.patch(
+        "tick._pr_workflow", return_value=("OPEN", ["ai:needs-human-decision"]),
+    ):
         with mock.patch("pipeline.INSTALL_SKILLS_ROOT", empty_install):
             with mock.patch("tick.git", side_effect=worktree):
                 with mock.patch("tick.gh_text") as gh_text_mock:
@@ -6171,6 +6179,7 @@ def test_dispatch_one_implementer_skips_when_launching_marker_exists(
     assert marker_path.is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_dispatch_one_fixer_escalates_when_unparseable_marker_exists(
     tmp_path: Path,
 ) -> None:
@@ -6205,7 +6214,7 @@ def test_dispatch_one_fixer_escalates_when_unparseable_marker_exists(
         ("fix", "pr", "ai:changes-requested"),
     ],
 )
-@pytest.mark.usefixtures("ready_issue")
+@pytest.mark.usefixtures("ready_issue", "complete_pr_history")
 def test_dispatch_candidates_escalate_ambiguous_marker_before_admission(
     tmp_path: Path,
     stage: str,
@@ -6326,6 +6335,7 @@ def test_dispatch_one_implementer_clears_dead_marker_and_proceeds(
     assert "dispatch_id" in marker, "fresh marker must replace the dead one"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_dispatch_one_fixer_escalates_when_mismatched_identity(
     tmp_path: Path,
 ) -> None:

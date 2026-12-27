@@ -54,6 +54,40 @@ print(json.dumps({"result": "Offline fixer fixture\\nNEEDS_HUMAN_DECISION"}))
     yield root, env
 
 
+@pytest.mark.parametrize("damage", [
+    pytest.param("lookup", marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")),
+    "bad-encoding",
+])
+def test_review_does_not_spend_a_slot_when_another_worker_is_unreadable(report_repo, report, damage):
+    from test_smoke_loop import tick_log_text
+
+    root, env = report_repo
+    (root / "label").write_text("ai:implemented")
+    install_reviewer_shim(root, env, report)
+    other = root / ".claude/worktrees/pr-8"
+    other.mkdir(parents=True)
+    marker = other / "dispatch.json"
+    payload = b"{}" if damage == "lookup" else b"\xff"
+    marker.write_bytes(payload)
+    mode = other.stat().st_mode
+    try:
+        if damage == "lookup":
+            other.chmod(0)
+            with pytest.raises(PermissionError):
+                marker.stat()
+        result = run_report_tick(root, env)
+    finally:
+        other.chmod(mode)
+
+    assert marker.read_bytes() == payload
+    assert (root / "label").read_text() == "ai:implemented"
+    assert not (other.parent / "pr-7/dispatch.json").exists()
+    assert not (root / "reviewer-argv.json").exists()
+    assert "admission_error" in tick_log_text(root)
+    assert "in_flight=unknown" in result.stdout + result.stderr
+    assert "stall scan failed" not in result.stderr
+
+
 def test_new_report_is_valid_and_retains_free_form_evidence(report):
     assert pipeline.validate_review(report, report_protocol_version=2) == "changes_requested"
     result = harvest(report)

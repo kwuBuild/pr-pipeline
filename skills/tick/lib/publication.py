@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pipeline
+from status_evidence import regular_opener
 
 
 def directory(root: str) -> Path:
@@ -24,7 +25,8 @@ def binding(marker: dict) -> dict:
 
 def read(path: Path, *, missing: object = None) -> object:
     try:
-        return pipeline.review_reports.loads(path.read_text())
+        with open(path, encoding="utf-8", opener=regular_opener) as stream:
+            return pipeline.review_reports.loads(stream.read())
     except FileNotFoundError:
         return missing
     except (ValueError, RecursionError):
@@ -154,10 +156,11 @@ class ConfirmationPending(Exception):
         self.candidate = publisher.state["candidate"]
 
 
-def fixer_custody(labels: set[str] | list[str]) -> bool:
-    """A fixer can still own either side of pickup or a partial handoff."""
+def fixer_custody(labels: set[str] | list[str], *, allow_handoff: bool) -> bool:
+    """Only a fixer finishing publication can share the reviewer pickup."""
     owned = {pipeline.LABEL_FIXING, pipeline.LABEL_CHANGES_REQUESTED}
-    return bool(owned.intersection(labels)) and set(labels) <= owned | {pipeline.LABEL_REVISED}
+    allowed = owned | {pipeline.LABEL_REVISED} if allow_handoff else owned
+    return bool(owned.intersection(labels)) and set(labels) <= allowed
 
 
 class Publisher:
@@ -266,7 +269,7 @@ class Publisher:
     def _pr_identity(self, number: int, *, with_body: bool = False) -> tuple[dict, set[str]]:
         fields = ",number,headRefName,headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner"
         item, labels = self._open("pr", number, fields + (",body" if with_body else ""))
-        if not self.create and not fixer_custody(labels):
+        if not self.create and not fixer_custody(labels, allow_handoff=True):
             raise Held("The fixer no longer owns this PR.")
         owner, repo = item.get("headRepositoryOwner"), item.get("headRepository")
         if (type(item.get("number")) is not int or item["number"] != number

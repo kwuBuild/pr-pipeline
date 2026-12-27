@@ -237,7 +237,9 @@ def test_refused_fixer_keeps_its_approved_input_for_a_later_start(comment_cli):
     assert second.returncode == 0, second.stderr
     marker = json.loads((root / ".claude/worktrees/pr-12/dispatch.json").read_text())
     assert marker["approved_input_sha256"] == hashlib.sha256(b"id:source-1").hexdigest()
-    assert json.loads(receipt.read_text()) == ["id:source-1"]
+    assert json.loads(receipt.read_text()) == ["through:id:source-1"]
+    assert tick._approved_input_reservations(12, wt_root=str(receipt.parent.parent)) == {
+        marker["approved_input_sha256"]}
 
 
 def test_answered_hold_with_a_foreign_pickup_label_keeps_the_hold(comment_cli):

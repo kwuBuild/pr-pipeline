@@ -35,6 +35,7 @@ def terminal_watch(tmp_path):
     tick._IMPLEMENTER_CONFIG, tick._REVIEWER_CONFIG, tick._FIXER_CONFIG,
 ], ids=["implement", "review", "fix"])
 @pytest.mark.parametrize("failure", ["command", "malformed"])
+@pytest.mark.usefixtures("complete_pr_history")
 def test_unconfirmed_escalation_notifies_before_a_landed_hold(terminal_watch, config, failure):
     """A confirmation failure must be visible before the next tick sees a hold."""
     repo, env, command, cursor = terminal_watch
@@ -63,7 +64,10 @@ def test_unconfirmed_escalation_notifies_before_a_landed_hold(terminal_watch, co
             if failure == "command":
                 raise subprocess.CalledProcessError(1, ["gh", *args])
             return {"labels": None}
-        return {"labels": [{"name": label} for label in labels]}
+        result = {"labels": [{"name": label} for label in labels]}
+        if args[-1] == "state,labels":
+            result["state"] = "OPEN"
+        return result
 
     def edit(*args):
         nonlocal confirmation_pending

@@ -37,6 +37,37 @@ bands to avoid the 300-second prompt-cache boundary.
 | Quiescent: no supervisable engines or actionable work | ~1800s heartbeat |
 | Full queue quiescent for N consecutive heartbeats | stop + notify developer |
 
+A [comment history conflict](../../skills/tick/README.md#reconcile-an-edited-pr-comment)
+settles the affected PR for this tick without moving a label. A retained
+launch lease still counts against admission. Without a process to supervise,
+it contributes no deadline or active poll during the conflict. A failed read
+keeps cadence warm. The dashboard's saved notice never decides eligibility.
+
+### Conflicting PR workflow labels
+
+A local dispatch may still own its pickup or in-flight label when a different
+stage claims the same PR. For example, an interrupted review can have both
+`ai:reviewing` and `ai:fixing`. If both claims persist, the controller retains
+the dispatch, attempts and any saved decision. It reports
+[`workflow_conflict`](../../skills/status/EVENTS.md#attention-recovery).
+It checks the PR and dispatch again before treating the conflict as stable.
+A changed or unreadable observation needs another tick.
+
+A pickup label can also identify the competing claim. A stale or interrupted
+review cannot have started a handoff to `ai:changes-requested`. A completed
+review can still enter harvest for validation. Only a completed fixer can
+enter publication checks with `ai:revised` beside `ai:fixing` or
+`ai:changes-requested`. A launch reservation, an interrupted dispatch or
+a pending escalation must preserve the reviewer pickup. The controller
+checks again before the label edit.
+
+The conflict blocks only that PR. A verified runaway still needs termination.
+A live group still needs supervision. Once no worker remains, the confirmed
+conflict settles that item for this tick. A retained launch lease still
+counts against the admission cap. Other work can use any remaining slots.
+A failed label mutation or an unreadable admission scan can still block all
+new launches. The next tick checks the live records again.
+
 The values above are the shipped defaults. Operators tune them per repository
 (`loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`,
 `loop_quiescent_stop_after`); the resolver refuses a configured wake of exactly
@@ -114,10 +145,17 @@ Admission counts **local dispatch markers only** — those classified `live`,
 `(kind, number, stage label)`. An authoritative `ai:` in-flight label is shared
 workflow state, not a pipeline lease: `ai:implementing` is also the documented
 manual pickup label, so counting it let stale hand-set labels starve dispatch
-permanently. The cap bounds the engines *this* machine launched
-and can still see; a corrupt or unreadable marker still aborts dispatch for the
-tick. Kind and stage are load-bearing: issue `#42` and PR `#42` are different
-processes, as are accidentally overlapping review and fix dispatches for one PR.
+permanently. The cap bounds the engines *this* machine launched and can still
+see. Issue `#42` and PR `#42` are different processes, as are overlapping review
+and fix dispatches for one PR.
+
+A missing dispatch marker leaves the slot free. If the controller cannot
+inspect a candidate worktree or its marker, it blocks new launches and reports
+unknown occupancy. A corrupt marker or a non-file at the marker path has the
+same effect. Recovery opens the marker without waiting for a pipe writer and
+checks the file type on the open descriptor. A path can change after the first
+check. HARVEST retains uncertain custody and continues with other worktrees.
+Admission checks the paths again on the next scan.
 
 The cost of dropping the union is the cross-machine sum: another host's engine
 no longer consumes this host's budget. Per-item exclusion is unaffected, because
@@ -232,10 +270,10 @@ pr:ai:reviewing
     ──[ai:reviewing with missing/corrupt marker]──▶ pr:ai:reviewing   (retained; no proof of custody)
 
 pr:ai:changes-requested
-    ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: latest operator review, or a newer approved comment/submitted review)
+    ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: newest pending approved input, otherwise latest operator review)
 
 pr:ai:needs-human-decision   (no other ai: label except ai:changes-requested, no local marker)
-    ──[unused approved input newer than the last pipeline action, below round cap]──▶ pr:ai:changes-requested   (resume)
+    ──[unused approved input still pending, below round cap]──▶ pr:ai:changes-requested   (resume)
 
 pr:ai:fixing
     ──[harvest: FIXES_PUSHED, publication verified]──▶ pr:ai:revised
@@ -275,7 +313,8 @@ dispatch marker}` and folds the current label into a single tested decision
   leaves multiple `ai:` labels, reconciliation derives custody from the marker's
   in-flight/pre-label pair rather than GitHub's label ordering — for all three
   stages (implement, review, fix), since every stage's harvest converges labels
-  the same way. Harvest converges in one `gh edit` mutation (add the target,
+  the same way. [Competing stage claims](#conflicting-pr-workflow-labels)
+  prevent convergence. Harvest otherwise uses one `gh edit` mutation (add the target,
   remove every other pipeline label) and verifies the exact remote set before
   deleting scratch; a failed mutation, a verified mismatch, or an unreadable
   confirmation read (logged unverified) all retain the marker for an idempotent
@@ -374,7 +413,12 @@ the case that makes this explicit: a failed post there discards the prepared
 archive and burns a durable attempt, so repeated failure terminates at the
 attempt cap instead of retrying the post forever behind a pinned admission slot.
 
-The held completion is bounded by the hold instead of by a counter. It burns no
+For PRs, the [comment history check](../../skills/tick/README.md#reconcile-an-edited-pr-comment)
+precedes setup escalations, failure recovery, held completion publication and
+release. A refusal retains only the affected dispatch. The controller can
+still terminate an overdue engine after it
+[records the timeout](data-flow.md#reviewer-dispatch-marker-lifecycle) and
+verifies the dispatch and process identity. The held completion burns no
 attempt, so a post that never lands keeps its retained marker — and therefore
 its admission slot — indefinitely, with the in-flight label alongside it costing
 nothing. That is sound only because the item is already awaiting a human
@@ -539,6 +583,25 @@ held-completion publication, whose text says a workflow hold was observed while
 the engine was running — false on both halves. Silence is why this transition
 needs the record, not a reason it can go without one.
 
+### Resuming a saved PR decision
+
+Before resuming, the tick validates the original PR number, stage and
+dispatch ID from one marker. It retains the full marker, worktree identity
+and saved decision for the duration of the retry. It checks them against
+the live files after reading comment history, before publication and before
+retiring the worktree. A new dispatch retains its own files and attempts.
+A missing or invalid marker cannot authorize pickup to replace a pending
+decision in that worktree.
+
+The tick reads the PR state and workflow labels together. It checks both
+again after history verification and after preparing the evidence. A change
+during the retry defers further action. A later tick can finish local cleanup
+after a stable transfer or closure. It does not publish an old decision on a
+closed PR. If a hold remains beside the original in-flight label, the tick
+can still release just that label. Conflicting active stages without a hold
+require reconciliation. A receipt can suppress a duplicate comment but
+cannot authorize a label edit.
+
 The record is controller state that drives a remote mutation, so it is read
 back through a closed, kind-specific validator rather than field by field: one
 snapshot, every field required and bounded to its own set (a second read of the
@@ -694,9 +757,10 @@ resolves the originating review by that fingerprint from the same comment
 snapshot, and checks its current [eligibility](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
 It supplies both complete bodies inline or by file for independent evaluation.
 The reviewer checks every original finding against the current code, including
-those omitted by the fixer. For new reports and legacy no-change rounds, a
-missing fingerprint or a deleted, edited or ineligible original retains the PR
-for retry. Dispatch skips launch and leaves the label unchanged.
+those omitted by the fixer. For new reports and legacy no-change rounds,
+an unverifiable original stops dispatch and leaves the label unchanged.
+The [recovery notice](../../skills/tick/README.md#reconcile-an-edited-pr-comment)
+links to the fix even if it pinned only the text.
 The fingerprint binds the content. The controller checks authorship separately.
 On `ai:revised`, `publication.matches_fixer_handoff` checks the trusted
 report against the surviving dispatch record before launch. A deleted

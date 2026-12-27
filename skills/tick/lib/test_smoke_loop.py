@@ -1637,10 +1637,11 @@ elif a[:2] == ["api", "graphql"]:
     query = " ".join(values["query"].split())
     payload = json.loads((root / "context.json").read_text()) if (root / "context.json").exists() else {
         "pr": item, "issues": {"example/loop#7": {"body": "Original issue"}}}
-    # Other CLI suites use this shim without the loop guard. They can supply
-    # linked issues from other repositories, but the PR is always the same.
+    # The guarded suite always reads PR 7. A mixed queue can bind this
+    # discussion to its own PR alongside issue 7.
     if "--slurp" in a or "pullRequest(number:" in query:
-        assert (values["owner"], values["name"], values["number"]) == ("example", "loop", str(item["number"]))
+        target = payload.get("pr_number", item["number"])
+        assert (values["owner"], values["name"], values["number"]) == ("example", "loop", str(target))
     def attributed(record, identity):
         if record == "read-failure":
             sys.exit(1)
@@ -1690,6 +1691,9 @@ elif a[:2] == ["api", "graphql"]:
             fields = ("closingIssuesReferences", "reviewThreads", "reviews", "comments")
         elif " on Issue " in query:
             assert identity in {"ISSUE:" + key for key in payload["issues"]}
+        elif " on IssueComment " in query:
+            assert any(note["id"] == identity for page in pr_pages["comments"] for note in page)
+            fields = ("userContentEdits",)
         else:
             assert " on PullRequestReviewThread " in query
             threads = discussion.get("PR", {}).get("reviewThreads", [])
@@ -1707,6 +1711,8 @@ elif a[:2] == ["api", "graphql"]:
         result = {"data": {"node": {field: {"nodes": nodes,
             "totalCount": sum(len(p) for p in pages if isinstance(p, list)), "pageInfo": {
             "hasNextPage": index + 1 < len(pages), "endCursor": str(index + 1)}}}}}
+elif a[0] == "api" and any("/issues?state=open" in arg for arg in a):
+    result = [[]]
 elif a[0] == "api" and "/labels?" in a[1]:
     result = [[{"name": name} for name in json.loads(os.environ["LOOP_TEST_LABELS"])]]
 elif a[:2] in (["issue", "list"], ["pr", "list"]):
