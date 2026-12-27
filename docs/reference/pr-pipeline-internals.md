@@ -1174,6 +1174,57 @@ the open Goal again and can reuse a post or edit that landed before the
 process stopped. This requires the same GitHub account and a visible marker.
 A change between the last read and a write can still race that write.
 
+## Offline loop test boundary
+
+The [loop smoke tests](../../skills/tick/lib/test_smoke_loop.py) start the
+production controller in a separate Git repository. The tick resolves the main
+checkout before it reads markers, so a temporary subdirectory of an existing
+checkout would share that checkout's state. The fixture supplies its own home,
+operator configuration and local refs. Executables first on `PATH` intercept
+GitHub requests, remote fetches, engine calls and notifications. Git still
+creates real worktrees. Only the fixture records label edits and comments.
+The [guard](../../skills/tick/lib/smoke/guard.py) checks issue and PR list
+and view arguments. The GitHub shim returns only the requested fields, so
+an omitted field cannot supply evidence for a stop decision. The guard also
+checks the GraphQL query, flags and target for history, discussion, issue
+queues and label pickup. In `example/loop`, the guard expects PR 7 for PR
+history and pickup. For issue pickup it expects issue 7 unless the fixture
+selects a specific issue in `target-items.json`. This lets a loop follow issue 8
+to PR 9 while an unrelated engine holds PR 7. The issue pickup response
+contains only open closing PRs and only their requested fields.
+The two issue queues expose different fields. The available
+queue returns number, title and author. The Goal scan also needs labels and
+child membership. Each PR history response contains only the requested
+`comments` or `reviews` connection. A wrong target fails the test even if
+the controller handles the failed read and continues.
+
+The guarded writer fixtures check the command before they emit any engine
+events. The guard checks the required options, optional model and paired
+arguments independently of the command builders. Claude gets the fixture's
+tool grants and, when loaded, the installed plugin and its stage skills. Only
+the Claude fixer gets the report schema. Settings can be an inline JSON
+object or a file in the fixture. The Codex writer uses its approval preset,
+a final stdin argument and an optional effort setting. An extra sandbox
+option, duplicate flag or unknown argument fails the call.
+
+The tick owns the mutex, watcher, process groups, cadence and harvest.
+Only the timer fallback case wraps the finished-engine scan in the child
+process. The wrapper raises an exception after the first tick when the test
+creates a flag file. The child uses the controller's argument parser and
+`main` function. All other cases invoke the normal entry point.
+The [reviewer shim](../../skills/tick/lib/smoke/reviewer.py) writes to the
+temporary output path. [`engine_wrapper.run_engine`][engine_wrapper] validates
+the report and publishes the result and dispatch-bound completion atomically
+in sequence. Writer fixtures emit stream events and require process death for
+harvest. See the [run command and diagnostics](../../skills/tick/DEBUG.md#offline-loop-smoke-tests).
+
+[Issue #19](https://github.com/kwuBuild/pr-pipeline/issues/19) tracks release
+validation separately. Its L2 cycle uses stub engines against a scratch GitHub
+repository. The offline tests establish controller behavior only. Plugin
+installation, live GitHub behavior, operating system isolation and real engine
+permissions or skill reads require separate evidence, including L3 real-engine
+runs.
+
 ## Source references
 
 Cite the owning file and searchable symbol, not a source line number. These

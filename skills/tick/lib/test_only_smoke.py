@@ -26,7 +26,7 @@ import pytest
 
 from conftest import PICKUP_SHIM
 from test_review_reports import install_reviewer_shim, report, report_repo  # noqa: F401
-from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM
+from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM, group_gone
 from test_smoke_loop import cadence_lines, loop_repo, scope_item, wait_for, write_peer  # noqa: F401
 
 
@@ -279,6 +279,21 @@ def test_enqueue_refuses_other_running_modes(operator, args, reason):
         finally:
             loop.kill()
             (repo / "pause-startup").unlink()
+
+
+def test_engine_exit_wait_retries_inconclusive_group_probe(monkeypatch):
+    probes = []
+
+    def probe(group, sig):
+        probes.append((group, sig))
+        if len(probes) == 1:
+            raise PermissionError
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "waitpid", lambda *_: (0, 0))
+    monkeypatch.setattr(os, "kill", probe)
+    wait_for_engine_exit(12345)
+    assert probes == [(-12345, 0), (-12345, 0)]
 
 
 def test_full_tick_harvests_unlisted_engine_at_capacity_then_dispatches_listed(only_repo):
@@ -682,9 +697,7 @@ def wait_for_engine_exit(pid, timeout=60):
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
+        if group_gone(pid):
             return
         time.sleep(0.05)
     pytest.fail(f"engine {pid} did not exit")
