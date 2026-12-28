@@ -262,6 +262,16 @@ terminal control characters are removed.
 
 ### Attention recovery
 
+A `comment_history_refused` record with `details.conflict=true` emits
+`attention` with the comment link, reason and [recovery steps](../tick/README.md#reconcile-an-edited-pr-comment).
+For a reconcilable edit, the command includes the revision token. A missing
+fixer input links to its fix report. Transient history failures do not
+start an attention episode.
+
+A `workflow_conflict` record emits `attention` with the PR, competing labels
+and [recovery instructions](../tick/DEBUG.md#conflicting-pr-stages). The
+controller has retained the dispatch for inspection.
+
 The reader emits an unchanged failure once per episode. The item, stage,
 dispatch ID, source action and reason identify the failure. A new `launch`,
 a confirmed handoff, `terminal`, `requeued` or `held_result_published` ends

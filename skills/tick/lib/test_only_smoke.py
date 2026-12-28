@@ -353,6 +353,85 @@ def test_full_tick_harvests_unlisted_engine_at_capacity_then_dispatches_listed(o
                and entry["details"] == {"only": ["#5"], "scope": ["#5"]} for entry in entries)
 
 
+@pytest.mark.parametrize("stage", ["review", "fix"])
+def test_mixed_pr_lease_keeps_its_slot_without_blocking_another_issue(only_repo, stage):
+    import tick
+    from test_comment_trust import ordinary_marker
+
+    repo, env = only_repo
+    config = Path(env["PR_PIPELINE_CONFIG"])
+    config.write_text(config.read_text().replace("max_in_flight=1", "max_in_flight=2"))
+    conflict = ["ai:reviewing", "ai:fixing"]
+    write_items(repo, {"pr:12": conflict, "issue:5": ["ai:available"], "issue:6": ["ai:available"]})
+    root = repo / ".claude/worktrees"
+    path = root / "pr-12/dispatch.json"
+    path.parent.mkdir(parents=True)
+    owner = tick._REVIEWER_CONFIG if stage == "review" else tick._FIXER_CONFIG
+    marker = ordinary_marker(owner, env["LOOP_TEST_SHA"], lease=True)
+    path.write_text(json.dumps(marker))
+    attempts = tick.Attempts(str(root))
+    attempts.incr(12)
+    cursor = mark(repo, env)
+    result = run_tick(repo, env, "--only", "#5,#6")
+    try:
+        assert result.returncode == 0, result.stderr
+        assert items(repo)["pr:12"] == conflict
+        assert json.loads(path.read_text()) == marker and attempts.read(12) == 1
+        assert not [c for c in calls(repo) if c[1:3] in (["pr", "edit"], ["pr", "comment"])]
+        assert items(repo)["issue:5"] == ["ai:implementing"], result.stderr
+        assert items(repo)["issue:6"] == ["ai:available"]
+        assert (root / "issue-5/dispatch.json").exists()
+        assert "PR #12" in result.stderr and "conflicting workflow labels" in result.stderr
+        assert any(e["action"] == "workflow_conflict" and e["pr"] == 12 for e in log_entries(repo))
+        feed = subprocess.check_output(
+            ["bash", EVENTS_SH, "--milestones", "--cursor", cursor, "pr:12"],
+            cwd=repo, env=env, text=True, timeout=30)
+        assert "conflicting workflow labels" in feed and "resolve the labels" in feed
+        assert all(label in feed for label in conflict)
+        assert not (repo / "unexpected").exists()
+    finally:
+        (repo / "engine-exit").touch()
+        worker = root / "issue-5/dispatch.json"
+        if worker.exists():
+            wait_for_engine_exit(json.loads(worker.read_text())["pid"])
+
+
+@pytest.mark.parametrize("stage", ["review", "fix"])
+@pytest.mark.parametrize("record,scope", [
+    ("terminal", "#5"), ("terminal", "#5,pr:12"), ("lease", "#5"), ("lease", "#5,pr:12"),
+])
+def test_confirmed_pr_conflict_does_not_keep_a_settled_list_polling(only_repo, stage, record, scope):
+    import tick
+    from test_comment_trust import ordinary_marker, pending_terminal_decision
+
+    repo, env = only_repo
+    before = {"pr:12": ["ai:fixing", "ai:reviewing"], "issue:5": ["ai:ready-for-human"]}
+    write_items(repo, before)
+    root = repo / ".claude/worktrees"
+    root.mkdir(parents=True)
+    owner = tick._REVIEWER_CONFIG if stage == "review" else tick._FIXER_CONFIG
+    if record == "terminal":
+        wt, marker, intent, attempts = pending_terminal_decision(root, owner, "cap", env["LOOP_TEST_SHA"])
+        original = intent.read_bytes()
+    else:
+        wt = root / "pr-12"
+        wt.mkdir()
+        marker = ordinary_marker(owner, env["LOOP_TEST_SHA"], lease=True)
+        (wt / "dispatch.json").write_text(json.dumps(marker))
+    result = run_tick(repo, env, "--only", scope)
+    assert result.returncode == 0, result.stderr
+    assert items(repo) == before and not (repo / "unexpected").exists()
+    assert json.loads((wt / "dispatch.json").read_text()) == marker
+    if record == "terminal":
+        assert intent.read_bytes() == original and attempts.read(12) == 1
+    assert not [c for c in calls(repo) if c[1:3] in (["pr", "edit"], ["pr", "comment"])]
+    cadence, = [line for line in result.stderr.splitlines() if line.startswith("tick-cadence:")]
+    assert "stop=true" in cadence and "--only list settled" in cadence, result.stderr
+    assert "PR #12" in result.stderr and "conflicting workflow labels" in result.stderr
+    assert "comment history conflict" not in result.stderr
+    assert sum(e["action"] == "workflow_conflict" for e in log_entries(repo)) == 1
+
+
 def test_expansion_failure_harvests_but_starts_no_engine(only_repo):
     repo, env = only_repo
     write_items(repo, {"issue:3": ["ai:available"], "issue:5": ["ai:available"]})
@@ -382,6 +461,58 @@ def test_expansion_failure_harvests_but_starts_no_engine(only_repo):
     third = run_tick(repo, env, "--only", "#5")
     assert third.returncode == 0, third.stderr
     assert items(repo)["issue:5"] == ["ai:implementing"]
+
+
+def test_history_conflict_drains_mixed_list_and_reports_once(loop_repo):
+    repo, env = loop_repo
+    env["LOOP_TEST_STAGE"] = "implement"
+    (repo / "label").write_text("ai:available")
+    pr = dict(scope_item(8, "ai:revised"), baseRefName="main", headRefOid=env["LOOP_TEST_SHA"],
+              headRepository={"nameWithOwner": "example/loop"}, isCrossRepository=False)
+    (repo / "target-items.json").write_text(json.dumps({"pr:8": pr}))
+    url = "https://github.com/example/loop/pull/8#issuecomment-99"
+    note = dict(id="C", url=url, body="Edited", author={"login": "test-owner"},
+                createdAt="2026-01-01T00:00:00Z", updatedAt="2026-01-02T00:00:00Z",
+                editor={"login": "test-owner"}, lastEditedAt="2026-01-02T00:00:00Z",
+                includesCreatedEdit=True)
+    context = {"pr_number": 8, "pr": {"body": "PR", "closingIssuesReferences": []}, "issues": {},
+               "discussion": {"PR": {"comments": [[note]]}, "C": {"userContentEdits": [[]]}}}
+    path = repo / "context.json"
+    path.write_text(json.dumps(context))
+    cursor = mark(repo, env)
+    stderr = repo / "loop.stderr"
+    with stderr.open("w") as err:
+        proc = subprocess.Popen(["bash", TICK_SH, "--loop", "--only", "pr:8,#7"],
+                                cwd=repo, env=env, stdout=err, stderr=err)
+        try:
+            wait_for(lambda: cadence_lines(stderr) and (repo / "engine-started").exists(),
+                     proc, stderr, 90)
+            assert "stop=false" in cadence_lines(stderr)[0]
+            (repo / "engine-exit").touch()
+            wait_for(lambda: len(cadence_lines(stderr)) >= 2, proc, stderr, 90)
+            assert "stop=true" in cadence_lines(stderr)[-1], stderr.read_text()
+            assert proc.wait(timeout=20) == 0
+        finally:
+            (repo / "engine-exit").touch()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=20)
+    assert (repo / "label").read_text() == "ai:needs-human-decision"
+    assert not list((repo / ".claude/worktrees").glob("*/dispatch.json"))
+    watch = subprocess.check_output(["bash", EVENTS_SH, "--follow", "--milestones", "--cursor", cursor],
+                                    cwd=repo, env=env, text=True, timeout=30)
+    status = subprocess.check_output(["bash", Path(EVENTS_SH).with_name("status.sh")],
+                                     cwd=repo, env=env, text=True, timeout=30)
+    for output in (stderr.read_text(), watch, status):
+        assert output.count(url) == 1, output
+        assert "missing edit history" in output and "reconcile-comment pr:8" in output
+        assert "--original-file PATH" in output
+    # A previous conflict cannot turn a later GitHub failure into a stop.
+    context["discussion"]["C"]["userContentEdits"] = ["read-failure"]
+    path.write_text(json.dumps(context))
+    retry = run_tick(repo, env, "--only", "pr:8")
+    assert "stop=false" in retry.stderr and "state unknown" in retry.stderr
+    assert url not in retry.stderr
 
 
 def test_native_loop_stops_on_first_tick_when_listed_items_settle(only_repo):

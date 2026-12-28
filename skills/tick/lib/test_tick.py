@@ -4765,6 +4765,26 @@ def test_can_dispatch_now_ignores_in_flight_labels_this_tick_does_not_own() -> N
     assert result.in_flight_count == 0
 
 
+def test_dispatch_snapshot_rechecks_file_after_lookup(tmp_path, monkeypatch):
+    import tick
+
+    marker = tmp_path / "dispatch.json"
+    marker.write_text("{}")
+    original = Path.lstat
+
+    def replace_before_open(path):
+        result = original(path)
+        if path == marker:
+            path.unlink()
+            os.mkfifo(path)
+        return result
+
+    monkeypatch.setattr(Path, "lstat", replace_before_open)
+    with bounded_marker_read(), pytest.raises(OSError):
+        tick._pr_scratch_snapshot(str(tmp_path))
+    assert marker.is_fifo()
+
+
 def test_can_dispatch_now_fail_closed_on_corrupt_marker() -> None:
     """can_dispatch_now() returns admission_error on corrupt marker."""
     from tick import can_dispatch_now  # type: ignore[import-untyped]
@@ -5231,6 +5251,7 @@ def test_reconcile_engine_rejects_json_object_lines_from_wrong_jq(tmp_path: Path
 # --- Adversarial review: B1 — _execute_reconcile_actions with pr_number ---
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_relabels_when_pr_number_present() -> None:
     """_execute_reconcile_actions must call relabel when pr_number is set."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -5258,8 +5279,9 @@ def test_execute_reconcile_actions_relabels_when_pr_number_present() -> None:
 
 @pytest.mark.parametrize("result", [
     "confirmed", "edit failed", "read failed", "gh unavailable", "malformed",
-    "source remains", "target missing", "already at pickup",
+    "source remains", "target missing", "already at pickup", "pickup returned", "flight returned",
 ])
+@pytest.mark.usefixtures("complete_pr_history")
 def test_revert_confirmation_requires_an_observed_label_transition(tmp_path, result):
     import tick
 
@@ -5268,8 +5290,12 @@ def test_revert_confirmation_requires_an_observed_label_transition(tmp_path, res
     write_stale_review_marker(scratch, pr=42, dispatch_id="review-42")
     log = tick.TickLog.open(str(tmp_path / "logs"))
     attempts = tick.Attempts(str(tmp_path))
-    source = "ai:implemented" if result == "already at pickup" else "ai:reviewing"
-    before = {"labels": [{"name": source}]}
+    source = "ai:implemented" if result in ("already at pickup", "flight returned") else "ai:reviewing"
+    before = {"state": "OPEN", "labels": [{"name": source}]}
+    latest = {
+        "pickup returned": "ai:implemented", "flight returned": "ai:reviewing",
+    }.get(result, source)
+    current = {"state": "OPEN", "labels": [{"name": latest}]}
     failure = subprocess.CalledProcessError(1, "gh")
     after = {
         "read failed": failure,
@@ -5280,7 +5306,7 @@ def test_revert_confirmation_requires_an_observed_label_transition(tmp_path, res
     }.get(result, {"labels": [{"name": "ai:implemented"}]})
     with (
         mock.patch("tick.gh_text", return_value="OPEN"),
-        mock.patch("tick.gh_json", side_effect=[before, after]),
+        mock.patch("tick.gh_json", side_effect=[before, current, after]),
         mock.patch("tick.gh", side_effect=failure if result == "edit failed" else None) as edit,
     ):
         decision = tick._reconcile_one(
@@ -5295,7 +5321,7 @@ def test_revert_confirmation_requires_an_observed_label_transition(tmp_path, res
     assert ok == (result != "edit failed")  # Observation never gates dispatch.
     assert attempts.read(42) == (0 if result == "edit failed" else 1)
     confirmations = [e for e in log.tail() if e["action"] == "revert_confirmed"]
-    if result != "confirmed":
+    if result not in ("confirmed", "flight returned"):
         assert not confirmations
         return
     [record] = confirmations
@@ -5336,6 +5362,7 @@ def test_execute_reconcile_actions_skips_when_pr_number_missing() -> None:
         relabel_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_cleanup_calls_cleanup_scratch() -> None:
     """_execute_reconcile_actions must call cleanup_scratch for cleanup actions."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -5361,6 +5388,7 @@ def test_execute_reconcile_actions_cleanup_calls_cleanup_scratch() -> None:
         cleanup_mock.assert_called_once()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_archives_retained_reviewer_before_cleanup(
     tmp_path: Path,
 ) -> None:
@@ -5393,6 +5421,7 @@ def test_execute_reconcile_actions_archives_retained_reviewer_before_cleanup(
     assert (archive / "completion.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_retains_scratch_when_archive_fails(
     tmp_path: Path,
 ) -> None:
@@ -5794,6 +5823,7 @@ def test_dispatch_setup_failure_post_failure_terminates_at_the_attempt_cap(
     )
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_cleanup_clears_attempt_counter(
     tmp_path: Path,
 ) -> None:
@@ -6323,12 +6353,13 @@ def test_reconcile_one_retains_scratch_on_mismatched_identity(tmp_path: Path) ->
     assert decision["identity"] == "mismatched"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_scratch_after_terminal_engine_kill(
     tmp_path: Path,
 ) -> None:
     """A terminal item cannot discard work produced before its engine was killed."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
-    from tick import _reconcile_one  # type: ignore[import-untyped]
+    from tick import _execute_reconcile_actions, _reconcile_one  # type: ignore[import-untyped]
 
     config = StageConfig(
         stage="review", worktree_prefix="pr", attempts_key_prefix="",
@@ -6349,15 +6380,20 @@ def test_reconcile_one_archives_scratch_after_terminal_engine_kill(
     attempts = mock.Mock()
 
     with mock.patch("tick.gh_text", return_value="MERGED"):
-        with mock.patch("tick.gh_json", return_value={"labels": []}):
+        with mock.patch("tick.gh_json", return_value={"state": "MERGED", "labels": []}):
             with mock.patch(
                 "tick.process_control.get_process_start_time", return_value=1000.0,
             ):
                 with mock.patch(
                     "tick.process_control.terminate_process_group", return_value=True,
                 ):
-                    _reconcile_one(42, str(wt_dir), config, tick_log=None,
-                                   attempts=attempts)
+                    decision = _reconcile_one(42, str(wt_dir), config, tick_log=None,
+                                              attempts=attempts)
+                    # Preserve the dispatch through history verification and
+                    # require the executor to archive that same marker.
+                    assert decision["action"] == "cleanup" and wt_dir.exists()
+                    assert _execute_reconcile_actions([decision], config, str(tmp_path),
+                                                      attempts=attempts)
 
     assert not wt_dir.exists()
     archive = (
@@ -6489,12 +6525,13 @@ def test_reconcile_one_retains_custody_on_unknown_identity(
     attempts.clear.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_terminal_marker_when_pid_is_dead(
     tmp_path: Path,
 ) -> None:
     """A terminal PR with a provably dead PID archives evidence before cleanup."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
-    from tick import _reconcile_one  # type: ignore[import-untyped]
+    from tick import _execute_reconcile_actions, _reconcile_one  # type: ignore[import-untyped]
 
     config = StageConfig(
         stage="review", worktree_prefix="pr", attempts_key_prefix="",
@@ -6515,7 +6552,7 @@ def test_reconcile_one_archives_terminal_marker_when_pid_is_dead(
     attempts = mock.Mock()
 
     with mock.patch("tick.gh_text", return_value="MERGED"):
-        with mock.patch("tick.gh_json", return_value={"labels": []}):
+        with mock.patch("tick.gh_json", return_value={"state": "MERGED", "labels": []}):
             with mock.patch(
                 "process_control.get_process_start_time",
                 return_value=None,
@@ -6526,6 +6563,9 @@ def test_reconcile_one_archives_terminal_marker_when_pid_is_dead(
                         attempts=attempts,
                     )
 
+                    assert decision["action"] == "cleanup" and wt_dir.exists()
+                    assert _execute_reconcile_actions([decision], config, str(tmp_path),
+                                                      attempts=attempts)
     assert not wt_dir.exists()
     archive = tmp_path / ".harvest-evidence" / "pr-42-d-1" / "scratch"
     assert (archive / "recovery.txt").read_text() == "dead engine evidence"
@@ -6533,6 +6573,7 @@ def test_reconcile_one_archives_terminal_marker_when_pid_is_dead(
     assert decision["identity"] == "dead"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_scratch_after_dual_label_escalation(
     tmp_path: Path,
 ) -> None:
@@ -6551,12 +6592,13 @@ def test_reconcile_one_archives_scratch_after_dual_label_escalation(
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
     (wt_dir / "recovery.txt").write_text("dual-label evidence")
     dual_labels = {
-        "labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}],
+        "state": "OPEN", "labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}],
     }
     label_reads = [
         dual_labels,  # reconciliation observes the conflict
         dual_labels,  # convergence proves no pre-existing human hold
-        {"labels": [{"name": "ai:needs-human-decision"}]},  # our mutation landed
+        {"state": "OPEN", "labels": [{"name": "ai:needs-human-decision"}]},  # our mutation landed
+        {"state": "OPEN", "labels": [{"name": "ai:needs-human-decision"}]},
     ]
 
     with mock.patch("tick.gh_text", return_value="OPEN"):
@@ -6574,6 +6616,7 @@ def test_reconcile_one_archives_scratch_after_dual_label_escalation(
     assert (archive / "recovery.txt").read_text() == "dual-label evidence"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_dual_label_escalation_uses_single_mutation(
     tmp_path: Path,
 ) -> None:
@@ -6591,11 +6634,12 @@ def test_reconcile_one_dual_label_escalation_uses_single_mutation(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
-    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
+    dual = {"state": "OPEN", "labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
     label_reads = [
         dual,
         dual,
-        {"labels": [{"name": "ai:needs-human-decision"}]},
+        {"state": "OPEN", "labels": [{"name": "ai:needs-human-decision"}]},
+        {"state": "OPEN", "labels": [{"name": "ai:needs-human-decision"}]},
     ]
     gh_calls: list[tuple[str, ...]] = []
 
@@ -6618,6 +6662,7 @@ def test_reconcile_one_dual_label_escalation_uses_single_mutation(
     assert not wt_dir.exists()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_dual_label_escalation_clears_attempts_before_move(
     tmp_path: Path,
 ) -> None:
@@ -6637,11 +6682,11 @@ def test_reconcile_one_dual_label_escalation_clears_attempts_before_move(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
-    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
+    dual = {"state": "OPEN", "labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
     label_reads = [
         dual,
         dual,
-        {"labels": [{"name": "ai:needs-human-decision"}]},
+        {"state": "OPEN", "labels": [{"name": "ai:needs-human-decision"}]},
     ]
     attempts = mock.Mock()
 
@@ -6661,6 +6706,7 @@ def test_reconcile_one_dual_label_escalation_clears_attempts_before_move(
     attempts.clear.assert_called_once_with(42)
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_dual_label_escalation_failure_retains_scratch(
     tmp_path: Path,
 ) -> None:
@@ -6678,7 +6724,7 @@ def test_reconcile_one_dual_label_escalation_failure_retains_scratch(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
-    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
+    dual = {"state": "OPEN", "labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
     attempts = mock.Mock()
 
     with mock.patch("tick.gh_text", return_value="OPEN"):
@@ -6691,7 +6737,7 @@ def test_reconcile_one_dual_label_escalation_failure_retains_scratch(
                     42, str(wt_dir), config, tick_log=None, attempts=attempts,
                 )
 
-    assert decision["action"] == "noop"
+    assert decision["action"] == "retain"
     assert (wt_dir / "dispatch.json").is_file()
     attempts.clear.assert_not_called()
 
@@ -6896,8 +6942,10 @@ def test_reconcile_one_escalates_overdue_unknown_live_group_without_killing(
                                 42, str(wt_dir), config, tick_log=None,
                             )
 
+    assert json.loads(decision.pop("reconciled_marker")) == json.loads((wt_dir / "dispatch.json").read_text())
     assert decision == {
         "action": "escalate",
+        "reconciled_state": "hung",
         "kill": False,
         "label": "ai:needs-human-decision",
         "identity": "unknown",
@@ -7589,6 +7637,7 @@ def test_launching_lease_under_a_hold_reclaims_scratch_through_the_executor(
 @pytest.mark.parametrize(
     "hold_label", ["ai:needs-human-decision"],
 )
+@pytest.mark.usefixtures("complete_pr_history")
 def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     tmp_path: Path,
     stage: str,
@@ -7646,7 +7695,8 @@ def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     def label_reads(*_args: str, **_kwargs: object) -> object:
         # Reflect the real remote after the removal lands, so the release's
         # own confirmation read sees the post-mutation state.
-        return hold_only if gh_calls else dual
+        labels = hold_only if any(call[1] == "edit" for call in gh_calls) else dual
+        return {"state": "OPEN", **labels}
 
     with mock.patch("tick.gh_text", return_value="OPEN"):
         with mock.patch("tick.gh_json", side_effect=label_reads):
@@ -7682,6 +7732,7 @@ def test_proven_dead_hold_releases_in_flight_label_before_cleanup(
     assert not (wt_dir / "dispatch.json").exists()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_resultless_release_refuses_when_the_hold_departed_before_execution(
     tmp_path: Path,
 ) -> None:
@@ -7741,6 +7792,7 @@ def test_resultless_release_refuses_when_the_hold_departed_before_execution(
     ], "the refusal is operator-visible"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_resultless_release_is_restored_when_the_hold_departs_after_it_lands(
     tmp_path: Path,
 ) -> None:
@@ -7818,6 +7870,7 @@ def test_resultless_release_is_restored_when_the_hold_departs_after_it_lands(
     assert len(restorations) == 1, "the restoration is operator-visible"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_completed_result_is_logged_as_published_after_archive(
     tmp_path: Path,
 ) -> None:
@@ -7868,7 +7921,8 @@ def test_held_completed_result_is_logged_as_published_after_archive(
         return ""
 
     def label_reads(*_args: str, **_kwargs: object) -> object:
-        return hold_only if gh_calls else dual
+        labels = hold_only if any(call[1] == "edit" for call in gh_calls) else dual
+        return {"state": "OPEN", **labels}
 
     with mock.patch("tick.gh_text", return_value="OPEN"):
         with mock.patch("tick.gh_json", side_effect=label_reads):
@@ -7910,6 +7964,7 @@ def test_held_completed_result_is_logged_as_published_after_archive(
     }
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_completed_result_is_published_before_release_and_archive(
     tmp_path: Path,
 ) -> None:
@@ -8013,6 +8068,7 @@ def test_held_completed_result_is_published_before_release_and_archive(
     }
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_is_not_published_when_its_evidence_cannot_be_prepared(
     tmp_path: Path,
 ) -> None:
@@ -8134,6 +8190,7 @@ def test_held_result_post_failure_retains_every_source_of_custody(
     assert (wt_dir / "result.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_is_not_logged_as_published_when_archive_finalize_fails(
     tmp_path: Path,
 ) -> None:
@@ -8191,6 +8248,7 @@ def test_held_result_is_not_logged_as_published_when_archive_finalize_fails(
     assert (wt_dir / "dispatch.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_hold_release_failure_retains_scratch_and_archive_for_next_tick(
     tmp_path: Path,
 ) -> None:
@@ -8263,6 +8321,7 @@ def test_hold_release_failure_retains_scratch_and_archive_for_next_tick(
     assert "harvest-evidence archive" in bodies[0]
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_is_not_published_when_the_hold_departed_before_execution(
     tmp_path: Path,
 ) -> None:
@@ -8333,6 +8392,7 @@ def test_held_result_is_not_published_when_the_hold_departed_before_execution(
     assert "before publish" in refusals[0].get("reason", "")
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_custody_move_refuses_when_the_hold_departs_after_the_post(
     tmp_path: Path,
 ) -> None:
@@ -8421,6 +8481,7 @@ def test_held_result_custody_move_refuses_when_the_hold_departs_after_the_post(
     assert "before local custody move" in refusals[0].get("reason", "")
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_release_is_restored_when_the_hold_departs_after_it_lands(
     tmp_path: Path,
 ) -> None:
@@ -8525,6 +8586,7 @@ def test_held_result_release_is_restored_when_the_hold_departs_after_it_lands(
     assert len(restorations) == 1
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_held_result_refusal_leaves_a_later_workflow_label_alone(
     tmp_path: Path,
 ) -> None:
@@ -8685,8 +8747,8 @@ def test_reconcile_one_hung_dual_label_kills_but_never_relabels(
         with mock.patch("tick.gh_json", return_value=labels):
             with mock.patch("tick.gh") as gh_mock:
                 with mock.patch(
-                    "tick._classify_marker",
-                    return_value=("hung", "matched", True),
+                    "tick.process_control.get_process_start_time",
+                    return_value=500.0,
                 ):
                     with mock.patch(
                         "tick.process_control.terminate_process_group",
@@ -8738,7 +8800,7 @@ def test_cancelled_kill_escalation_reaches_the_event_feed_as_attention_only(
         with mock.patch("tick.gh_text", return_value="OPEN"), \
                 mock.patch("tick.gh_json", return_value={"labels": [{"name": "ai:fixing"}]}), \
                 mock.patch("tick.gh") as gh_mock, \
-                mock.patch("tick._classify_marker", return_value=("hung", "matched", True)), \
+                mock.patch("tick.process_control.get_process_start_time", return_value=500.0), \
                 mock.patch("tick.process_control.terminate_process_group", return_value=False):
             decisions.append(_reconcile_one(42, str(wt_dir), config, tick_log=tick_log))
         gh_mock.assert_not_called()
@@ -8947,6 +9009,7 @@ def test_converge_pipeline_labels_malformed_json_fails_closed() -> None:
     gh_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_kill_escalate_respects_concurrent_hold() -> None:
     """A hold added after decision blocks the escalation label mutation."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -9626,6 +9689,7 @@ def test_reconcile_one_retains_schema_invalid_marker_with_live_pid(
     assert decision["identity"] == "corrupt"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_archives_schema_invalid_marker_with_dead_pid(
     tmp_path: Path,
 ) -> None:
@@ -9650,7 +9714,7 @@ def test_reconcile_one_archives_schema_invalid_marker_with_dead_pid(
     attempts = mock.Mock()
 
     with mock.patch("tick.gh_text", return_value="MERGED"):
-        with mock.patch("tick.gh_json", return_value={"labels": []}):
+        with mock.patch("tick.gh_json", return_value={"state": "MERGED", "labels": []}):
             with mock.patch("process_control.pid_is_alive", return_value=False):
                 decision = _reconcile_one(
                     42, str(wt_dir), config, tick_log=None, attempts=attempts,
@@ -9710,6 +9774,7 @@ def test_reconcile_one_retains_sibling_stage_marker_on_terminal_pr(
     assert decision["identity"] == "sibling_stage"
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_reconcile_one_cleans_markerless_terminal_plain_directory(
     tmp_path: Path,
 ) -> None:
@@ -11611,6 +11676,7 @@ def test_existing_marker_blocks_dispatch_retains_scratch_when_archive_copy_fails
     ],
 )
 @pytest.mark.usefixtures("ready_issue")
+@pytest.mark.usefixtures("complete_pr_history")
 def test_dispatch_escalates_ambiguous_existing_marker_across_stages(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -11665,6 +11731,7 @@ def test_dispatch_escalates_ambiguous_existing_marker_across_stages(
     assert wt_dir.is_dir()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_ambiguous_marker_failed_post_holds_the_label(
     tmp_path: Path,
 ) -> None:
@@ -11708,6 +11775,7 @@ def test_ambiguous_marker_failed_post_holds_the_label(
     assert marker_path.is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_ambiguous_marker_post_failure_terminates_at_the_attempt_cap(
     tmp_path: Path,
 ) -> None:
@@ -11758,6 +11826,7 @@ def test_ambiguous_marker_post_failure_terminates_at_the_attempt_cap(
     assert Attempts(tick.WT_ROOT, "").read(42) == pipeline.MAX_DISPATCH_ATTEMPTS
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_existing_marker_blocks_dispatch_escalates_mismatched_identity(
     tmp_path: Path,
 ) -> None:
@@ -11890,6 +11959,7 @@ def test_classify_marker_treats_empty_result_file_as_absent(
 # --- Round 2: R2-F1 — kill failure gating ---
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_gates_cleanup_on_identity(tmp_path: Path) -> None:
     """cleanup/kill_cleanup actions must skip cleanup on mismatched identity."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -11919,6 +11989,7 @@ def test_execute_reconcile_actions_gates_cleanup_on_identity(tmp_path: Path) -> 
         cleanup_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_execute_reconcile_actions_cleanup_on_matched_or_unknown(tmp_path: Path) -> None:
     """cleanup actions must proceed on matched or unknown identity."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
@@ -14027,17 +14098,7 @@ def test_reviewer_escalation_finalize_failure_resumes_next_tick_not_held_replay(
     wt_dir = wt_root / "pr-11"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text('{"verdict": "ready_for_human"}')
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "engine": "codex",
-        "stage": "review",
-        "pr_number": 11,
-        "deadline": 9999999999.0,
-        "base_ref": "main",
-        "base_sha": "b1",
-        "head_sha": "h1",
-        "pre_label": "ai:implemented",
-        "dispatch_id": "rev-11-1",
-    }))
+    write_stale_review_marker(wt_dir, pr=11, dispatch_id="rev-11-1")
     attempts = Attempts(str(wt_root))
     attempts.incr(11)
     tick_log = TickLog.open(str(tmp_path / "logs"))
@@ -15217,6 +15278,7 @@ def test_harvest_stages_forward_the_tick_tuning(stage: str, tmp_path: Path) -> N
 
     with mock.patch("tick.reconcile_engine", return_value=([decision], True)), \
             mock.patch("tick._execute_reconcile_actions", return_value=True), \
+            mock.patch("tick._comment_history_snapshot", return_value=[]), \
             mock.patch(f"tick._harvest_one_{stage}") as harvest_one:
         harvest = getattr(tick, f"harvest_{stage}s")
         assert harvest(None, None, wt_root=str(tmp_path), **tuning) is True
@@ -15363,7 +15425,7 @@ def test_harvest_one_fixer_cap_escalation_posts_superseding_comment(
     decision = writer_harvest_decision(wt_dir)
 
     bodies: list[str] = []
-    with mock.patch("tick.gh_json", return_value={"headRefOid": "d" * 40}):
+    with mock.patch("tick.gh_json", return_value=fixer_open_pr()):
         with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
             with mock.patch(
                 "tick._converge_pipeline_labels", side_effect=[False, True],
@@ -15469,6 +15531,7 @@ def test_cap_finalize_failure_resumes_the_cap_next_tick_not_held_replay(
     label to a workflow hold — contradicting the already-posted cap comment.
     """
     from pipeline import (  # type: ignore[attr-defined]
+        LABEL_NEEDS_HUMAN,
         MAX_DISPATCH_ATTEMPTS,
         StageConfig,
     )
@@ -15485,10 +15548,7 @@ def test_cap_finalize_failure_resumes_the_cap_next_tick_not_held_replay(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({
-        "dispatch_id": "rev-7-1", "stage": "review", "pr_number": 7,
-        "engine": "claude",
-    }))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -15517,11 +15577,12 @@ def test_cap_finalize_failure_resumes_the_cap_next_tick_not_held_replay(
         pre_label="ai:implemented", strict_dual_label=True,
         tick_abort_on_enum_failure=True,
     )
-    with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
+    gh_mock, _calls = terminal_gh_mock([LABEL_NEEDS_HUMAN], bodies)
+    with mock.patch("tick.gh", side_effect=gh_mock):
         with mock.patch("tick._finalize_terminal_archive", return_value=True):
-                decision = _reconcile_one(
-                    7, str(wt_dir), config, tick_log, attempts=attempts,
-                )
+            decision = _reconcile_one(
+                7, str(wt_dir), config, tick_log, attempts=attempts,
+            )
 
     assert decision["action"] == "noop"
     assert not intent_path.exists(), "the resumed transition retires its intent"
@@ -15569,7 +15630,7 @@ def test_terminal_resume_completes_local_custody_when_relabel_already_landed(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -15654,7 +15715,7 @@ def test_terminal_resume_without_a_phase_never_converges_over_a_human_transition
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -15744,7 +15805,7 @@ def test_terminal_resume_under_a_hold_releases_instead_of_pinning_the_slot(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -15847,7 +15908,12 @@ def test_every_terminal_kind_releases_its_in_flight_label_under_a_hold(
     wt_dir.mkdir()
     result_file = "review.json" if stage == "review" else "result.json"
     (wt_dir / result_file).write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "d-7-1"}))
+    if stage == "review":
+        write_stale_review_marker(wt_dir, pr=7, dispatch_id="d-7-1")
+    elif stage == "fix":
+        (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="d-7-1"))
+    else:
+        (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "d-7-1"}))
     attempts = Attempts(str(wt_root))
     attempts.incr(7)
     tick_log = TickLog.open(str(tmp_path / "logs"))
@@ -15915,7 +15981,7 @@ def test_held_release_survives_a_failed_archive_move_without_repeating(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -15998,7 +16064,7 @@ def test_held_terminal_release_is_restored_when_the_hold_departs_after_it_lands(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -16024,21 +16090,13 @@ def test_held_terminal_release_is_restored_when_the_hold_departs_after_it_lands(
     gh_mock, calls, state = label_state_gh_mock(
         [LABEL_NEEDS_HUMAN, "ai:reviewing"], bodies,
     )
-    views = 0
-
     def hold_departs_after_the_release_confirms(
         *args: str, **kwargs: object,
     ) -> object:
-        nonlocal views
         result = gh_mock(*args, **kwargs)
-        if args[:2] == ("pr", "view") and "labels" in args:
-            views += 1
-            # Reads so far: the resume's classification, the release's
-            # pre-check, and the release's own confirmation. The operator lifts
-            # the hold immediately after that confirmation returns, so the
-            # release itself sees nothing wrong and returns success.
-            if views == 3:
-                state.remove(LABEL_NEEDS_HUMAN)
+        # Lift the hold just after GitHub confirms the successful removal.
+        if args[:2] == ("pr", "view") and state == [LABEL_NEEDS_HUMAN]:
+            state.remove(LABEL_NEEDS_HUMAN)
         return result
 
     with mock.patch("tick.gh", side_effect=hold_departs_after_the_release_confirms):
@@ -16098,7 +16156,7 @@ def test_terminal_resume_never_reapplies_terminal_label_over_human_transition(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -16185,7 +16243,7 @@ def test_held_terminal_resume_retains_custody_when_its_release_fails(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -16298,7 +16356,7 @@ def test_terminal_resume_completes_a_pre_upgrade_cap_intent(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -16375,7 +16433,7 @@ def test_pre_upgrade_cap_intent_survives_its_own_phase_write(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    write_stale_review_marker(wt_dir, pr=7, dispatch_id="rev-7-1")
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -16832,7 +16890,7 @@ def test_transient_exhaustion_finalize_failure_resumes_next_tick_quietly(
     generic hold branch publish the completed result as a held completion —
     a second comment contradicting the exhaustion outcome.
     """
-    from pipeline import StageConfig  # type: ignore[attr-defined]
+    from pipeline import LABEL_NEEDS_HUMAN, StageConfig  # type: ignore[attr-defined]
     from tick import (  # type: ignore[import-untyped]
         Attempts,
         TickLog,
@@ -16851,7 +16909,7 @@ def test_transient_exhaustion_finalize_failure_resumes_next_tick_quietly(
     wt_root.mkdir()
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "fix-7-1"}))
+    (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=7, dispatch_id="fix-7-1"))
     result_raw = json.dumps({"result": "You've hit your session limit"})
     (wt_dir / "result.json").write_text(result_raw)
     attempts = Attempts(str(wt_root))
@@ -16888,11 +16946,12 @@ def test_transient_exhaustion_finalize_failure_resumes_next_tick_quietly(
 
     # Tick 2: reconciliation resumes the exhaustion, not a held replay. The
     # intent records the landed relabel, so the resume skips convergence.
-    with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
+    gh_mock, _calls = terminal_gh_mock([LABEL_NEEDS_HUMAN], bodies)
+    with mock.patch("tick.gh", side_effect=gh_mock):
         with mock.patch("tick._finalize_terminal_archive", return_value=True):
-                decision = _reconcile_one(
-                    7, str(wt_dir), config, tick_log, attempts=attempts,
-                )
+            decision = _reconcile_one(
+                7, str(wt_dir), config, tick_log, attempts=attempts,
+            )
 
     assert decision["action"] == "noop"
     assert not intent_path.exists()
@@ -17057,11 +17116,12 @@ def test_fixer_escalate_finalize_failure_resumes_next_tick_not_held_replay(
         pre_label="ai:changes-requested", strict_dual_label=True,
         tick_abort_on_enum_failure=False,
     )
-    with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
+    gh_mock, _calls = terminal_gh_mock([LABEL_NEEDS_HUMAN], bodies)
+    with mock.patch("tick.gh", side_effect=gh_mock):
         with mock.patch("tick._finalize_terminal_archive", return_value=True):
-                decision2 = _reconcile_one(
-                    7, str(wt_dir), config, tick_log, attempts=attempts,
-                )
+            decision2 = _reconcile_one(
+                7, str(wt_dir), config, tick_log, attempts=attempts,
+            )
 
     assert decision2["action"] == "noop"
     assert not intent_path.exists()
@@ -17646,6 +17706,8 @@ def test_harvest_fixers_routes_harvest_decisions_to_helper(
     (wt_dir / "dispatch.json").write_text(fixer_harvest_marker(pr_number=99, dispatch_id="d-99"))
 
     def fake_gh_json(*args: str) -> object:
+        if args[:2] == ("api", "graphql"):
+            return comment_pages([])
         if "headRefOid" in args[-1]:
             return {"headRefOid": "e" * 40}
         return {"labels": [{"name": "ai:fixing"}]}
@@ -18383,7 +18445,9 @@ def test_dispatch_one_reviewer_policy_gate_fails_closed_on_diff_error(
         # headRefOid
         return "deadbeef123deadbeef123deadbeef123deadbeef"
 
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
+    with mock.patch("tick.WT_ROOT", str(wt_root)), mock.patch(
+        "tick._pr_workflow", return_value=("OPEN", ["ai:needs-human-decision"]),
+    ):
         with mock.patch("tick.git", side_effect=fake_git):
             with mock.patch("tick.gh_text", side_effect=fake_gh_text), \
                     mock.patch("tick.gh_json", side_effect=reviewer_gh_json({
@@ -21959,6 +22023,7 @@ def test_finalize_terminal_archive_logs_deferred_prune_failure(
     }]
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_stale_redispatch_reclaims_git_worktree_metadata(
     tmp_path: Path,
 ) -> None:
@@ -22200,6 +22265,7 @@ def test_reconcile_one_terminal_valid_marker_retains_custody_while_group_alive(
 
 
 @pytest.mark.parametrize("lifecycle", ["CLOSED", "MERGED"])
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_proven_death_releases_label_before_archive(
     tmp_path: Path,
     lifecycle: str,
@@ -22246,7 +22312,8 @@ def test_terminal_hold_proven_death_releases_label_before_archive(
         return ""
 
     def label_reads(*_args: str, **_kwargs: object) -> object:
-        return hold_only if gh_calls else dual
+        labels = hold_only if any(call[1] == "edit" for call in gh_calls) else dual
+        return {"state": lifecycle, **labels}
 
     def record_archive(**_kwargs: object) -> bool:
         events.append("archive")
@@ -22287,6 +22354,7 @@ def test_terminal_hold_proven_death_releases_label_before_archive(
     attempts.clear.assert_called_once_with(42)
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_release_readback_failure_retains_marker(
     tmp_path: Path,
 ) -> None:
@@ -22312,23 +22380,18 @@ def test_terminal_hold_release_readback_failure_retains_marker(
         "dispatch_id": "review-42", "pid": 99999, "start_time": 1000.0,
         "pgid": 99999,
     }))
-    dual = {"labels": [
+    dual = {"state": "CLOSED", "labels": [
         {"name": "ai:reviewing"}, {"name": "ai:needs-human-decision"},
     ]}
-    label_reads = iter([
-        dual,
-        subprocess.CalledProcessError(1, "gh"),
-    ])
 
     def read_labels(*_args: str, **_kwargs: object) -> object:
-        result = next(label_reads)
-        if isinstance(result, BaseException):
-            raise result
-        return result
+        if edit.called:
+            raise subprocess.CalledProcessError(1, "gh")
+        return dual
 
     with mock.patch("tick.gh_text", return_value="CLOSED"):
         with mock.patch("tick.gh_json", side_effect=read_labels):
-            with mock.patch("tick.gh", return_value=""):
+            with mock.patch("tick.gh", return_value="") as edit:
                 with mock.patch(
                     "tick.process_control.get_process_start_time", return_value=None,
                 ):
@@ -22348,10 +22411,12 @@ def test_terminal_hold_release_readback_failure_retains_marker(
                                     [decision], config, str(tmp_path),
                                 )
 
+    edit.assert_called_once_with("pr", "edit", "42", "--remove-label", "ai:reviewing")
     archive.assert_not_called()
     assert (wt_dir / "dispatch.json").is_file()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_archive_failure_propagates_after_release(
     tmp_path: Path,
 ) -> None:
@@ -22389,7 +22454,8 @@ def test_terminal_hold_archive_failure_propagates_after_release(
         return ""
 
     def label_reads(*_args: str, **_kwargs: object) -> object:
-        return hold_only if gh_calls else dual
+        labels = hold_only if any(call[1] == "edit" for call in gh_calls) else dual
+        return {"state": "MERGED", **labels}
 
     with mock.patch("tick.gh_text", return_value="MERGED"):
         with mock.patch("tick.gh_json", side_effect=label_reads):
@@ -22421,6 +22487,7 @@ def test_terminal_hold_archive_failure_propagates_after_release(
     attempts.clear.assert_not_called()
 
 
+@pytest.mark.usefixtures("complete_pr_history")
 def test_terminal_hold_completed_result_is_published_and_logged_after_archive(
     tmp_path: Path,
 ) -> None:
@@ -22461,7 +22528,8 @@ def test_terminal_hold_completed_result_is_published_and_logged_after_archive(
         return ""
 
     def label_reads(*_args: str, **_kwargs: object) -> object:
-        return hold_only if gh_calls else dual
+        labels = hold_only if any(call[1] == "edit" for call in gh_calls) else dual
+        return {"state": "CLOSED", **labels}
 
     with mock.patch("tick.gh_text", return_value="CLOSED"):
         with mock.patch("tick.gh_json", side_effect=label_reads):
@@ -23348,7 +23416,9 @@ def capture_comment_bodies(
     The harvest deletes the body file in a ``finally`` block, so the content
     has to be read inside the mock rather than after the call returns.
     """
-    def side_effect(*args: str) -> object:
+    def side_effect(*args: str, **_kwargs: object) -> object:
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return mock.Mock(stdout=json.dumps(comment_pages([])))
         if args[:2] == (entity, "comment"):
             with open(args[4]) as fh:
                 sink.append(fh.read())
@@ -23366,8 +23436,10 @@ def gh_json_head_and_labels(
     label state and makes the resume fail closed.
     """
     def side_effect(*args: str) -> object:
-        if "labels" in args:
-            return {"labels": [{"name": name} for name in labels]}
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return comment_pages([])
+        if ("labels" in args or "state,labels" in args):
+            return {"state": "OPEN", "labels": [{"name": name} for name in labels]}
         return {"headRefOid": head}
     return side_effect
 
@@ -23396,6 +23468,8 @@ def label_state_gh_mock(
     calls: list[tuple[object, ...]] = []
 
     def side_effect(*args: str, **_kwargs: object) -> object:
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return mock.Mock(stdout=json.dumps(comment_pages([])))
         calls.append(args)
         if args[:2] == (entity, "comment"):
             with open(args[4]) as fh:
@@ -23410,9 +23484,9 @@ def label_state_gh_mock(
                 elif flag == "--remove-label" and value in state:
                     state.remove(value)
             return mock.Mock()
-        if args[:2] == (entity, "view") and "labels" in args:
+        if args[:2] == (entity, "view") and ("labels" in args or "state,labels" in args):
             payload = json.dumps(
-                {"labels": [{"name": name} for name in state]},
+                {"state": "OPEN", "labels": [{"name": name} for name in state]},
             )
             return mock.Mock(stdout=payload)
         return mock.Mock()
@@ -23437,6 +23511,8 @@ def terminal_gh_mock(
     calls: list[tuple[object, ...]] = []
 
     def side_effect(*args: str, **_kwargs: object) -> object:
+        if args[:2] == ("api", "graphql") and "--slurp" in args:
+            return mock.Mock(stdout=json.dumps(comment_pages([])))
         calls.append(args)
         if args[:2] == (entity, "comment"):
             with open(args[4]) as fh:
@@ -23445,9 +23521,9 @@ def terminal_gh_mock(
         if args[:2] == (entity, "edit"):
             state[:] = ["ai:needs-human-decision"]
             return mock.Mock()
-        if args[:2] == (entity, "view") and "labels" in args:
+        if args[:2] == (entity, "view") and ("labels" in args or "state,labels" in args):
             payload = json.dumps(
-                {"labels": [{"name": name} for name in state]},
+                {"state": "OPEN", "labels": [{"name": name} for name in state]},
             )
             return mock.Mock(stdout=payload)
         return mock.Mock()

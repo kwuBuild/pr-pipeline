@@ -1,6 +1,7 @@
 """Process proof: real tick.sh, real git worktrees/wrappers, offline service shims."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -25,6 +26,31 @@ def discussion_repo(context_repo):
         executable.write_text(f'#!{sys.executable}\n' + CONSUMING_ENGINE)
         executable.chmod(0o755)
     return repo, env
+
+
+@pytest.mark.parametrize('stage', ['review', 'fix'])
+def test_edited_revision_then_rebase_request(discussion_repo, stage):
+    repo, env = discussion_repo
+    env['LOOP_TEST_STAGE'] = stage
+    (repo / 'label').write_text('ai:revised' if stage == 'review' else 'ai:changes-requested')
+    note = source('C1', body='Revision complete')
+    note.update(lastEditedAt=note['updatedAt'], editor=note['author'], includesCreatedEdit=True)
+    request = dict(source('C2', body='Please rebase and rerun CI'), createdAt='2026-01-03T00:00:00Z')
+    data = {'pr': {'body': 'PR', 'closingIssuesReferences': []}, 'issues': {},
+            'discussion': {'PR': {'comments': [[note, request]]},
+                           'C1': {'userContentEdits': edit_pages(note)}}}
+    (repo / 'context.json').write_text(json.dumps(data))
+    run_launch(repo, env)
+    wt = repo / '.claude/worktrees/pr-7'
+    assert (wt / 'dispatch.json').exists(), (repo / 'launch.stderr').read_text()
+    proof = await_proof(wt)
+    assert [entry['body'] for entry in proof['context']['pr']['comments']] == [
+        note['body'], request['body']]
+    assert 'original note' not in json.dumps(proof)
+    marker = json.loads((wt / 'dispatch.json').read_text())
+    assert marker['stage'] == stage
+    if stage == 'fix':
+        assert marker['approved_input_sha256'] == hashlib.sha256(b'id:C2').hexdigest()
 
 
 @pytest.mark.parametrize('stage', ['review', 'fix'])
@@ -260,6 +286,9 @@ def test_launch_filters_every_discussion_surface(discussion_repo, stage, args):
              dict(source('I3', body='EXCLUDED-deleted'), author=None),
              dict(source('I4', body='EXCLUDED-unknown-edit'), includesCreatedEdit=None)]]},
     }
+    for note in data['discussion']['PR']['comments'][1][1:]:
+        note['includesCreatedEdit'] = True
+        data['discussion'][note['id']] = {'userContentEdits': edit_pages(note)}
     (repo / 'context.json').write_text(json.dumps(data))
     run_launch(repo, env, args)
     wt = repo / '.claude/worktrees/pr-7'
@@ -410,6 +439,13 @@ def assert_no_excluded_text(repo):
     leaked = [str(p.relative_to(repo)) for p in files
               if not p.is_symlink() and p.is_file() and b'EXCLUDED-' in p.read_bytes()]
     assert not leaked
+
+
+def edit_pages(note):
+    return [[dict(id='new', editor=note['editor'], editedAt=note['lastEditedAt'],
+                  deletedAt=None, diff=note['body'])],
+            [dict(id='old', editor=note['author'], editedAt=note['createdAt'],
+                  deletedAt=None, diff='original note')]]
 
 
 def run_launch(repo, env, args=('pr:7',)):

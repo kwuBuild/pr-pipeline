@@ -85,8 +85,8 @@ checklist_paths = []
 
 # Both roles receive eligible discussion from these logins and the operator.
 # PR comments and submitted change-request/comment reviews can also direct
-# the fixer. New input after the last pipeline action can resume
-# ai:needs-human-decision within max_iterations.
+# the fixer. Pending input, including a verified edit made during a run,
+# can resume ai:needs-human-decision within max_iterations.
 # A single leading review marker is allowed; other control markers are not.
 # See README.md, "Comment trust and incomplete history", for trust and replay rules.
 # Comments from any other login are never fixer instructions. Each entry must be

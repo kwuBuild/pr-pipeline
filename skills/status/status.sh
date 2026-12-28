@@ -126,6 +126,14 @@ else
   echo "DISPATCH SCOPE: unavailable — scope report could not be produced"
 fi
 
+# Last confirmed local observations. Only the tick can verify a revision.
+for notice in "$WT_ROOT"/.tick-state/comment-history/pr-*.json; do
+  jq -r --arg repo "$REPO" '
+    select(.repo == $repo) | .pr as $pr | .notices[] |
+    "COMMENT HISTORY: PR #\($pr) " + gsub("[[:cntrl:]]"; " ")
+  ' "$notice" || echo "COMMENT HISTORY: unreadable local evidence"
+done
+
 # --- IN-FLIGHT ENGINES (worktree markers) ---------------------------------
 echo
 echo "IN-FLIGHT ENGINES"

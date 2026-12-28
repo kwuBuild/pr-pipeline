@@ -366,20 +366,23 @@ def test_wrapper_failure_envelope_classifies_and_harvests_terminally(
     monkeypatch.undo()
     marker = json.loads((wt_dir / "dispatch.json").read_text())
 
-    with mock.patch("tick.process_control.get_process_start_time", return_value=None):
-        with mock.patch("tick.process_control.pid_is_alive", return_value=False):
-            state, _identity, _alive = tick._classify_marker(
-                str(wt_dir), marker, result_file="review.json",
-            )
-    assert state == "failed"
-
-    with mock.patch(
-        "tick._converge_pipeline_labels", return_value=True,
-    ) as converge_mock:
-        assert tick._harvest_failed_reviewer(99, str(wt_root)) is True
+    with (
+        mock.patch("tick.process_control.get_process_start_time", return_value=None),
+        mock.patch("tick.process_control.pid_is_alive", return_value=False),
+        mock.patch("tick.process_control.pgid_is_alive", return_value=False),
+        mock.patch("tick._converge_pipeline_labels", return_value=True) as converge_mock,
+    ):
+        state, _identity, _alive = tick._classify_marker(
+            str(wt_dir), marker, result_file="review.json",
+        )
+        assert state == "failed"
+        decision = {"pr_number": 99}
+        tick._bind_pr_dispatch(decision, marker, state)
+        assert tick._harvest_failed_reviewer(99, str(wt_root), decision=decision) is True
     converge_mock.assert_called_once_with(
         "pr", 99, "ai:needs-human-decision",
         tick_log=None, phase="harvest", stage="review",
+        pr_dispatch=(str(wt_dir), decision),
     )
     assert not wt_dir.exists()
     archives = list((wt_root / ".harvest-evidence").glob("pr-99-d-wrapper-failure"))
