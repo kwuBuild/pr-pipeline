@@ -408,8 +408,21 @@ The reviewer uses a separate scrubbed environment.
 Publication surface: implementer result escalations publish
 `pipeline.render_implementation_escalation_comment`; its fields and limits are
 owned by the [operator report contract](../../skills/tick/README.md#escalation-publication-coverage).
-A fixer report publishes complete Markdown through `fixer_reports.render`,
-with only reserved controller-marker syntax neutralized. Both successful and
+Harvest passes the re-review decision and body outcome to `fixer_reports.render`.
+The renderer links each response to the test list on re-review unless harvest
+withholds the replacement. It keeps new evidence inline for withheld edits
+and human decisions, including publication refusal. A failed Git check
+can reach the attempt cap while the publication receipt is still
+[`pending`](../../skills/tick/README.md#delayed-fixer-confirmation).
+`_harvest_one_fixer` routes that failure through the same
+`_bound_failed_harvest` callback as report and body failures. The
+[archive and replay rules](../../skills/tick/README.md#the-pr-body-the-fixer-hands-back)
+apply even when the initial archive refresh failed.
+A fixer escalation already has an archived response and a durable intent.
+If its post fails at the cap, `_complete_escalate_transition` retries that
+same response with the original receipt key.
+The renderer neutralizes reserved
+controller-marker syntax in authored Markdown. Both successful and
 human-decision runs archive source and rendered evidence before publication.
 Malformed or oversized reports retain the evidence and publish a concise human
 notice. The [complete fixer report contract](../../skills/tick/README.md#complete-fixer-reports)
@@ -417,9 +430,8 @@ owns validation, size limits and recovery.
 Branch-controlled prose remains task evidence; comment consumers require
 authenticated first-line markers under the
 [comment trust contract](../../skills/tick/README.md#comment-trust-and-incomplete-history).
-The attempt-cap and legacy transient escalations publish no engine text: they
-report a failed side effect and a spent retry budget respectively, both
-controller-owned facts.
+Generic attempt-cap and legacy transient notices contain only
+controller-owned facts about a failed side effect or spent retry budget.
 
 Publication ordering: a transition that reports an engine result, or fires before
 one was launched, should explain itself before the label moves. The
@@ -546,22 +558,31 @@ after a failed archive move would derive a different count and publish a
 second cap comment reporting a failure that never happened. The write is a
 required gate: a branch that cannot durably record its decision does not start
 the transition at all.
+
+For fixer escalations and caps, `_terminal_response_archive` requires the
+existing prepared archive before any pending write. The saved response
+remains in the intent. `_publish_terminal_response` checks
+[publication authority](../../skills/tick/README.md#pending-fixer-escalations)
+at each post and again before relabeling, including when a receipt already
+confirms the post.
+
 Reconciliation resumes a pending intent for its marker's `dispatch_id` before
 computing any fresh decision — including the generic hold branch — so a failed
 relabel *and* a failed final archive move are retried as the original
 transition rather than replaced by the run's own (now superseded) label or
 republished as a held completion under the pipeline's own terminal label. The
 intent and its comment receipts are retired only after the final archive move
-lands. A resumed transition re-attempts the relabel only from a state that
-proves it never ran: the phase the intent records once the relabel lands, or a
-live label set still carrying the stage's in-flight label with no hold beside
-it. Sitting exactly at the decided target means the relabel already landed;
-anything else — a third label, no label — belongs to a later actor, and the
-resume logs `terminal_relabel_ambiguous` and finishes local custody without
-touching the labels, because converging there would strip a human's transition
-and re-apply a superseded terminal decision. The in-flight label present
-*beside a hold* is its own state: convergence refuses a hold by design, so the
-resume logs `terminal_relabel_held` and makes the one mutation the hold permits
+lands. A saved relabel phase or an exact match to the decided target
+completes local recovery without an edit. Otherwise the in-flight label
+can identify a pending transition. For fixers, `_terminal_relabel_state`
+also recognizes pickup and partial handoff through `publication.fixer_custody`.
+`_converge_pipeline_labels` uses the last verified PR snapshot to choose
+the labels to remove for a pending fixer response. A transfer or empty
+label set produces `terminal_relabel_ambiguous` and ends relabeling.
+
+An in-flight label *beside a hold* requires a different action. Convergence
+refuses a hold by design, so the resume logs `terminal_relabel_held` and
+makes the one mutation the hold permits
 — releasing the pipeline's own in-flight label — rather than re-attempting a
 converge that can never land and leaving the item looking pipeline-held until
 the operator acts. What that release buys is an honest label set, not a freed

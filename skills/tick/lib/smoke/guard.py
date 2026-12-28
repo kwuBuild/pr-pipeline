@@ -41,7 +41,7 @@ def check_read(kind, operation, params):
             allowed.add("closedByPullRequestsReferences")
         else:
             allowed.update({"baseRefName", "headRefName", "headRefOid", "headRepository",
-                            "isCrossRepository", "closingIssuesReferences"})
+                            "headRepositoryOwner", "isCrossRepository", "closingIssuesReferences"})
         assert set(fields) <= allowed
         if query is not None:
             assert len(fields) == 1

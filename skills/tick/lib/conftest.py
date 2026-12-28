@@ -602,12 +602,28 @@ def ready_issue(monkeypatch):
 
 
 @pytest.fixture
+def recursive_json(monkeypatch):
+    """Raise the decoder error for one input. Stack limits vary by runtime."""
+    payload = '{"nested": []}'
+    original = json.loads
+
+    def decode(raw, **kwargs):
+        if raw == payload:
+            raise RecursionError
+        return original(raw, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    return payload
+
+
+@pytest.fixture
 def published_fix(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     """Isolate publication when testing report ordering and retry receipts."""
     import publication
 
     publisher = mock.Mock(spec=publication.Publisher)
     publisher.state = {"status": "pending", "candidate": ""}
+    publisher.check_fixer_terminal.return_value = {"ai:fixing"}
     publisher.published.side_effect = lambda head: publisher.state["candidate"] == head
     publisher.publish.side_effect = lambda head: publisher.state.update(status="published", candidate=head)
     monkeypatch.setattr("tick.writer_publication", lambda *args: publisher)
@@ -923,6 +939,7 @@ def fixer_harvest_gh(
     with contextlib.ExitStack() as stack:
         publisher = stack.enter_context(mock.patch("tick.writer_publication")).return_value
         publisher.check_pr.side_effect = check_pr
+        publisher.check_fixer_terminal.return_value = set(mutation_labels)
         stack.enter_context(mock.patch("tick.git", return_value=live_head))
         stack.enter_context(
             mock.patch("tick.process_control.pid_is_alive", return_value=False),

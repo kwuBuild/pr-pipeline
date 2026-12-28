@@ -376,6 +376,7 @@ def test_shims_record_and_refuse_unknown_commands(smoke_repo, name):
     ["pr", "view", "7", "--json", "labels", "--json", "state"],
     ["pr", "view", "8", "--json", "labels,state"],
     ["pr", "view", "7", "--json", "unknown"],
+    ["issue", "view", "8", "--json", "headRepositoryOwner"],
     ["issue", "list", "--label", "ai:implementing", "--state", "open", "--json", "number", "--extra"],
     ["issue", "list", "--label", "ai:implementing", "--state", "closed", "--json", "number"],
     ["issue", "list", "--label", "ai:implementing", "--state", "open", "--json", "headRefOid"],
@@ -543,6 +544,7 @@ def test_gh_discussion_source_excludes_connections(graphql_read):
 
 @pytest.mark.parametrize(("args", "expected"), [
     (["pr", "view", "7", "--json", "title"], {"title": "Loop fixture"}),
+    (["pr", "view", "7", "--json", "headRepositoryOwner"], {"headRepositoryOwner": {"login": "example"}}),
     (["issue", "view", "8", "--json", "state"], {"state": "OPEN"}),
     (["pr", "list", "--label", "ai:fixing", "--state", "open", "--json", "number"], [{"number": 7}]),
 ])

@@ -9,6 +9,22 @@ from collections.abc import Callable
 from typing import Any
 
 
+def regular_opener(path: str, flags: int) -> int:
+    """Open controller evidence without waiting for a pipe writer.
+
+    A path can change after discovery. Check the opened descriptor
+    before giving it to the file object. Match the usual file creation mode.
+    """
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOCTTY, 0o666)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"expected a regular file: {path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def timestamp(value: object) -> bool:
     """Absolute Unix seconds from the epoch through the last fraction of 9999 UTC."""
     return type(value) in (float, int) and 0 <= value < 253402300800

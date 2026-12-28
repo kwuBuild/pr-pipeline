@@ -2102,6 +2102,7 @@ def _converge_pipeline_labels(
     tick_log: "TickLog | None",
     phase: str,
     stage: str,
+    verify_fixer: Callable[[], set[str] | None] | None = None,
     rounds: int | None = None,
     max_iterations: int | None = None,
 ) -> bool:
@@ -2196,8 +2197,17 @@ def _converge_pipeline_labels(
             )
         return False
 
-    if stage == "fix" and not publication.fixer_custody(labels):
+    if stage == "fix" and not publication.fixer_custody(
+        labels, allow_handoff=target_label == pipeline.LABEL_REVISED,
+    ):
         return False
+    if verify_fixer is not None:
+        # Only the final PR identity check can authorize a pending fixer
+        # response. Base every removal on the labels from that same read.
+        verified = verify_fixer()
+        if verified is None:
+            return False
+        labels = sorted(verified)
 
     mutation_args: list[str] = []
     if target_label and target_label not in labels:
@@ -2732,41 +2742,26 @@ def _surface_retained_scratch_dirs(
         wt_dir = os.path.join(wt_root, entry)
         if not os.path.isdir(wt_dir):
             continue
-        marker_path = os.path.join(wt_dir, "dispatch.json")
-        if not os.path.isfile(marker_path):
-            # No marker at all — definitely retained/orphaned.
-            tick_log.log(
-                pr=None,
-                phase="startup",
-                stage="",
-                action="retained_scratch",
-                reason="no dispatch marker",
-                details={"wt_dir": wt_dir, "entry": entry},
-            )
-            continue
-        # Has a marker — check if the engine is still alive.
+        marker_path = Path(wt_dir, "dispatch.json")
+        # Use the same observation for the read and its diagnostic. A second
+        # lookup could fail again or describe a replacement dispatch.
+        marker = None
+        reason = "no dispatch marker"
         try:
-            with open(marker_path) as fh:
-                marker = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            tick_log.log(
-                pr=None,
-                phase="startup",
-                stage="",
-                action="retained_scratch",
-                reason="corrupt dispatch marker",
-                details={"wt_dir": wt_dir, "entry": entry},
-            )
-            continue
+            if stat.S_ISREG(marker_path.stat().st_mode):
+                marker = publication.read(marker_path)
+                reason = "corrupt dispatch marker"
+        except FileNotFoundError:
+            pass
+        except OSError:
+            reason = "unreadable dispatch marker"
         if not isinstance(marker, dict):
-            tick_log.log(
-                pr=None,
-                phase="startup",
-                stage="",
-                action="retained_scratch",
-                reason="corrupt dispatch marker",
-                details={"wt_dir": wt_dir, "entry": entry},
-            )
+            if tick_log:
+                tick_log.log(
+                    pr=None, phase="startup", stage="", action="retained_scratch",
+                    reason=reason,
+                    details={"wt_dir": wt_dir, "entry": entry},
+                )
             continue
         try:
             classify_state, _identity, _pid_alive = _classify_marker(
@@ -2830,6 +2825,7 @@ def _engine_result_summary(
                   else engine_usage.claude_usage(result_obj)),
         "reported_models": engine_usage.claude_models(result_obj),
     }
+    details["skills_used"], details["skill_usage_status"] = _skill_usage_summary(result_obj)
     if not isinstance(result_obj, dict):
         return details
 
@@ -2898,17 +2894,28 @@ def _replace_evidence_file(
     return True
 
 
-def _copy_evidence_file(wt_dir: str, archive_dir: str, filename: str) -> bool:
-    """Copy one harvest evidence file if it exists.
+def _copy_regular_evidence(source: str, partial: str, *, metadata: bool = False) -> None:
+    """Stream evidence without trusting an earlier file-type check."""
+    with (
+        open(source, "rb", opener=publication.regular_opener) as src,
+        open(partial, "wb", opener=publication.regular_opener) as dst,
+    ):
+        shutil.copyfileobj(src, dst)
+    if metadata:
+        shutil.copystat(source, partial)
+
+
+def _copy_evidence_file(wt_dir: str, archive_dir: str, filename: str, *, required: bool = False) -> bool:
+    """Copy one harvest evidence file.
 
     Returns:
-        ``True`` when the source is absent or copied successfully.
+        ``True`` when the copy succeeds or an optional source is absent.
     """
     source = os.path.join(wt_dir, filename)
-    if not os.path.isfile(source):
+    if not required and entry_present(source) is False:
         return True
     return _replace_evidence_file(
-        archive_dir, filename, lambda partial: shutil.copy2(source, partial),
+        archive_dir, filename, lambda partial: _copy_regular_evidence(source, partial, metadata=True),
     )
 
 
@@ -2925,7 +2932,7 @@ def _write_git_snapshot(
         output = f"<unavailable: git {' '.join(args)} exited {exc.returncode}>"
 
     def write(partial: str) -> None:
-        with open(partial, "w", encoding="utf-8") as fh:
+        with open(partial, "w", encoding="utf-8", opener=publication.regular_opener) as fh:
             fh.write(f"{output}\n")
 
     return _replace_evidence_file(archive_dir, filename, write)
@@ -3040,7 +3047,7 @@ def _archive_harvest_evidence(
         _PR_BODY_REVISION_FILE,
         ".pr-metadata-decision.json",
     ):
-        if not _copy_evidence_file(wt_dir, archive_dir, filename):
+        if not _copy_evidence_file(wt_dir, archive_dir, filename, required=filename in required_files):
             archive_ok = False
     if not _write_git_snapshot(
         wt_dir, archive_dir, "git-status.txt", "status", "--short",
@@ -3056,6 +3063,7 @@ def _archive_harvest_evidence(
                 os.path.join(archive_dir, _ARCHIVE_PREPARED_MARKER),
                 "w",
                 encoding="utf-8",
+                opener=publication.regular_opener,
             ):
                 pass
         except OSError:
@@ -3207,6 +3215,8 @@ def _archive_and_cleanup_scratch(
         ``True`` after cleanup is safe, ``False`` when scratch custody is retained.
     """
     if not os.path.isdir(wt_dir):
+        if kind == "pr" and entry_present(wt_dir) is not False:
+            return False
         cleanup_scratch(wt_dir)
         return True
     archive_dir = _archive_harvest_evidence(
@@ -3243,12 +3253,8 @@ def _archive_and_cleanup_scratch(
     return True
 
 
-def _skill_usage_summary(result_raw: str) -> tuple[list[str], str]:
-    """Read trusted stream telemetry embedded by the controller wrapper."""
-    try:
-        result = json.loads(result_raw)
-    except json.JSONDecodeError:
-        return [], "unavailable"
+def _skill_usage_summary(result: object) -> tuple[list[str], str]:
+    """Read wrapper telemetry from the already decoded result."""
     skills = result.get("skills_used") if isinstance(result, dict) else None
     status = result.get("skill_usage_status") if isinstance(result, dict) else None
     if not isinstance(skills, list) or not all(isinstance(s, str) for s in skills):
@@ -3310,8 +3316,6 @@ def _log_engine_result_summary(
     harvest_result: dict[str, object],
     harvest_action: str,
     harvest_label: str,
-    skills_used: list[str] | None = None,
-    skill_usage_status: str = "unavailable",
     engine: str = "",
 ) -> None:
     """Emit structured harvest result metadata without raw tool payloads."""
@@ -3323,8 +3327,6 @@ def _log_engine_result_summary(
         harvest_action=harvest_action,
         harvest_label=harvest_label,
     )
-    details["skills_used"] = list(skills_used or [])
-    details["skill_usage_status"] = skill_usage_status
     tick_log.log(
         pr=number,
         phase="harvest",
@@ -3606,7 +3608,7 @@ class EngineCooldowns:
         os.makedirs(self._directory, exist_ok=True)
         path = self._path(domain)
         try:
-            with open(path) as fh:
+            with open(path, opener=publication.regular_opener) as fh:
                 existing = json.load(fh)
         except FileNotFoundError:
             existing = None
@@ -3631,7 +3633,7 @@ class EngineCooldowns:
         """
         path = self._path(domain)
         try:
-            with open(path) as fh:
+            with open(path, opener=publication.regular_opener) as fh:
                 state = json.load(fh)
         except FileNotFoundError:
             return None
@@ -3714,7 +3716,7 @@ class Attempts:
     def read(self, n: int) -> int:
         """Return the attempt count for PR/issue ``n``, or 0."""
         try:
-            with open(self._path(n)) as fh:
+            with open(self._path(n), opener=publication.regular_opener) as fh:
                 return int(fh.read().strip())
         except (OSError, ValueError):
             return 0
@@ -4160,6 +4162,10 @@ def _terminate_marker_engine(
 _WRAPPER_ENVELOPE_STAGES = frozenset({"review"})
 
 
+class _UnreadableCompletion(RuntimeError):
+    """The reviewer completion cannot establish a classification or a free slot."""
+
+
 @overload
 def _classify_marker(
     wt_dir: str, marker: dict[str, object], *, result_file: str | None = None,
@@ -4242,7 +4248,7 @@ def _classify_marker(
         info = _artifact_stat(completion_path, "completion", health)
         if info is not None and stat.S_ISREG(info.st_mode):
             try:
-                with open(completion_path, encoding="utf-8") as fh:
+                with open(completion_path, encoding="utf-8", opener=publication.regular_opener) as fh:
                     if health is None:
                         envelope = json.load(fh)
                     else:
@@ -4263,11 +4269,11 @@ def _classify_marker(
                 if health is not None:
                     health["completion"] = "unreadable"
             except (ValueError, RecursionError, OverflowError) as exc:
-                # Only the observer can turn a previously fatal read into
-                # unavailable evidence. Preserve harvest's exception boundary.
+                # A syntax error follows the existing invalid-envelope path.
+                # Other decoder failures leave the classification unknown.
                 if not isinstance(exc, json.JSONDecodeError):
                     if health is None:
-                        raise
+                        raise _UnreadableCompletion(f"cannot decode {completion_path}") from exc
                     classification_available = False
                 if health is not None:
                     health["completion"] = "malformed"
@@ -4346,6 +4352,16 @@ def _classify_marker(
 _STAGE_IN_FLIGHT_LABELS = pipeline.STAGE_IN_FLIGHT_LABELS
 
 
+def _admission_mode(path: str) -> int | None:
+    """Return None only for a missing entry, never for a failed lookup."""
+    try:
+        return os.stat(path).st_mode
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and entry_present(path) is False:
+            return None
+        raise RuntimeError(f"cannot inspect dispatch path: {path}") from exc
+
+
 def _scan_marker_identities() -> list[tuple[str, int, str, str, str, bool]]:
     """Scan local worktree markers with item identity and classify state.
 
@@ -4365,31 +4381,31 @@ def _scan_marker_identities() -> list[tuple[str, int, str, str, str, bool]]:
     (see :func:`_admission_states`).
     """
     states: list[tuple[str, int, str, str, str, bool]] = []
-    wt_dirs: list[tuple[str, str]] = []
     try:
-        for entry in os.listdir(WT_ROOT):
-            full = os.path.join(WT_ROOT, entry)
-            if not os.path.isdir(full):
-                continue
-            if entry.startswith("pr-"):
-                wt_dirs.append(("pr", full))
-            elif entry.startswith("issue-"):
-                wt_dirs.append(("issue", full))
-    except OSError:
-        # Fail-closed: cannot read worktree dir → treat as admission error
-        raise RuntimeError(f"cannot list worktree root: {WT_ROOT}")
+        entries = os.listdir(WT_ROOT)
+    except OSError as exc:
+        raise RuntimeError(f"cannot list worktree root: {WT_ROOT}") from exc
 
-    for kind, wt_dir in wt_dirs:
-        marker_path = os.path.join(wt_dir, "dispatch.json")
-        if not os.path.isfile(marker_path):
+    for entry in entries:
+        if not entry.startswith(("pr-", "issue-")):
+            continue
+        kind = entry.partition("-")[0]
+        wt_dir = os.path.join(WT_ROOT, entry)
+        mode = _admission_mode(wt_dir)
+        if mode is None or not stat.S_ISDIR(mode):
             continue
 
-        try:
-            with open(marker_path) as fh:
-                marker = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+        marker_path = os.path.join(wt_dir, "dispatch.json")
+        mode = _admission_mode(marker_path)
+        if mode is None:
+            continue
+        if not stat.S_ISREG(mode):
             raise RuntimeError(f"corrupt marker: {marker_path}")
 
+        try:
+            marker = publication.read(Path(marker_path))
+        except OSError:
+            marker = None
         if not isinstance(marker, dict):
             raise RuntimeError(f"corrupt marker: {marker_path}")
 
@@ -4624,14 +4640,15 @@ def _held_result_outcome(
         parsed.
     """
     try:
-        marker = pipeline.review_reports.loads(Path(wt_dir, "dispatch.json").read_text())
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
         if not isinstance(marker, dict):
             return pipeline.OUTCOME_UNRECOGNIZED
         if (reconciled_marker is not None
                 and pipeline.review_reports.canonical(marker) != pipeline.review_reports.canonical(reconciled_marker)):
             return pipeline.OUTCOME_UNRECOGNIZED
         version = marker.get("report_protocol_version")
-        raw = Path(wt_dir, config.result_file).read_text()
+        with open(Path(wt_dir, config.result_file), encoding="utf-8", opener=publication.regular_opener) as fh:
+            raw = fh.read()
         if config.stage == "implement" or version is not None:
             result_obj = pipeline.review_reports.loads(raw)
         else:
@@ -4745,7 +4762,7 @@ def _reconcile_one(
     """
     entity = _gh_entity(config)
     # A pending terminal intent means this dispatch's terminal transition was
-    # already decided and published. Complete it (archive, comment, relabel,
+    # already decided. Complete it (archive, comment, relabel,
     # final move) before any fresh decision — the generic hold branch would
     # otherwise republish this item's completed outcome under a second,
     # contradictory comment attributing the pipeline's own terminal label to a
@@ -4820,9 +4837,8 @@ def _reconcile_one(
             }
         if terminal_human_hold and os.path.isfile(terminal_marker_path):
             try:
-                with open(terminal_marker_path) as fh:
-                    held_marker = json.load(fh)
-            except (OSError, json.JSONDecodeError):
+                held_marker = publication.read(Path(terminal_marker_path))
+            except OSError:
                 held_marker = None
             if not pipeline.validate_marker(
                 dispatch=held_marker, pr=n, stage=config.stage,
@@ -4894,12 +4910,16 @@ def _reconcile_one(
         _term_dispatch_id = ""
         marker_path = os.path.join(wt_dir, "dispatch.json")
         marker_exists = os.path.isfile(marker_path)
+        if not marker_exists and entity == "pr" and _unresolved_fixer_evidence(
+            wt_dir, n, missing_marker=True,
+        ):
+            return {"action": "leave", "label": "", "kill": False,
+                    "identity": "unknown", "pr_number": n}
         marker_corrupt = False
         if marker_exists:
             try:
-                with open(marker_path) as fh:
-                    term_marker = json.load(fh)
-            except (OSError, json.JSONDecodeError):
+                term_marker = publication.read(Path(marker_path))
+            except OSError:
                 term_marker = None
                 marker_corrupt = True
             if isinstance(term_marker, dict) and pipeline.validate_marker(
@@ -4951,11 +4971,9 @@ def _reconcile_one(
                     corrupt_pid = term_marker.get("pid")
                     corrupt_start = term_marker.get("start_time")
                     if (
-                        isinstance(corrupt_pid, int)
-                        and not isinstance(corrupt_pid, bool)
-                        and corrupt_pid > 0
+                        pipeline.valid_marker_process_fields(term_marker)
+                        and isinstance(corrupt_pid, int)
                         and isinstance(corrupt_start, (int, float))
-                        and not isinstance(corrupt_start, bool)
                     ):
                         live_start = process_control.get_process_start_time(corrupt_pid)
                         corrupt_identity = pipeline.verify_identity(
@@ -5088,9 +5106,8 @@ def _reconcile_one(
 
     if os.path.isfile(marker_path):
         try:
-            with open(marker_path) as fh:
-                marker = pipeline.review_reports.loads(fh.read())
-        except (OSError, ValueError, RecursionError):
+            marker = publication.read(Path(marker_path))
+        except OSError:
             marker = None
 
         marker_valid = pipeline.validate_marker(
@@ -5235,8 +5252,13 @@ def _reconcile_one(
     # on it would reintroduce the markerless escalation through
     # a second door, ahead of the reconcile_dispatch no-op that exists to stop
     # exactly that.
+
+    # A partial pickup or handoff must not escalate ahead of the
+    # missing-report decision for a push that may already have landed.
+    missing_fixer_report = config.stage == "fix" and marker_valid and classify_state == "stale"
     _dual_label_needs_escalation = (
         marker_valid
+        and not missing_fixer_report
         and len(ai_labels) > 1
         and not recoverable_dual_label
     )
@@ -5287,13 +5309,11 @@ def _reconcile_one(
         in_flight_label=config.in_flight_label,
         dispatch_attempts=dispatch_attempts,
     )
-    if (config.stage == "fix" and marker_valid and isinstance(marker, dict)
-            and marker.get("report_protocol_version") == pipeline.fixer_reports.VERSION
-            and classify_state == "stale"
-            and current_label in (config.in_flight_label, dispatch_pre_label)):
-        # A dead fixer may have local work. Preserve the
-        # evidence and report the failure once the process tree is dead.
-        decision = {"action": "report_missing" if identity == "dead" else "leave",
+    if missing_fixer_report and marker_owned_label:
+        # Retain a conflicting claim until the labels settle. When both
+        # fixer labels are gone, ordinary transfer cleanup applies.
+        can_report = identity == "dead" and publication.fixer_custody(ai_labels, allow_handoff=False)
+        decision = {"action": "report_missing" if can_report else "leave",
                     "kill": False, "label": ""}
 
     reason = classify_state
@@ -5461,7 +5481,16 @@ def reconcile_engine(
     results: list[dict[str, object]] = []
     for n in sorted(recon_nums):
         wt_dir = os.path.join(wt_root, f"{config.worktree_prefix}-{n}")
-        decision = _reconcile_one(n, wt_dir, config, tick_log, attempts=attempts)
+        try:
+            decision = _reconcile_one(n, wt_dir, config, tick_log, attempts=attempts)
+        except _UnreadableCompletion as exc:
+            # Keep the original marker and attempts. Admission independently
+            # scans all markers and refuses new launches while this persists.
+            if tick_log:
+                tick_log.log(pr=n, phase="harvest", stage=config.stage,
+                             action="leave", reason=str(exc))
+            decision = {"action": "leave", "label": "", "kill": False,
+                        "identity": "unknown", "pr_number": n}
         results.append(decision)
 
     return results, reconcile_ok
@@ -6118,11 +6147,9 @@ def _harvest_failed_reviewer(
 
 def _read_dispatch_id(wt_dir: str) -> str:
     """Read a dispatch id for archive correlation, falling back safely."""
-    marker_path = os.path.join(wt_dir, "dispatch.json")
     try:
-        with open(marker_path) as fh:
-            marker = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
+    except OSError:
         return "unknown"
     if isinstance(marker, dict):
         dispatch_id = marker.get("dispatch_id")
@@ -6131,8 +6158,8 @@ def _read_dispatch_id(wt_dir: str) -> str:
     return "unknown"
 
 
-# Controller-owned record of a terminal transition the cap has already decided
-# and published, written before the relabel that would complete it. The cap's
+# Controller-owned record of a terminal transition. The controller writes
+# it before the first post or label edit. The cap's
 # comment states that `ai:needs-human-decision` supersedes whatever the run
 # itself concluded; if the relabel then fails, the decision has to outlive the
 # tick. Without it the next tick re-enters ordinary harvest logic and a
@@ -6208,7 +6235,7 @@ def _record_terminal_intent(
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.tmp"
-        with open(tmp, "w") as fh:
+        with open(tmp, "w", opener=publication.regular_opener) as fh:
             json.dump(record, fh)
         os.replace(tmp, path)
     except OSError:
@@ -6230,8 +6257,8 @@ class TerminalIntent(NamedTuple):
         failure_class: The engine failure classification behind the retries
             (``transient_exhausted``).
         attempt: The attempt the exhaustion ends on (``transient_exhausted``).
-        comment_body: The stage comment the resume republishes (``escalate``;
-            empty for silent stages).
+        comment_body: Exact stage escalation or fixer cap comment to replay.
+            Empty for silent stages and caps rendered from the count alone.
     """
 
     dispatch_id: str
@@ -6261,8 +6288,8 @@ _LEGACY_TERMINAL_INTENT_KEYS = frozenset({"dispatch_id", "label", "stage"})
 def _parse_terminal_intent(raw: object) -> TerminalIntent | None:
     """Validate a persisted terminal-intent record against its closed schema.
 
-    The intent is the recovery owner for a transition whose comment is already
-    live on GitHub, and the resume reproduces that transition from it —
+    The intent owns recovery for a transition whose comment may already
+    be live on GitHub, and the resume reproduces that transition from it —
     including the label it converges to and the comment body whose hash keys
     the replay-suppressing receipt. Every field is therefore required, typed,
     and bounded to its closed set: a defaulted or coerced value would let a
@@ -6270,7 +6297,7 @@ def _parse_terminal_intent(raw: object) -> TerminalIntent | None:
 
     The one exception is :data:`_LEGACY_TERMINAL_INTENT_KEYS`, the exact shape
     the previous writer produced. Rejecting it would retain custody forever on
-    an item whose cap comment is already published — no fresh harvest runs
+    an item whose cap comment may already be live — no fresh harvest runs
     while an intent is pending, so nothing else could ever retire it.
 
     Args:
@@ -6324,9 +6351,20 @@ def _parse_terminal_intent(raw: object) -> TerminalIntent | None:
         failures = record.get("failures")
         if not _is_positive_int(failures):
             return None
+        comment_body = record.get("comment_body", "")
+        if "comment_body" in record:
+            if (stage != "fix" or not isinstance(comment_body, str)
+                    or not comment_body.startswith(pipeline.ESCALATION_MARKER + "\n")):
+                return None
+            try:
+                if not pipeline.review_reports.within_limit(comment_body):
+                    return None
+            except UnicodeError:
+                return None
         return TerminalIntent(
             target_label=pipeline.LABEL_NEEDS_HUMAN,
             failures=cast("int", failures),
+            comment_body=comment_body,
             **common,
         )
     if kind == "transient_exhausted":
@@ -6384,11 +6422,12 @@ def _read_terminal_intent_record(
         read or decoded, which :func:`_parse_terminal_intent` rejects.
     """
     try:
-        with open(_terminal_intent_path(wt_root, entity, number)) as fh:
+        path = _terminal_intent_path(wt_root, entity, number)
+        with open(path, encoding="utf-8", opener=publication.regular_opener) as fh:
             raw: object = json.load(fh)
     except FileNotFoundError:
         return False, None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return True, None
     return True, raw
 
@@ -6414,6 +6453,25 @@ def _terminal_intent_is_stale(raw: object, dispatch_id: str) -> bool:
         return False
     recorded = cast("dict[str, object]", raw).get("dispatch_id")
     return isinstance(recorded, str) and bool(recorded) and recorded != dispatch_id
+
+
+def _verified_fixer_successor(wt_dir: str, number: int, dispatch_id: str) -> bool:
+    """A changed writer-controlled ID alone cannot retire a pending decision."""
+    try:
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
+        if (not isinstance(marker, dict) or not pipeline.valid_marker(marker, expected_pr=number)
+                or marker["dispatch_id"] != dispatch_id):
+            return False
+        if marker["stage"] != "fix":
+            return marker["stage"] == "review"
+        # A new fixer must have its own controller pin. This proves only
+        # successor identity. Its harvest still checks publication authority.
+        record = publication.read(publication.dispatch_path(os.path.dirname(wt_dir), marker))
+        canonical = pipeline.review_reports.canonical
+        return (isinstance(record, dict) and record.get("status") in ("pending", "prepared", "published")
+                and canonical(record.get("dispatch")) == canonical(publication.binding(marker)))
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def _clear_terminal_intent(wt_root: str, entity: str, number: int) -> None:
@@ -6450,14 +6508,13 @@ def _update_terminal_intent(
     """
     path = _terminal_intent_path(wt_root, entity, number)
     try:
-        with open(path) as fh:
-            intent = json.load(fh)
+        _, intent = _read_terminal_intent_record(wt_root, entity, number)
         if not isinstance(intent, dict):
             return False
         record = cast("dict[str, object]", intent)
         record.update(fields)
         tmp = f"{path}.tmp"
-        with open(tmp, "w") as fh:
+        with open(tmp, "w", opener=publication.regular_opener) as fh:
             json.dump(record, fh)
         os.replace(tmp, path)
     except (OSError, ValueError):
@@ -6548,8 +6605,9 @@ def _terminal_relabel_state(
 
     * the remote sits exactly at the decided target — the relabel landed, and
       converging again could only re-apply it;
-    * the transition's source in-flight label is still present with no hold —
-      convergence removes it, so its presence proves the relabel never ran;
+    * the stage still owns the source. A fixer can own the pickup label
+      before the in-flight relabel lands, including a partial handoff.
+      Publication must still verify that ownership before any write;
     * the source is still present *beside a hold* — convergence refuses a hold
       by design (see :func:`_converge_pipeline_labels`), so this transition can
       never converge while it stands. Retrying it every tick would leave the
@@ -6586,6 +6644,12 @@ def _terminal_relabel_state(
         # Checked first, so a target that is itself a hold reads as this
         # transition's own landed relabel rather than as a held source.
         return TerminalRelabelState(_RELABEL_LANDED)
+    # A fixer marker can reach harvest before the dispatch relabel lands.
+    # Only the actual in-flight label can be released under a human hold.
+    # Count a partial handoff as pending so the final authority check can
+    # retain the decision without retiring it as a transfer.
+    if source_label == pipeline.LABEL_FIXING and publication.fixer_custody(labels, allow_handoff=True):
+        return TerminalRelabelState(_RELABEL_PENDING)
     if source_label and source_label in labels:
         hold_label = _observed_hold_label(labels)
         if hold_label:
@@ -6606,6 +6670,7 @@ def _land_terminal_transition(
     skip_relabel: bool,
     release_label: str,
     hold_label: str,
+    verify_fixer: Callable[[], set[str] | None] | None = None,
 ) -> bool:
     """Apply the one remote label mutation a terminal transition is owed.
 
@@ -6628,6 +6693,8 @@ def _land_terminal_transition(
             converging, set only when a hold owns the item's label.
         hold_label: The hold that justifies that release; revalidated at
             mutation time by :func:`_release_in_flight_label`.
+        verify_fixer: Return current authorized labels before applying a
+            saved fixer response, or ``None`` to block the edit.
 
     Returns:
         ``True`` when the transition may proceed to its local custody move,
@@ -6661,7 +6728,7 @@ def _land_terminal_transition(
         )
     if not _converge_pipeline_labels(
         entity, number, target_label,
-        tick_log=tick_log, phase="harvest", stage=stage,
+        tick_log=tick_log, phase="harvest", stage=stage, verify_fixer=verify_fixer,
     ):
         return False
     # The relabel landed: record it in the intent before the archive move, so
@@ -6685,11 +6752,11 @@ def _resume_terminal_escalation(
     """Complete a terminal transition this dispatch already decided.
 
     Called before any harvester computes a fresh decision — including the
-    generic hold branch of :func:`_reconcile_one`. A pending intent means the
-    outcome for this dispatch is already settled and announced on GitHub, so
-    recomputing it could only produce a label or comment that contradicts the
-    published one. The recorded kind selects the original action: the attempt
-    cap, transient exhaustion, or a result-driven stage escalation.
+    generic hold branch of :func:`_reconcile_one`. A pending intent records
+    the outcome before publication. Recomputing it could contradict a
+    comment that already landed or change a pending response. The recorded
+    kind selects the attempt cap, transient exhaustion, or a result-driven
+    stage escalation.
 
     Args:
         n: The PR or issue number.
@@ -6712,6 +6779,16 @@ def _resume_terminal_escalation(
         return False
     dispatch_id = _read_dispatch_id(wt_dir)
     if _terminal_intent_is_stale(raw, dispatch_id):
+        prior = _parse_terminal_intent(raw)
+        if (prior and prior.stage == "fix" and prior.kind in ("cap", "escalate")
+                and not prior.relabeled and not _verified_fixer_successor(wt_dir, n, dispatch_id)):
+            if tick_log:
+                tick_log.log(
+                    pr=n, phase="harvest", stage="fix", action="terminal_intent_unresolved",
+                    reason="Cannot verify a successor to the pending fixer decision.",
+                    dispatch_id=prior.dispatch_id,
+                )
+            return True
         # A different dispatch: the item was re-dispatched after this
         # transition was decided, so the record can never be resumed.
         _clear_terminal_intent(wt_root, entity, n)
@@ -6719,7 +6796,7 @@ def _resume_terminal_escalation(
     intent = _parse_terminal_intent(raw)
     if intent is None:
         # Unreadable or malformed controller state. The transition it records
-        # has already published a comment, so ordinary harvest must not run —
+        # may already have published a comment, so ordinary harvest must not run —
         # but nothing here proves *which* transition, so nothing is executed
         # and nothing is retired. The record stays for operator inspection.
         if tick_log:
@@ -6790,7 +6867,7 @@ def _resume_terminal_escalation(
     if relabel_state == _RELABEL_UNREADABLE:
         # No proof either way. Retain the intent and every source of custody;
         # returning True keeps ordinary harvest from computing a decision that
-        # would contradict the already-published one.
+        # would contradict the saved one.
         if tick_log:
             tick_log.log(
                 pr=n, phase="harvest", stage=stage,
@@ -6879,11 +6956,146 @@ def _resume_terminal_escalation(
             attempts=attempts,
             tick_log=tick_log,
             failures=intent.failures,
+            comment_body=intent.comment_body,
             skip_relabel=skip_relabel,
             release_label=release_label,
             hold_label=hold_label,
         )
     return True
+
+
+def _verified_fixer_terminal_labels(
+    wt_dir: str, archive_dir: str, n: int, dispatch_id: str, tick_log: TickLog | None,
+) -> set[str] | None:
+    """Verify the archived decision and return its current authorized labels."""
+    try:
+        root = os.path.dirname(wt_dir)
+        marker_path = Path(wt_dir, "dispatch.json")
+        marker = publication.read(marker_path)
+        archived = publication.read(Path(archive_dir, "dispatch.json"))
+        manifest = publication.read(Path(archive_dir, "fix-manifest.json"))
+        canonical = pipeline.review_reports.canonical
+        if (not isinstance(marker, dict) or not pipeline.valid_marker(marker, expected_pr=n, expected_stage="fix")
+                or marker["dispatch_id"] != dispatch_id
+                or canonical(archived) != canonical(marker)
+                or not isinstance(manifest, dict) or manifest.get("dispatch_id") != dispatch_id
+                or not isinstance(manifest.get("published_head"), str)
+                or not re.fullmatch("[a-f0-9]{40}", manifest["published_head"])):
+            raise publication.Refused("Cannot bind the saved fixer decision to the current dispatch.")
+        head = manifest["published_head"]
+        legacy = "authority_sha256" not in manifest
+        digest = publication.fixer_authority_digest(root, marker, head)
+        if not legacy and manifest["authority_sha256"] != digest:
+            raise publication.Refused("The fixer's publication record or ownership changed.")
+        try:
+            publisher = writer_publication(root, wt_dir, marker)
+        except publication.UnboundReceipt as refusal:
+            # Use the same PR read that confirmed the Git ref and ownership.
+            if legacy or refusal.head != head:
+                raise
+            labels = refusal.labels
+        else:
+            labels = publisher.check_fixer_terminal(head, legacy=legacy)
+        if not publication.fixer_custody(labels, allow_handoff=False):
+            raise publication.Refused("A competing claim blocks the saved fixer escalation.")
+        # A Git or GitHub read can outlive local dispatch authority.
+        if (canonical(publication.read(marker_path)) != canonical(marker)
+                or publication.fixer_authority_digest(root, marker, head) != digest):
+            raise publication.Refused("The fixer's publication authority changed during verification.")
+        return labels
+    except (OSError, ValueError, RecursionError, subprocess.CalledProcessError) as exc:
+        if tick_log:
+            tick_log.log(
+                pr=n, phase="harvest", stage="fix", action="terminal_intent_unresolved",
+                reason=str(exc) if isinstance(exc, publication.Refused)
+                else "Cannot verify the fixer's saved publication authority.",
+                dispatch_id=dispatch_id,
+            )
+        return None
+
+
+def _terminal_response_archive(
+    *, n: int, entity: str, wt_dir: str, wt_root: str, dispatch_id: str,
+    stage: str, tick_log: TickLog | None, pending: bool,
+) -> str:
+    """Require the original prepared evidence for a pending fixer write."""
+    if stage == "fix" and pending:
+        # The controller saved this archive before the intent. Rebuilding
+        # it from current scratch could authorize a different decision.
+        archive_dir = _harvest_evidence_path(wt_root, entity, n, dispatch_id)
+        if not os.path.isfile(os.path.join(archive_dir, _ARCHIVE_PREPARED_MARKER)):
+            archive_dir = ""
+    else:
+        archive_dir = _archive_harvest_evidence(
+            wt_root=wt_root, wt_dir=wt_dir, kind=entity, number=n,
+            dispatch_id=dispatch_id, tick_log=tick_log, stage=stage,
+            required_files=(_stage_result_file(stage),), reuse_existing=True,
+        )
+    if not archive_dir and tick_log:
+        tick_log.log(
+            pr=n, phase="harvest", stage=stage, action="archive_failed",
+            reason="retaining scratch and in-flight label", dispatch_id=dispatch_id,
+        )
+    return archive_dir
+
+
+def _publish_terminal_response(
+    *, n: int, entity: str, wt_dir: str, wt_root: str, archive_dir: str, dispatch_id: str,
+    stage: str, comment_body: str, target_label: str, attempts: Attempts | None,
+    tick_log: TickLog | None, cap: bool, skip_relabel: bool, release_label: str, hold_label: str,
+) -> bool:
+    """Post the saved response and land its independently authorized label."""
+    def verify_fixer() -> set[str] | None:
+        return _verified_fixer_terminal_labels(wt_dir, archive_dir, n, dispatch_id, tick_log)
+
+    def post() -> bool:
+        args = dict(entity=entity, number=n, wt_root=wt_root, dispatch_id=dispatch_id,
+                    comment_body=comment_body, target_label=target_label)
+        if cap:
+            return _post_harvest_comment(kind=_CAP_COMMENT_KIND, **args)
+        return _post_harvest_comment(kind=_FIX_COMMENT_KIND, **args)
+
+    if stage == "fix":
+        if skip_relabel or release_label:
+            # A completed handoff or a hold permits only local cleanup
+            # or the separately guarded release of the in-flight label.
+            comment_body = ""
+        elif verify_fixer() is None:
+            return False
+
+    # The last attempt is best effort. A failed post alone must not
+    # prevent the human-decision label when authority remains current.
+    if comment_body and not post():
+        posted = False
+        if not cap:
+            if stage != "fix":
+                _bound_failed_harvest(
+                    n, entity, _STAGE_IN_FLIGHT_LABELS.get(stage, ""), wt_dir,
+                    attempts, tick_log, stage,
+                )
+                return False
+            # A failed post can race a transfer. Verify authority before
+            # spending a retry or making the final post with the same receipt.
+            if attempts is None or verify_fixer() is None:
+                return False
+            if attempts.read(n) < pipeline.MAX_DISPATCH_ATTEMPTS:
+                attempts.incr(n)
+                return False
+            posted = post()
+        if not posted and tick_log:
+            tick_log.log(
+                pr=n, phase="harvest", stage=stage, action="escalation_comment_failed",
+                reason="escalating to the terminal label without an explanation",
+                dispatch_id=dispatch_id,
+            )
+    # A successful post, a matching receipt and a failed final post all
+    # leave a separate pending label mutation.
+    return _land_terminal_transition(
+        entity=entity, number=n, wt_root=wt_root, stage=stage,
+        dispatch_id=dispatch_id, target_label=target_label, tick_log=tick_log,
+        skip_relabel=skip_relabel, release_label=release_label, hold_label=hold_label,
+        verify_fixer=verify_fixer if stage == "fix" else None,
+    )
 
 
 def _complete_terminal_escalation(
@@ -6897,6 +7109,7 @@ def _complete_terminal_escalation(
     attempts: Attempts,
     tick_log: TickLog | None,
     failures: int | None = None,
+    comment_body: str = "",
     skip_relabel: bool = False,
     release_label: str = "",
     hold_label: str = "",
@@ -6905,8 +7118,8 @@ def _complete_terminal_escalation(
 
     Every step is idempotent, so a tick that fails partway can be re-entered by
     :func:`_resume_terminal_escalation` until the archive move lands: the
-    archive is re-prepared, the comment is suppressed by its receipt, and the
-    relabel converges to the same target.
+    original fixer archive remains authoritative, a comment receipt
+    suppresses a duplicate post, and the relabel converges to the same target.
 
     Args:
         n: The PR or issue number.
@@ -6921,6 +7134,7 @@ def _complete_terminal_escalation(
             the counter as ``attempts.read(n) + 1``; the resume path passes
             the recorded count so the republished comment body — and therefore
             the receipt's decision key — matches the original.
+        comment_body: Exact fixer escalation saved before the first post.
         skip_relabel: True when the resume path has proven the terminal
             relabel must not be attempted — it already landed (intent phase or
             remote point-read), or a later actor owns the label. The
@@ -6929,75 +7143,25 @@ def _complete_terminal_escalation(
             converge, set by the resume when a hold owns the item's label.
         hold_label: The hold justifying that release.
     """
-    archive_dir = _archive_harvest_evidence(
-        wt_root=wt_root,
-        wt_dir=wt_dir,
-        kind="issue" if entity == "issue" else "pr",
-        number=n,
-        dispatch_id=dispatch_id,
-        tick_log=tick_log,
-        stage=stage,
-        required_files=(_stage_result_file(stage),),
-        reuse_existing=True,
+    archive_dir = _terminal_response_archive(
+        n=n, entity=entity, wt_dir=wt_dir, wt_root=wt_root,
+        dispatch_id=dispatch_id, stage=stage, tick_log=tick_log,
+        pending=not skip_relabel and not release_label,
     )
     if not archive_dir:
-        if tick_log:
-            tick_log.log(
-                pr=n,
-                phase="harvest",
-                stage=stage,
-                action="archive_failed",
-                reason="retaining scratch and in-flight label",
-                dispatch_id=dispatch_id,
-            )
         return
-    # Publish the escalation before the label moves. This transition is
-    # remote-visible and terminal, and the run's own comment (if any) states
-    # the outcome the harvest wanted rather than the label it is about to
-    # get — leaving that unexplained is the audit gap the harvest comment
-    # exists to close.
-    #
-    # Unlike every other harvest post, a failure here does NOT block the
-    # relabel. The cap exists precisely because this item's side effects keep
-    # failing; gating the terminal label on one more remote write would pin
-    # the admission slot forever, which is the outcome the cap prevents. The
-    # label is the load-bearing signal, the comment is the explanation, and
-    # a terminal label with a missing explanation beats a stalled pipeline.
     if failures is None:
         # The counter is read before it is incremented, so the harvest that
         # trips the cap is itself an uncounted failure.
         failures = attempts.read(n) + 1
-    posted = _post_harvest_comment(
-        entity=entity,
-        number=n,
-        wt_root=wt_root,
-        dispatch_id=dispatch_id,
-        comment_body=pipeline.render_cap_escalation_comment(
+    if not _publish_terminal_response(
+        n=n, entity=entity, wt_dir=wt_dir, wt_root=wt_root, archive_dir=archive_dir,
+        dispatch_id=dispatch_id, stage=stage, attempts=attempts, tick_log=tick_log,
+        cap=True, skip_relabel=skip_relabel, release_label=release_label, hold_label=hold_label,
+        comment_body=comment_body or pipeline.render_cap_escalation_comment(
             stage=stage, failures=failures,
         ),
-        kind=_CAP_COMMENT_KIND,
         target_label=pipeline.LABEL_NEEDS_HUMAN,
-    )
-    if not posted and tick_log:
-        tick_log.log(
-            pr=n,
-            phase="harvest",
-            stage=stage,
-            action="escalation_comment_failed",
-            reason="escalating to the terminal label without an explanation",
-            dispatch_id=dispatch_id,
-        )
-    if not _land_terminal_transition(
-        entity=entity,
-        number=n,
-        wt_root=wt_root,
-        stage=stage,
-        dispatch_id=dispatch_id,
-        target_label=pipeline.LABEL_NEEDS_HUMAN,
-        tick_log=tick_log,
-        skip_relabel=skip_relabel,
-        release_label=release_label,
-        hold_label=hold_label,
     ):
         # The cap can inherit an archive referenced by an earlier report,
         # including an unreceipted post. Retain it with the intent until the
@@ -7020,7 +7184,7 @@ def _complete_terminal_escalation(
         # the retry from republishing the explanation. Clearing them here
         # would let the next tick's generic hold branch republish the
         # completed outcome as a held result under the pipeline's own terminal
-        # label, contradicting the cap comment that is already live.
+        # label, contradicting the saved decision.
         return
     _discard_comment_receipts(wt_root, entity, n)
     _clear_terminal_intent(wt_root, entity, n)
@@ -7182,10 +7346,9 @@ def _complete_escalate_transition(
     """Complete a result-driven stage escalation for one dispatch.
 
     Shared by the implementer, fixer, and reviewer escalate branches, and
-    re-entered by :func:`_resume_terminal_escalation` after a
-    failed archive move. Every step is idempotent: the archive is re-prepared,
-    a posted comment is suppressed by its receipt, and the relabel converges
-    to the same target.
+    re-entered by :func:`_resume_terminal_escalation` after interruption.
+    A pending fixer write requires the original archive. A matching receipt
+    suppresses a duplicate post. The relabel converges to the same target.
 
     Args:
         n: The PR or issue number.
@@ -7211,58 +7374,23 @@ def _complete_escalate_transition(
         all land; ``False`` with the recorded intent still pending and custody
         retained.
     """
-    archive_dir = _archive_harvest_evidence(
-        wt_root=wt_root,
-        wt_dir=wt_dir,
-        kind="issue" if entity == "issue" else "pr",
-        number=n,
-        dispatch_id=dispatch_id,
-        tick_log=tick_log,
-        stage=stage,
-        required_files=(_stage_result_file(stage),),
-        reuse_existing=True,
+    archive_dir = _terminal_response_archive(
+        n=n, entity=entity, wt_dir=wt_dir, wt_root=wt_root,
+        dispatch_id=dispatch_id, stage=stage, tick_log=tick_log,
+        pending=not skip_relabel and not release_label,
     )
     if not archive_dir:
-        if tick_log:
-            tick_log.log(
-                pr=n, phase="harvest", stage=stage,
-                action="archive_failed",
-                reason="retaining scratch and in-flight label",
-                dispatch_id=dispatch_id,
-            )
         return False
-    if comment_body and not _post_harvest_comment(
-        entity=entity,
-        number=n,
-        wt_root=wt_root,
-        dispatch_id=dispatch_id,
-        comment_body=comment_body,
-        kind=_FIX_COMMENT_KIND,
-        target_label=harvest_label,
-    ):
-        # A previous post may have landed before its receipt was saved. Keep
-        # its evidence path even when this attempt fails; retries reuse it.
-        _bound_failed_harvest(
-            n, entity, _STAGE_IN_FLIGHT_LABELS.get(stage, ""), wt_dir,
-            attempts, tick_log, stage,
-        )
-        return False
-    if not _land_terminal_transition(
-        entity=entity,
-        number=n,
-        wt_root=wt_root,
-        stage=stage,
-        dispatch_id=dispatch_id,
-        target_label=harvest_label,
-        tick_log=tick_log,
-        skip_relabel=skip_relabel,
-        release_label=release_label,
-        hold_label=hold_label,
+    if not _publish_terminal_response(
+        n=n, entity=entity, wt_dir=wt_dir, wt_root=wt_root, archive_dir=archive_dir,
+        dispatch_id=dispatch_id, stage=stage, attempts=attempts, tick_log=tick_log,
+        cap=False, skip_relabel=skip_relabel, release_label=release_label, hold_label=hold_label,
+        comment_body=comment_body, target_label=harvest_label,
     ):
         # A published report can point at this archive. Keep that path readable
-        # while relabel or hold release is retried; reuse_existing above keeps
-        # one prepared archive per dispatch. Silent escalations publish no path.
-        if not comment_body:
+        # while retrying the relabel or hold release. Silent escalations
+        # publish no path.
+        if not comment_body and stage != "fix":
             _discard_prepared_archive(archive_dir)
         return False
     # Terminal label landed: clear the counter before the archive move
@@ -7298,6 +7426,8 @@ def _bound_failed_harvest(
     attempts: Attempts | None,
     tick_log: TickLog | None = None,
     stage: str = "",
+    *,
+    fixer_cap: Callable[[int], str | None] | None = None,
 ) -> None:
     """Bound retries of a failing harvest side effect.
 
@@ -7318,12 +7448,18 @@ def _bound_failed_harvest(
         in_flight_label: The stage's in-flight label, removed on escalation.
         wt_dir: The item's worktree directory.
         attempts: Durable attempt counter, or ``None`` to skip bounding.
+        fixer_cap: Render and archive the withheld response at the cap.
+            A failed archive retains custody for retry.
     """
     if attempts is None:
         return
     if attempts.read(n) >= pipeline.MAX_DISPATCH_ATTEMPTS:
         dispatch_id = _read_dispatch_id(wt_dir)
         wt_root = os.path.dirname(wt_dir)
+        failures = attempts.read(n) + 1
+        comment_body = fixer_cap(failures) if fixer_cap else ""
+        if comment_body is None:
+            return
         # Record the decision before anything remote is attempted, so a failed
         # or interrupted relabel is resumed next tick rather than re-decided.
         # The failure count is captured with it: the resume republishes the
@@ -7334,7 +7470,8 @@ def _bound_failed_harvest(
         if not _record_terminal_intent(
             wt_root, entity, n, dispatch_id, stage,
             kind="cap",
-            failures=attempts.read(n) + 1,
+            failures=failures,
+            **({"comment_body": comment_body} if comment_body else {}),
         ):
             if tick_log:
                 tick_log.log(
@@ -7356,6 +7493,8 @@ def _bound_failed_harvest(
             stage=stage,
             attempts=attempts,
             tick_log=tick_log,
+            failures=failures,
+            comment_body=comment_body,
         )
     else:
         attempts.incr(n)
@@ -7415,13 +7554,10 @@ def _harvest_one_reviewer(
     if _resume_terminal_escalation(n, "pr", wt_dir, attempts, tick_log):
         return
 
-    dispatch_path = os.path.join(wt_dir, "dispatch.json")
-
     # Read dispatch marker for provenance fields
     try:
-        with open(dispatch_path) as fh:
-            marker = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
+    except OSError:
         return
     if not isinstance(marker, dict):
         return
@@ -7457,7 +7593,8 @@ def _harvest_one_reviewer(
     # Read review.json BEFORE network calls — fail fast on missing result
     review_path = os.path.join(wt_dir, "review.json")
     try:
-        review_bytes = Path(review_path).read_bytes()
+        with open(review_path, "rb", opener=publication.regular_opener) as fh:
+            review_bytes = fh.read()
     except OSError:
         return
     try:
@@ -8224,13 +8361,14 @@ def _fixer_body_revision(
         reporting an empty body for a file that was too large or could not be
         read would send the reviewer to the wrong cause.
     """
+    path = os.path.join(wt_dir, _PR_BODY_REVISION_FILE)
     try:
-        with open(
-            os.path.join(wt_dir, _PR_BODY_REVISION_FILE), encoding="utf-8",
-        ) as fh:
+        with open(path, encoding="utf-8", opener=publication.regular_opener) as fh:
             # Bounded read, not a bounded check: see _PR_BODY_REVISION_READ_LIMIT.
             text = fh.read(_PR_BODY_REVISION_READ_LIMIT + 1)
     except FileNotFoundError:
+        if entry_present(path) is not False:
+            return "unreadable", ""
         if not verification_unconfigured and not (
             live_body is not None and pipeline.VERIFICATION_WARNING in live_body
         ):
@@ -8352,7 +8490,7 @@ def _read_engine_pr_metadata(wt_dir: str, issue_number: int) -> ImplementationPR
     path = os.path.join(wt_dir, _PR_BODY_SOURCE_FILE)
     reason = ""
     try:
-        with open(path, "rb") as fh:
+        with open(path, "rb", opener=publication.regular_opener) as fh:
             raw = fh.read()
     except FileNotFoundError:
         if os.path.lexists(path):
@@ -8419,13 +8557,13 @@ def _record_pr_metadata(
     os.makedirs(archive, exist_ok=True)
     source = os.path.join(wt_dir, source_file)
     if os.path.lexists(source) and not _replace_evidence_file(
-        archive, source_file, lambda partial: shutil.copyfile(source, partial),
+        archive, source_file, lambda partial: _copy_regular_evidence(source, partial),
     ):
         raise OSError("could not retain authored PR source")
     decision = json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
 
     def write_decision(path: str) -> None:
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", opener=publication.regular_opener) as fh:
             fh.write(decision)
 
     if not _replace_evidence_file(wt_dir, ".pr-metadata-decision.json", write_decision):
@@ -8438,7 +8576,7 @@ def _implementation_metadata_notice(wt_dir: str, issue_number: int) -> str:
     """Load this dispatch's notice for recovery without reading stale content."""
     try:
         path = os.path.join(_pr_publication_path(wt_dir, issue_number), "decision.json")
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8", opener=publication.regular_opener) as fh:
             decision = json.load(fh)
     except FileNotFoundError:
         if os.path.lexists(os.path.join(wt_dir, ".pr-metadata-decision.json")):
@@ -8465,7 +8603,7 @@ def _implementation_pr_create_args(
     if metadata.outcome == "invalid":
         raise PRMetadataInvalid(metadata.reason)
     body_file = os.path.join(wt_dir, _PR_CREATE_BODY_FILE)
-    with open(body_file, "w", encoding="utf-8", newline="") as fh:
+    with open(body_file, "w", encoding="utf-8", newline="", opener=publication.regular_opener) as fh:
         fh.write(body)
     return ["--title", metadata.title, "--body-file", body_file]
 
@@ -8776,10 +8914,10 @@ def _harvest_one_implementer(
 
     result_path = os.path.join(wt_dir, "result.json")
     try:
-        with open(result_path) as fh:
+        with open(result_path, encoding="utf-8", opener=publication.regular_opener) as fh:
             result_raw = fh.read()
-    except OSError:
-        return  # result missing — leave marker, retry next tick
+    except (OSError, UnicodeError):
+        return  # Unreadable result. Leave the marker and retry next tick.
 
     marker = _reconciled_writer_marker(wt_dir, decision, "implement", tick_log)
     if marker is None:
@@ -8817,7 +8955,6 @@ def _harvest_one_implementer(
 
     harvest_action = str(harvest_result.get("action", ""))
     harvest_label = str(harvest_result.get("label", ""))
-    skills_used, skill_usage_status = _skill_usage_summary(result_raw)
     _log_engine_result_summary(
         tick_log=tick_log,
         number=n,
@@ -8827,8 +8964,6 @@ def _harvest_one_implementer(
         harvest_result=harvest_result,
         harvest_action=harvest_action,
         harvest_label=harvest_label,
-        skills_used=skills_used,
-        skill_usage_status=skill_usage_status,
         engine=engine,
     )
     skip_cleanup = False
@@ -9226,9 +9361,9 @@ def _comment_already_posted(
         posted.
     """
     try:
-        with open(receipt_path) as fh:
+        with open(receipt_path, encoding="utf-8", opener=publication.regular_opener) as fh:
             receipt = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(receipt, dict):
         return False
@@ -9449,7 +9584,7 @@ def _apply_pr_body_revision(
     )
     try:
         os.makedirs(os.path.dirname(body_path), exist_ok=True)
-        with open(body_path, "w", encoding="utf-8") as fh:
+        with open(body_path, "w", encoding="utf-8", opener=publication.regular_opener) as fh:
             fh.write(f"{body}\n")
         gh("pr", "edit", str(number), "--body-file", body_path)
     except subprocess.CalledProcessError as exc:
@@ -9527,7 +9662,7 @@ def _post_harvest_comment(
     body_path = f"{receipt_path}.body.txt"
     try:
         os.makedirs(os.path.dirname(receipt_path), exist_ok=True)
-        with open(body_path, "w") as fh:
+        with open(body_path, "w", opener=publication.regular_opener) as fh:
             fh.write(comment_body)
         posted = gh(entity, "comment", str(number), "--body-file", body_path)
     except (OSError, subprocess.CalledProcessError):
@@ -9543,7 +9678,7 @@ def _post_harvest_comment(
     stdout = getattr(posted, "stdout", "")
     comment_url = stdout.strip() if isinstance(stdout, str) else ""
     try:
-        with open(receipt_path, "w") as fh:
+        with open(receipt_path, "w", opener=publication.regular_opener) as fh:
             json.dump({
                 "dispatch_id": dispatch_id,
                 "decision_key": decision_key,
@@ -9788,7 +9923,7 @@ def _fixer_publication_authority(
     labels = _pipeline_labels(snapshot)
     if not isinstance(snapshot, dict) or labels is None:
         return "unreadable"
-    if not publication.fixer_custody(labels):
+    if not publication.fixer_custody(labels, allow_handoff=True):
         return "held"
     if snapshot.get("state") != "OPEN" or snapshot.get("headRefOid") != expected_head:
         return "drifted"
@@ -9859,7 +9994,7 @@ def _harvest_one_fixer(
         return
 
     wt_dir = os.path.join(wt_root, f"pr-{n}")
-    # A cap escalation this dispatch already published owns the outcome. Its
+    # A saved escalation owns the outcome even before the first post. Its
     # comment says the terminal label supersedes whatever the run concluded, so
     # recomputing a decision here could only land a contradicting label.
     if _resume_terminal_escalation(n, "pr", wt_dir, attempts, tick_log):
@@ -9868,13 +10003,14 @@ def _harvest_one_fixer(
     result_path = os.path.join(wt_dir, "result.json")
     result_present = True
     try:
-        result_bytes = Path(result_path).read_bytes()
+        with open(result_path, "rb", opener=publication.regular_opener) as fh:
+            result_bytes = fh.read()
     except FileNotFoundError:
-        if decision.get("action") != "report_missing":
+        if decision.get("action") != "report_missing" or entry_present(result_path) is not False:
             return
         result_present, result_bytes = False, b""
     except OSError:
-        return  # result missing — leave marker, retry next tick
+        return  # An unreadable result cannot authorize a missing-report decision.
     try:
         result_raw = result_bytes.decode("utf-8")
     except UnicodeError:
@@ -9915,7 +10051,8 @@ def _harvest_one_fixer(
         if isinstance(_live_body, str):
             live_body = _live_body
 
-    def decide(*, error: str = "") -> pipeline.HarvestResult:
+    def decide(*, error: str = "", head_mismatch: str = "",
+               cap_failures: int = 0) -> pipeline.HarvestResult:
         return pipeline.harvest_fix(
             engine=engine,
             verification_unconfigured=verification_unconfigured,
@@ -9931,12 +10068,84 @@ def _harvest_one_fixer(
             review_handoff=marker.get("review_handoff"),
             report_transport=marker.get("report_transport"),
             publication_error=error,
+            head_mismatch=head_mismatch,
+            cap_failures=cap_failures,
         )
+
+    def authority() -> str:
+        return _fixer_publication_authority(n, current_head, publisher, tick_log)
+
+    def failed_harvest(*, reason: str, label_edit: bool = False) -> None:
+        # A failed write may itself race a transfer or a competing push.
+        # The cap can publish a comment and label, so it needs authority too.
+        published = publisher and publisher.published(current_head)
+        if (published or label_edit) and publisher and authority() != "clear":
+            return  # A no-change fix can also lose custody during a label edit.
+
+        def fixer_cap(failures: int) -> str | None:
+            # Preparation and archive failures can precede the ordinary authority check.
+            if not published and authority() != "clear":
+                return None
+            # Re-render even if a previous attempt prepared an archive. Keep
+            # the publication decision and omit any unconfirmed body edit.
+            terminal = decide(error=f"{refusal} {reason}" if candidate and refusal else reason,
+                              head_mismatch=head_mismatch,
+                              cap_failures=failures)
+            if not archive_report(terminal):
+                return None
+            return terminal["comment_body"]
+
+        # Only a failed relabel already has a confirmed fixer comment.
+        withheld = "report_protocol_version" in marker and not label_edit
+        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
+                              attempts, tick_log, _FIXER_CONFIG.stage,
+                              fixer_cap=fixer_cap if withheld else None)
+
+    authority_digest = ""
+
+    def archive_report(result: pipeline.HarvestResult) -> str:
+        nonlocal authority_digest
+        rendered = str(result.get("rendered_report") or result.get("comment_body", ""))
+        try:
+            # Re-rendering a cap response must not adopt a different
+            # receipt or owner after a failed remote write.
+            if not authority_digest:
+                authority_digest = publication.fixer_authority_digest(wt_root, marker, current_head)
+            pipeline.atomic_write(os.path.join(wt_dir, "fix-rendered.md"), rendered)
+            pipeline.atomic_write(os.path.join(wt_dir, "fix-manifest.json"), json.dumps({
+                "report_protocol_version": marker["report_protocol_version"],
+                "dispatch_id": dispatch_id, "review_handoff": marker.get("review_handoff"),
+                "source_sha256": hashlib.sha256(result_bytes).hexdigest(),
+                "source_present": result_present,
+                "rendered_sha256": pipeline.review_reports.digest(rendered),
+                "validation_reason": result.get("validation_reason", ""),
+                "outcome": result["action"], "published_head": current_head,
+                "authority_sha256": authority_digest,
+            }))
+        except (OSError, UnicodeError):
+            return ""
+        archive_dir = _archive_harvest_evidence(
+            wt_root=wt_root, wt_dir=wt_dir, kind="pr", number=n, dispatch_id=dispatch_id,
+            tick_log=tick_log, stage="fix", reuse_existing=True,
+            required_files=("dispatch.json", "fix-rendered.md", "fix-manifest.json")
+                           + (("result.json",) if result_present else ()),
+        )
+        if not archive_dir or not all(
+            _copy_evidence_file(wt_dir, archive_dir, name, required=True)
+            for name in ("fix-rendered.md", "fix-manifest.json")
+        ):
+            return ""
+        return archive_dir
 
     # Establish replay custody before reading a replacement's local HEAD
     # or interpreting the result. Either can fail or change between ticks.
     publisher = None
     refusal = ""
+    head_mismatch = ""
+    # A failed local HEAD read can reach the cap before body classification.
+    # The terminal decision still validates the report and makes no edit claim.
+    revision_state = ""
+    candidate = None
     try:
         try:
             publisher = writer_publication(wt_root, wt_dir, marker)
@@ -9959,6 +10168,12 @@ def _harvest_one_fixer(
         candidate = harvest_result["candidate"] if harvest_result["action"] == "recheck" else None
         try:
             if publisher:
+                # Only a pending receipt permits a new push. An oversized
+                # response may reconcile an existing attempt at this head.
+                replay = harvest_result.get("replay_candidate")
+                if (replay and publisher.state["status"] in ("prepared", "published")
+                        and publisher.state["candidate"] == replay):
+                    candidate = replay
                 publisher.check_fixer_replay(candidate)
             if candidate is None or refusal:
                 # Preserve the engine's own failure report if there is no
@@ -9969,7 +10184,7 @@ def _harvest_one_fixer(
             else:
                 assert publisher is not None
                 if revision_state == "ready" and body_head != candidate:
-                    raise publication.Refused("The PR description and verified commit have different heads.")
+                    raise publication.CandidateMismatch("The PR description and verified commit have different heads.")
                 if harvest_result["sentinel"] == pipeline.SENTINEL_NO_CHANGES:
                     publisher.unchanged()
                 else:
@@ -9978,32 +10193,43 @@ def _harvest_one_fixer(
                     publisher.publish(candidate)
                     publisher.confirm_pr(n, candidate)
                 current_head = candidate
-                harvest_result.update(label=pipeline.LABEL_REVISED, post_comment=True,
-                                      comment_body=harvest_result["rendered_report"])
+                if harvest_result["action"] == "recheck":
+                    harvest_result.update(label=pipeline.LABEL_REVISED, post_comment=True,
+                                          comment_body=harvest_result["rendered_report"])
+                else:
+                    # The initial PR read can lag confirmation. The short
+                    # recovery notice must name the confirmed head.
+                    harvest_result = decide()
         except (publication.Held, publication.ConfirmationBlocked):
             raise
         except publication.Refused as exc:
             if publisher and candidate and publisher.published(candidate):
                 raise
-            harvest_result = decide(error=str(exc))
+            if publisher and publisher.state["status"] == "prepared":
+                # Refusal can precede the ref read, or be the failed read
+                # itself. A GitHub snapshot alone cannot rule out a push.
+                publisher.check_fixer_refusal()
+            if isinstance(exc, publication.CandidateMismatch):
+                head_mismatch = str(exc)
+            else:
+                refusal = str(exc)
+            harvest_result = decide(error=refusal, head_mismatch=head_mismatch)
             publisher = None
     except publication.ConfirmationPending:
         raise  # The same wait can also surface at any pre-write check below.
     except publication.Held:
         return
     except Exception as exc:
-        # Only a known pre-publication failure can use the attempt cap here.
-        # A failed receipt read leaves the publisher unassigned.
-        if publisher is None or publisher.state["status"] == "published":
+        # Only a pending receipt rules out a push. A prepared rewrite may
+        # have landed before Git failed to confirm the remote ref.
+        if publisher is None or publisher.state["status"] != "pending":
             _blocked_fixer_confirmation(marker, tick_log, exc)
             return
-        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
-                              attempts, tick_log, _FIXER_CONFIG.stage)
+        failed_harvest(reason="Could not prepare the fixer revision for publication.")
         return
 
     harvest_action = str(harvest_result.get("action", ""))
     harvest_label = str(harvest_result.get("label", ""))
-    skills_used, skill_usage_status = _skill_usage_summary(result_raw)
     _log_engine_result_summary(
         tick_log=tick_log,
         number=n,
@@ -10013,8 +10239,6 @@ def _harvest_one_fixer(
         harvest_result=harvest_result,
         harvest_action=harvest_action,
         harvest_label=harvest_label,
-        skills_used=skills_used,
-        skill_usage_status=skill_usage_status,
         engine=engine,
     )
 
@@ -10047,48 +10271,11 @@ def _harvest_one_fixer(
         if harvest_result.get("post_comment") is True else ""
     )
 
-    def authority() -> str:
-        return _fixer_publication_authority(n, current_head, publisher, tick_log)
-
-    def failed_harvest(*, label_edit: bool = False) -> None:
-        # A failed write may itself race a transfer or a competing push.
-        # The cap can publish a comment and label, so it needs authority too.
-        if publisher and publisher.published(current_head):
-            if authority() != "clear":
-                return
-        elif label_edit and publisher and authority() == "held":
-            return  # A no-change fix can also lose custody during a label edit.
-        _bound_failed_harvest(n, "pr", _FIXER_CONFIG.in_flight_label, wt_dir,
-                              attempts, tick_log, _FIXER_CONFIG.stage)
-
     archive_dir = ""
     if "report_protocol_version" in marker:
-        rendered = str(harvest_result.get("rendered_report") or fixer_body)
-        try:
-            pipeline.atomic_write(os.path.join(wt_dir, "fix-rendered.md"), rendered)
-            pipeline.atomic_write(os.path.join(wt_dir, "fix-manifest.json"), json.dumps({
-                "report_protocol_version": marker["report_protocol_version"],
-                "dispatch_id": dispatch_id, "review_handoff": marker.get("review_handoff"),
-                "source_sha256": hashlib.sha256(result_bytes).hexdigest(),
-                "source_present": result_present,
-                "rendered_sha256": pipeline.review_reports.digest(rendered),
-                "validation_reason": harvest_result.get("validation_reason", ""),
-                "outcome": harvest_action, "published_head": current_head,
-            }))
-        except (OSError, UnicodeError):
-            failed_harvest()
-            return
-        archive_dir = _archive_harvest_evidence(
-            wt_root=wt_root, wt_dir=wt_dir, kind="pr", number=n, dispatch_id=dispatch_id,
-            tick_log=tick_log, stage="fix", reuse_existing=True,
-            required_files=("dispatch.json", "fix-rendered.md", "fix-manifest.json")
-                           + (("result.json",) if result_present else ()),
-        )
-        if not archive_dir or not all(
-            _copy_evidence_file(wt_dir, archive_dir, name)
-            for name in ("fix-rendered.md", "fix-manifest.json")
-        ):
-            failed_harvest()
+        archive_dir = archive_report(harvest_result)
+        if not archive_dir:
+            failed_harvest(reason="Could not archive the fixer report.")
             return
 
     if os.path.lexists(os.path.join(wt_dir, _PR_BODY_REVISION_FILE)):
@@ -10105,7 +10292,7 @@ def _harvest_one_fixer(
                 tick_log.log(pr=n, phase="harvest", stage="fix",
                              action="pr_metadata_retry", reason=str(exc),
                              dispatch_id=dispatch_id)
-            failed_harvest()
+            failed_harvest(reason="Could not retain the PR body decision.")
             return
 
     if revision_state and tick_log:
@@ -10122,7 +10309,7 @@ def _harvest_one_fixer(
         verdict = authority()
         if verdict != "clear":
             if verdict not in {"held", "blocked"}:
-                failed_harvest()
+                failed_harvest(reason="Could not verify the PR before publishing the fixer report.")
             return
 
     if harvest_action == "escalate":
@@ -10181,7 +10368,7 @@ def _harvest_one_fixer(
     ):
         # Never publish a successful revision without its durable warning.
         # Missing/conflicting/oversized body evidence retains custody for retry.
-        failed_harvest()
+        failed_harvest(reason="Could not establish a visible verification warning on the PR body.")
         return
     if harvest_action == "recheck" and revision_state in {"ready", "warning-only"}:
         verdict = _pr_body_write_authority(
@@ -10204,7 +10391,7 @@ def _harvest_one_fixer(
             #
             # A hold or lost publication authority also forbids cap escalation.
             if verdict not in {"held", "blocked"}:
-                failed_harvest()
+                failed_harvest(reason="Could not verify the PR body before the update.")
             return
         # A failed edit retains the label and the scratch, the same bound the
         # failed comment post below takes.
@@ -10215,7 +10402,7 @@ def _harvest_one_fixer(
             dispatch_id=dispatch_id,
             tick_log=tick_log,
         ):
-            failed_harvest()
+            failed_harvest(reason="Could not confirm the PR body update.")
             return
 
     # Record the run on the PR before any label moves. The label is the only
@@ -10236,7 +10423,7 @@ def _harvest_one_fixer(
             kind=_FIX_COMMENT_KIND,
             target_label=harvest_label,
         ):
-            failed_harvest()
+            failed_harvest(reason="Could not confirm publication of the fixer response.")
             return
 
     if harvest_action == "recheck":
@@ -10246,7 +10433,7 @@ def _harvest_one_fixer(
             "pr", n, harvest_label,
             tick_log=tick_log, phase="harvest", stage=_FIXER_CONFIG.stage,
         ):
-            failed_harvest(label_edit=True)
+            failed_harvest(reason="Could not apply the re-review label.", label_edit=True)
             return
         if attempts is not None and not archive_dir:
             attempts.clear(n)
@@ -10257,12 +10444,12 @@ def _harvest_one_fixer(
         try:
             current_iter = 0
             try:
-                with open(iter_file) as fh:
+                with open(iter_file, opener=publication.regular_opener) as fh:
                     current_iter = int(fh.read().strip())
             except (OSError, ValueError):
                 pass
             os.makedirs(iter_dir, exist_ok=True)
-            with open(iter_file, "w") as fh:
+            with open(iter_file, "w", opener=publication.regular_opener) as fh:
                 fh.write(str(current_iter + 1))
         except OSError:
             pass  # non-fatal: iteration cache is advisory
@@ -10515,6 +10702,87 @@ def _reconcile_stale_in_flight_labels(
 # --- DISPATCH phases (Step 10) ---
 
 
+def _fixer_archive_finalized(
+    root: str, number: int, dispatch_id: str, *, binding: dict | None = None,
+) -> bool:
+    """Only a matching full scratch move proves retirement, including a retry."""
+    base = Path(_harvest_evidence_path(root, "pr", number, dispatch_id))
+    # A previous copy can occupy the base directory when cleanup retries.
+    for archive in (base, *base.parent.glob(base.name + "-[0-9]*")):
+        try:
+            marker = publication.read(archive / "scratch" / "dispatch.json")
+        except OSError:
+            continue
+        if not isinstance(marker, dict) or marker.get("dispatch_id") != dispatch_id:
+            continue
+        if binding is None or (
+            pipeline.valid_marker(marker, expected_stage="fix", expected_pr=number)
+            and pipeline.review_reports.canonical(publication.binding(marker))
+            == pipeline.review_reports.canonical(binding)
+        ):
+            return True
+    return False
+
+
+def _unresolved_fixer_evidence(wt_dir: str, number: int, *, missing_marker: bool) -> bool:
+    """Preserve local fixer evidence when the dispatch marker cannot be read."""
+    if missing_marker and entry_present(Path(wt_dir, "dispatch.json")) is not False:
+        return True  # A failed stat or non-file cannot prove marker absence.
+    if entry_present(wt_dir) is False:
+        # A publication receipt outlives its worktree for re-review. Operators
+        # can prune old archives, so the receipt alone cannot block pickup.
+        return False
+    if not os.path.isdir(wt_dir):
+        return True
+
+    root = os.path.dirname(wt_dir)
+    path = publication.dispatch_path(root, {"pr_number": number, "stage": "fix"})
+    try:
+        # The report can be missing too. An unretired publication record
+        # means this checkout may still hold the only copy of the changes.
+        if entry_present(path) is not False:
+            record = publication.read(path)
+            dispatch = record.get("dispatch") if isinstance(record, dict) else None
+            dispatch_id = dispatch.get("dispatch_id") if isinstance(dispatch, dict) else None
+            if (not isinstance(dispatch_id, str) or not dispatch_id
+                    or not _fixer_archive_finalized(root, number, dispatch_id, binding=dispatch)):
+                return True
+        # Even without a receipt the PR can have a versioned fixer report.
+        # An unrelated repository file called result.json is not evidence.
+        for name in ("result.json", "fix-manifest.json"):
+            file = Path(wt_dir, name)
+            if entry_present(file) is False:
+                continue
+            if not stat.S_ISREG(file.lstat().st_mode):
+                return True
+            data = publication.read(file)
+            if isinstance(data, dict) and data.get("report_protocol_version") == pipeline.fixer_reports.VERSION:
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _fixer_intent_blocks_dispatch(wt_dir: str, number: int) -> bool:
+    """Preserve a pending fixer response even if its marker or scratch vanished."""
+    root = os.path.dirname(wt_dir)
+    present, raw = _read_terminal_intent_record(root, "pr", number)
+    if not present:
+        return False
+    intent = _parse_terminal_intent(raw)
+    if intent is None:
+        return True
+    if intent.stage != "fix":
+        return False
+    if entry_present(wt_dir) is not False:
+        return True
+    # A crash can leave only the intent after the final archive move.
+    # A hold release or transfer completes without a relabel phase.
+    if intent.relabeled:
+        return False
+    return not _fixer_archive_finalized(root, number, intent.dispatch_id)
+
+
 def _existing_marker_blocks_dispatch(
     wt_dir: str,
     *,
@@ -10535,7 +10803,9 @@ def _existing_marker_blocks_dispatch(
 
     Custody rules:
 
-    - No marker → dispatch proceeds.
+    - An unresolved fixer dispatch → HARVEST owns recovery, even if
+      the report is unavailable or the pickup label never changed.
+    - Otherwise, no marker → dispatch proceeds.
     - Unparseable marker → fail closed, retain custody (block).
     - Provably dead marker (``stale``/``complete`` with identity not
       ``mismatched``) → clear the dead scratch and proceed. This is the
@@ -10567,8 +10837,26 @@ def _existing_marker_blocks_dispatch(
                 dispatch_id=archive_dispatch_id,
             )
 
+    if entity == "pr" and number is not None and _fixer_intent_blocks_dispatch(wt_dir, number):
+        return True
+
+    def retain_fixer(*, missing_marker: bool) -> bool:
+        if entity != "pr" or number is None or not _unresolved_fixer_evidence(
+            wt_dir, number, missing_marker=missing_marker,
+        ):
+            return False
+        if tick_log:
+            tick_log.log(
+                pr=number, phase="dispatch", stage=stage, action="retained_scratch",
+                reason="unresolved fixer evidence without a readable dispatch marker",
+                details={"wt_dir": wt_dir},
+            )
+        return True
+
     marker_path = os.path.join(wt_dir, "dispatch.json")
     if not os.path.isfile(marker_path):
+        if retain_fixer(missing_marker=True):
+            return True
         if os.path.isdir(wt_dir):
             entry = os.path.basename(wt_dir)
             kind = "issue" if entry.startswith("issue-") else "pr"
@@ -10600,7 +10888,9 @@ def _existing_marker_blocks_dispatch(
             cleanup_scratch(wt_dir)
         return False
 
-    def escalate_ambiguous(reason: str) -> bool:
+    def escalate_ambiguous(reason: str, *, valid_marker: bool = False) -> bool:
+        if not valid_marker and retain_fixer(missing_marker=False):
+            return True
         if entity is None or number is None or not pre_label or not stage:
             return True
         # Publish before the label moves, and hold the label when the post does
@@ -10644,9 +10934,8 @@ def _existing_marker_blocks_dispatch(
         return True
 
     try:
-        with open(marker_path) as fh:
-            marker = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+        marker = publication.read(Path(marker_path))
+    except OSError:
         return escalate_ambiguous("dispatch marker unreadable")
     if not isinstance(marker, dict):
         return escalate_ambiguous("dispatch marker is not an object")
@@ -10681,9 +10970,15 @@ def _existing_marker_blocks_dispatch(
             wt_dir, marker, result_file=None,
         )
     except Exception:  # noqa: BLE001
-        return escalate_ambiguous("dispatch marker classification failed")
+        if isinstance(sys.exception(), _UnreadableCompletion):
+            return True  # Retain the reviewer. Its dispatch marker is valid.
+        return escalate_ambiguous("dispatch marker classification failed", valid_marker=True)
     if identity == "mismatched":
-        return escalate_ambiguous("dispatch marker PID identity mismatched")
+        return escalate_ambiguous("dispatch marker PID identity mismatched", valid_marker=True)
+    if marker["stage"] == "fix" and classify_state in ("stale", "complete"):
+        # Valid fixer markers always require a versioned report. Only
+        # harvest can settle a missing report or an interrupted push.
+        return True
     if classify_state in ("stale", "complete") and identity != "mismatched":
         # Archive evidence before cleanup so redispatch doesn't
         # silently destroy forensic state from a prior engine.
@@ -11228,7 +11523,7 @@ def dispatch_reviewers(
                     phase="dispatch",
                     stage="review",
                     action="skip",
-                    reason="existing dispatch marker retains custody",
+                    reason="existing dispatch or pending response retains custody",
                     engine="codex",
                 )
             continue
@@ -11442,7 +11737,7 @@ def _dispatch_one_reviewer(
             tick_log.log(
                 pr=pr_number, phase="dispatch", stage="review",
                 action="skip",
-                reason="existing dispatch marker retains custody",
+                reason="existing dispatch or pending response retains custody",
                 engine="codex",
             )
         return
@@ -12992,7 +13287,7 @@ def _consumed_approved_inputs(number: int, *, wt_root: str | None = None) -> set
         WT_ROOT if wt_root is None else wt_root, "pr", number, _APPROVED_INPUT_KIND,
     )
     try:
-        with open(path) as fh:
+        with open(path, opener=publication.regular_opener) as fh:
             keys = json.load(fh)
     except FileNotFoundError:
         return set()
@@ -13395,7 +13690,7 @@ def dispatch_fixers(
                     phase="dispatch",
                     stage="fix",
                     action="skip",
-                    reason="existing dispatch marker retains custody",
+                    reason="existing dispatch or pending response retains custody",
                     engine=impl_engine,
                 )
             continue
@@ -13549,7 +13844,7 @@ def _dispatch_one_fixer(
             tick_log.log(
                 pr=pr_number, phase="dispatch", stage="fix",
                 action="skip",
-                reason="existing dispatch marker retains custody",
+                reason="existing dispatch or pending response retains custody",
                 engine=impl_engine,
             )
         return
@@ -15048,9 +15343,8 @@ def _nearest_actionable_engine_deadline() -> float | None:
             if not os.path.isfile(marker_path):
                 continue
             try:
-                with open(marker_path) as fh:
-                    marker = json.load(fh)
-            except (OSError, json.JSONDecodeError):
+                marker = publication.read(Path(marker_path))
+            except OSError:
                 continue
             if not isinstance(marker, dict):
                 continue
@@ -15064,9 +15358,12 @@ def _nearest_actionable_engine_deadline() -> float | None:
             deadline = marker.get("deadline")
             if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
                 continue
-            classify_state, _identity, _pid_alive = _classify_marker(
-                full, marker, result_file=None,
-            )
+            try:
+                classify_state, _identity, _pid_alive = _classify_marker(
+                    full, marker, result_file=None,
+                )
+            except _UnreadableCompletion:
+                continue
             if classify_state not in ("live", "launching"):
                 continue
             if classify_state == "launching" and entry == f"issue-{pr_number}":
@@ -15828,9 +16125,14 @@ def _dispatch_marker_reads(root: str, *, metadata: bool = False) -> Iterator[_Ma
             continue
         wt_dir = os.path.join(root, name)
         path = os.path.join(wt_dir, "dispatch.json")
+        # A non-file such as a pipe can stall the entire watcher on open.
+        if not os.path.isfile(path):
+            if metadata and entry_present(path) is not False:
+                yield _MarkerRead(wt_dir, None, "unreadable")
+            continue
         mtime = None
         try:
-            with open(path, encoding="utf-8") as fh:
+            with open(path, encoding="utf-8", opener=publication.regular_opener) as fh:
                 if metadata:
                     # A path stat can silently pair a lease with the replacement
                     # marker's timestamp when dispatch publishes its PID.
@@ -15846,9 +16148,7 @@ def _dispatch_marker_reads(root: str, *, metadata: bool = False) -> Iterator[_Ma
         except OSError:
             yield _MarkerRead(wt_dir, None, "unreadable", mtime)
             continue
-        except (ValueError, RecursionError) as exc:
-            if not metadata and not isinstance(exc, json.JSONDecodeError):
-                raise
+        except (ValueError, RecursionError):
             marker = None
         if isinstance(marker, dict):
             yield _MarkerRead(wt_dir, marker, "ok", mtime)
@@ -15887,6 +16187,8 @@ def _engine_looks_finished(wt_dir: str, marker: dict[str, Any]) -> bool:
         ``os.kill`` would target a process *group* rather than the engine, so
         ``_classify_marker`` refuses it too.
     """
+    if not pipeline.valid_watcher_fields(marker):
+        return False
     if marker.get("stage") in _WRAPPER_ENVELOPE_STAGES:
         for artifact in ("completion.json", "review.json"):
             try:
@@ -16129,7 +16431,7 @@ def _engine_progress(
         applies to it — or ``None`` when this marker has no progress contract
         (wrong stage) or no usable clock at all.
     """
-    if marker.get("stage") not in ("implement", "fix", "review"):
+    if marker.get("stage") not in ("implement", "fix", "review") or not pipeline.valid_watcher_fields(marker):
         return None
     # The limits this engine was dispatched under. A marker written before
     # they were recorded was dispatched under the shipped defaults.
@@ -16191,10 +16493,13 @@ def _stalled_engine_identity(
         otherwise ``None``. Reviewers complete through ``review.json``; the
         write stages use ``result.json``.
     """
-    classify_state, identity, _alive = _classify_marker(
-        wt_dir, marker,
-        result_file=_stage_result_file(str(marker.get("stage"))),
-    )
+    try:
+        classify_state, identity, _alive = _classify_marker(
+            wt_dir, marker,
+            result_file=_stage_result_file(str(marker.get("stage"))),
+        )
+    except _UnreadableCompletion:
+        return None
     return identity if classify_state == "live" else None
 
 

@@ -114,10 +114,17 @@ Admission counts **local dispatch markers only** — those classified `live`,
 `(kind, number, stage label)`. An authoritative `ai:` in-flight label is shared
 workflow state, not a pipeline lease: `ai:implementing` is also the documented
 manual pickup label, so counting it let stale hand-set labels starve dispatch
-permanently. The cap bounds the engines *this* machine launched
-and can still see; a corrupt or unreadable marker still aborts dispatch for the
-tick. Kind and stage are load-bearing: issue `#42` and PR `#42` are different
-processes, as are accidentally overlapping review and fix dispatches for one PR.
+permanently. The cap bounds the engines *this* machine launched and can still
+see. Issue `#42` and PR `#42` are different processes, as are overlapping review
+and fix dispatches for one PR.
+
+A missing dispatch marker leaves the slot free. If the controller cannot
+inspect a candidate worktree or its marker, it blocks new launches and reports
+unknown occupancy. A corrupt marker or a non-file at the marker path has the
+same effect. Recovery opens the marker without waiting for a pipe writer and
+checks the file type on the open descriptor. A path can change after the first
+check. HARVEST retains uncertain custody and continues with other worktrees.
+Admission checks the paths again on the next scan.
 
 The cost of dropping the union is the cross-machine sum: another host's engine
 no longer consumes this host's budget. Per-item exclusion is unaffected, because
@@ -428,9 +435,10 @@ closed. Exactly three functions in `tick.py` run `gh <entity> comment`:
   the verdict.
 - `_post_harvest_comment` posts engine outcomes and escalations under four receipted
   kinds: `fix-comment` (implementer `escalate`, fixer `recheck` and `escalate`),
-  `cap-escalation` (the attempt cap), `transient-escalation` (exhaustion and the
-  counter-write failure), and `dispatch-escalation` (setup, policy and ambiguous-marker
-  escalations).
+  `cap-escalation` (new decisions at the attempt cap), `transient-escalation`
+  (exhaustion and the counter-write failure), and `dispatch-escalation`
+  (setup, policy and ambiguous-marker escalations). A saved fixer escalation
+  keeps its `fix-comment` receipt key through the final post at the cap.
 
 **Every other terminal transition publishes nothing.**
 
@@ -527,6 +535,12 @@ recovery owner. The intent is dispatch-bound and typed (`cap`,
 `transient_exhausted`, `escalate`), and is retired only after the final archive
 move lands — not when the relabel does.
 
+The intent records the decision. The controller checks
+[current fixer authority](../../skills/tick/README.md#pending-fixer-escalations)
+before each pending escalation post or relabel. A successful comment does
+not authorize a new label change. A later workflow owner, hold or completed
+handoff suppresses further fixer posts.
+
 The reviewer's own escalation records one even though it publishes nothing.
 `decide_review_harvest` escalates an unvalidatable verdict, and a
 changes-requested verdict carrying no blocking finding, with `post_comment`
@@ -549,15 +563,16 @@ custody for operator inspection instead of falling back to a default path, and
 an intent is retired only against a *provable* mismatch: a marker whose dispatch
 id cannot be read never retires one.
 
-The relabel is re-attempted only from a state that proves it never ran. The
-cheap proof is the phase the intent records once the relabel lands; without one
-the live label set decides. Still carrying the stage's in-flight label means
-convergence never happened, so it runs. Sitting exactly at the decided target
-means it already did. Anything else — a third label, no label — belongs to a
-later actor, and the resume finishes local custody without touching the labels;
-converging there would strip a human's transition and re-apply a superseded
-terminal decision. An unreadable label state proves neither and holds
-everything.
+A recorded relabel or an exact match to the target ends relabeling.
+Otherwise the live labels decide whether to retry. The stage can retain
+custody under its in-flight label. A fixer can also own its pickup label
+when dispatch recorded the marker before changing the labels.
+Harvest owns the [missing-report decision](../../skills/tick/README.md#delayed-fixer-confirmation)
+even when the dead fixer classifies as `stale`. Dispatch preserves
+[unresolved fixer evidence](../../skills/tick/README.md#retained-scratch-and-harvest-evidence)
+and pending decisions. A later owner or an empty label set
+ends local custody without another label edit. Unreadable labels retain
+the decision and scratch.
 
 One source state proves the relabel never ran *and* that it never can: the
 in-flight label still present beside a workflow hold. Convergence refuses a hold

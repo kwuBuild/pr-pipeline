@@ -618,6 +618,7 @@ class HarvestResult(TypedDict, total=False):
     """
 
     candidate: str
+    replay_candidate: str
     reason: str
     action: Literal[
         "promote",
@@ -4474,10 +4475,7 @@ _BODY_REVISION_NOTES = {
         "left unchanged — the fixer was shown only part of it, so a full "
         "replacement could drop what it never saw"
     ),
-    "stale-head": (
-        "left unchanged — the fixer's revision names a commit other than the "
-        "head it pushed"
-    ),
+    "stale-head": "left unchanged — the revision file does not match the expected revision head",
     "closure-drift": (
         "left unchanged — the fixer's revision changes which issues merging "
         "this PR closes"
@@ -4492,6 +4490,13 @@ _BODY_REVISION_NOTES = {
 _BODY_REVISION_INPUTS = tuple(
     sorted(state for state in _BODY_REVISION_NOTES if state != "not-applied")
 )
+
+
+def _reported_body_revision(state: str, action: str) -> str:
+    """Only rechecks apply a replacement or a controller warning before posting."""
+    if action == "recheck":
+        return state
+    return {"ready": "not-applied", "warning-only": ""}.get(state, state)
 
 
 def render_fix_comment(
@@ -4509,6 +4514,7 @@ def render_fix_comment(
     review_sha256: str = "",
     approved_input_sha256: str = "",
     marker: str = FIX_MARKER,
+    cap_failures: int = 0,
 ) -> str:
     """Render the PR comment recording one finished fixer run.
 
@@ -4543,6 +4549,8 @@ def render_fix_comment(
         review_sha256: Fingerprint of the original review handed to the fixer.
         approved_input_sha256: Controller-pinned source identity for approved input.
         marker: The fixed header string; defaults to :data:`FIX_MARKER`.
+        cap_failures: Failure count for an attempt-cap escalation. These
+            comments use the escalation marker instead of a fixer round.
 
     Returns:
         A Markdown comment body suitable for ``gh pr comment``.
@@ -4557,7 +4565,7 @@ def render_fix_comment(
     before = pinned_head or "unknown"
     after = current_head or "unknown"
     lines = [
-        marker,
+        ESCALATION_MARKER if cap_failures else marker,
         *([f"<!-- pr-pipeline:no-change {no_change_round} -->"] if no_change_round else []),
         *([f"<!-- pr-pipeline:changed {changed_round} -->"] if changed_round else []),
         *([f"<!-- pr-pipeline:fix-review {review_sha256} -->"] if review_sha256 else []),
@@ -4572,6 +4580,8 @@ def render_fix_comment(
     ]
     if action == "escalate" and escalation_reason:
         lines.append(f"- Escalation reason: {escalation_reason}")
+    if cap_failures:
+        lines.append(f"- Attempts: {cap_failures} (cap reached). This **supersedes** any earlier outcome from this run.")
     body_note = _BODY_REVISION_NOTES.get(body_revision)
     if body_note:
         lines.append(f"- PR body: {body_note}")
@@ -5040,6 +5050,8 @@ def decide_fix_harvest(
     report_protocol_version: int | None = None,
     review_handoff: object = None,
     publication_error: str = "",
+    head_mismatch: str = "",
+    cap_failures: int = 0,
     report_transport: str | None = None,
     engine: str = "claude",
 ) -> dict[str, object]:
@@ -5049,7 +5061,9 @@ def decide_fix_harvest(
     the outcome and binds it to the dispatch and original review. Like
     ``create_pr``, a ``recheck`` carries a candidate with no label or comment
     to post. The controller must verify that candidate before publishing
-    the rendered report and requesting review.
+    the rendered report and requesting review. A valid push whose comment
+    exceeds the limit carries only a ``replay_candidate``. It can confirm an
+    earlier push but cannot authorize a new one.
 
     A no-change report must justify each finding and preserve the pinned
     head. Its dispatch token distinguishes the next review round while
@@ -5086,6 +5100,7 @@ def decide_fix_harvest(
             verification_unconfigured=verification_unconfigured, body_revision=body_revision,
             approved_input_sha256=approved_input_sha256,
             publication_error=publication_error,
+            head_mismatch=head_mismatch, cap_failures=cap_failures,
             report_transport=report_transport, engine=engine,
         )
     sentinel = parse_fix_result(result_obj)
@@ -5123,11 +5138,7 @@ def decide_fix_harvest(
                 # ``result.json`` — omitting it here loses the run entirely, and
                 # "what was fixed" is what the next reviewer is landing on.
                 engine_report=report,
-                body_revision=(
-                    "" if body_revision == "warning-only" and action != "recheck"
-                    else "not-applied" if body_revision == "ready" and action != "recheck"
-                    else body_revision
-                ),
+                body_revision=_reported_body_revision(body_revision, action),
                 no_change_round=no_change_round,
                 review_sha256=review_sha256,
                 approved_input_sha256=approved_input_sha256,
@@ -5175,6 +5186,8 @@ def _decide_fixer_report(
     verification_unconfigured: bool, body_revision: str, approved_input_sha256: str,
     engine: str,
     publication_error: str = "",
+    head_mismatch: str = "",
+    cap_failures: int = 0,
     report_transport: str | None = None,
 ) -> dict[str, object]:
     report, problem = fixer_reports.parse_result(
@@ -5190,9 +5203,7 @@ def _decide_fixer_report(
             review_sha256=review_sha256, review_handoff=review_handoff,
         ) or fixer_reports.outcome_problem(
             report, current_head=candidate, verification_unconfigured=verification_unconfigured,
-        )
-    if publication_error:
-        problem = publication_error
+        ) or head_mismatch
     # A failed engine run that names a provider limit still escalates this PR,
     # but the limit outlives it: harvest starts that provider's writer cooldown.
     # Only a result the engine itself marked failed is classified, so report
@@ -5206,14 +5217,21 @@ def _decide_fixer_report(
         problem += (f" The engine reported a provider failure (`{failure_class}`); "
                     "later writer dispatch on that provider waits for its cooldown.")
     sentinel = report["outcome"] if report else None
-    recheck = not problem and sentinel in {SENTINEL_FIXES_PUSHED, SENTINEL_NO_CHANGES}
+    # Refusal blocks re-review, but a valid report still belongs in the comment.
+    reason = problem or publication_error
+    recheck = not (reason or cap_failures) and sentinel in {SENTINEL_FIXES_PUSHED, SENTINEL_NO_CHANGES}
     action, label = ("recheck", LABEL_REVISED) if recheck else ("escalate", LABEL_NEEDS_HUMAN)
     dispatch_digest = review_reports.digest(dispatch_id)
+    # An edit that returned an error may have landed. The cap cannot
+    # promise either outcome, so keep the proof and omit the edit claim.
+    if cap_failures and body_revision == "ready":
+        body_revision = ""
+    body_revision = _reported_body_revision(body_revision, action)
     header = render_fix_comment(
-        action=action, label=label, sentinel=sentinel, pinned_head=pinned_head,
-        current_head=candidate if recheck else current_head,
-        escalation_reason=problem or ("The fixer requests a human decision; see its complete explanation." if not recheck else ""),
-        body_revision=body_revision if recheck else ("not-applied" if body_revision == "ready" else body_revision),
+        action=action, label=label, sentinel=sentinel, cap_failures=cap_failures,
+        pinned_head=pinned_head, current_head=candidate if recheck else current_head,
+        escalation_reason=reason or "The fixer requests a human decision. See its complete explanation.",
+        body_revision=body_revision,
         no_change_round=dispatch_digest if recheck and sentinel == SENTINEL_NO_CHANGES else "",
         changed_round=dispatch_digest if recheck and sentinel == SENTINEL_FIXES_PUSHED else "",
         review_sha256=review_sha256,
@@ -5224,13 +5242,14 @@ def _decide_fixer_report(
               + f"\n<!-- pr-pipeline:fix-dispatch {dispatch_digest} -->\n\n" + rest)
     # Keep the complete rendering for evidence even when the publication bound
     # requires a small human-decision notice instead. Never retry code for prose.
-    rendered = fixer_reports.render(report, header) if report else ""
+    rendered = fixer_reports.render(report, header, body_revision=body_revision, recheck=recheck) if report else ""
     if rendered and not review_reports.within_limit(rendered):
         problem = "Complete revision comment exceeds 60,000 characters or 60,000 UTF-8 bytes."
     if problem:
         action, label = "escalate", LABEL_NEEDS_HUMAN
         body = render_fix_comment(
-            action=action, label=label, sentinel=sentinel, pinned_head=pinned_head, current_head=current_head,
+            action=action, label=label, sentinel=sentinel, cap_failures=cap_failures,
+            pinned_head=pinned_head, current_head=current_head,
             escalation_reason=problem + " Complete source is retained in the harvest-evidence archive; operator recovery is required.",
             review_sha256=review_sha256,
             approved_input_sha256=approved_input_sha256,
@@ -5243,6 +5262,10 @@ def _decide_fixer_report(
     decision = {"action": action, "label": label, "sentinel": sentinel, "post_comment": True,
                 "comment_body": body, "rendered_report": rendered, "validation_reason": problem,
                 "head_advanced": pinned_head != current_head}
+    # Only the size limit can turn a valid recheck into an escalation here.
+    # An owner edit can force previously omitted evidence into the comment.
+    if recheck and sentinel == SENTINEL_FIXES_PUSHED:
+        decision["replay_candidate"] = candidate
     if failure_class:
         decision["failure_class"] = failure_class
     return decision
@@ -5425,6 +5448,13 @@ def valid_pr_body_provenance(value: object) -> bool:
     )
 
 
+def valid_watcher_fields(marker: Mapping[str, object]) -> bool:
+    """Check fields the watcher uses, including on partial legacy records."""
+    return (isinstance(marker.get("stage", ""), str)
+            and ("deadline" not in marker or _finite_marker_time(marker["deadline"]))
+            and valid_marker_process_fields(marker))
+
+
 def valid_marker(
     obj: object,
     *,
@@ -5495,6 +5525,24 @@ def valid_marker(
             and valid_marker_observation(obj, expected_pr=expected_pr, expected_stage=expected_stage))
 
 
+def _finite_marker_time(value: object) -> bool:
+    """A marker clock must be representable as a finite float."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # JSON integers can exceed the float range.
+        return False
+
+
+def valid_marker_process_fields(marker: Mapping[str, object]) -> bool:
+    """Check supplied process fields before even a partial identity probe."""
+    for key in ("pid", "pgid"):
+        if key in marker:
+            value = marker[key]
+            if type(value) is not int or not 0 < value <= 2**31 - 1:
+                return False
+    return "start_time" not in marker or _finite_marker_time(marker["start_time"])
+
+
 def valid_marker_observation(
     obj: object, *, expected_pr: int | None = None, expected_stage: str | None = None,
 ) -> bool:
@@ -5515,14 +5563,14 @@ def valid_marker_observation(
         return False
 
     stage = obj.get("stage")
-    if stage not in _VALID_STAGES:
+    if not isinstance(stage, str) or stage not in _VALID_STAGES:
         return False
     if expected_stage is not None and stage != expected_stage:
         return False
 
     engine = obj.get("engine")
     stage_engines = _VALID_ENGINES_BY_STAGE.get(str(stage), frozenset())
-    if engine not in stage_engines:
+    if not isinstance(engine, str) or engine not in stage_engines:
         return False
 
     pr_number = obj.get("pr_number")
@@ -5675,15 +5723,10 @@ def valid_marker_observation(
     # versa) is never one this pipeline's dispatch wrote for this stage.
     pre_label = obj.get("pre_label")
     stage_pre_labels = _VALID_PRE_LABELS_BY_STAGE.get(str(stage), frozenset())
-    if pre_label not in stage_pre_labels:
+    if not isinstance(pre_label, str) or pre_label not in stage_pre_labels:
         return False
 
-    deadline = obj.get("deadline")
-    # bool is an int subclass; exclude it, require a real number, and reject the
-    # non-finite NaN/Infinity that json.loads accepts.
-    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
-        return False
-    if not math.isfinite(deadline):
+    if not _finite_marker_time(obj.get("deadline")):
         return False
 
     # Exactly one ownership group: a published marker carries pid + start_time + pgid
@@ -5698,21 +5741,12 @@ def valid_marker_observation(
     if has_pid_key == has_state_key:
         return False
     if has_pid_key:
-        if not has_start_time or not has_pgid:
-            return False
-        if not _is_positive_int(obj.get("pid")):
-            return False
-        start_time = obj.get("start_time")
-        if isinstance(start_time, bool) or not isinstance(start_time, (int, float)):
-            return False
-        if not math.isfinite(start_time):
-            return False
-        pgid = obj.get("pgid")
-        return _is_positive_int(pgid)
+        return has_start_time and has_pgid and valid_marker_process_fields(obj)
     # Lease: no process identity fields allowed.
     if has_start_time or has_pgid:
         return False
-    return obj.get("state") in _VALID_LEASE_STATES
+    state = obj.get("state")
+    return isinstance(state, str) and state in _VALID_LEASE_STATES
 
 
 # States that hold an admission slot. A launching lease reserves its slot
@@ -6106,6 +6140,8 @@ def harvest_fix(
     report_protocol_version: int | None = None,
     review_handoff: object = None,
     publication_error: str = "",
+    head_mismatch: str = "",
+    cap_failures: int = 0,
     report_transport: str | None = None,
     engine: str = "claude",
 ) -> HarvestResult:
@@ -6118,6 +6154,9 @@ def harvest_fix(
         current_head: The PR's live head SHA at harvest.
         body_revision: The state the controller reached on the fixer's
             replacement PR body; empty when it offered none.
+        publication_error: Why publication of a valid proposal was refused.
+        head_mismatch: Why the reported commit failed the local head check.
+        cap_failures: Failure count when rendering a terminal fixer response.
         dispatch_id: Fixer marker identity required for report validation.
         review_sha256: Original review fingerprint pinned at fixer dispatch.
         verification_unconfigured: Whether dispatch pinned empty verification
@@ -6149,6 +6188,7 @@ def harvest_fix(
         review_sha256=review_sha256,
         approved_input_sha256=approved_input_sha256,
         publication_error=publication_error,
+        head_mismatch=head_mismatch, cap_failures=cap_failures,
         report_transport=report_transport,
     )
     return decision  # type: ignore[return-value]
@@ -6252,9 +6292,9 @@ def tick_log_tail(*, log_dir: str) -> list[dict[str, object]]:
 def _load_json(path: str, default: object) -> object:
     """Load JSON from ``path``, returning ``default`` if missing or unparseable."""
     try:
-        with open(path) as handle:
+        with open(path, encoding="utf-8") as handle:
             return json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return default
 
 
@@ -6271,7 +6311,7 @@ def _load_json_string(raw: str, default: object) -> object:
     """Parse a JSON string, returning ``default`` on parse failure."""
     try:
         return json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, RecursionError, TypeError):
         return default
 
 
@@ -6345,7 +6385,7 @@ def _cmd_classify_dispatch(args: argparse.Namespace) -> int:
     else:
         try:
             deadline = float(raw_deadline)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             deadline = float("inf")
     marker_state = str(dispatch.get("state", "")) if is_dict else ""
     state = classify_dispatch(
