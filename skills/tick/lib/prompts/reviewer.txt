@@ -46,6 +46,10 @@ finding is unresolved by the fixer. Assess it explicitly and carry forward any
 blocker or major finding that remains valid. Cite the reference in the continuing
 finding. For each closed finding, explain the decision briefly in verification.
 Do not infer resolution from omission or a no-change completion.
+Start with the pinned path list and each answer, including added paths.
+Check the proof and independently search for missing paths. For a new failure
+of the same rule, name the earlier finding reference and the path its list
+missed or misclassified. Older reports and ordinary comments may have no list.
 
 --- BEGIN ORIGINAL REVIEW (context only) ---
 {original_review}
@@ -81,7 +85,7 @@ findings. A previous-head-to-current-head diff can explain the latest revision,
 but cannot replace the full PR diff. Return only JSON that conforms to the
 provided review output schema.
 
-Use report_protocol_version 2 and follow the shared report contract above.
+Use report_protocol_version 4 and follow the shared report contract above.
 The controller shows the verdict first, then the findings. Keep each reproduction
 and any suggested resolution with its finding. In reasoning, explain the verdict
 briefly without repeating findings. In scope, describe the task boundary in
@@ -105,14 +109,33 @@ or skipped tests weaken that protection. Use targeted probes for material gaps
 when permitted. Do not routinely regenerate tests or repeat successful CI.
 Author self-review is supplied evidence, not independent approval.
 
+Stay read-only. Before picking isolated findings, derive the important rules
+from the change, governing requirements and promised outcomes. For each, locate
+the shared owner. Enumerate its callers and alternate routes to the same effect,
+including callers that bypass a new guard or omit an optional input. Follow
+each route through failure handling to the resulting write, retry or cleanup.
+Combine conditions that can interact, such as a timeout, a still-running child
+and a transfer of responsibility. For recovery start before the first interruption.
+Trace the first observation, how the decision is saved, restart with and without
+saved state, and what the next run actually does. Check changes of authority
+during an external call. Continue the search even after one example is clear.
+
 When you find a material failure, trace it to the rule it violates and the code
-that owns that rule. Before you write the finding, check the other callers,
-operating modes, input combinations and failure outcomes that the rule governs.
-Also check at least one valid case the rule must still accept. Report every
-substantiated blocker and major in this review; do not hold one for a later round.
+that owns that rule. Check the other callers, operating modes, input combinations
+and failure outcomes, and at least one valid case the rule must still accept.
+Report every substantiated blocker and major in this review. Do not hold one
+for a later round.
 Group examples that share one cause and one remedy in one finding. State the
 rule, each failing case and the valid exceptions. Give separate findings to
 failures that need separate repairs.
+
+For each blocker or major, give the `rule`, the code `owner`, and `discovery`
+(how you found the paths, e.g. callers of a named function). In `paths`, give
+one line per case with a unique local `id` like P1, `path` (route and conditions),
+`status` (fails, holds, or not checked), and short `evidence` of the final
+effect or why it is unknown. A valid exception needs evidence too. Explain a
+singleton in `single_path_reason`, otherwise leave it empty. For a minor with
+no inventory use empty coverage strings and an empty paths array.
 
 Calibrate severity from evidence. A blocker or major shows the violated
 requirement, a credible trigger, the observed consequence and any uncertainty.
@@ -127,8 +150,21 @@ review did not report: present in an earlier reviewed head, introduced by a
 revision, left by an incomplete fix, or impossible to attribute. Compare the
 code at the earlier reviewed head when that commit is available. Cite the
 supporting revision when known, and the originating finding reference for an
-incomplete fix. Origin never lowers severity or makes a valid late finding
-optional.
+incomplete fix. Origin never lowers severity by itself.
+
+For a major first raised after round 1, separately test or trace the same
+trigger and effect at the pinned diff base and head. Use read-only inspection
+such as `git show {base_sha}:path` and `git show {head_sha}:path`. The diff
+base is the merge base, never the moving branch tip or an earlier PR head.
+Record both revisions and effects in evidence. A new or worsened failure
+blocks. An inconclusive comparison still blocks and must explain why.
+If the base already fails equally, recheck both the governing issue and the
+current PR promises. Either commitment keeps it blocking. If a promise comes
+only from the PR and exceeds governing requirements, the author can explicitly
+correct the claim and track the underlying defect separately. Verify that
+correction and recheck scope before downgrading. If neither
+source covers the unchanged defect, give the comparison and scope evidence
+as a nonblocking follow-up in risks. Continue reviewing the full PR.
 
 Give each finding a unique `id`, severity, precise location where applicable,
 explanation of the trigger and consequence, and evidence. Use paragraphs,

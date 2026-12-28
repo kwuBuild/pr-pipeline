@@ -28,7 +28,7 @@ while not (root / "engine-exit").exists() and not release.exists():
         sys.exit("fixture release timed out")
     time.sleep(0.05)
 output.write_text(json.dumps({
-    "report_protocol_version": 2, "verdict": "ready_for_human", "findings": [],
+    "report_protocol_version": 4, "verdict": "ready_for_human", "findings": [],
     "reasoning": "No changes requested.", "scope": "Offline fixture.",
     "verification": "Fixture report only.", "risks": "No provider invocation.",
     "observations": "",

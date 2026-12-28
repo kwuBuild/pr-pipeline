@@ -121,12 +121,12 @@ automatically and doc pointers inside it are followed. The accepted trade:
 guaranteed context is `AGENTS.md` only; the hook checklist's obligations apply
 on runs where the reviewer chooses to read it.
 
-**Verdict schema.** New reviewer dispatches pin protocol 2. The
+**Verdict schema.** New reviewer dispatches pin protocol 4. The
 [shipped schema](../../skills/tick/review-schema.json) defines the output fields.
 The [reviewer report contract](../reference/reviewer-report-contract.md#report-content)
 defines which verdicts and findings can occur together.
 
-A legacy report with only `verdict` and `findings` fails protocol 2. So does a
+A legacy report with only `verdict` and `findings` fails protocol 4. So does a
 `ready_for_human` verdict with a blocker or major finding. In both cases,
 harvest routes the PR to `ai:needs-human-decision` without counting a review
 round or dispatching a fixer. See the [state machine](control-plane.md#state-machine).
@@ -164,7 +164,7 @@ process group and records its PID, OS start time, process group ID and
 not already lead the group. Its SIGTERM handler terminates the child before
 the wrapper exits.
 
-The wrapper records capture and validation separately in protocol 2.
+The wrapper records capture and validation separately in protocols 2 and 4.
 See [reviewer lifecycle steps 3–5](data-flow.md#reviewer-dispatch-marker-lifecycle)
 for atomic result placement, the `completion.json` checks and recovery.
 
@@ -231,7 +231,7 @@ The default authenticated probe validates the review schema and separately
 reports an **unverified model-reported signal** about write denial.
 With [automatic approval](../../skills/tick/README.md#automatic-approval-for-review-commands),
 preflight checks fresh context and diff evidence from successful Codex
-command events and the final protocol 2 report. This replaces the two
+command events and the final protocol 4 report. This replaces the two
 default model calls. The wrapper and harvest protocol stay the same.
 
 **Executable selection.** `codex_version.anchored_path` interprets relative
@@ -308,7 +308,7 @@ control field and the evidence required by that stage before publication.
 
 **Fix prompt:**
 - The complete originating report from [authenticated comment history](../../skills/tick/README.md#comment-trust-and-incomplete-history),
-  with pinned finding references and report/comment digests
+  with pinned finding references, path IDs and report/comment digests
 - Fresh PR and governing issue bodies and complete eligible discussion under the
   [governing-context contract](../../skills/tick/README.md#governing-context-the-fixer-is-handed).
   The controller supplies large prompt values in full through ignored worktree

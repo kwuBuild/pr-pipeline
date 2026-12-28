@@ -1411,7 +1411,7 @@ and again on a successful launch (`launch`).
 
 ### Expressive reviewer reports
 
-New reviewer dispatches pin report protocol 2 through the wrapper and harvest.
+New reviewer dispatches pin report protocol 4 through the wrapper and harvest.
 The [reviewer report contract](../../docs/reference/reviewer-report-contract.md)
 owns report fields, examples, compatibility, size limits and finding identity.
 Comments lead with the verdict and any findings. A reviewer can request a
@@ -1422,7 +1422,7 @@ a code fixer or counts as a completed round.
 The archive contains `review.json`, `review-rendered.md`, and
 `review-manifest.json`. Archive, post and relabel failures retain custody for
 retry. Fixer dispatch authenticates the originating comment and pins stable
-finding references and report/comment digests while passing its full text.
+finding references, path IDs and report/comment digests while passing its full text.
 Ambiguous historical report formats require a human decision.
 
 ### Admission gate: issue authors
@@ -2519,9 +2519,10 @@ Only tool names and command strings are included from denial records.
 
 ### Complete fixer reports
 
-Fixer dispatches pin `report_protocol_version=2`, the exact originating
-review digest, and the immutable qualified finding references from the reviewer
-report. The shared authenticated-comment reader and legacy-review adapter select
+Fixer dispatches pin the exact originating review digest, qualified finding
+references and any path IDs. A protocol 4 review requires a protocol 4 response.
+Earlier published reviews and ordinary approved comments (handoff version 3)
+use protocol 2 responses. The shared authenticated-comment reader and legacy-review adapter select
 that review. Ambiguous historical finding boundaries take a human hold before
 launch. The existing discussion snapshot supplies current PR/issue requirements
 and owner clarifications; there is no second context acquisition lifecycle.
@@ -2534,7 +2535,7 @@ Claude and Claude-DS fixers return their reports through Claude Code structured
 output. The normal sequence for those routes is:
 
 1. Dispatch builds one JSON Schema from the field sets in `lib/fixer_reports.py`
-   (`fixer_reports.schema()`) and passes it as `claude -p --json-schema`. It pins
+   (`fixer_reports.schema(version)`) and passes it as `claude -p --json-schema`. It pins
    `report_transport="structured_output"` in the dispatch marker. Implementer and
    reviewer launches do not change.
 2. Claude Code makes the model submit the report through its `StructuredOutput`
@@ -2561,8 +2562,7 @@ containing only the JSON report, and its wrapper validates the terminal turn
 and child exit before harvest applies the same report and binding checks.
 
 The marker alone selects the parse; harvest never guesses from the result's
-content. A dispatch already running when this change deploys keeps the text
-parse. A `report_transport` value on any marker other than a versioned fixer
+content. A running dispatch keeps its original transport and version. A `report_transport` value on any marker other than a versioned fixer
 marker makes the marker invalid.
 
 #### Report contents
@@ -2578,6 +2578,12 @@ authored body unchanged. In that case, as with no edit, the comment also keeps
 new observations from `test_evidence`. If harvest withholds a proposed replacement
 or escalates, the comment omits the links and keeps the new evidence inline.
 
+With protocol 4, every finding also carries [path answers and additions](../../docs/reference/reviewer-report-contract.md#publication-and-finding-identity).
+Harvest checks the exact pinned paths per finding before allowing publication
+or re-review. A missing, duplicate, foreign or substituted answer takes the
+invalid-report hold. Added paths never substitute for listed ones. Unverified
+required paths remain unresolved and require a human decision.
+
 `verification` must contain text. Report failures and unavailable required checks
 with reasons. If no test changed, explain why. Harvest shows that explanation
 in the comment when the body stays unchanged. Otherwise the replacement's test
@@ -2585,7 +2591,7 @@ list owns it. With changed tests and no exceptions, use `No exceptions.`.
 The comment keeps the verification status and any required waiver.
 
 `lib/fixer_reports.py` defines the schema for new dispatches. Harvest also
-accepts complete earlier v2 reports on both transports, preserving their
+accepts complete earlier v2 reports on both transports for v2 dispatches, preserving their
 revision summary, documentation, remaining work and optional additional context.
 Mechanical validation checks identity, coverage and completeness. Independent
 review judges the reasoning and the accuracy of the evidence.
@@ -2801,7 +2807,7 @@ transition except where the table states a bounded or best-effort exception:
 | Terminal transition | Post gates the relabel | On post failure |
 |---|---|---|
 | implementer result `escalate` → `ai:needs-human-decision` (`_harvest_one_implementer` → `_complete_escalate_transition`) | yes, and bounded | label held, scratch retained; repeated post failure reaches the attempt cap |
-| protocol 2 reviewer human-decision, invalid, or oversized result → `ai:needs-human-decision` | yes, and bounded | source and manifest retained; notice and terminal transition retried |
+| versioned reviewer human-decision, invalid, or oversized result → `ai:needs-human-decision` | yes, and bounded | source and manifest retained; notice and terminal transition retried |
 | reviewer requests changes at the limit → `ai:max-iterations` | yes, and bounded | retry the missing verdict or limit notice before relabeling. Repeated failures reach the harvest attempt cap. |
 | direct fixer admission or answered hold at the limit → `ai:max-iterations` | yes, and bounded | keep the pending input and retry the notice. Exhaustion or an unwritable attempt counter permits the label and logs `escalation_comment_failed`. |
 | fixer `recheck` → `ai:revised` | yes, and bounded | retain scratch and label for retry. At the cap, escalate with the withheld response. |

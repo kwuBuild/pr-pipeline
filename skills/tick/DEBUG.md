@@ -948,7 +948,7 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
 
 ## Reviewer report failures
 
-For a protocol 2 reviewer escalation, inspect `review-manifest.json` at the
+For a versioned reviewer escalation, inspect `review-manifest.json` at the
 `.harvest-evidence/` location named in the notice. `validation_reason` separates
 invalid or oversized output from a valid `needs_human_decision` report.
 `review.json` retains original bytes; `review-rendered.md` retains the complete

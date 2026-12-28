@@ -892,6 +892,13 @@ def test_the_fixer_binds_a_skill_that_exists_and_a_tool_the_engine_carries() -> 
     "present in an earlier reviewed head, introduced by a revision, left by an "
     "incomplete fix, or impossible to attribute",
     "Origin never lowers severity",
+    "derive the important rules",
+    "before the first interruption",
+    "independently search for missing paths",
+    "first raised after round 1",
+    "git show {base_sha}:",
+    "nonblocking follow-up",
+    "inconclusive comparison still blocks",
 ])
 def test_reviewer_prompt_investigates_the_rule_behind_a_finding(contract: str) -> None:
     """The review skills are optional for a reviewer, so its prompt must carry the rule."""
@@ -904,6 +911,9 @@ def test_reviewer_prompt_investigates_the_rule_behind_a_finding(contract: str) -
     "failing cases beyond the cited example",
     "valid controls that must keep working",
     "keep its exact reference and its own disposition",
+    "path_answers",
+    "added_paths",
+    "each caller must opt in",
 ])
 def test_fixer_prompt_proves_the_repair_on_related_cases(contract: str) -> None:
     """A repair of the cited example alone must not satisfy the dispatched prompt."""

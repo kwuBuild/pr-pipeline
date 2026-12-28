@@ -199,7 +199,7 @@ import subprocess""")
 def test_codex_fixer_cli_preserves_report_and_recovery_contract(report_repo, original, report, case, monkeypatch):
     root, env = report_repo
     prepare_fixer(root, env, original, engine="codex", case=case)
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     env["WEZTERM_PANE"] = "interactive"
     install_writer(env, case)
     run_report_tick(root, env)
@@ -284,7 +284,7 @@ def test_codex_fixer_quota_cooldown_write_failure_retains_custody(report_repo, o
     """The escalation waits until the provider limit is durably recorded."""
     root, env = report_repo
     prepare_fixer(root, env, original, engine="codex", case="quota")
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     install_writer(env, "quota")
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
@@ -312,7 +312,7 @@ def test_codex_fixer_quota_cooldown_write_failure_retains_custody(report_repo, o
 def test_codex_failed_publication_retains_source_for_restart(report_repo, original, report, fault):
     root, env = report_repo
     prepare_fixer(root, env, original, engine="codex")
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     install_writer(env, "mixed")
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"

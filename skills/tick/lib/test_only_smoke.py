@@ -25,7 +25,7 @@ import pipeline
 import pytest
 
 from conftest import PICKUP_SHIM
-from test_review_reports import install_reviewer_shim, report, report_repo  # noqa: F401
+from test_review_reports import install_reviewer_shim, path_report, report, report_repo  # noqa: F401
 from test_smoke_loop import ENGINE_SHIM, GIT_SHIM, VERSION_SHIM, group_gone
 from test_smoke_loop import cadence_lines, loop_repo, scope_item, wait_for, write_peer  # noqa: F401
 
@@ -186,10 +186,10 @@ def test_concurrent_enqueue_racing_the_final_tick_extends_scope_once(operator):
         assert len([c for c in calls(repo) if c[0] == "claude"]) == 1
 
 
-def test_enqueue_issue_and_closing_pr_reaches_one_review_then_fix(report_repo, report):
+def test_enqueue_issue_and_closing_pr_reaches_one_review_then_fix(report_repo, path_report):
     repo, env = report_repo
     launcher = install_launcher(repo, env)
-    install_reviewer_shim(repo, env, report)
+    install_reviewer_shim(repo, env, path_report)
     env["LOOP_TEST_STAGE"] = "fix"
     write_peer(Path(env["PATH"].split(os.pathsep)[0]) / "claude", ENGINE_SHIM)
     (repo / "label").write_text("ai:implemented")

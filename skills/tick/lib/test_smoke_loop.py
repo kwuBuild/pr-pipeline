@@ -1050,7 +1050,7 @@ def test_real_queue_nudge_does_not_satisfy_one_heartbeat_limit(smoke_repo):
 def writer_command(engine, stage):
     if engine == "codex":
         return codex_write_wrapper.engine_argv(model="test-model", effort="high")
-    schema = json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":")) if stage == "fix" else ""
+    schema = json.dumps(pipeline.fixer_reports.schema(2), separators=(",", ":")) if stage == "fix" else ""
     skills = tick.FIXER_SKILLS if stage == "fix" else tick.IMPLEMENTER_SKILLS
     grants = tick._engine_allowed_tools(("Bash(python -m pytest:*)",))
     return tick.claude_engine_argv(
@@ -1070,7 +1070,7 @@ def run_writer_shim(repo, env, engine, stage, argv):
                    cwd=repo, env=env, check=True, capture_output=True, timeout=10)
     (work / "dispatch.json").write_text(json.dumps({
         "state": "launching", "dispatch_id": "test", "head_sha": env["LOOP_TEST_SHA"],
-        "report_protocol_version": pipeline.fixer_reports.VERSION, "review_sha256": "a" * 64,
+        "report_protocol_version": 2, "review_sha256": "a" * 64,
         "review_handoff": {"finding_refs": ["F1"]},
     }))
     (repo / "engine-exit").touch()
@@ -1335,7 +1335,7 @@ def make_loop_repo(tmp_path, *, guarded=False):
             "tools": tick._engine_allowed_tools(("Bash(python -m pytest:*)",)),
             "plugin": str(Path(__file__).resolve().parents[3]),
             "implement": tick.IMPLEMENTER_SKILLS, "fix": tick.FIXER_SKILLS,
-            "schema": json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":")),
+            "schema": json.dumps(pipeline.fixer_reports.schema(2), separators=(",", ":")),
         }))
         shutil.copyfile(smoke / "guard.py", bin_dir / "guard.py")
         reviewer = (smoke / "reviewer.py").read_text()
@@ -1548,6 +1548,15 @@ if os.environ["LOOP_TEST_STAGE"] == "fix":
         "verification": "No checks run by this fixture.", "verification_status": "unavailable",
         "verification_waiver": "", "documentation": "No documentation changed.",
         "remaining_work": "Owner decision required."}
+    if report["report_protocol_version"] == 4:
+        for field in ("revision_summary", "documentation", "remaining_work"):
+            del report[field]
+        report["test_evidence"] = ""
+        for finding in report["findings"]:
+            ref = finding["reference"]
+            finding.update(added_paths=[], path_answers=[
+                dict(reference=ref + ":" + path, kind="unresolved", evidence="No work attempted.")
+                for path in marker["review_handoff"]["path_ids"][ref.split(":")[1]]])
     result = json.dumps(report)
     if "--json-schema" in sys.argv:
         event["structured_output"] = report

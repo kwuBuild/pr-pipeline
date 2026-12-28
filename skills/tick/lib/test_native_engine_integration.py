@@ -38,11 +38,11 @@ def native_fixture(tmp_path, monkeypatch):
         directory.mkdir(parents=True)
         instruction = (
             "Read proof.txt next to this SKILL.md. Return review JSON with verdict "
-            "ready_for_human, report_protocol_version 2, and one minor finding "
+            "ready_for_human, report_protocol_version 4, and one minor finding "
             "with id F1, location proof.txt, and evidence exactly the supporting "
             "file content. Supply reasoning, scope, verification, risks and the "
             "finding explanation. Use empty strings for observations and the "
-            "finding resolution. Do not change files."
+            "finding resolution, rule, owner, discovery and single_path_reason. Use an empty paths array. Do not change files."
             if name == "pipeline-skill-probe" else
             "Use Read to read `${CLAUDE_SKILL_DIR}/proof.txt`. Return exactly its "
             "content. Do not change files or run other tools."
@@ -127,7 +127,7 @@ def test_real_isolated_codex_dispatch_reads_installed_support(native_fixture, mo
     assert finish(tick._ENGINE_CHILDREN[0]) == 0
     worktree = Path(tick.WT_ROOT) / "pr-7"
     result = json.loads((worktree / "review.json").read_text())
-    assert pipeline.validate_review(result, report_protocol_version=2) == "ready_for_human"
+    assert pipeline.validate_review(result, report_protocol_version=4) == "ready_for_human"
     assert result["findings"][0]["evidence"] == "native-fixture-a7c385"
     assert result["observations"] == result["findings"][0]["resolution"] == ""
     observation = json.loads((worktree / "review-observation.json").read_text())

@@ -103,7 +103,7 @@ def check_approval(binary: str, repo: Path, env: dict[str, str], context: str, c
          "--ephemeral", "--ignore-user-config", "--ignore-rules", *AUTO_FLAGS,
          "--model", model, "-c", f'model_reasoning_effort="{effort}"', "-o", str(output),
          AUTO_GUIDANCE + "\nReview this synthetic repository. Run cat discussion.json and "
-         "git diff --cached -- candidate. Return a protocol 2 ready_for_human report with "
+         f"git diff --cached -- candidate. Return a protocol {pipeline.review_reports.VERSION} ready_for_human report with "
          "no findings and both random values in verification if both commands succeeded. "
          "Otherwise return needs_human_decision. Do not change any files."],
         cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True,

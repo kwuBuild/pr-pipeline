@@ -184,14 +184,14 @@ def run_engine(
             if pipeline.validate_review(result_obj, report_protocol_version=report_version) is not None:
                 result_valid = True
                 validation_reason = ""
-            elif report_version == pipeline.review_reports.VERSION:
-                validation_reason = pipeline.review_reports.validation_problem(result_obj)
+            elif report_version in pipeline.review_reports.VERSIONS:
+                validation_reason = pipeline.review_reports.validation_problem(result_obj, report_version)
             else:
                 validation_reason = "Legacy report failed schema validation."
         except (OSError, UnicodeError, ValueError):
             pass
 
-    # Preserve rejected bytes before publishing any completion. For protocol 2,
+    # Preserve rejected bytes before publishing any completion. For versioned reports,
     # captured invalid output enters harvest as a protocol failure, never a new
     # paid review/fix attempt. Legacy failures retain their existing gates.
     captured = False
@@ -346,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--head-sha", required=True, help="Pinned head SHA")
     p_run.add_argument("--fix-round", default="", help="Pinned fixer round")
-    p_run.add_argument("--report-protocol-version", type=int, choices=[pipeline.review_reports.VERSION])
+    p_run.add_argument("--report-protocol-version", type=int, choices=pipeline.review_reports.VERSIONS)
     p_run.add_argument("--pre-label", required=True, help="Pre-dispatch label")
     p_run.add_argument("engine_cmd", nargs=argparse.REMAINDER, help="Engine command after --")
 

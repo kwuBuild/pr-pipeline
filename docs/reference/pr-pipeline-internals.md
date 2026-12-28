@@ -7,13 +7,13 @@ The [distribution design](../designs/2026/09/plugin-distribution.md) defines the
 
 ---
 
-The [reviewer report contract](reviewer-report-contract.md) owns protocol 2
+The [reviewer report contract](reviewer-report-contract.md) owns protocol 4
 report structure and publication. `review_reports.py` validates and renders
 complete reports; dispatch pins the version, the wrapper retains rejected bytes,
 and harvest archives the source, render and manifest before remote publication.
 Protocol failures and valid human-decision reports use escalation recovery and
 do not count as code-review rounds. Fixer snapshots carry exact report digests
-and finding references through the existing authenticated comment history.
+and finding references with path IDs through the existing authenticated comment history.
 
 ## 1. Engine launch summary
 

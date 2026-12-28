@@ -4290,7 +4290,7 @@ def _classify_marker(
     write_result = None
     if stage in ("implement", "fix"):
         write_result = _nonempty_file(write_path, health)
-    if envelope_valid and marker.get("report_protocol_version") == pipeline.review_reports.VERSION:
+    if envelope_valid and marker.get("report_protocol_version") in pipeline.review_reports.VERSIONS:
         info = _artifact_stat(review_path, "result", health)
         result_exists = info is not None and stat.S_ISREG(info.st_mode)
     elif write_result is not None and result_file in (None, "result.json"):
@@ -10756,7 +10756,7 @@ def _unresolved_fixer_evidence(wt_dir: str, number: int, *, missing_marker: bool
             if not stat.S_ISREG(file.lstat().st_mode):
                 return True
             data = publication.read(file)
-            if isinstance(data, dict) and data.get("report_protocol_version") == pipeline.fixer_reports.VERSION:
+            if isinstance(data, dict) and data.get("report_protocol_version") in pipeline.fixer_reports.VERSIONS:
                 return True
     except OSError:
         return True
@@ -11951,7 +11951,8 @@ def _dispatch_one_reviewer(
         wt_dir, discussion,
         {"pr_title": pr_title, "pr_body": pr_body,
          "fixer_summary": fixer_summary or "No published fixer summary.",
-         "original_review": original_review or "No originating review available for this round."},
+         "original_review": original_review or "No originating review available for this round.",
+         "original_finding_references": original_finding_references},
         pr_number=pr_number, stage="review", engine="codex", tick_log=tick_log,
     )
     if context_values is None:
@@ -12050,7 +12051,6 @@ def _dispatch_one_reviewer(
         "trusted_head_repo": TRUSTED_HEAD_REPO,
         "trusted_review_author": trusted_author,
         **context_values,
-        "original_finding_references": original_finding_references,
         "report_allowance": pipeline.review_reports.AUTHOR_ALLOWANCE,
     })
 
@@ -14092,7 +14092,8 @@ def _dispatch_one_fixer(
     context_values = _write_pr_discussion(
         wt_dir, discussion,
         {"review_body": review_body, "pr_body": pr_context.body_block,
-         "issue_contract": pr_context.contract_block},
+         "issue_contract": pr_context.contract_block,
+         "finding_references": json.dumps(review_handoff, ensure_ascii=False)},
         pr_number=pr_number, stage="fix", engine=impl_engine, tick_log=tick_log,
     )
     if context_values is None:
@@ -14104,7 +14105,8 @@ def _dispatch_one_fixer(
     lease_marker["review_handoff"] = review_handoff
     if approved_input_sha256:
         lease_marker["approved_input_sha256"] = approved_input_sha256
-    lease_marker["report_protocol_version"] = pipeline.fixer_reports.VERSION
+    report_version = pipeline.fixer_reports.version_for(review_handoff)
+    lease_marker["report_protocol_version"] = report_version
     # Both Claude routes (claude and claude-ds) return the report through
     # --json-schema. Harvest reads this pinned field, not the result, to choose
     # the structured_output parse; Codex and older markers keep the text parse.
@@ -14139,7 +14141,6 @@ def _dispatch_one_fixer(
         ),
         "pr_number": pr_number,
         **context_values,
-        "finding_references": json.dumps(review_handoff, ensure_ascii=False),
         "head_ref": head_ref,
         "revision_hygiene_skill_doc": skill_doc_path(REVISION_HYGIENE_SKILL),
         "revision_hygiene_skill_invocation": native_skills.writer_invocation(impl_engine, REVISION_HYGIENE_SKILL, pipeline.INSTALL_SKILLS_ROOT),
@@ -14155,7 +14156,7 @@ def _dispatch_one_fixer(
             "prose or Markdown fences. Harvest parses that entire message as JSON."
         ),
         "report_binding": json.dumps({
-            "report_protocol_version": pipeline.fixer_reports.VERSION,
+            "report_protocol_version": report_version,
             "dispatch_id": dispatch_id, "pinned_head": head_sha,
             "review_sha256": lease_marker["review_sha256"],
         }),
@@ -14248,8 +14249,8 @@ def _dispatch_one_fixer(
         verify_tools=verify_tools,
         engine_settings=config.engine_settings,
         skills=FIXER_SKILLS,
-        fix_report_protocol_version=pipeline.fixer_reports.VERSION,
-        **({"json_schema": json.dumps(pipeline.fixer_reports.schema(), separators=(",", ":"))}
+        fix_report_protocol_version=report_version,
+        **({"json_schema": json.dumps(pipeline.fixer_reports.schema(report_version), separators=(",", ":"))}
            if impl_engine != "codex" else {}),
     )
     if proc is None:

@@ -63,7 +63,7 @@ Each worktree contains pipeline state files:
 ├── completion.json    # Reviewer-only wrapper exit proof and HARVEST gate
 │                      # Protocol 2 records capture and validity separately
 ├── result.json        # Implementer or fixer output from the writer adapter
-├── review.json        # Captured reviewer output, possibly invalid in protocol 2
+├── review.json        # Captured reviewer output, including invalid versioned output
 ├── review-observation.json
 │                      # bounded sanitized reviewer skill-file evidence
 ├── stderr.log         # Reviewer: bounded sanitized wrapper diagnostics only;
@@ -220,7 +220,7 @@ there.
    leader) + `dispatch_id` before spawning codex. The child inherits the process group.
 3. The wrapper checks the exit status and the pinned report protocol. It
    atomically moves the output file before writing `completion.json`. On exit
-   0, protocol 2 preserves even empty or malformed output in `review.json`.
+   0, versioned capture preserves even empty or malformed output in `review.json`.
    An empty file sets `result_captured=true` and `result_valid=false`.
    Rejected legacy output and output from a nonzero exit go to
    `review-rejected.json`.

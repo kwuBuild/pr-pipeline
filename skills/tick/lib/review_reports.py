@@ -6,7 +6,8 @@ import hashlib
 import json
 import re
 
-VERSION = 2
+VERSION = 4
+VERSIONS = (2, VERSION)
 # Handoff version for an approved reviewer's comment. It has no controller
 # metadata, so the whole comment is one finding, ``C1``.
 COMMENT_HANDOFF_VERSION = 3
@@ -22,15 +23,50 @@ METADATA_PREFIX = "<!-- pr-pipeline:report "
 LEGACY_NOTE = "Legacy report: detailed reasoning, verification and remaining risks were not recorded."
 REQUIRED = {"report_protocol_version", "verdict", "reasoning", "scope", "findings", "verification", "risks"}
 FINDING_REQUIRED = {"id", "severity", "location", "explanation", "evidence"}
+COVERAGE = {"rule", "owner", "discovery", "single_path_reason", "paths"}
+PATH_FIELDS = {"id", "path", "status", "evidence"}
+PATH_STATUSES = ("fails", "holds", "not checked")
 
 
-def validation_problem(obj: object) -> str:
+def one_line(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.splitlines() == [value]
+
+
+def valid_ids(ids: object) -> bool:
+    return (isinstance(ids, list)
+            and all(isinstance(i, str) and re.fullmatch(ID_PATTERN, i) for i in ids)
+            and len(set(ids)) == len(ids))
+
+
+def coverage_problem(finding: dict) -> str:
+    paths = finding["paths"]
+    if finding["severity"] == "minor" and paths == []:
+        return "" if not any(finding[k] for k in COVERAGE - {"paths"}) else "Partial minor coverage."
+    if not all(one_line(finding[k]) for k in ("rule", "owner", "discovery")):
+        return "Give the rule, its owner and how the paths were found."
+    if not isinstance(paths, list) or not paths:
+        return "A blocking finding needs a nonempty path list."
+    reason = finding["single_path_reason"]
+    if (len(paths) == 1 and not one_line(reason)) or (len(paths) > 1 and reason):
+        return "Explain a single path only when there is exactly one."
+    for path in paths:
+        if (not isinstance(path, dict) or set(path) != PATH_FIELDS
+                or not all(one_line(value) for value in path.values())
+                or path["status"] not in PATH_STATUSES):
+            return "Each path needs an ID, path, status and evidence on one line."
+    if not valid_ids([path["id"] for path in paths]):
+        return "Invalid or duplicate path ID within a finding."
+    return ""
+
+
+def validation_problem(obj: object, version: int = VERSION) -> str:
     """Return a mechanical protocol error, never a judgment of review quality."""
     if not isinstance(obj, dict) or not REQUIRED <= obj.keys():
-        return "Incomplete protocol 2 report: required report fields are missing."
+        return "Incomplete review report: required report fields are missing."
     if not obj.keys() <= REQUIRED | {"observations"}:
         return "Unknown report fields."
-    if type(obj["report_protocol_version"]) is not int or obj["report_protocol_version"] != VERSION:
+    if (type(version) is not int or version not in VERSIONS
+            or type(obj["report_protocol_version"]) is not int or obj["report_protocol_version"] != version):
         return "Report protocol version does not match dispatch."
     if not isinstance(obj["verdict"], str) or obj["verdict"] not in VERDICTS:
         return "Unknown review outcome."
@@ -44,11 +80,12 @@ def validation_problem(obj: object) -> str:
     if not isinstance(findings, list):
         return "Findings must be an array."
     seen = set()
+    required = FINDING_REQUIRED | COVERAGE if version == VERSION else FINDING_REQUIRED
     for finding in findings:
-        if (not isinstance(finding, dict) or not FINDING_REQUIRED <= finding.keys()
-                or not finding.keys() <= FINDING_REQUIRED | {"resolution"}):
+        if (not isinstance(finding, dict) or not required <= finding.keys()
+                or not finding.keys() <= required | {"resolution"}):
             return "Incomplete or unknown finding fields."
-        if any(not isinstance(finding[key], str) for key in finding):
+        if any(not isinstance(finding[key], str) for key in finding.keys() - {"paths"}):
             return "Finding fields must be strings."
         identity = finding["id"]
         if not re.fullmatch(ID_PATTERN, identity) or identity in seen:
@@ -58,6 +95,8 @@ def validation_problem(obj: object) -> str:
             return "Unknown finding severity."
         if not finding["explanation"].strip() or not finding["evidence"].strip():
             return "A finding needs an explanation and evidence."
+        if version == VERSION and (problem := coverage_problem(finding)):
+            return problem
     blocking = any(f["severity"] in {"blocker", "major"} for f in findings)
     if ((obj["verdict"] == "ready_for_human" and blocking)
             or (obj["verdict"] == "changes_requested" and not blocking)):
@@ -99,7 +138,7 @@ def within_limit(body: str) -> bool:
 
 def envelope_base(obj: object, version: int, *, captured: bool) -> dict | None:
     """Validate protocol binding before stripping extensions for legacy gates."""
-    if (type(version) is not int or version != VERSION or not isinstance(obj, dict)
+    if (type(version) is not int or version not in VERSIONS or not isinstance(obj, dict)
             or type(obj.get("report_protocol_version")) is not int
             or obj.get("report_protocol_version") != version
             or obj.get("result_captured") is not captured
@@ -115,10 +154,12 @@ def envelope_base(obj: object, version: int, *, captured: bool) -> dict | None:
 def render(report: dict, *, identity: str, audit: str, header: str) -> str:
     """Render the complete report with a controller-owned identity header."""
     metadata = {
-        "version": VERSION, "identity": digest(identity),
+        "version": report["report_protocol_version"], "identity": digest(identity),
         "report_sha256": digest(canonical(report)),
         "finding_ids": [f["id"] for f in report["findings"]],
     }
+    if metadata["version"] == VERSION:
+        metadata["path_ids"] = {f["id"]: [p["id"] for p in f["paths"]] for f in report["findings"]}
     lines = [header, METADATA_PREFIX + canonical(metadata) + " -->", "",
              f"**Outcome:** `{report['verdict']}`"]
     if report["findings"]:
@@ -130,6 +171,16 @@ def render(report: dict, *, identity: str, audit: str, header: str) -> str:
                 lines += ["", "**Location:** " + neutralize(finding["location"])]
             lines += ["", neutralize(finding["explanation"]), "", "**Evidence**", "",
                       neutralize(finding["evidence"])]
+            if finding.get("paths"):
+                lines += ["", "**Rule:** " + neutralize(finding["rule"])
+                          + " — **Owner:** " + neutralize(finding["owner"]),
+                          "", "**Paths:** " + neutralize(finding["discovery"])]
+                if finding["single_path_reason"]:
+                    lines[-1] += " " + neutralize(finding["single_path_reason"])
+                lines.append("")
+                for path in finding["paths"]:
+                    lines.append(f"- `{path['id']}` {neutralize(path['path'])} — "
+                                 f"**{path['status']}** — {neutralize(path['evidence'])}")
             if finding.get("resolution", "").strip():
                 lines += ["", "**Suggested resolution**", "", neutralize(finding["resolution"])]
     for key, title in (("reasoning", "Reasoning"), ("scope", "Scope"),
@@ -159,15 +210,14 @@ def handoff(body: str) -> dict:
             meta = loads(lines[2][len(METADATA_PREFIX):-4])
         except (ValueError, TypeError) as exc:
             raise ValueError("Malformed report metadata.") from exc
-        if (not isinstance(meta, dict)
-                or set(meta) != {"version", "identity", "report_sha256", "finding_ids"}
-                or type(meta["version"]) is not int or meta["version"] != VERSION
-                or not isinstance(meta["finding_ids"], list)
-                or not all(isinstance(i, str) and re.fullmatch(ID_PATTERN, i) for i in meta["finding_ids"])
-                or len(set(meta["finding_ids"])) != len(meta["finding_ids"])):
+        version = meta.get("version") if isinstance(meta, dict) else None
+        fields = {"version", "identity", "report_sha256", "finding_ids"}
+        if version == VERSION:
+            fields.add("path_ids")
+        if (type(version) is not int or version not in VERSIONS
+                or set(meta) != fields or not valid_ids(meta["finding_ids"])):
             raise ValueError("Invalid or ambiguous report finding identity.")
         identity, report_digest, ids = meta["identity"], meta["report_sha256"], meta["finding_ids"]
-        version = VERSION
     else:
         legacy = body.replace("\r\n", "\n")
         if legacy.endswith("\n\n" + LEGACY_NOTE):
@@ -186,6 +236,8 @@ def handoff(body: str) -> dict:
         version = 1
     snapshot = {"version": version, "identity": identity, "report_sha256": report_digest,
                 "comment_sha256": digest(body), "finding_refs": [f"{identity}:{i}" for i in ids]}
+    if version == VERSION:
+        snapshot["path_ids"] = meta["path_ids"]
     if not valid_handoff(snapshot):
         raise ValueError("Invalid report identity or digest.")
     return snapshot
@@ -208,28 +260,48 @@ def comment_handoff(body: str) -> dict:
 
 
 def valid_handoff(obj: object) -> bool:
-    if (not isinstance(obj, dict)
-            or set(obj) != {"version", "identity", "report_sha256", "comment_sha256", "finding_refs"}
-            or type(obj["version"]) is not int
-            or obj["version"] not in {1, VERSION, COMMENT_HANDOFF_VERSION}):
+    if not isinstance(obj, dict) or type(obj.get("version")) is not int:
+        return False
+    fields = {"version", "identity", "report_sha256", "comment_sha256", "finding_refs"}
+    if obj["version"] == VERSION:
+        fields.add("path_ids")
+    if set(obj) != fields or obj["version"] not in (1, *VERSIONS, COMMENT_HANDOFF_VERSION):
         return False
     if not all(isinstance(obj[k], str) and re.fullmatch(r"[a-f0-9]{64}", obj[k])
                for k in ("identity", "report_sha256", "comment_sha256")):
         return False
     refs = obj["finding_refs"]
-    return (isinstance(refs, list) and bool(refs)
-            and all(isinstance(ref, str) and re.fullmatch(obj["identity"] + ":" + ID_PATTERN, ref) for ref in refs)
-            and len(set(refs)) == len(refs))
+    if (not isinstance(refs, list) or not refs
+            or not all(isinstance(ref, str) and re.fullmatch(obj["identity"] + ":" + ID_PATTERN, ref) for ref in refs)
+            or len(set(refs)) != len(refs)):
+        return False
+    if obj["version"] == VERSION:
+        paths = obj["path_ids"]
+        return (isinstance(paths, dict) and set(paths) == {ref.split(":")[1] for ref in refs}
+                and all(valid_ids(ids) for ids in paths.values()))
+    return True
 
 
 def schema() -> dict:
     # Strict provider output requires every property on the wire. Keep the
     # logical validator compatible with reports that omit optional prose.
     text = {"type": "string"}
+    path = {"type": "object", "additionalProperties": False, "required": sorted(PATH_FIELDS),
+            "properties": {
+                "id": {"type": "string", "pattern": "^" + ID_PATTERN + "$"},
+                "path": {**text, "description": "One route or combination of conditions through its final effect."},
+                "status": {"type": "string", "enum": list(PATH_STATUSES)},
+                "evidence": {**text, "description": "Short observation, trace or reason this was not checked."},
+            }}
     finding = {"type": "object", "additionalProperties": False,
-               "required": sorted(FINDING_REQUIRED | {"resolution"}), "properties": {
+               "required": sorted(FINDING_REQUIRED | COVERAGE | {"resolution"}), "properties": {
                    "id": {"type": "string", "pattern": "^" + ID_PATTERN + "$"},
                    "severity": {"type": "string", "enum": sorted(SEVERITIES)},
+                   "rule": {**text, "description": "Required behavior shared by these paths."},
+                   "owner": {**text, "description": "Code responsible for the rule."},
+                   "discovery": {**text, "description": "How the governed paths were enumerated."},
+                   "single_path_reason": {**text, "description": "Why there is only one path, otherwise empty."},
+                   "paths": {"type": "array", "items": path},
                    "location": {**text, "description": "Precise file/line or boundary; empty if not applicable."},
                    "explanation": {**text, "description": "Trigger and consequence; Markdown paragraphs, lists and code are welcome."},
                    "evidence": {**text, "description": "Reproduction with inputs, expected and actual results. Identify the source or revision and distinguish observed from inferred results."},

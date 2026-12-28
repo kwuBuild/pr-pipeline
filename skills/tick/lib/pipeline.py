@@ -1657,9 +1657,7 @@ def validate_review(obj: object, *, report_protocol_version: int | None = None) 
         non-list ``findings`` array, or a malformed ``findings`` entry).
     """
     if report_protocol_version is not None:
-        if type(report_protocol_version) is not int or report_protocol_version != review_reports.VERSION:
-            return None
-        return None if review_reports.validation_problem(obj) else obj["verdict"]
+        return None if review_reports.validation_problem(obj, report_protocol_version) else obj["verdict"]
     if not isinstance(obj, dict) or "report_protocol_version" in obj:
         return None
     verdict = obj.get("verdict")
@@ -2372,14 +2370,12 @@ def decide_review_harvest(
     #   * changes_requested with NO blocker/major finding — contradicts the repo rule
     #     that nits alone do not warrant changes, and would dispatch a fixer with no
     #     actionable finding. Legacy ready-with-blockers is downgraded below;
-    #     protocol 2 rejects either contradictory outcome as a protocol failure.
+    #     versioned reporting rejects either contradictory outcome as a protocol failure.
     blocking = has_blocking_findings(findings)
     rendered_report = ""
     validation_reason = ""
     if report_protocol_version is not None:
-        validation_reason = review_reports.validation_problem(review_obj)
-        if report_protocol_version != review_reports.VERSION:
-            validation_reason = "Unknown dispatch report protocol version."
+        validation_reason = review_reports.validation_problem(review_obj, report_protocol_version)
         if not validation_reason:
             token = _round_token(diff_base_sha or pinned_base, pinned_base, pinned_head,
                                  pinned_base_ref, fix_round)
@@ -4117,7 +4113,7 @@ def held_completion_outcome(stage: str, result_obj: object, *, engine: str = "",
             return SENTINEL_NEEDS_HUMAN_DECISION
         return OUTCOME_UNRECOGNIZED
     elif stage == "fix":
-        if report_protocol_version is not None:
+        if report_protocol_version is not None or "review_handoff" in marker:
             report, problem = fixer_reports.parse_result(
                 result_obj, report_protocol_version, marker.get("report_transport"), engine=engine,
             )
@@ -5092,7 +5088,10 @@ def decide_fix_harvest(
         ``candidate`` carries a ``rendered_report`` and omits ``head_advanced``.
         Only a decision with ``post_comment=True`` includes ``comment_body``.
     """
-    if report_protocol_version is not None or (isinstance(result_obj, dict) and "report_protocol_version" in result_obj):
+    # A pinned review is itself evidence of a versioned dispatch. A missing
+    # version must not route its answers through the historical sentinel parser.
+    if (report_protocol_version is not None or review_handoff is not None
+            or (isinstance(result_obj, dict) and "report_protocol_version" in result_obj)):
         return _decide_fixer_report(
             result_obj=result_obj, report_protocol_version=report_protocol_version,
             dispatch_id=dispatch_id, pinned_head=pinned_head, current_head=current_head,
@@ -5238,7 +5237,7 @@ def _decide_fixer_report(
         approved_input_sha256=approved_input_sha256,
     )
     metadata, rest = header.split("\n\n", 1)
-    header = (metadata + "\n" + fixer_reports.COMMENT_MARKER
+    header = (metadata + "\n" + fixer_reports.comment_marker(report_protocol_version)
               + f"\n<!-- pr-pipeline:fix-dispatch {dispatch_digest} -->\n\n" + rest)
     # Keep the complete rendering for evidence even when the publication bound
     # requires a small human-decision notice instead. Never retry code for prose.
@@ -5634,9 +5633,9 @@ def valid_marker_observation(
             return False
 
     if "report_protocol_version" in obj:
-        version = fixer_reports.VERSION if stage == "fix" else review_reports.VERSION
+        versions = fixer_reports.VERSIONS if stage == "fix" else review_reports.VERSIONS
         if (stage not in {"review", "fix"} or type(obj["report_protocol_version"]) is not int
-                or obj["report_protocol_version"] != version):
+                or obj["report_protocol_version"] not in versions):
             return False
         if stage == "fix" and "review_handoff" not in obj:
             return False
@@ -5651,7 +5650,8 @@ def valid_marker_observation(
     if "review_handoff" in obj:
         if stage != "fix" or not review_reports.valid_handoff(obj["review_handoff"]):
             return False
-        if obj.get("review_sha256") != obj["review_handoff"]["comment_sha256"]:
+        if (obj.get("review_sha256") != obj["review_handoff"]["comment_sha256"]
+                or obj.get("report_protocol_version") != fixer_reports.version_for(obj["review_handoff"])):
             return False
 
     # Implementer launch policy is one optional snapshot. Old markers omit it;

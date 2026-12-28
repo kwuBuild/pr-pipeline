@@ -17,7 +17,7 @@ from conftest import REVISED_PR_BODY, STALE_PR_BODY, fixer_revision_file, replac
 
 from test_smoke_loop import loop_repo, tick_log_text, write_peer  # noqa: F401
 from test_review_reports import (  # noqa: F401
-    comment, install_reviewer_shim, report, report_repo, run_report_tick,
+    comment, harvest, install_reviewer_shim, path_report, report, report_repo, run_report_tick,
     wait_for_artifact, wait_for_engine_result,
 )
 
@@ -43,6 +43,152 @@ def concise_report(revision):
     for finding in revision["findings"]:
         finding["evidence"] = "The source survives a failed post."
     return revision
+
+
+@pytest.fixture
+def path_review(path_report):
+    return harvest(path_report, version=4)["comment_body"]
+
+
+@pytest.fixture
+def path_revision(path_review):
+    return path_response(path_review)
+
+
+def test_pinned_paths_cannot_use_unversioned_sentinel(path_review):
+    snapshot = pipeline.review_reports.handoff(path_review)
+    marker = dict(dispatch_id="fix", review_handoff=snapshot, review_sha256=snapshot["comment_sha256"])
+    payload = dict(result=pipeline.SENTINEL_FIXES_PUSHED, is_error=False, claude_exit_status=0)
+    held = pipeline.held_completion_outcome("fix", payload, fix_marker=marker)
+    decision = pipeline.harvest_fix(
+        result=json.dumps(payload), pinned_head="a" * 40, current_head="b" * 40, **marker)
+    assert (held, decision["action"]) == (pipeline.OUTCOME_UNRECOGNIZED, "escalate")
+
+
+@pytest.mark.parametrize("case", [
+    "complete", "wrong-review", "wrong-finding", "blank", "bad-kind", "missing-array", "duplicate-added",
+    "unresolved", "added-unresolved", "human", "downgrade", "no-change",
+])
+def test_path_proof_binds_ordinary_and_held_harvest(path_review, path_revision, case):
+    report = path_revision
+    first, second = report["findings"]
+    answer = first["path_answers"][0]
+    if case == "wrong-review":
+        answer["reference"] = "e" * 64 + ":F1:P1"
+    if case == "wrong-finding":
+        answer["reference"] = second["path_answers"][0]["reference"]
+    if case == "blank":
+        answer["evidence"] = " "
+    if case == "bad-kind":
+        answer["kind"] = "ok"
+    if case == "missing-array":
+        del first["path_answers"]
+    if case == "duplicate-added":
+        first["added_paths"] *= 2
+    if case == "added-unresolved":
+        first["added_paths"][0]["kind"] = "unresolved"
+    if case in ("unresolved", "human"):
+        answer.update(kind="unresolved", evidence="Fault injection unavailable.")
+    if case == "human":
+        first["disposition"] = "unresolved"
+        report.update(outcome=pipeline.fixer_reports.HUMAN, published_head=report["pinned_head"])
+    if case == "downgrade":
+        report["report_protocol_version"] = 2
+        for finding in report["findings"]:
+            del finding["path_answers"], finding["added_paths"]
+    if case == "no-change":
+        report.update(outcome=pipeline.fixer_reports.NO_CHANGE, published_head=report["pinned_head"])
+        for finding in report["findings"]:
+            finding["disposition"] = "no-change"
+    version = report["report_protocol_version"]
+    event = dict(is_error=False, claude_exit_status=0, report_protocol_version=version, result=json.dumps(report))
+    marker = dict(dispatch_id="fix-run", head_sha=report["pinned_head"], review_sha256=report["review_sha256"],
+                  review_handoff=pipeline.review_reports.handoff(path_review))
+    held = pipeline.held_completion_outcome("fix", event, report_protocol_version=version, fix_marker=marker)
+    result = pipeline.harvest_fix(
+        result=json.dumps(event), dispatch_id=marker["dispatch_id"], pinned_head=marker["head_sha"],
+        current_head=marker["head_sha"], report_protocol_version=version,
+        review_handoff=marker["review_handoff"], review_sha256=marker["review_sha256"])
+    if case in ("complete", "no-change"):
+        assert held == report["outcome"] and result["action"] == "recheck"
+    elif case == "human":
+        assert held == report["outcome"] and result["action"] == "escalate"
+        assert not result["validation_reason"] and answer["evidence"] in result["comment_body"]
+    else:
+        assert held == pipeline.OUTCOME_UNRECOGNIZED
+        assert result["action"] == "escalate" and result["validation_reason"]
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+@pytest.mark.parametrize("case", ["complete", "missing", "duplicate", "substituted", "comment"])
+def test_tick_enforces_path_answers_before_publication(report_repo, path_report, engine, case):
+    root, env = report_repo
+    if case == "comment":
+        original = "Please correct the retry behavior."
+        snapshot = pipeline.review_reports.comment_handoff(original)
+        template = revision_for(snapshot)
+    else:
+        original = harvest(path_report, version=4)["comment_body"]
+        snapshot = pipeline.review_reports.handoff(original)
+        template = path_response(original)
+        answers = template["findings"][0]["path_answers"]
+        if case == "missing":
+            answers.pop()
+        if case == "duplicate":
+            answers.append(answers[0])
+        if case == "substituted":
+            answers[-1]["reference"] = template["findings"][0]["reference"] + ":P4"
+    prepare_fixer(root, env, original, engine=engine, template=template)
+    if engine == "codex":
+        install_codex_fixer(env)
+    run_report_tick(root, env)
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_engine_result(work)
+    marker = json.loads((work / "dispatch.json").read_text())
+    assert marker["review_handoff"] == snapshot
+    assert marker["report_protocol_version"] == template["report_protocol_version"]
+    assert json.dumps(snapshot) in (work / "prompt.txt").read_text()
+    if case != "comment":
+        assert not pipeline.valid_marker(dict(marker, report_protocol_version=2), expected_stage="fix")
+        assert "path_answers" in (work / "prompt.txt").read_text()
+        if engine == "claude":
+            args = json.loads((root / "fixer-argv.json").read_text())
+            schema = json.loads(args[args.index("--json-schema") + 1])
+            assert {"added_paths", "path_answers"} <= set(schema["properties"]["findings"]["items"]["required"])
+    source = (work / "result.json").read_bytes()
+    install_reviewer_shim(root, env, dict(path_report, verdict="ready_for_human", findings=[]))
+    if case == "missing":
+        # Interrupt the escalation before its first successful post.
+        (root / "fail-comment").touch()
+        run_report_tick(root, env)
+        assert not (root / "published-head").exists()
+        assert (work / "result.json").read_bytes() == source
+        (root / "fail-comment").unlink()
+    run_report_tick(root, env)
+    published = json.loads((root / "reports.json").read_text())
+    assert len(published) == 2 and published[0] == original
+    [manifest] = work.parent.glob(".harvest-evidence/pr-7-*/fix-manifest.json")
+    assert manifest.with_name("result.json").read_bytes() == source
+    assert json.loads(manifest.read_text())["review_handoff"] == snapshot
+    if case not in ("complete", "comment"):
+        assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+        assert not (root / "published-head").exists() and not (root / "reviewer-argv.json").exists()
+        assert json.loads(manifest.read_text())["validation_reason"]
+        assert (root / "fixer-launches").read_text() == "1"
+        return
+    assert (root / "published-head").exists()
+    wait_for_artifact(work / "completion.json")
+    prompt = next(arg for arg in json.loads((root / "reviewer-argv.json").read_text()) if "Review PR #7" in arg)
+    assert original in prompt and published[1] in prompt and json.dumps(snapshot) in prompt
+    if case == "complete":
+        assert "Added" in published[1] and "offline retry" in published[1]
+        for finding in template["findings"]:
+            for answer in finding["path_answers"] + finding["added_paths"]:
+                assert answer["evidence"] in published[1]
+    else:
+        assert snapshot["version"] == 3 and snapshot["finding_refs"][0].endswith(":C1")
+    run_report_tick(root, env)
+    assert (root / "label").read_text() == pipeline.LABEL_READY_FOR_HUMAN
 
 
 def test_revisited_head_posts_fresh_findings_and_reaches_cap_once(report):
@@ -153,14 +299,14 @@ def test_invalid_new_report_holds_without_retry_or_legacy_fallback(original, rev
 
 
 def test_schema_is_built_from_the_report_field_sets(concise_report):
-    schema = pipeline.fixer_reports.schema()
+    schema = pipeline.fixer_reports.schema(2)
     assert set(schema["properties"]) == set(concise_report)
     assert set(schema["required"]) == pipeline.fixer_reports.REQUIRED
-    assert pipeline.fixer_reports.validation_problem(concise_report) == ""
+    assert pipeline.fixer_reports.validation_problem(concise_report, 2) == ""
     assert schema["additionalProperties"] is False
     finding = schema["properties"]["findings"]["items"]
     assert set(finding["properties"]) == set(finding["required"]) == pipeline.fixer_reports.FINDING_FIELDS
-    assert schema["properties"]["report_protocol_version"]["const"] == pipeline.fixer_reports.VERSION
+    assert schema["properties"]["report_protocol_version"]["const"] == 2
 
 
 @pytest.mark.parametrize("change", [
@@ -479,7 +625,7 @@ def test_real_fixer_outcomes_retain_complete_evidence_without_code_reruns(report
     prepare_fixer(root, env, original, case=case)
     if case == "body-head-mismatch":
         (root / "live-body").write_text(STALE_PR_BODY)
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
     wait_for_engine_result(worktree)
@@ -592,7 +738,7 @@ def test_real_publication_failures_retry_without_losing_source_or_repeating_code
     if needs_warning:
         config = Path(env["PR_PIPELINE_CONFIG"])
         config.write_text(config.read_text().replace('["python -m pytest:*"]', '[]'))
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
     wait_for_engine_result(worktree)
@@ -644,7 +790,7 @@ def test_real_publication_failures_retry_without_losing_source_or_repeating_code
 def test_archive_move_failure_keeps_retry_counter_and_original_worktree(report_repo, original, report):
     root, env = report_repo
     prepare_fixer(root, env, original)
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
     wait_for_engine_result(worktree)
@@ -678,7 +824,7 @@ def test_new_pushed_report_cannot_launch_rereview_without_exact_original(report_
 
 
 @pytest.mark.parametrize("case", ["mixed", "no-change", "older"])
-def test_reviewer_requires_the_controlled_fixer_handoff(report_repo, original, report, revision, case):
+def test_reviewer_requires_the_controlled_fixer_handoff(report_repo, original, report, revision, path_report, case):
     root, env = report_repo
     base = env["LOOP_TEST_SHA"]
     if case == "no-change":
@@ -687,7 +833,7 @@ def test_reviewer_requires_the_controlled_fixer_handoff(report_repo, original, r
     threshold = 3 if case == "mixed" else 2
     with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
         config.write(f"max_iterations={threshold}\n")
-    followup = copy.deepcopy(report)
+    followup = copy.deepcopy(path_report)
     followup["findings"][0]["explanation"] = "Fresh finding after recovery"
     install_reviewer_shim(root, env, followup)
     run_report_tick(root, env)
@@ -768,7 +914,7 @@ def test_message_only_fix_requires_a_real_correction(report_repo, original, repo
     env["LOOP_TEST_SHA"] = original_head
     owner = owner_path(root)
     owner.write_text(json.dumps({**json.loads(owner.read_text()), "head": original_head}))
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     run_report_tick(root, env)
     work = root / ".claude/worktrees/pr-7"
     wait_for_engine_result(work)
@@ -817,9 +963,9 @@ def test_fixer_requires_rewrite_permission_before_launch(report_repo, original, 
         assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
 
 
-def test_adopt_once_tracks_the_confirmed_pr_head(report_repo, original, report):
+def test_adopt_once_tracks_the_confirmed_pr_head(report_repo, path_review, path_report):
     root, env = report_repo
-    prepare_fixer(root, env, original, managed=False, case="repeat")
+    prepare_fixer(root, env, path_review, managed=False, case="repeat", template=path_response(path_review))
     run_report_tick(root, env)
     held = (root / "reports.json").read_text()
     owner = owner_path(root)
@@ -841,7 +987,7 @@ def test_adopt_once_tracks_the_confirmed_pr_head(report_repo, original, report):
     (root / "label").write_text(pipeline.LABEL_CHANGES_REQUESTED)
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
-    for verdict in [report, dict(report, verdict="ready_for_human", findings=[])]:
+    for verdict in [path_report, dict(path_report, verdict="ready_for_human", findings=[])]:
         wait_for_engine_result(worktree)
         assert json.loads((worktree / "dispatch.json").read_text())["head_sha"] == expected["head"]
         install_reviewer_shim(root, env, verdict)
@@ -851,7 +997,7 @@ def test_adopt_once_tracks_the_confirmed_pr_head(report_repo, original, report):
         expected["head"] = published
         assert json.loads(owner.read_text()) == expected
         wait_for_artifact(worktree / "completion.json")
-        if verdict is report:
+        if verdict is path_report:
             # Operator pruning after handoff leaves the publication receipt.
             archive = worktree.parent / ".harvest-evidence"
             archive.rename(root / "previous-archives")
@@ -920,7 +1066,7 @@ def test_stale_pr_head_waits_for_confirmation_across_ticks(report_repo, original
     marker = json.loads((work / "dispatch.json").read_text())
     owner = owner_path(root)
     receipt = owner.parent / "fix-7.json"
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     env["LOOP_TEST_POST_PUSH_PR"] = json.dumps({"headRefOid": marker["head_sha"]})
     # Freeze only the controller's wall clock across fresh tick processes.
     start = int(time.time())
@@ -1177,7 +1323,7 @@ def test_pickup_keeps_interrupted_fixer_until_its_report_returns(
         run_report_tick(root, env)
         work = root / ".claude/worktrees/pr-7"
         wait_for_engine_result(work)
-        install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+        install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
         interrupt_fixer_push(root, env)
         owner = owner_path(root)
         receipt = owner.parent / "fix-7.json"
@@ -1240,7 +1386,7 @@ def test_interrupted_push_resumes_from_remote_without_repeating_the_update(repor
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
     wait_for_engine_result(worktree)
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     interrupt_fixer_push(root, env)
     receipt = owner.parent / "fix-7.json"
     prepared = json.loads(receipt.read_text())
@@ -1501,7 +1647,7 @@ fi
     (root / "fault-injected").unlink()
     (work / "feature").write_text("verified")
     (work / "result.json").write_bytes(source)
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     run_report_tick(root, env)
     assert json.loads(receipt.read_text())["status"] == "published"
     assert json.loads(owner.read_text())["head"] == candidate
@@ -1604,7 +1750,7 @@ def test_tick_routes_revision_evidence_after_body_check(
     )
     (work / ".pr-body-revision.md").write_text(fixer_revision_file(
         replacement, dispatch_id=authored["dispatch_id"], head=authored["published_head"]))
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     edited = STALE_PR_BODY + "\nOwner correction."
     if scenario == "concurrent-edit":
         live.write_text(edited)
@@ -1746,7 +1892,7 @@ def test_tick_blocks_fixer_cap_without_publication_authority(report_repo, origin
         return
     assert json.loads(receipt.read_text())["status"] == "prepared"
     assert (root / "label").read_text() == pipeline.LABEL_FIXING
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     del env["FAIL_COMMAND"]
     run_report_tick(root, env)
     assert json.loads(receipt.read_text())["status"] == "published"
@@ -1778,7 +1924,7 @@ def test_tick_keeps_fixer_evidence_when_body_update_is_blocked(
     (work / ".pr-body-revision.md").write_text(fixer_revision_file(
         REVISED_PR_BODY, dispatch_id=authored["dispatch_id"],
         head="f" * 40 if scenario == "hidden" else head))
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     edited = STALE_PR_BODY + "\nOwner correction."
     if scenario == "visible":
         edited = pipeline.with_verification_warning(edited, required=True)
@@ -1912,18 +2058,9 @@ def test_real_fixer_launch_pins_protocol_through_adapter_and_reviewer_handoff(re
     body = REVISED_PR_BODY + "\n## Additional context\n\n" + "Evidence line.\n" * 1500 + "Stale tail."
     replacement = body.replace("Stale tail.", "Updated tail.")
     (root / "live-body").write_text(body)
-    followup = dict(report, verdict="ready_for_human", findings=[])
+    followup = dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[])
     if engine == "codex":
-        # Reuse the same authored report via the Codex final-message adapter.
-        bin_dir = Path(env["PATH"].split(os.pathsep)[0])
-        writer = (bin_dir / "claude").read_text()
-        writer = writer.replace("prompt = sys.stdin.read()", """if sys.argv[1:] == ["--version"]:
-    print("codex-cli 0.171.0")
-    sys.exit(0)
-prompt = sys.stdin.read()""")
-        (bin_dir / "codex").write_text(writer.replace("print(json.dumps(event))", """
-print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": raw}}))
-print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 5}}))"""))
+        install_codex_fixer(env)
     run_report_tick(root, env)
     worktree = root / ".claude/worktrees/pr-7"
     wait_for_engine_result(worktree)
@@ -1936,7 +2073,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "outpu
         authored = json.loads(result["result"])
     else:
         assert marker["report_transport"] == pipeline.fixer_reports.STRUCTURED_TRANSPORT
-        assert json.loads(fixer_argv[fixer_argv.index("--json-schema") + 1]) == pipeline.fixer_reports.schema()
+        assert json.loads(fixer_argv[fixer_argv.index("--json-schema") + 1]) == pipeline.fixer_reports.schema(2)
         authored = result["structured_output"]
     assert authored["dispatch_id"] == marker["dispatch_id"]
     assert not (root / "published-head").exists()
@@ -2559,7 +2696,7 @@ def publish_stale_fix(root, env, original, report):
     candidate = result["published_head"]
     (work / ".pr-body-revision.md").write_text(fixer_revision_file(
         REVISED_PR_BODY, dispatch_id=result["dispatch_id"], head=candidate))
-    install_reviewer_shim(root, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(root, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     run_report_tick(root, dict(env, LOOP_TEST_POST_PUSH_PR=json.dumps({"headRefOid": env["LOOP_TEST_SHA"]})))
     owner = owner_path(root)
     receipt = owner.parent / "fix-7.json"
@@ -2629,6 +2766,36 @@ def adopt_pr(root, env):
                           capture_output=True, text=True, timeout=40)
 
 
+def path_response(path_review):
+    snapshot = pipeline.review_reports.handoff(path_review)
+    response = revision_for(snapshot, report_protocol_version=4, test_evidence="Added retry probes.")
+    for key in ("documentation", "revision_summary", "remaining_work", "additional_context"):
+        del response[key]
+    first, second = response["findings"]
+    first.update(path_answers=[
+        dict(reference=first["reference"] + ":P1", kind="test", evidence="test_retry retains work."),
+        dict(reference=first["reference"] + ":P2", kind="no-change", evidence="Ack permits removal."),
+        dict(reference=first["reference"] + ":P3", kind="test", evidence="test_crash resumes."),
+    ], added_paths=[dict(path="offline retry", kind="test", evidence="test_offline replays once.")])
+    second.update(path_answers=[
+        dict(reference=second["reference"] + ":P1", kind="test", evidence="test_lost_ack deduplicates."),
+    ], added_paths=[])
+    return response
+
+
+def install_codex_fixer(env):
+    # Reuse the same authored report via the Codex final-message adapter.
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    writer = (bin_dir / "claude").read_text()
+    writer = writer.replace("prompt = sys.stdin.read()", """if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.171.0")
+    sys.exit(0)
+prompt = sys.stdin.read()""")
+    (bin_dir / "codex").write_text(writer.replace("print(json.dumps(event))", """
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": raw}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 5}}))"""))
+
+
 def prepare_fixer(root, env, original, *, engine="claude", case="mixed", managed=True, template=None):
     (root / "reports.json").write_text(json.dumps([original]))
     (root / "label").write_text(pipeline.LABEL_CHANGES_REQUESTED)
@@ -2660,6 +2827,8 @@ head = marker["head_sha"]
 if case == "repeat":
     report["review_sha256"] = marker["review_sha256"]
     for finding, ref in zip(report["findings"], marker["review_handoff"]["finding_refs"], strict=True):
+        for answer in finding["path_answers"]:
+            answer["reference"] = ref + ":" + answer["reference"].rsplit(":", 1)[1]
         finding["reference"] = ref
 if case not in ("no-change", "unresolved"):
     Path("feature").write_text("verified" + ((root / "fixer-launches").read_text() if case == "repeat" else ""))

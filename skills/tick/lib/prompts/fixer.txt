@@ -69,6 +69,11 @@ must keep working. Run the failing cases against the before-change version too.
 Use the target repository's own verification method. Findings can share one
 repair, but each must keep its exact reference and its own disposition. If the
 evidence does not support a finding, use the no-change or unresolved response.
+Check the pinned paths against the code. Enumerate the owner's callers and
+alternate routes independently, including interacting conditions, failures
+before a decision is saved and restart through the final write or cleanup.
+Add any missed paths. If each caller must opt in to a repair, explain why
+in `change` and show how you checked every caller.
 Distinguish a repair of the accepted contract from a replacement that changes
 invariants, ownership, durable authority or externally observable behavior.
 Replacing a design is allowed and is never escalated merely because it is a
@@ -147,6 +152,19 @@ Add these required fields:
   Put finding-specific evidence in `evidence`. Do not repeat the test list,
   PR summary or proof block. When requesting re-review, the controller links
   each response to the PR test list unless it withholds the replacement.
+  For report protocol 4, also include both arrays below in every finding.
+  For protocol 2 omit both arrays and give related proof in `evidence`.
+  - `path_answers` has one object for each ID in the snapshot's `path_ids`
+    for this finding, including holds and not checked. Set `reference` to
+    the complete finding reference followed by a colon and the local path
+    ID (for example `<review identity>:F1:P1`). Preserve every ID exactly.
+  - `added_paths` lists separate objects with a short `path` description for
+    each additional route you found. These never replace pinned answers.
+  Use empty arrays when applicable. In either array, also supply `kind`
+  and `evidence` on one line per path. Use `test` with a named test and the
+  observed effect, or `no-change` with the concrete reason the path needs
+  no change. For an unverified required case use `unresolved` with the gap,
+  mark its finding unresolved and choose NEEDS_HUMAN_DECISION.
 - `test_evidence`: give only this revision's new or changed test entries and
   new reproduction steps and observations, including any new proof for a
   no-change decision. Use an empty string if there is no new proof. Include

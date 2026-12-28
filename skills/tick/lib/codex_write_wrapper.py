@@ -103,7 +103,7 @@ def collect_stream(stream: Iterable[str], heartbeat: ProgressHeartbeat) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--heartbeat")
-    parser.add_argument("--fix-report-protocol-version", type=int, choices=[fixer_reports.VERSION])
+    parser.add_argument("--fix-report-protocol-version", type=int, choices=fixer_reports.VERSIONS)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command

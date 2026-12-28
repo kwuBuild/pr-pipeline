@@ -6,14 +6,14 @@ import re
 
 import review_reports
 
-VERSION = 2
+VERSION = 4
+VERSIONS = (2, VERSION)
 AUTHOR_ALLOWANCE = review_reports.AUTHOR_ALLOWANCE
 PUSHED = "FIXES_PUSHED_RECHECK_NEEDED"
 NO_CHANGE = "NO_CHANGES_RECHECK_NEEDED"
 HUMAN = "NEEDS_HUMAN_DECISION"
 WAIVER = "VERIFICATION_UNCONFIGURED_WAIVER"
 LEGACY_NOTE = "Legacy fixer evidence: this dispatch predates complete per-finding report validation."
-COMMENT_MARKER = "<!-- pr-pipeline:fix-report 2 -->"
 TEXT_FIELDS = {"dispatch_id", "pinned_head", "published_head", "review_sha256", "outcome",
                "verification", "verification_status"}
 COMMON = TEXT_FIELDS | {"report_protocol_version", "findings", "verification_waiver"}
@@ -23,6 +23,8 @@ REQUIRED = COMMON | {"test_evidence"}
 EARLIER_TEXT_FIELDS = {"revision_summary", "documentation", "remaining_work"}
 EARLIER_REQUIRED = COMMON | EARLIER_TEXT_FIELDS
 FINDING_FIELDS = {"reference", "disposition", "assessment", "evidence", "change"}
+PATH_GROUPS = {"path_answers": "reference", "added_paths": "path"}
+PROOF_KINDS = ("test", "no-change", "unresolved")
 OUTCOMES = (PUSHED, NO_CHANGE, HUMAN)
 VERIFICATION_STATUSES = ("passed", "failed", "unavailable")
 WAIVERS = ("", WAIVER)
@@ -37,7 +39,12 @@ MISSING_STRUCTURED_REPORT = (
 )
 
 
-def schema() -> dict:
+def version_for(handoff: dict) -> int:
+    """Only a review with a pinned inventory uses the path response format."""
+    return VERSION if handoff["version"] == review_reports.VERSION else 2
+
+
+def schema(version: int = VERSION) -> dict:
     """Return the JSON Schema passed to ``claude -p --json-schema``.
 
     The field sets above are the single definition of the report shape. This
@@ -60,8 +67,20 @@ def schema() -> dict:
         "required": sorted(FINDING_FIELDS),
         "additionalProperties": False,
     }
+    if version == VERSION:
+        for field, key in PATH_GROUPS.items():
+            finding["properties"][field] = {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "required": [key, "kind", "evidence"],
+                "properties": {
+                    key: {"type": "string", "minLength": 1},
+                    "kind": {"type": "string", "enum": list(PROOF_KINDS)},
+                    "evidence": {"type": "string", "minLength": 1},
+                },
+            }}
+        finding["required"] = sorted(finding["properties"])
     properties.update({
-        "report_protocol_version": {"type": "integer", "const": VERSION},
+        "report_protocol_version": {"type": "integer", "const": version},
         "findings": {"type": "array", "minItems": 1, "items": finding},
         "verification_waiver": {"type": "string", "enum": list(WAIVERS)},
         "test_evidence": {"type": "string"},
@@ -102,7 +121,7 @@ def parse_result(result: object, version: object,
     and the final chat message is ignored. Without it (a dispatch launched
     before the schema transport) the whole final message must be the JSON report.
     """
-    if (type(version) is not int or version != VERSION
+    if (type(version) is not int or version not in VERSIONS
             or transport not in (None, STRUCTURED_TRANSPORT)
             or not isinstance(result, dict)
             or type(result.get("report_protocol_version")) is not int
@@ -119,11 +138,29 @@ def parse_result(result: object, version: object,
             report = review_reports.loads(result["result"])
         except (KeyError, TypeError, ValueError, RecursionError):
             return None, "Missing or malformed JSON revision report; a bare sentinel is incomplete."
-    problem = validation_problem(report)
+    problem = validation_problem(report, version)
     return (None, problem) if problem else (report, "")
 
 
-def validation_problem(report: object) -> str:
+def path_problem(finding: dict) -> str:
+    for field, key in PATH_GROUPS.items():
+        if not isinstance(finding[field], list):
+            return f"{field} must be an array."
+        seen = set()
+        for answer in finding[field]:
+            if (not isinstance(answer, dict) or set(answer) != {key, "kind", "evidence"}
+                    or not all(review_reports.one_line(v) for v in answer.values())
+                    or answer["kind"] not in PROOF_KINDS):
+                return f"Each {field} entry needs {key}, proof kind and one line of evidence."
+            if answer[key] in seen:
+                return f"Duplicate {field} entry."
+            seen.add(answer[key])
+            if answer["kind"] == "unresolved" and finding["disposition"] != "unresolved":
+                return "An unverified path requires an unresolved finding."
+    return ""
+
+
+def validation_problem(report: object, version: int = VERSION) -> str:
     if not isinstance(report, dict):
         return "Missing or unknown revision report fields."
     fields = report.keys()
@@ -131,13 +168,14 @@ def validation_problem(report: object) -> str:
         if not isinstance(report["test_evidence"], str):
             return "Revision test evidence must be text."
         text_fields = TEXT_FIELDS
-    elif fields == EARLIER_REQUIRED or fields == EARLIER_REQUIRED | {"additional_context"}:
+    elif version == 2 and fields in (EARLIER_REQUIRED, EARLIER_REQUIRED | {"additional_context"}):
         if not isinstance(report.get("additional_context", ""), str):
             return "Additional context must be text."
         text_fields = TEXT_FIELDS | EARLIER_TEXT_FIELDS
     else:
         return "Missing or unknown revision report fields."
-    if type(report["report_protocol_version"]) is not int or report["report_protocol_version"] != VERSION:
+    if (type(version) is not int or version not in VERSIONS
+            or type(report["report_protocol_version"]) is not int or report["report_protocol_version"] != version):
         return "Revision report protocol does not match dispatch."
     if any(not isinstance(report[k], str) or not report[k].strip() for k in text_fields):
         return "Required revision fields must contain text."
@@ -155,15 +193,18 @@ def validation_problem(report: object) -> str:
     if not isinstance(findings, list) or not findings:
         return "Revision needs the original finding responses."
     refs = set()
+    required = FINDING_FIELDS | PATH_GROUPS.keys() if version == VERSION else FINDING_FIELDS
     for finding in findings:
-        if (not isinstance(finding, dict) or set(finding) != FINDING_FIELDS
-                or any(not isinstance(v, str) or not v.strip() for v in finding.values())):
+        if (not isinstance(finding, dict) or set(finding) != required
+                or any(not isinstance(finding[k], str) or not finding[k].strip() for k in FINDING_FIELDS)):
             return "Every finding needs a reference, disposition, assessment, evidence and change or reason."
         if finding["reference"] in refs:
             return "Duplicate finding reference."
         refs.add(finding["reference"])
         if finding["disposition"] not in DISPOSITIONS:
             return "Unknown finding disposition."
+        if version == VERSION and (problem := path_problem(finding)):
+            return problem
     try:
         review_reports.canonical(report).encode("utf-8")
     except UnicodeError:
@@ -181,6 +222,16 @@ def binding_problem(report: dict, *, dispatch_id: str, pinned_head: str,
         return "Revision report does not match its dispatch, pinned head or originating review."
     if {f["reference"] for f in report["findings"]} != set(review_handoff["finding_refs"]):
         return "Missing or unknown originating finding references."
+    if report["report_protocol_version"] != version_for(review_handoff):
+        return "Revision protocol does not match the originating review."
+    if "path_ids" in review_handoff:
+        for finding in report["findings"]:
+            ref = finding["reference"]
+            ids = review_handoff["path_ids"][ref.split(":")[1]]
+            expected = {f"{ref}:{path_id}" for path_id in ids}
+            actual = {answer["reference"] for answer in finding["path_answers"]}
+            if actual != expected:
+                return f"Missing or unknown path answers for {ref}."
     return ""
 
 
@@ -222,6 +273,13 @@ def render(report: dict, header: str, *, body_revision: str, recheck: bool) -> s
                   neutralize(finding["assessment"]), "", "**Evidence**", "",
                   neutralize(finding["evidence"]), "", "**Change or reason**", "",
                   neutralize(finding["change"])]
+        for field, key in PATH_GROUPS.items():
+            if finding.get(field):
+                lines.append("")
+                for answer in finding[field]:
+                    label = ("Added " + neutralize(answer[key]) if field == "added_paths"
+                             else f"`{neutralize(answer[key].rsplit(':', 1)[-1])}`")
+                    lines.append(f"- {label} — **{answer['kind']}** — {neutralize(answer['evidence'])}")
         if link_tests:
             lines += ["", "[PR test list](#new-and-changed-tests)"]
     if fallback:
@@ -238,6 +296,11 @@ def render(report: dict, header: str, *, body_revision: str, recheck: bool) -> s
     return "\n".join(lines)
 
 
+def comment_marker(version: int) -> str:
+    return f"<!-- pr-pipeline:fix-report {version} -->"
+
+
 def is_current_comment(body: str) -> bool:
     """Only controller metadata before the first blank line declares protocol."""
-    return COMMENT_MARKER in body.replace("\r\n", "\n").split("\n\n", 1)[0].splitlines()
+    header = body.replace("\r\n", "\n").split("\n\n", 1)[0].splitlines()
+    return any(comment_marker(version) in header for version in VERSIONS)

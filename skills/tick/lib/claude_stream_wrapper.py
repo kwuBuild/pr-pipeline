@@ -211,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     # Claude routes keep their existing result and process-liveness authority.
     parser = argparse.ArgumentParser()
     parser.add_argument("--heartbeat")
-    parser.add_argument("--fix-report-protocol-version", type=int, choices=[fixer_reports.VERSION])
+    parser.add_argument("--fix-report-protocol-version", type=int, choices=fixer_reports.VERSIONS)
     # Parse only leading wrapper options. A legacy invocation may omit the
     # separator and still pass its own "--" through to the engine command.
     boundary = 0

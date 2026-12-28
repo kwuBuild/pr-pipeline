@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "description": "Protocol 2. Allow at most 52000 characters AND UTF-8 bytes across authored text. The complete rendered comment has a 60000 character AND byte safety bound, including controller metadata; this is not a preferred length or quality score.",
+  "description": "Protocol 4. Allow at most 52000 characters AND UTF-8 bytes across authored text. The complete rendered comment has a 60000 character AND byte safety bound, including controller metadata; this is not a preferred length or quality score.",
   "required": [
     "findings",
     "observations",
@@ -16,7 +16,7 @@
     "report_protocol_version": {
       "type": "integer",
       "enum": [
-        2
+        4
       ]
     },
     "verdict": {
@@ -41,12 +41,17 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
+          "discovery",
           "evidence",
           "explanation",
           "id",
           "location",
+          "owner",
+          "paths",
           "resolution",
-          "severity"
+          "rule",
+          "severity",
+          "single_path_reason"
         ],
         "properties": {
           "id": {
@@ -60,6 +65,57 @@
               "major",
               "minor"
             ]
+          },
+          "rule": {
+            "type": "string",
+            "description": "Required behavior shared by these paths."
+          },
+          "owner": {
+            "type": "string",
+            "description": "Code responsible for the rule."
+          },
+          "discovery": {
+            "type": "string",
+            "description": "How the governed paths were enumerated."
+          },
+          "single_path_reason": {
+            "type": "string",
+            "description": "Why there is only one path, otherwise empty."
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "evidence",
+                "id",
+                "path",
+                "status"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+                },
+                "path": {
+                  "type": "string",
+                  "description": "One route or combination of conditions through its final effect."
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "fails",
+                    "holds",
+                    "not checked"
+                  ]
+                },
+                "evidence": {
+                  "type": "string",
+                  "description": "Short observation, trace or reason this was not checked."
+                }
+              }
+            }
           },
           "location": {
             "type": "string",

@@ -28,11 +28,27 @@ when the fixer omitted it or made no change. Cite the reference in a continuing
 finding. Explain a closed finding briefly in `verification`. The schema has no
 separate disposition field.
 
-A material failure is investigated as a rule, not as one example. The
-[investigation method](../../skills/review-response-hygiene/SKILL.md#investigate-the-rule-behind-a-finding)
-defines how reviewers and fixers find related cases and valid exceptions, and how
-a re-review states the origin of a new blocker or major. Put the result in
-the finding's `explanation` and `evidence`.
+Before picking individual findings, derive important rules from the change and
+required outcomes. Follow the [investigation method](../../skills/review-response-hygiene/SKILL.md#investigate-the-rule-behind-a-finding)
+from each shared owner through all callers, failures, valid exceptions and
+observable effects. Include interacting conditions. Trace recovery from before
+the first interruption through saving, restart and the next write or cleanup.
+Re-review starts with the published paths and answers, checks them independently
+and searches for omissions. A new failure of the same rule cites the earlier
+finding reference and the path it missed.
+
+### Late findings
+
+For a major first raised after round 1, distinguish origin in an earlier PR
+revision from scope against the pinned merge base. Compare the same failure
+on `base_sha` and `head_sha` by read-only probe or trace. Record both revisions
+and effects in `evidence`. A regression, a governing requirement, or an explicit
+PR promise keeps the finding blocking. An inconclusive comparison also blocks
+and needs an explanation. An unchanged defect covered by neither source belongs
+in `risks` as a nonblocking follow-up with the comparison and scope evidence.
+A PR-only claim beyond requirements can be explicitly corrected and the defect
+tracked separately. Verify scope again before downgrading. These judgments
+belong to the reviewer.
 
 ## Report content
 
@@ -42,7 +58,7 @@ reviewed base ref, diff base, base tip and head at the end. State each fact
 once. Omit effort narration, test counts and restatements of the author's
 verification. Link to evidence instead of repeating it.
 
-New dispatches use `report_protocol_version: 2`. The strict
+New dispatches use `report_protocol_version: 4`. The strict
 [review schema](../../skills/tick/review-schema.json) requires every declared
 property, including each finding's `id`. Use an empty string for absent
 `risks`, `observations`, `location` or `resolution`. The renderer skips empty
@@ -59,6 +75,14 @@ retained protocol-2 reports that omit `observations` or `resolution`.
 | `risks` | Remaining uncertainty, nonblocking concerns and deferred work with an owner or reference when known. |
 | `observations` | Optional discussion, tradeoffs, questions, diagrams or titled subsections. Identify observations outside agreed scope. These are not required findings. |
 
+For each blocker or major, give the `rule`, the code `owner`, and the method
+of `discovery` (for example all callers of a named function). Include a nonempty
+`paths` array. Each entry renders as one line with a finding-local `id`, a
+`path` naming the route and conditions, a `status` of `fails`, `holds` or
+`not checked`, and short `evidence` of the effect or why it is unknown. Use
+`single_path_reason` to explain why only one path exists, otherwise leave it
+empty. A minor can use empty coverage strings and an empty array.
+
 Use `changes_requested` only with a blocker or major finding. A contradictory
 new report is a protocol failure. Use `needs_human_decision` when required
 evidence, authority, or access prevents a defensible conclusion. Nonessential
@@ -67,13 +91,13 @@ report a gap without inventing a code finding.
 
 ## Normal sequence and compatibility
 
-1. Reviewer dispatch pins protocol 2 in `dispatch.json` and wrapper arguments.
+1. Reviewer dispatch pins protocol 4 in `dispatch.json` and wrapper arguments.
    The wrapper carries it into `completion.json`. Missing version means an
    already-running legacy dispatch; an unknown version retains custody.
 2. The wrapper retains the original output before publishing completion.
    `result_valid` describes validation; `result_captured` describes retention.
-   Captured invalid protocol 2 output can reach harvest, which validates again.
-   It can never fall back to the legacy schema.
+   Captured invalid versioned output can reach harvest, which validates again.
+   A worker cannot choose an older schema by changing the result version.
 3. Harvest keeps the existing pinned-commit freshness and authenticated-comment
    gates. It archives `review.json`, `review-rendered.md`, and
    `review-manifest.json` before publication. The manifest records dispatch,
@@ -87,7 +111,9 @@ report a gap without inventing a code finding.
    Existing terminal-intent and receipt recovery owns escalation retries.
    Evidence is retained after the remote transition and scratch cleanup.
 
-Legacy reports keep their existing validation and freshness gates. Published
+In-flight protocol 2 reviews and fixes retain their original validation,
+capture and publication rules. Versionless legacy reports keep their existing
+validation and freshness gates. Published
 legacy reviews visibly state that detailed reasoning, verification, and risks
 were not recorded. Schema-rejected legacy output is retained as
 `review-rejected.json`; its existing completion gates remain unchanged. Older
@@ -109,18 +135,30 @@ records supply outcome identity and round counting; quoted sentinels and markers
 do not.
 
 A finding reference combines an immutable originating review identity with its
-report-local ID. `F1` from two reviews is not one finding. Protocol 2 metadata
-records a dispatch-derived identity, a canonical authored-report digest, and
-the finding IDs. Fixer dispatch pins these references, that digest, and the
-exact published-comment digest in `review_handoff`. The complete report enters
-the fixer prompt unchanged. Re-review receives the exact originating report and
-the same snapshot, with explicit carry-forward rather than prose matching.
+report-local ID. `F1` from two reviews is not one finding. Protocols 2 and 4 record
+a dispatch-derived identity, a canonical report digest and the finding IDs.
+Protocol 4 adds `path_ids`, keyed by local finding ID. Fixer dispatch pins
+these data, the full `finding_refs` and the exact published comment digest
+in `review_handoff`. Discarded reports never supply this list. Re-review gets
+the same snapshot, originating review and published answers, inline or by file.
 
-Historical comments use the shared authenticated-author predicate from #32.
-The adapter preserves their original text and assigns ordinal `F1`, `F2`, ...
-IDs only when the controller's historical one-line format is unambiguous.
-Ambiguous formats stop with an explicit human-decision explanation. Full new
-fixer responses and automatic disposition coverage remain in #88.
+For a protocol 4 review, each [fixer response](../../skills/tick/README.md#complete-fixer-reports)
+includes two arrays. Under the complete finding reference, `path_answers`
+contains exactly one answer per listed ID. Each `reference` appends a colon
+and that ID to the full finding reference. `added_paths` uses a `path`
+description instead. Each entry has a `kind` and one line of `evidence` naming
+the test and result (`test`), giving the reason no change is needed
+(`no-change`), or identifying an unverified required case (`unresolved`).
+An unresolved path requires an unresolved finding and a human decision.
+Harvest rejects missing, duplicate, substituted and cross-finding answers.
+Extra paths cannot fill a gap. The controller checks the declared list.
+Independent review assesses completeness and proof.
+
+Historical authenticated one-line comments use ordinal IDs such as `F1` only
+when finding boundaries are unambiguous. Ambiguity requires a human decision.
+Published protocol 2 comments retain their exact references. Ordinary approved
+comments remain a single `C1` under handoff version 3. All three inputs use
+protocol 2 fixer reports without invented path requirements.
 
 ## Examples
 
@@ -128,7 +166,7 @@ A clean report can be concise:
 
 ```json
 {
-  "report_protocol_version": 2,
+  "report_protocol_version": 4,
   "verdict": "ready_for_human",
   "reasoning": "The change retains failed-post evidence without changing the successful path.",
   "scope": "Result cleanup after a comment publication attempt.",
@@ -146,6 +184,14 @@ A finding can retain the reproduction and omit a speculative fix:
   "id": "F1",
   "severity": "major",
   "location": "worker.py:42",
+  "rule": "Keep a result until the server acknowledges publication.",
+  "owner": "worker.finish",
+  "discovery": "All callers of finish after a post attempt.",
+  "single_path_reason": "",
+  "paths": [
+    {"id": "P1", "path": "post rejected", "status": "fails", "evidence": "Retry finds no result."},
+    {"id": "P2", "path": "post accepted", "status": "holds", "evidence": "Cleanup follows acknowledgement."}
+  ],
   "explanation": "When comment publication fails, cleanup deletes the only result.\n\nThe next tick cannot retry publication.",
   "evidence": "Reject a comment and run another tick. I expected a retry. The result file was absent and the tick sent no request.",
   "resolution": ""

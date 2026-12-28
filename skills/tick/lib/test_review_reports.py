@@ -37,6 +37,21 @@ def report():
 
 
 @pytest.fixture
+def path_report(report):
+    finding = dict(report["findings"][0], rule="Retain unpublished work.", owner="worker.finish",
+                   discovery="Callers of finish and both post outcomes.", single_path_reason="",
+                   paths=[
+                       dict(id="P1", path="retry after rejection", status="fails", evidence="Result removed."),
+                       dict(id="P2", path="accepted post", status="holds", evidence="Cleanup follows ack."),
+                       dict(id="P3", path="interrupted post", status="not checked", evidence="No fault injector."),
+                   ])
+    other = dict(finding, id="F2", severity="blocker", rule="Never send twice.", owner="worker.send",
+                 discovery="All sends.", single_path_reason="Only the retry loop re-enters send.",
+                 paths=[dict(id="P1", path="lost ack", status="fails", evidence="Two sends.")])
+    return dict(report, report_protocol_version=4, findings=[finding, other])
+
+
+@pytest.fixture
 def report_repo(loop_repo):
     root, env = loop_repo
     env["PR_PIPELINE_PYTHON"] = sys.executable
@@ -86,6 +101,53 @@ def test_review_does_not_spend_a_slot_when_another_worker_is_unreadable(report_r
     assert "admission_error" in tick_log_text(root)
     assert "in_flight=unknown" in result.stdout + result.stderr
     assert "stall scan failed" not in result.stderr
+
+
+@pytest.mark.parametrize("damage", [
+    "rule", "owner", "discovery", "single_path_reason", "empty", "duplicate", "bad-id",
+    "status", "evidence", "path", "multiline", "downgrade",
+])
+def test_review_requires_an_unambiguous_path_list(path_report, damage):
+    assert pipeline.validate_review(path_report, report_protocol_version=4) == "changes_requested"
+    finding, other = path_report["findings"]
+    paths = finding["paths"]
+    if damage in ("rule", "owner", "discovery"):
+        finding[damage] = " "
+    elif damage == "single_path_reason":
+        other[damage] = ""
+    elif damage == "empty":
+        other["paths"] = []
+    elif damage == "duplicate":
+        paths.append(paths[0])
+    elif damage == "bad-id":
+        paths[0]["id"] = "F2:P1"
+    elif damage == "multiline":
+        paths[0]["evidence"] = "yes\nno"
+    elif damage == "downgrade":
+        path_report["report_protocol_version"] = 2
+    else:
+        paths[0][damage] = "unknown" if damage == "status" else " "
+    assert pipeline.validate_review(path_report, report_protocol_version=4) is None
+
+
+def test_path_metadata_preserves_local_ids_and_rejects_damaged_lists(path_report):
+    path_report["findings"][0]["paths"][0]["evidence"] = "<!-- pr-pipeline:review -->"
+    body = harvest(path_report, version=4)["comment_body"]
+    assert body.count(pipeline.REVIEW_MARKER) == 1
+    assert "&lt;!-- pr-pipeline:review -->" in body
+    snapshot = pipeline.review_reports.handoff(body)
+    assert snapshot["version"] == 4
+    assert snapshot["path_ids"] == {"F1": ["P1", "P2", "P3"], "F2": ["P1"]}
+    for finding in path_report["findings"]:
+        for key in ("rule", "owner", "discovery", "single_path_reason"):
+            assert finding[key] in body
+        for path in finding["paths"]:
+            assert any(all(path[k] in line for k in ("path", "status", "id")) for line in body.splitlines())
+    for bad in (None, {}, {"F1": ["P1"]}, {"F1": ["P1"], "F2": ["P2", "P2"]},
+                {"F1": ["P1"], "F2": [{}]}, {"F1": ["P1"], "F2": ["P:1"]}):
+        assert not pipeline.review_reports.valid_handoff(dict(snapshot, path_ids=bad))
+    with pytest.raises(ValueError):
+        pipeline.review_reports.handoff(body.replace('"P2"', '"P1"'))
 
 
 def test_new_report_is_valid_and_retains_free_form_evidence(report):
@@ -417,7 +479,7 @@ def test_auto_approval_preflight_checks_real_command_evidence(tmp_path, report, 
     auth = tmp_path / ".codex/auth.json"
     auth.parent.mkdir()
     auth.write_text("{}")
-    report.update(verdict="ready_for_human", findings=[], observations="")
+    report.update(report_protocol_version=4, verdict="ready_for_human", findings=[], observations="")
     codex = tmp_path / "codex"
     codex.write_text(f"""#!{sys.executable}
 import json, os, sys, subprocess
@@ -476,7 +538,7 @@ for text in [data, diff]:
     assert "PASS(sandbox)" not in result.stdout
 
 
-@pytest.mark.parametrize("protocol", [2, None], ids=["current", "legacy-rejected"])
+@pytest.mark.parametrize("protocol", [4, None], ids=["current", "legacy-rejected"])
 def test_preflight_validates_the_current_report_protocol(tmp_path, report, protocol):
     operator_home = tmp_path / "operator"
     auth = operator_home / ".codex/auth.json"
@@ -484,8 +546,8 @@ def test_preflight_validates_the_current_report_protocol(tmp_path, report, proto
     auth.write_text("{}")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    if protocol == 2:
-        report.update(verdict="ready_for_human", findings=[], observations="")
+    if protocol == 4:
+        report.update(report_protocol_version=4, verdict="ready_for_human", findings=[], observations="")
     else:
         report = {"verdict": "ready_for_human", "findings": []}
     codex = bin_dir / "codex"
@@ -518,7 +580,7 @@ Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps(payload))
                PR_PIPELINE_PYTHON=sys.executable)
     proc = subprocess.run(["bash", str(Path(__file__).parents[1] / "preflight.sh")],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20)
-    if protocol == 2:
+    if protocol == 4:
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "PREFLIGHT OK" in proc.stdout
         assert "UNVERIFIED(c)" in proc.stdout
@@ -543,8 +605,11 @@ def test_duplicate_json_control_keys_are_protocol_failure(report):
     assert result["label"] == pipeline.LABEL_NEEDS_HUMAN
 
 
-@pytest.mark.parametrize("clean", [True, False], ids=["clean", "finding"])
-def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(report_repo, report, clean):
+@pytest.mark.parametrize("case", ["clean", "finding", "old-output"])
+def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(report_repo, path_report, report, case):
+    clean = case == "clean"
+    if case != "old-output":
+        report = path_report
     root, env = report_repo
     env["PR_PIPELINE_REVIEW_AUTO_APPROVAL"] = "1" if clean else "0"
     if clean:
@@ -564,11 +629,18 @@ def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(rep
     assert completion.exists(), (root / "report-tick.stderr").read_text()
     marker = json.loads((worktree / "dispatch.json").read_text())
     envelope = json.loads(completion.read_text())
-    assert marker["report_protocol_version"] == envelope["report_protocol_version"] == 2
+    if case == "old-output":
+        run_report_tick(root, env)
+        assert (root / "label").read_text() == pipeline.LABEL_NEEDS_HUMAN
+        assert not (worktree / "prompt.txt").exists()
+        return
+    assert marker["report_protocol_version"] == envelope["report_protocol_version"] == 4
     assert envelope["result_valid"] is True
     argv = json.loads((root / "reviewer-argv.json").read_text())
     prompt = next(arg for arg in argv if "Review PR #7" in arg)
-    assert "report_protocol_version 2" in prompt
+    assert "report_protocol_version 4" in prompt
+    assert "single_path_reason" in prompt
+    assert marker["base_sha"] in prompt and marker["head_sha"] in prompt
     assert "52000" in prompt
     assert ('approval_policy="on-request"' in argv) == clean
     assert ('approvals_reviewer="auto_review"' in argv) == clean
@@ -584,6 +656,9 @@ def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(rep
     assert "Suggested resolution" not in body
     if not clean:
         assert report["findings"][0]["evidence"] in body
+        snapshot = json.loads((worktree / "dispatch.json").read_text())["review_handoff"]
+        assert snapshot["path_ids"]["F1"] == ["P1", "P2", "P3"]
+        assert body in (worktree / "prompt.txt").read_text()
 
 
 def test_real_no_change_handoff_preserves_original_report_and_finding_identity(report_repo, report):
@@ -615,7 +690,7 @@ print(json.dumps(event))
     snapshot = json.loads((worktree / "dispatch.json").read_text())["review_handoff"]
     [reference] = snapshot["finding_refs"]
     disposition = f"{reference} — withdrawn. A rejected post left the result available for retry."
-    followup = dict(report, verdict="ready_for_human", findings=[], reasoning="The retry path is intact.",
+    followup = dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[], reasoning="The retry path is intact.",
                     verification=disposition)
     install_reviewer_shim(root, env, followup)
     wait_for_engine_result(worktree)
@@ -866,13 +941,13 @@ def comment(body):
             "editor": None, "includesCreatedEdit": False}
 
 
-def harvest(report, comments=None):
+def harvest(report, comments=None, *, version=2):
     return pipeline.harvest_review(
         review=json.dumps(report), comments=json.dumps(comments or []),
         pinned_base="b" * 40, current_base="b" * 40,
         pinned_head="a" * 40, current_head="a" * 40,
         pinned_base_ref="main", current_base_ref="main",
-        trusted_author="test-owner", report_protocol_version=2, review_identity="dispatch-1",
+        trusted_author="test-owner", report_protocol_version=version, review_identity="dispatch-1",
     )
 
 

@@ -239,7 +239,7 @@ def test_https_review_dispatch_and_harvest(https_repo, report):
     env["LOOP_TEST_STAGE"] = "review"
     (repo / "label").write_text("ai:implemented")
     (repo / "reports.json").write_text("[]")
-    install_reviewer_shim(repo, env, dict(report, verdict="ready_for_human", findings=[]))
+    install_reviewer_shim(repo, env, dict(report, report_protocol_version=4, verdict="ready_for_human", findings=[]))
     server = local_transport(repo, env)
     subprocess.run([env["LOOP_TEST_GIT"], "update-ref", "refs/pull/7/head", "main"],
                    cwd=server, check=True)

@@ -232,7 +232,7 @@ pr:ai:implemented
 pr:ai:reviewing
     ──[harvest: NO_BLOCKERS]──▶ pr:ai:ready-for-human
     ──[harvest: BLOCKERS_FOUND]──▶ pr:ai:changes-requested
-    ──[protocol 2 human decision, invalid or oversized report]──▶ pr:ai:needs-human-decision   (archive + explanation; no completed review round)
+    ──[versioned report with human decision, invalid or oversized report]──▶ pr:ai:needs-human-decision   (archive + explanation; no completed review round)
     ──[harvest: base or head drifted]──▶ pr:ai:implemented|ai:revised   (discard + re-dispatch)
     ──[dead reviewer + dispatch-bound failure envelope]──▶ pr:ai:needs-human-decision   (archive + terminal route; no redispatch)
     ──[dead PID, no result]──▶ pr:ai:implemented|ai:revised   (revert to pre_label + re-dispatch)
@@ -691,7 +691,7 @@ review. The [operator guide](../../skills/tick/README.md#revision-commits-and-re
 covers adoption and retries.
 
 Fixer dispatches use versioned complete revision reports. Dispatch pins the
-qualified finding set and original review digest; harvest checks exact coverage,
+qualified finding set, path IDs and original review digest. Harvest checks exact coverage,
 head/dispatch binding, verification status and the dedicated outcome. It publishes
 a complete report or preserves source and takes a human hold. The report protocol,
 size policy and archive ownership have one authoritative

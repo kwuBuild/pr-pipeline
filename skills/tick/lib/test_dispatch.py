@@ -4169,7 +4169,7 @@ def test_fixer_dispatch_uses_bounded_unattended_flags(
     # The fixer report travels through Claude Code's structured output, bound
     # to the one schema fixer_reports owns.
     import fixer_reports
-    assert json.loads(engine_cmd[engine_cmd.index("--json-schema") + 1]) == fixer_reports.schema()
+    assert json.loads(engine_cmd[engine_cmd.index("--json-schema") + 1]) == fixer_reports.schema(2)
 
     kwargs = popen.call_args[1]
     assert getattr(kwargs["stdin"], "name", "").endswith("prompt.txt")

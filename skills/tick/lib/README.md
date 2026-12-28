@@ -101,14 +101,14 @@ PY=$(bash $PR_PIPELINE_HOME/skills/tick/resolve-python.sh)
   --result result.json --engine <engine> [--pre-label ai:changes-requested] \
   --pinned-head <sha> --current-head <sha> \
   --dispatch-id <fixer-dispatch-id> --review-sha256 <original-review-sha256> \
-  --report-protocol-version 2 --review-handoff <snapshot.json> \
+  --report-protocol-version <version> --review-handoff <snapshot.json> \
   [--report-transport <report_transport>] \
   [--verification-unconfigured] \
   [--body-revision <state>]
 
-# Validate a new report against protocol 2 (prints verdict; exit 1 + "INVALID" if not).
+# Validate a new report against protocol 4 (prints verdict; exit 1 + "INVALID" if not).
 # Omit the version only for an already-running legacy dispatch.
-"$PY" "$PIPELINE" validate-review --review review.json --report-protocol-version 2
+"$PY" "$PIPELINE" validate-review --review review.json --report-protocol-version 4
 
 # Classify a dispatch's liveness (prints {"state": ...}). State ∈
 # complete|live|stale|hung|launching. `complete` requires the PID to have exited (a
