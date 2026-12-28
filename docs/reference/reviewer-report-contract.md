@@ -77,7 +77,11 @@ report a gap without inventing a code finding.
 3. Harvest keeps the existing pinned-commit freshness and authenticated-comment
    gates. It archives `review.json`, `review-rendered.md`, and
    `review-manifest.json` before publication. The manifest records dispatch,
-   source and rendered digests, validation reason, and outcome.
+   source and rendered digests, validation reason, and outcome. If the reviewer
+   had an [isolated check](../../skills/tick/README.md#isolated-review-check),
+   harvest also archives `review-check.json`. An accepted result adds one
+   controller line below the audit line. Invalid check evidence makes the
+   report a protocol failure, because the verdict could depend on it.
 4. A complete successful review uses the existing review/round header and
    single-round retry behavior. A valid human-decision report uses the escalation
    header. Invalid or oversized output produces a concise escalation notice

@@ -73,6 +73,9 @@ enforce):
   trusted side (`--review-model`/`--review-effort`, else the operator's
   config.toml, else `gpt-5.5`/`high`) and forwards only them; the rest of that
   file — MCP servers, hooks, sandbox and approval keys — stays discarded.
+- `-c mcp_servers.review_check.*` — only when the operator enables the
+  [isolated review check](security.md#isolated-review-check). It offers one
+  controller tool within the same session and deadline.
 - `--ignore-rules` — project execpolicy `.rules` files from the PR head
   worktree are not loaded (same vulnerability class as the
   [instruction policy gate](security.md#review-policy)).

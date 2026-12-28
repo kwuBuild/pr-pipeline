@@ -209,6 +209,14 @@ if [[ "$blocked" != "True" ]]; then
 fi
 echo "UNVERIFIED(c): model-reported sandbox denial signal; no tool/OS proof available"
 
+# (d): when this repository opted in to the review check, prove its container
+# limits and one live request. It reads the operator's own Codex home for the
+# reviewer model. A repository that did not opt in makes no extra call.
+if ! CODEX_HOME="$operator_home" "$PY" "$SKILL_DIR/lib/review_check_probe.py" "$CODEX_BIN"; then
+  echo "  Repair the review check, or set enabled = false. Reviews without it are unaffected."
+  exit 1
+fi
+
 echo "PREFLIGHT OK — binary/schema mechanism verified against $version ($CODEX_BIN)"
 echo "  Minimum version floor: $MIN_VERSION"
 echo "  Sandbox denial remains UNVERIFIED; the probe above is model-reported only."

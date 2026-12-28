@@ -569,6 +569,54 @@ model-run commands can still read the filesystem, and posted review text is
 public. Until externally sandboxed review exists, the trusted-author/trusted-repo
 dispatch gate is the primary control.
 
+## Isolated review check
+
+The [operator guide](README.md#isolated-review-check) owns the policy and the
+result meanings. Read these records when a check does not behave as expected:
+
+| Tick log action | Meaning |
+|---|---|
+| `review_check_offered` | Dispatch gave the reviewer the tool. |
+| `review_check_skipped` | The normal review started without the tool. `reason` states why. |
+| `review_check` | Harvest settled the evidence. `details.status` is `unused`, `interrupted`, `observed`, `inconclusive`, `refused` or `invalid`. `details.seconds` is the duration of the check. |
+
+These files are in `.claude/worktrees/pr-N-scrub/review-check/`:
+
+| File | Writer | Content |
+|---|---|---|
+| `job.json` | Dispatch | The policy and revisions. `review_check_sha256` in `dispatch.json` is its digest. |
+| `record.json` | Runner | The request and result. Its state is `running` until the result exists. |
+| `claim.json` | Runner | Proof that the one request was used, if the record is lost. |
+| `settled.json` | Tick | The tick has acted on the evidence. `clean` is `false` while a container may remain. |
+
+Harvest, and each exit that archives a review, keep the settled record as
+`review-check.json`. The record has the question, digests and exit statuses. It
+does not contain project output or the reviewer's test file.
+
+`interrupted` means that the runner stopped before it recorded a result. The
+reviewer received no reply, so the review stays valid. A missing job, record or
+claim is `invalid` instead, because the reviewer could have used a reply. A
+review whose marker has no `review_check_sha256` had no tool.
+
+**Safety stop.** An `invalid` result writes
+`.claude/worktrees/.review-check-stopped.json` with the first reason and
+dispatch ID. Later reviews in this checkout run without the check. The tick
+never removes this file. Before you remove it:
+
+1. Read `reason`, then the archived `review-check.json` for that dispatch.
+2. List leftover containers with
+   `docker ps --all --filter label=pr-pipeline.review-check`. Remove those
+   that no running review owns.
+3. Correct the cause and run `pr-pipeline preflight`. Continue only after
+   `PASS(d)`.
+
+If the reviewer or its runner is killed during a check, the next harvest,
+cleanup or dispatch for that PR stops the runner and removes its containers.
+If that fails, or the safety stop cannot be written, the `review-check`
+directory stays. The next cleanup or dispatch for that PR tries again, and the
+tool is not offered before it succeeds. Do not delete the directory until step 2
+shows no container for it.
+
 ## Startup failure diagnostics
 
 `startup_labels_invalid` exits 3 before HARVEST or DISPATCH when labels are
@@ -953,7 +1001,9 @@ For a protocol 2 reviewer escalation, inspect `review-manifest.json` at the
 invalid or oversized output from a valid `needs_human_decision` report.
 `review.json` retains original bytes; `review-rendered.md` retains the complete
 render, including oversized content. Do not truncate the source to force
-publication. A failed archive, post, or relabel retains the marker and source
+publication. A reason that starts with "The review used evidence that is not
+valid" comes from the [isolated check](#isolated-review-check).
+A failed archive, post, or relabel retains the marker and source
 for retry. A missing or mismatched completion version is not accepted as legacy
 completion. See the [report contract](../../docs/reference/reviewer-report-contract.md)
 for recovery ownership and compatibility.

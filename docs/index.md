@@ -54,3 +54,4 @@ for delivery status.
 
 - [22 November 2026 · Codex write stages](research/2026/11/codex-write-stage-validation.md) records one host's implementation and repair trial.
 - [29 November 2026 · Manual planning](research/2026/11/planning-trial.md) records the original Goal groupings and a December follow-up.
+- [28 December 2026 · Isolated review check](research/2026/12/isolated-review-check.md) records the feasibility trial and defines the comparison required before rollout.

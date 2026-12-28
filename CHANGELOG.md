@@ -14,6 +14,11 @@ Before 1.0.0, a minor version can contain breaking changes.
 
 ### Added
 
+- An opt-in pilot lets the read-only reviewer run one operator-defined check in
+  an offline Docker container before it gives a verdict. The check compares the
+  PR head with its diff base. It is off by default. Enable it for one trusted
+  repository with a
+  [`review_check` table](skills/tick/README.md#isolated-review-check).
 - `tick --loop` starts Mission Control, the local read-only status page, and
   reports its link on stderr and in the milestone watch. A page that already
   serves the checkout is reused. The page exits one hour after its last view

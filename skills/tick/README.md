@@ -207,6 +207,98 @@ guarantee approval for later commands. The separate `--sandbox-only` check
 always tests native access without login. If review evidence remains
 unavailable, the reviewer must request a human decision.
 
+#### Isolated review check
+
+A read-only reviewer can read code but often cannot run a test. This opt-in
+pilot lets it ask the controller to test one claim in a disposable copy of
+the PR. The review still runs once, with the same deadline and the same
+command sandbox. The check is off by default.
+
+A review with the check has this sequence:
+
+1. Dispatch confirms that Docker and the configured image are available. It
+   writes the operator's policy outside the PR worktree, pins its digest in the
+   dispatch marker and offers the reviewer one tool.
+2. The reviewer can call the tool once. It gives a question, the outcome it
+   expects on each revision, a command ID and, if the command accepts one,
+   a test file of up to 16 KiB. It cannot send a command or change a limit.
+3. The controller runs `ready` once in a copy of the pinned PR head and once in
+   a copy of the diff base. It then runs the command twice on each revision.
+   Each run uses a new container and a new copy.
+4. The reviewer receives the exit statuses, the changed test files and a short
+   excerpt of the output. It then writes its normal report.
+5. Harvest derives the result again from the pinned policy, the request and the
+   exit statuses. It accepts the record only if every field agrees. The
+   published review states the command ID and both outcomes. Project output
+   stays out of that line.
+
+Enable it for one trusted repository in your own config:
+
+```toml
+[repos."owner/notes-app".review_check]
+enabled = true
+image = "sha256:<64 hex digits>"               # local image with every dependency installed
+ready = ["your-test-runner", "--collect-only"] # must load the project and its tests, then exit 0
+test_path = "tests/review_probe.ext"           # where a reviewer's test file goes
+watch = ["tests/setup.ext", "*.lock"]          # report these files if the PR changes them
+
+[repos."owner/notes-app".review_check.commands]
+unit = ["your-test-runner", "tests/unit"]
+probe = ["your-test-runner", "{test}"]
+```
+
+`docker image inspect --format '{{.Id}}' <name>` prints the image digest. The
+controller never pulls an image. The image needs `sh` and `tar`. Commands run
+as an unprivileged user in `/tmp/work`, without network access. They can write
+only to scratch space that disappears with the container. The copy has no
+`.git` directory and no submodule content. One check runs `ready` twice and the
+command four times. All six runs must fit in the time limit.
+
+`ready` decides whether a failure can be a test result. Many runners use the
+same exit status for a failed test and for a missing package. Choose a command
+that loads everything the tests import and runs no test. `--version` proves only
+that the runner exists. If `ready` fails on either revision, the check is
+inconclusive. The controller also recognizes some common messages about missing
+packages, but a project can hide or change such a message.
+
+| Key | Default | Rule |
+|---|---|---|
+| `enabled` | `false` | Must be `true` to offer the check. |
+| `image` | Required | A `sha256:` digest, alone or after `name@`. Tags are refused. |
+| `ready` | Required | Runs first in a copy of each revision, with the reviewer's test file if there is one. It must exit 0. |
+| `commands` | Required | 1–16 lowercase IDs, each with an argument list. No shell expands the arguments. An argument of exactly `{test}` becomes `test_path`. |
+| `test_path` | None | Required with `{test}`. A path that exists in either revision makes the check inconclusive. |
+| `watch` | `[]` | Path patterns to add to the changed test files. Files that a command names are always included. `*` also matches `/`. The reply lists up to 100 paths, named and watched files first, and counts the others. If a named or watched file does not fit, the check is inconclusive. |
+| `fail_exits` | `[1]` | Exit statuses that mean a failed test. Zero is a pass. Any other status is inconclusive. |
+| `seconds` | 300 | 10–540 for the whole check, from the request to the end of the last run. Cleanup can add up to 45 seconds. The last 120 seconds of the review are reserved for the report. A late request gets less time. |
+| `memory_mb`, `storage_mb`, `processes` | 1024, 512, 256 | Limits for each container. A source copy can use half of `storage_mb`. |
+
+Only the repository's own table can enable the check. A value in `[defaults]`
+is ignored with a warning. A malformed policy also gives a warning and leaves
+the check off. Neither stops the tick.
+
+Run `pr-pipeline preflight` after you change the policy. If the check is
+enabled, preflight first runs `ready` in a copy of the current commit. It then
+makes one more model call. It tests the isolation with harmless files through
+one live request, and prints `PASS(d)`.
+
+| Result | Meaning | Effect on the review |
+|---|---|---|
+| `observed` | Each revision gave a stable outcome. The two outcomes can differ. | Evidence for the reviewer to assess. |
+| `inconclusive` | A limit, a missing dependency, a run that did not start or finish, a flaky result or revisions that cannot be compared. | Neither a pass nor a failure. The reviewer continues, or requests a human decision if the verdict depends on the result. |
+| `refused` | The request was not valid. It still uses the one call. | Same as `inconclusive`. |
+| `invalid` | Isolation, cleanup, the checkout or the evidence could not be trusted. This includes evidence that is lost or contradicts itself. | The PR moves to `ai:needs-human-decision`. The pilot stops for this checkout, also when the review itself fails or is cancelled. |
+
+If the check is not available, dispatch logs `review_check_skipped` with the
+reason and starts the normal review. This includes a missing image, a stopped
+pilot and `PR_PIPELINE_REVIEW_AUTO_APPROVAL=1`. There is no fallback to the
+host. See [isolated check diagnostics](DEBUG.md#isolated-review-check) for the
+log entries and the safety stop. See the
+[security contract](../../docs/architecture/security.md#isolated-review-check)
+for the limits of this isolation. Keep it to trial projects until the
+[blind comparison](../../docs/research/2026/12/isolated-review-check.md#comparison-required-before-rollout)
+supports wider use.
+
 ### Run the pipeline
 
 ```bash

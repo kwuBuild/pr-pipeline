@@ -4,6 +4,8 @@
 review — schema validation, verdict→label mapping, iteration counting, base-SHA
 drift, trusted-candidate gating, marker-based admission, and dispatch-liveness
 classification — as small, deterministic, unit-tested functions plus a thin CLI.
+`review_check.py` owns the opt-in [review check](../README.md#isolated-review-check)
+policy and its evidence. `review_check_runner.py` runs the check in containers.
 `process_control.py` owns bounded TERM→KILL rollback. `publication.py` manages
 Git publication and local PR ownership. The [`adopt` command](../README.md#rewrite-authority-and-recovery)
 in `adopt.py` records the same ownership for a PR the owner authorizes.

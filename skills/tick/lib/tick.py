@@ -43,6 +43,7 @@ if sys.version_info < _PYTHON_FLOOR:  # pragma: no cover - not reached above the
         ">= 3.11 interpreter."
     )
 
+import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
@@ -78,6 +79,7 @@ import codex_write_wrapper
 import pipeline
 import process_control
 import publication
+import review_check
 import reviewer_observability
 import reviewer_sandbox
 from pipeline import resolve_target
@@ -2702,18 +2704,77 @@ def cleanup_scratch(wt_path: str) -> None:
     directory itself is also removed.
 
     Also removes the corresponding reviewer scrub directory (``pr-{N}-scrub``
-    under the same parent), which lives outside the worktree.
+    under the same parent), which lives outside the worktree. Its review check
+    evidence is settled first, and stays until that settlement is complete.
 
     Args:
         wt_path: Path to the worktree directory (e.g. ``.claude/worktrees/pr-42``).
     """
+    check_settled = _abandon_review_check(wt_path)  # Reads the marker, so it comes first.
     if os.path.isdir(wt_path):
         shutil.rmtree(wt_path, ignore_errors=True)
     # Scrub dir for reviewers lives alongside the worktree, not inside it.
     scrub_dir = os.path.join(os.path.dirname(wt_path),
                              os.path.basename(wt_path) + "-scrub")
-    if os.path.isdir(scrub_dir):
+    if not os.path.isdir(scrub_dir):
+        return
+    if check_settled:
         shutil.rmtree(scrub_dir, ignore_errors=True)
+        return
+    for entry in list(os.scandir(scrub_dir)):
+        if entry.name == review_check.DIRECTORY:
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(entry.path)
+
+
+def _review_check_dir(wt_path: str) -> Path:
+    """Return the controller's review check state, outside the submitted checkout."""
+    return Path(wt_path + "-scrub", review_check.DIRECTORY)
+
+
+def _abandon_review_check(wt_path: str) -> bool:
+    """Settle a check whose review will not be harvested. Return whether its state can go.
+
+    A finished violation counts as much as an unfinished run. If the stop
+    cannot be recorded, or a container may remain, the evidence stays and the
+    next exit or dispatch of this PR tries again.
+    """
+    try:
+        marker = publication.read(Path(wt_path, "dispatch.json"))
+    except OSError:
+        marker = None
+    marker = marker if isinstance(marker, dict) else {}
+    check = review_check.abandon(_review_check_dir(wt_path), marker)
+    if check.status == "off":
+        return True
+    try:
+        # A new dispatch can own this worktree already. Do not give it older evidence.
+        _retain_review_check(check, wt_path, archive=marker.get("dispatch_id") == check.dispatch_id)
+    except OSError as exc:
+        print(f"tick: keeping review check evidence for a retry: {exc}. {check.reason}", file=sys.stderr)
+        return False
+    return check.clean
+
+
+def _retain_review_check(check: review_check.Settlement, wt_path: str, *, archive: bool) -> None:
+    """Act on one settlement: stop the pilot, keep the evidence, then mark it as settled.
+
+    The order matters. Evidence without the mark is judged again after an
+    interruption, so a violation cannot be lost before the stop exists.
+    """
+    if check.status == "invalid":
+        review_check.stop(os.path.dirname(wt_path), check.reason, check.dispatch_id)
+    if archive and os.path.isdir(wt_path):
+        pipeline.atomic_write(os.path.join(wt_path, "review-check.json"), json.dumps(
+            {"status": check.status, "reason": check.reason, "record": check.record or {}}))
+    directory = _review_check_dir(wt_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    pipeline.atomic_write(str(directory / review_check.SETTLED), json.dumps(
+        {"clean": check.clean, "dispatch_id": check.dispatch_id, "job_sha256": check.job_sha256}))
 
 
 def _surface_retained_scratch_dirs(
@@ -3040,6 +3101,7 @@ def _archive_harvest_evidence(
         "review-comment-body.txt",
         "review-rendered.md",
         "review-manifest.json",
+        "review-check.json",
         "review-rejected.json",
         "fix-rendered.md",
         "fix-manifest.json",
@@ -3219,6 +3281,7 @@ def _archive_and_cleanup_scratch(
             return False
         cleanup_scratch(wt_dir)
         return True
+    _abandon_review_check(wt_dir)  # The archive takes the settled evidence and the marker.
     archive_dir = _archive_harvest_evidence(
         wt_root=wt_root,
         wt_dir=wt_dir,
@@ -5067,8 +5130,8 @@ def _reconcile_one(
             # metadata when present; fall back to plain directory cleanup for
             # renamed implementer/fixer scratch that is no longer a worktree.
             identity = "markerless"
-            if not _remove_worktree(wt_dir):
-                cleanup_scratch(wt_dir)
+            _remove_worktree(wt_dir)
+            cleanup_scratch(wt_dir)
             if attempts is not None and config.worktree_prefix == "pr":
                 attempts.clear(n)
         return {"action": "noop", "label": "", "kill": False, "identity": identity,
@@ -5369,6 +5432,10 @@ def _reconcile_one(
                 reason="hung engine: terminate_process returned False",
                 dispatch_id=_marker_dispatch_id,
             )
+            if kill_ok and config.stage == "review":
+                # The runner leads its own process group, so the kill above
+                # reaches it only through its closed input.
+                _abandon_review_check(wt_dir)
 
     # Downgrade destructive actions when kill failed (zombie guard).
     # A running engine with no marker is untrackable — retain custody.
@@ -6066,6 +6133,7 @@ def _harvest_failed_reviewer(
 ) -> bool:
     """Archive a wrapper-confirmed reviewer failure and escalate terminally."""
     wt_dir = os.path.join(wt_root, f"pr-{number}")
+    _abandon_review_check(wt_dir)
     dispatch_id = _read_dispatch_id(wt_dir)
     archive_dir = _archive_harvest_evidence(
         wt_root=wt_root,
@@ -7663,6 +7731,15 @@ def _harvest_one_reviewer(
                          reason=f"review round accounting refused: {exc} — retained for retry")
         return
 
+    marker_dispatch_id = marker.get("dispatch_id")
+    dispatch_id = (
+        marker_dispatch_id if isinstance(marker_dispatch_id, str)
+        else "unknown"
+    )
+    check = _settle_review_check(n, wt_dir, marker, dispatch_id, tick_log)
+    if check is None:
+        return
+
     # Decide outcome
     try:
         harvest_result = pipeline.harvest_review(
@@ -7682,6 +7759,8 @@ def _harvest_one_reviewer(
             report_protocol_version=marker.get("report_protocol_version"),
             review_identity=marker.get("dispatch_id", ""),
             approved_input_reservations=reservations,
+            check_note=review_check.audit_line(check),
+            check_problem=check.reason if check.status == "invalid" else "",
         )
     except Exception:
         # A persistent parse error in harvest_review would loop
@@ -7701,11 +7780,6 @@ def _harvest_one_reviewer(
 
     harvest_label = str(harvest_result.get("label", ""))
     post_comment = harvest_result.get("post_comment") is True
-    marker_dispatch_id = marker.get("dispatch_id")
-    dispatch_id = (
-        marker_dispatch_id if isinstance(marker_dispatch_id, str)
-        else "unknown"
-    )
 
     archive_dir = ""
     if "report_protocol_version" in marker or harvest_result.get("rendered_report"):
@@ -7840,6 +7914,41 @@ def _harvest_one_reviewer(
     ):
         return
     cleanup_scratch(wt_dir)
+
+
+def _settle_review_check(
+    number: int, wt_dir: str, marker: Mapping[str, object],
+    dispatch_id: str, tick_log: TickLog | None,
+) -> review_check.Settlement | None:
+    """Decide whether this review's check evidence is valid, and retain it.
+
+    An invalid result stops the pilot for later reviews. ``None`` means that
+    the evidence could not be retained, so harvest must wait for a retry.
+    """
+    check = review_check.settle(_review_check_dir(wt_dir), marker, TRUSTED_HEAD_REPO)
+    if check.status == "off":
+        return check
+    record = check.record or {}
+    try:
+        _retain_review_check(check, wt_dir, archive=True)
+    except OSError as exc:
+        if tick_log:
+            tick_log.log(
+                pr=number, phase="harvest", stage="review", action="archive_failed",
+                reason=f"review check evidence not retained ({type(exc).__name__}) — waiting for a retry",
+                engine="codex", dispatch_id=dispatch_id,
+            )
+        return None
+    if tick_log:
+        request, result = record.get("request"), record.get("result")
+        tick_log.log(
+            pr=number, phase="harvest", stage="review", action="review_check",
+            reason=check.reason or check.status, engine="codex", dispatch_id=dispatch_id,
+            details={"status": check.status,
+                     "command_id": request.get("command_id") if isinstance(request, dict) else None,
+                     "seconds": result.get("seconds") if isinstance(result, dict) else None},
+        )
+    return check
 
 
 def _fallback_implementation_pr_metadata(issue_number: int) -> tuple[str, str]:
@@ -11391,6 +11500,7 @@ def dispatch_reviewers(
     *,
     only: Sequence[tuple[str, int]] | None = None,
     approved_reviewers: Sequence[str] = (),
+    check_policy: review_check.Policy | None = None,
 ) -> None:
     """Dispatch reviewer engines for PRs at ai:implemented / ai:revised.
 
@@ -11431,6 +11541,7 @@ def dispatch_reviewers(
             found and an unlisted PR is never read or written. Trust and
             eligibility gates still apply. Unlike ``target`` this scopes new
             launches alone; HARVEST stays global.
+        check_policy: The target's opt-in review check policy, or ``None``.
     """
     trusted_author = trusted_author or TRUSTED_REVIEW_AUTHOR
     # Target type gate: only dispatch for pr targets.
@@ -11586,6 +11697,7 @@ def dispatch_reviewers(
             timeout_seconds=timeout_seconds,
             stall_seconds=stall_seconds,
             stall_startup_grace_seconds=stall_startup_grace_seconds,
+            check_policy=check_policy,
         )
 
         # Track this new engine in the in-flight set.
@@ -11679,6 +11791,57 @@ def _write_pr_discussion(
         return None
 
 
+def _offer_review_check(
+    policy: review_check.Policy | None, *, wt_dir: str, marker: dict[str, object],
+    auto_approval: bool, tick_log: TickLog | None,
+) -> tuple[tuple[str, ...], str]:
+    """Write one check job, pin it in the lease and return its launch flags and guidance.
+
+    Return empty values for the normal review. The pin lets harvest tell a
+    review without the tool from one whose evidence was lost. State from an
+    earlier dispatch is settled first, then removed.
+    """
+    directory = _review_check_dir(wt_dir)
+    settled = _abandon_review_check(wt_dir)
+    if settled:
+        shutil.rmtree(directory, ignore_errors=True)
+    if policy is None:
+        return (), ""
+    flags: tuple[str, ...] = ()
+    guidance = ""
+    problem = review_check.stopped(WT_ROOT)
+    if problem:
+        problem = f"the pilot is stopped: {problem}"
+    elif not settled:
+        problem = "an earlier check is not settled"
+    elif auto_approval:
+        problem = "automatic approval lets reviewer commands leave the read-only sandbox"
+    else:
+        try:
+            docker, host = review_check.runtime(policy.image)
+            job = review_check.make_job(
+                policy, marker=marker, repo=TRUSTED_HEAD_REPO, worktree=wt_dir,
+                docker=docker, host=host,
+            )
+            directory.mkdir(parents=True)
+            pipeline.atomic_write(str(directory / review_check.JOB), json.dumps(job))
+            marker[review_check.MARKER_PIN] = review_check.digest(job)
+            pipeline.atomic_write(os.path.join(wt_dir, "dispatch.json"), json.dumps(marker))
+            flags, guidance = review_check.launch_flags(job, directory), review_check.guidance(job)
+        except (OSError, RuntimeError) as exc:
+            problem = str(exc)
+            marker.pop(review_check.MARKER_PIN, None)
+            shutil.rmtree(directory, ignore_errors=True)
+    if tick_log:
+        tick_log.log(
+            pr=cast(int, marker["pr_number"]), phase="dispatch", stage="review",
+            action="review_check_skipped" if problem else "review_check_offered",
+            reason=problem or "The reviewer can request one isolated check.",
+            engine="codex", dispatch_id=str(marker["dispatch_id"]),
+        )
+    return flags, guidance
+
+
 def _dispatch_one_reviewer(
     *,
     pr_number: int,
@@ -11691,6 +11854,7 @@ def _dispatch_one_reviewer(
     timeout_seconds: int = REVIEW_TIMEOUT,
     stall_seconds: int = ENGINE_STALL_SECONDS,
     stall_startup_grace_seconds: int = ENGINE_STALL_STARTUP_GRACE_SECONDS,
+    check_policy: review_check.Policy | None = None,
 ) -> None:
     """Launch a single codex reviewer engine for one PR.
 
@@ -11718,6 +11882,8 @@ def _dispatch_one_reviewer(
             the marker, which reconciliation enforces.
         stall_seconds: Advisory output-silence limit recorded in both marker forms.
         stall_startup_grace_seconds: Extra silence allowed before first output.
+        check_policy: The target's opt-in review check policy, or ``None``.
+            Anything that prevents an isolated check launches the normal review.
     """
     trusted_author = trusted_author or TRUSTED_REVIEW_AUTHOR
     wt_dir = os.path.abspath(os.path.join(WT_ROOT, f"pr-{pr_number}"))
@@ -12064,6 +12230,13 @@ def _dispatch_one_reviewer(
                          action="review_auto_approval", engine="codex", dispatch_id=dispatch_id,
                          reason="Approved commands may run outside the read-only sandbox.")
 
+    check_flags, check_guidance = _offer_review_check(
+        check_policy, wt_dir=wt_dir, marker=lease_marker, auto_approval=auto_approval,
+        tick_log=tick_log,
+    )
+    if check_guidance:
+        review_prompt = check_guidance + "\n\n" + review_prompt
+
     # The production tick passes both validated choices, so this check
     # reads no preferences. Direct callers may still omit either field.
     resolved_model, resolved_effort = resolve_reviewer_model_settings(
@@ -12098,6 +12271,8 @@ def _dispatch_one_reviewer(
         "--base-tip-sha", base_tip_sha,
         "--report-protocol-version", str(pipeline.review_reports.VERSION),
         *(["--fix-round", fix_round] if fix_round else []),
+        *(["--review-check-sha256", str(lease_marker[review_check.MARKER_PIN])]
+          if review_check.MARKER_PIN in lease_marker else []),
         "--head-sha", head_sha,
         "--pre-label", pre_label,
         "--",
@@ -12124,6 +12299,8 @@ def _dispatch_one_reviewer(
         # resolve_reviewer_model_settings documents why nothing else from
         # that file may cross into the reviewer.
         *(reviewer_sandbox.AUTO_FLAGS if auto_approval else ()),
+        # Approve one controller tool. Command approval does not change.
+        *check_flags,
         "--model", resolved_model,
         "-c", f'model_reasoning_effort="{resolved_effort}"',
         review_prompt,
@@ -17729,6 +17906,7 @@ def _run_tick_body(
                 stall_seconds=tuning.engine_stall_seconds,
                 stall_startup_grace_seconds=tuning.engine_stall_startup_grace_seconds,
                 only=dispatch_items,
+                check_policy=tuning.review_check,
             )
         if "implementer" not in guidance_blocked:
             dispatch_implementers(

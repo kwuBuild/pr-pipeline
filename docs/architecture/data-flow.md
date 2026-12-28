@@ -58,6 +58,7 @@ Each worktree contains pipeline state files:
 │                      #  base_tip_sha (review only: base tip freshness anchor;
 │                      #  base_sha is then the merge-base diff anchor),
 │                      #  fix_round (review only, after a controlled fix or no-change),
+│                      #  review_check_sha256 (review only: digest of the offered check job),
 │                      #  publication (required for both writers, target, branch and tree),
 │                      #  review_sha256 (fix only: originating review fingerprint)}
 ├── completion.json    # Reviewer-only wrapper exit proof and HARVEST gate
@@ -148,6 +149,10 @@ since a malformed value would silently degrade the drift guard to the merge-base
 fallback. The optional review-only `fix_round` holds the lowercase 64-hex
 SHA-256 digest of the fixer dispatch ID. Controlled rewrites prefix it with
 `changed:`. No-change rounds retain the bare digest to preserve replay keys.
+The optional review-only `review_check_sha256` is a lowercase 64-hex digest. It
+pins the job of an offered
+[isolated check](../reference/pr-pipeline-internals.md#isolated-review-check).
+Without it, the reviewer had no check tool.
 Both writer stages require `publication` with nonempty `repo`, `remote`,
 `branch` and `tree` values. Review markers cannot carry it. A fixer also
 requires the report version and a review handoff whose comment digest

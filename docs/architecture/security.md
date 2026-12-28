@@ -165,6 +165,59 @@ pipeline drives a repository it does not own, so a shipped default would be a
 trust decision made on the adopter's behalf. Full untrusted-review isolation
 requires additional controls. See [reviewer hardening](https://github.com/kwuBuild/pr-pipeline/issues/36).
 
+### Isolated review check
+
+An operator can let the reviewer of one trusted repository request
+[one isolated check](../../skills/tick/README.md#isolated-review-check). The
+check runs project code, so its boundary is separate from the Codex sandbox.
+Codex starts the runner as its only MCP server and approves one tool. Command
+approval and `-s read-only` stay unchanged.
+
+The controller owns these parts. A PR or a reviewer cannot change them:
+
+- **Policy.** The image digest, commands, limits and `watch` patterns come from
+  the operator's config. Dispatch writes them outside the PR worktree. The
+  reviewer selects a command ID. Its text never becomes an argument.
+- **Runner.** Python starts in isolated mode from the installed plugin. It
+  imports nothing from the submitted checkout.
+- **Container.** The runner creates each container with no network, host mount,
+  capability, runtime socket or host environment. The image filesystem is
+  read-only and the user is unprivileged. It inspects the created container
+  against this policy before project code starts.
+- **Source.** Each run receives a new copy of the pinned revision from Git
+  objects. No scratch change returns to the checkout. The runner compares the
+  checked-out commit and tracked files before and after the check.
+- **Evidence.** The exit status comes from the container runtime, and only from
+  a run that started and finished. The dispatch marker pins the digest of the
+  policy, repository and revisions. Harvest derives the result again from that
+  job, the request and the exit statuses. Only these derived facts reach the
+  published line. Lost or contradictory evidence is invalid. It is never treated
+  as a check that was not used.
+
+One review has one request. The runner removes its containers after success,
+failure, timeout or cancellation. Harvest and dispatch repeat that cleanup if
+the runner was killed. A failed isolation, cleanup or evidence test stops the
+pilot in that checkout on every review exit. If the review has a report, the PR
+also needs a human decision. The controller keeps the evidence until the stop is
+written and no container remains.
+
+Residual risks:
+
+- A container shares the host kernel. This is not a boundary for hostile code.
+  The trusted-author and trusted-repository gate still applies.
+- The operator's account needs access to the Docker daemon. The runner uses it.
+  Project code does not receive it.
+- A PR can print misleading text or weaken its own tests. Output is bounded,
+  stripped of control characters and marked as untrusted. The reviewer receives
+  the list of changed test files and the number that did not fit.
+- An exit status cannot prove why a command failed. The operator's `ready`
+  command must load what the tests need. The controller also recognizes some
+  messages about missing packages, but project code controls that text.
+- The reviewer reads the output excerpt and can quote it in a public report.
+  The guidance forbids this. The container has no host secret to print.
+- `sha256:` pins the image. The operator remains responsible for its content,
+  including any credential built into it.
+
 ## Review policy
 
 **Issue-author admission.** Only issues authored by the configured operator can

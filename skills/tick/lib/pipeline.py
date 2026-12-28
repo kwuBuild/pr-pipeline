@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 import native_skills
+import review_check
 import review_reports
 import fixer_reports
 from fixer_reports import valid_write_transport
@@ -412,6 +413,8 @@ _POLICY_PATH_SUFFIXES: tuple[tuple[str, ...], ...] = tuple(
         "skills/tick/lib/pipeline.py",
         "skills/tick/lib/tick.py",
         "skills/tick/lib/native_skills.py",
+        "skills/tick/lib/review_check.py",
+        "skills/tick/lib/review_check_runner.py",
     )
 ) + tuple(
     Path(skill_doc_path(name)).relative_to(_INSTALL_ROOT).parts
@@ -2242,6 +2245,8 @@ def decide_review_harvest(
     report_protocol_version: int | None = None,
     review_identity: str = "",
     approved_input_reservations: Iterable[str] = (),
+    check_note: str = "",
+    check_problem: str = "",
 ) -> dict[str, object]:
     """Decide the full outcome of harvesting one finished review.
 
@@ -2290,6 +2295,11 @@ def decide_review_harvest(
             harvest; empty disables the check.
         fix_round: Fixer token pinned with the reviewer's prompt.
             Never derived from the harvest-time comment history.
+        check_note: Controller facts about an accepted review check, shown
+            with the audit line.
+        check_problem: Why a review check is invalid. The reviewer may have
+            relied on it, so the report needs a human decision. Drift still
+            discards the review first.
 
     Returns:
         A decision mapping with keys: ``action`` (``"promote"`` |
@@ -2388,10 +2398,13 @@ def decide_review_harvest(
             rendered_report = review_reports.render(
                 review_obj, identity=review_identity or token, header=header,
                 audit=(f"**Codex review** (base `{pinned_base_ref}`, diff base "
-                       f"`{diff_base_sha or pinned_base}`, base tip `{pinned_base}`, head `{pinned_head}`)"),
+                       f"`{diff_base_sha or pinned_base}`, base tip `{pinned_base}`, head `{pinned_head}`)"
+                       + ("\n\n" + check_note if check_note else "")),
             )
             if not review_reports.within_limit(rendered_report):
                 validation_reason = "Complete rendered report exceeds 60,000 characters or UTF-8 bytes."
+            elif check_problem:
+                validation_reason = "The review used evidence that is not valid. " + check_problem
     if (verdict is None or verdict == "needs_human_decision" or validation_reason
             or (verdict == VERDICT_CHANGES and not blocking)):
         return {
@@ -2552,6 +2565,10 @@ _IMPL_PROBE_KEYS = ("probed_impl_engine", "probed_model")
 _FIX_PROBE_KEYS = ("probed_fix_engine", "probed_fix_model")
 _CONFIG_PROBE_KEYS = (*_IMPL_PROBE_KEYS, *_FIX_PROBE_KEYS)
 
+# Settings read only from the repository's own table. A shared default for
+# review_check could enrol a project whose code the operator never assessed.
+_REPOSITORY_ONLY_KEYS = (*_CONFIG_PROBE_KEYS, "review_check")
+
 CODEX_WRITE_POLICY = "workspace-write with --approve-for-me"
 SANDBOX_OFF_SETTINGS = '{"sandbox":{"enabled":false}}'
 CODEX_WRITE_REQUIREMENTS = (
@@ -2652,6 +2669,9 @@ class ResolvedConfig:
             the startup gate never runs under.
         mission_control: Whether the native loop starts the local status page.
             Advisory, so a missing or malformed value leaves the page off.
+        review_check: The policy for the opt-in review check, or ``None`` when
+            off. Read from the repository's own table only. A malformed value
+            leaves it off with a warning and keeps the normal review.
         scan_repos: ``None`` when repository scope is unrestricted (the key is
             absent or an empty list — both operator-written states). A tuple
             restricts scope to exactly those repositories; a malformed value
@@ -2737,6 +2757,7 @@ class ResolvedConfig:
     approved_reviewers: tuple[str, ...] = ()
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
     mission_control: bool = False
+    review_check: review_check.Policy | None = None
     implementer_timeout_seconds: int = IMPLEMENTER_TIMEOUT_SECONDS
     fixer_timeout_seconds: int = FIXER_TIMEOUT_SECONDS
     review_timeout_seconds: int = REVIEW_TIMEOUT_SECONDS
@@ -3346,7 +3367,7 @@ def resolve_config(
     for label, table in layers:
         for key in table:
             if key not in _CONFIG_KEYS and not (
-                table is repo_section and key in _CONFIG_PROBE_KEYS
+                table is repo_section and key in _REPOSITORY_ONLY_KEYS
             ):
                 warnings.append(f"{label} {key}: unknown setting, ignored")
 
@@ -3374,6 +3395,10 @@ def resolve_config(
                 f"{label} mission_control: expected true or false, got "
                 f"{type(raw).__name__} — the loop will not start Mission Control"
             )
+
+    check_policy, problem = review_check.parse_policy(repo_section.get("review_check"))
+    if problem:
+        warnings.append(f'[repos."{repo}"] review_check {problem} — the review check stays off')
 
     # checklist_paths names files to *block*, so the empty set is the
     # permissive direction — the opposite of every other list here. An unusable
@@ -3538,6 +3563,7 @@ def resolve_config(
         engine_settings=engine_settings,
         max_in_flight=max_in_flight,
         mission_control=mission_control,
+        review_check=check_policy,
         scan_repos=scan_repos,
         errors=tuple(errors),
         warnings=tuple(warnings),
@@ -5346,7 +5372,7 @@ _ALLOWED_MARKER_KEYS = _REQUIRED_MARKER_FIELDS | frozenset(
      "fix_round", "review_sha256", "verification_unconfigured",
      "permission_mode", "verify_tools", "permission_policy", "stall_seconds",
      "stall_startup_grace_seconds", "report_protocol_version", "review_handoff",
-     "approved_input_sha256", "report_transport", "publication"}
+     "approved_input_sha256", "report_transport", "publication", review_check.MARKER_PIN}
 )
 
 # The stall limits an engine was dispatched under, with the minimum
@@ -5493,6 +5519,8 @@ def valid_marker(
       guard to the merge-base fallback);
     - ``fix_round`` preserves a fixer's round identity on a *review* marker
       only. Changed revisions prefix the SHA-256 token with ``changed:``;
+    - ``review_check_sha256`` pins the review check job that dispatch offered. It
+      belongs to *review* markers only. Its absence means that no check was offered;
     - only writers carry ``publication``, required for both stages. Fixers also require
       a versioned report and the original review handoff;
     - ``review_sha256`` is required only on *fix* markers and must match the
@@ -5615,6 +5643,11 @@ def valid_marker_observation(
         if stage != "review" or not isinstance(fix_round, str):
             return False
         if not re.fullmatch(r"(?:changed:)?[a-f0-9]{64}", fix_round):
+            return False
+
+    if review_check.MARKER_PIN in obj:
+        pin = obj[review_check.MARKER_PIN]
+        if stage != "review" or not isinstance(pin, str) or not re.fullmatch(r"[a-f0-9]{64}", pin):
             return False
 
     if "review_sha256" in obj:
@@ -5993,6 +6026,8 @@ def harvest_review(
     report_protocol_version: int | None = None,
     review_identity: str = "",
     approved_input_reservations: Iterable[str] = (),
+    check_note: str = "",
+    check_problem: str = "",
 ) -> HarvestResult:
     """Decide the outcome of harvesting one finished review.
 
@@ -6015,6 +6050,8 @@ def harvest_review(
         current_base_ref: The PR's live base branch name at harvest (empty
             disables the retarget check).
         fix_round: Fixer token pinned at reviewer dispatch.
+        check_note: See :func:`decide_review_harvest`.
+        check_problem: See :func:`decide_review_harvest`.
 
     Returns:
         A HarvestResult mapping with action, label, and stage-specific keys.
@@ -6044,6 +6081,8 @@ def harvest_review(
         report_protocol_version=report_protocol_version,
         review_identity=review_identity,
         approved_input_reservations=approved_input_reservations,
+        check_note=check_note,
+        check_problem=check_problem,
     )
     return result  # type: ignore[return-value]
 

@@ -150,6 +150,7 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
         "stall_seconds": 1800,
         "stall_startup_grace_seconds": 300,
         "only": None,
+        "check_policy": None,
     }
     assert di.call_args.kwargs["target"] == ("issue", 462)
     assert di.call_args.kwargs["authoritative_in_flight"] is authoritative

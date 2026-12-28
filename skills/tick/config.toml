@@ -48,6 +48,9 @@
 #   base_ref      = "master"
 #   verify_tools  = ["npm test *"]
 #   max_in_flight = 5
+#
+# The opt-in review check is read only from [repos."owner/name".review_check]
+# and has no shipped default. See README.md, "Isolated review check".
 
 # The target comes from the working directory's Git remote. PIPELINE_REPO
 # selects a matching local remote; no repository identity belongs in config.

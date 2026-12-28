@@ -744,6 +744,38 @@ The `--ignore-rules` flag closes the project `.rules` vector: without it,
 vulnerability class as the CLAUDE.md/AGENTS.md policy gate (untrusted PR content
 governing the reviewer's behaviour).
 
+#### Isolated review check
+
+The [operator policy](../../skills/tick/README.md#isolated-review-check) and the
+[trust boundary](../architecture/security.md#isolated-review-check) have their own
+owners. The runtime has these parts:
+
+| Step | Owner |
+|---|---|
+| Parse the policy from `[repos."owner/name".review_check]` | `review_check.parse_policy`, called by [`pipeline.resolve_config`][pipeline] |
+| Offer the check | `tick._offer_review_check` writes `job.json` in `pr-{N}-scrub/review-check/` and pins its digest in the lease as `review_check_sha256`. The wrapper and the published marker keep the pin. It adds the `mcp_servers.review_check.*` flags and puts the guidance before the prompt. With no policy, it adds nothing. |
+| Serve one request | `review_check_runner.Server` creates `record.json` and then `claim.json` exclusively before it validates the request. A second call is refused, also after a server restart. |
+| Run and compare | `review_check_runner.Runner` runs `ready` on the head and base, then the command on head, base, head and base. It creates, inspects, starts and removes each container. A run counts only if Docker reports a start time, a finish time and the exit status that the attached client returned. |
+| Retain, then reply | The runner replaces `record.json` with the result before it sends the reply. |
+| Derive facts | `review_check.run_identity` and `review_check.observation` build the result from the job, the request and the exit statuses. The runner and harvest use the same functions. |
+| Settle | `tick._settle_review_check` calls `review_check.settle` just before the harvest decision. It builds the result again and refuses any field that differs. `invalid` writes the safety stop and escalates through `validation_reason`. A moved head or base still discards the review first. |
+| Abandon | Every other review exit calls `tick._abandon_review_check`: failed and terminated reviewers, closed PRs, redispatch and `cleanup_scratch`. It settles the evidence in the same way, so a finished violation also stops the pilot. |
+| Release | `tick._retain_review_check` writes the safety stop, then `review-check.json`, then `settled.json`. Evidence without `settled.json` is judged again after an interruption. `cleanup_scratch` keeps `review-check/` while the stop is not written or a container may remain. |
+
+`codex exec` cancels a tool call that needs approval. The launch sets
+`approval_mode="approve"` for this tool and no other. It sets `required=false`,
+so a runner that cannot start leaves the normal review. Codex owns the runner
+process and closes its input on exit. The runner then cancels the check and
+removes its container.
+
+One clock starts when the runner receives the request. Git, `docker create`,
+`docker inspect` and the runs share the time limit, and the runner checks it
+again just before each start. Cleanup and the final checkout comparison have
+their own 45 seconds. Both periods, and 5 seconds for the reply, end before the
+120 seconds that are reserved for the report. The largest check therefore takes
+590 seconds. This is less than the lowest `engine_stall_seconds` value, so a
+silent check does not look like a stalled engine.
+
 ### Parent tick vs. engine sandbox
 
 The tick invocation itself (the Claude Code session running `tick.py`) **must use
@@ -793,6 +825,8 @@ tracking the operator's chosen model — the usual reason to touch that file —
 without letting anything else in the file cross into the engine. Nothing above
 this line is relaxed: MCP servers, plugins, hooks, and sandbox/approval keys
 stay discarded, and the two values that do cross are shape-checked first.
+The opt-in [review check](#isolated-review-check) adds one controller-owned MCP
+server on the command line. It does not load a server from any config file.
 
 ---
 
@@ -864,6 +898,7 @@ passes the validated startup configuration as a single
 | `transient_cooldown_seconds`, `transient_cooldown_reset_buffer_seconds` | implementer/fixer harvest → `transient_cooldown_until` |
 | `impl_engine`, `impl_model`, `fix_engine`, `fix_model`, `impl_effort`, `fix_effort`, `review_model`, `review_effort` | the implementer, fixer, and reviewer dispatchers |
 | `mission_control` | `_run_single_tick_locked` on the first tick of a native loop, after the startup checks. `_start_mission_control` runs `monitor.py --background` and reports the address. A malformed value is a warning that leaves the page off. |
+| `review_check` | `dispatch_reviewers` → `_offer_review_check`. Read only from the repository's own table. A malformed value is a warning that leaves the check off. |
 | `loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`, `loop_quiescent_stop_after` | `pipeline.compute_next_wake` in the tick body, through `ResolvedConfig.cadence()`; `_run_loop_locked` consumes the returned `TickOutcome.cadence` unchanged |
 
 Dispatch still re-reads `verify_tools` and `engine_settings` before each launch
