@@ -107,6 +107,10 @@ _ENGINE_LABEL_PROHIBITION = (
     "Do not add, remove, or change any `ai:` label on any issue or pull request"
 )
 
+# The operator selects follow-ups from published reviews. A worker that files its
+# own issue bypasses that choice, on the same ambient credentials.
+_ENGINE_ISSUE_PROHIBITION = "Do not create or edit GitHub issues"
+
 # Per-engine clauses that ride alongside the shared prohibition. The implementer
 # is also barred from `gh pr create`: the harvest opens the PR from the engine's
 # pr-body file and labels it, so an engine that opens its own PR labels it too —
@@ -842,6 +846,7 @@ def test_credentialed_engine_prompts_forbid_pipeline_label_mutation(
     )
     for contract_text in [
         _ENGINE_LABEL_PROHIBITION,
+        _ENGINE_ISSUE_PROHIBITION,
         "completion sentinel" if prompt_name == "implementer" else "dedicated field alone selects the outcome",
         *_ENGINE_EXTRA_CLAUSES[prompt_name],
     ]:
@@ -911,6 +916,40 @@ def test_fixer_prompt_proves_the_repair_on_related_cases(contract: str) -> None:
 
     text: str = tick.load_prompt_template("fixer", _PROMPT_RENDER_VARIABLES["fixer"])
     assert contract in " ".join(text.split())
+
+
+@pytest.mark.parametrize("prompt_name, contract", [
+    ("reviewer", "Compare the same trigger on the diff base " + "b" * 40 + " and the head " + "a" * 40),
+    ("reviewer", "needed a manual action on the base and now happens automatically is newly reachable"),
+    ("reviewer", "Investigate missing evidence. If it prevents a defensible verdict, use needs_human_decision"),
+    ("reviewer", "has real impact, behaves the same on both revisions and falls outside the task"),
+    ("reviewer", "Label each result `executed` or `traced`"),
+    ("reviewer", "you do not need a writable checkout"),
+    ("reviewer", "Keep the trigger, location, effect and evidence out of every field"),
+    ("reviewer", "use needs_human_decision and state both positions"),
+    ("reviewer", "A follow-up or a filed issue never resolves a finding"),
+    ("fixer", "Give the evidence under that exact reference"),
+    ("fixer", "even if a manual action already fails the same way on the base"),
+    ("fixer", "A follow-up or a filed issue never resolves a finding"),
+])
+def test_prompts_separate_pr_scope_from_follow_ups(prompt_name: str, contract: str) -> None:
+    """Both roles judge scope by one trigger on two revisions, never by a filed issue."""
+    import tick  # type: ignore[import-untyped]
+
+    text: str = tick.load_prompt_template(prompt_name, _PROMPT_RENDER_VARIABLES[prompt_name])
+    assert contract in " ".join(text.split())
+
+
+def test_skill_md_hands_follow_up_triage_to_the_operator() -> None:
+    """The SOP carries the limits, because an agent can act before it opens the link."""
+    procedure = SKILL.read_text().split("## Run Procedure")[1].split("## Outcome Check")[0]
+    [step] = [line for line in procedure.splitlines() if "#follow-up-triage" in line]
+    for limit in ("Write nothing until the operator selects", "`ai:proposed`",
+                  "Before every create, including a retry, recheck the bug",
+                  "Never approve or start", "never comment on the PR"):
+        assert limit in step, limit
+    contract = (REPO_ROOT / "docs/reference/reviewer-report-contract.md").read_text()
+    assert "\n## Follow-up triage\n" in contract
 
 
 def test_review_response_skill_owns_the_shared_investigation_method() -> None:

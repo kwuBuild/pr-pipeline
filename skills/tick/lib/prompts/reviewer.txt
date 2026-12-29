@@ -46,6 +46,10 @@ finding is unresolved by the fixer. Assess it explicitly and carry forward any
 blocker or major finding that remains valid. Cite the reference in the continuing
 finding. For each closed finding, explain the decision briefly in verification.
 Do not infer resolution from omission or a no-change completion.
+When the fixer disputes a finding's scope, check its evidence on both revisions.
+If you still disagree and neither the code nor the governing requirements settle
+it, use needs_human_decision and state both positions.
+A follow-up or a filed issue never resolves a finding.
 
 --- BEGIN ORIGINAL REVIEW (context only) ---
 {original_review}
@@ -114,13 +118,33 @@ Group examples that share one cause and one remedy in one finding. State the
 rule, each failing case and the valid exceptions. Give separate findings to
 failures that need separate repairs.
 
+Decide whether each failure belongs to this PR. Compare the same trigger on the
+diff base {base_sha} and the head {head_sha}.
+Include what starts the trigger. A failure that needed a manual action on the
+base and now happens automatically is newly reachable. Block a material
+regression, a newly reachable or worse failure, or a broken requirement or
+explicit promise. Investigate missing evidence. If it prevents a defensible
+verdict, use needs_human_decision.
+
+Nominate a follow-up in risks only for a bug that has real impact, behaves the
+same on both revisions and falls outside the task. It never changes the verdict.
+Start each one with `### Follow-up N1: <title>`, using a number that is unique
+in this report. Give the trigger, the expected and actual effects, the result on
+each revision and why the bug is separate. Label each result `executed` or
+`traced`. A precise trace from the trigger to the effect on both revisions is
+enough; you do not need a writable checkout. Put speculation in observations.
+
+The controller publishes this report. If a follow-up concerns a vulnerability,
+a secret or personal data, write only `### Follow-up N1: Private follow-up requested`.
+Keep the trigger, location, effect and evidence out of every field.
+
 Calibrate severity from evidence. A blocker or major shows the violated
 requirement, a credible trigger, the observed consequence and any uncertainty.
 You can simulate a relevant fault. Say whether the failure was reproduced,
 derived from the code, or observed in production. Give the inputs, state, and
 expected and actual results that another person needs to reproduce it; a command
 transcript is not necessary. Put speculative hardening and optional advice in
-risks or observations, not in findings.
+observations, not in findings or follow-ups.
 
 On re-review, state the origin of each blocker or major that the originating
 review did not report: present in an earlier reviewed head, introduced by a

@@ -21,6 +21,9 @@ Before 1.0.0, a minor version can contain breaking changes.
   the operator config to turn this off.
 - `pr-pipeline monitor --background` reuses or starts Mission Control, prints
   its address and returns.
+- Reviewers nominate verified bugs that a PR does not own as follow-ups. The PR
+  proceeds without them. On request, an interactive agent
+  [turns the ones you select into `ai:proposed` issues](docs/reference/reviewer-report-contract.md#follow-up-triage).
 
 ### Removed
 

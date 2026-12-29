@@ -1419,6 +1419,11 @@ human decision without a code finding. The controller retains invalid or
 oversized output intact and posts an escalation notice. Neither case starts
 a code fixer or counts as a completed round.
 
+A reviewer can also nominate a verified bug that the PR does not own. The PR
+continues without it. Ask an interactive agent to
+[triage follow-ups](../../docs/reference/reviewer-report-contract.md#follow-up-triage)
+when you want to select which ones become draft issues.
+
 The archive contains `review.json`, `review-rendered.md`, and
 `review-manifest.json`. Archive, post and relabel failures retain custody for
 retry. Fixer dispatch authenticates the originating comment and pins stable

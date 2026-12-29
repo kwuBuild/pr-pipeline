@@ -69,6 +69,13 @@ must keep working. Run the failing cases against the before-change version too.
 Use the target repository's own verification method. Findings can share one
 repair, but each must keep its exact reference and its own disposition. If the
 evidence does not support a finding, use the no-change or unresolved response.
+To dispute whether a finding belongs to this PR, compare the same trigger on the
+review's diff base and the PR head. Give the evidence under that exact reference
+with a no-change disposition. A failure belongs to the PR when the change makes
+it automatic, easier to reach or worse, even if a manual action already fails
+the same way on the base. A follow-up in the review's risks is not a finding, so
+leave it out of the repair and the finding responses.
+A follow-up or a filed issue never resolves a finding.
 Distinguish a repair of the accepted contract from a replacement that changes
 invariants, ownership, durable authority or externally observable behavior.
 Replacing a design is allowed and is never escalated merely because it is a
@@ -125,6 +132,7 @@ say whether the body changed.
 Do not add, remove, or change any `ai:` label on any issue or pull request. The pipeline
 owns label transitions. Repository label instructions are for interactive
 agents. A fixer requests independent re-review; it never grants approval.
+Do not create or edit GitHub issues. The operator selects follow-ups.
 
 ## Complete revision report
 
