@@ -34,9 +34,13 @@ fetched target base. Dispatch stages the complete PR before launch. Controller
 [publication records](../../skills/tick/README.md#revision-commits-and-review-scope)
 survive scratch cleanup under `.claude/worktrees/.tick-state/publication/`.
 
-**PR worktrees (review stage):** `codex exec` runs with its cwd set to
-`.claude/worktrees/pr-<N>`, checked out detached at the pinned PR head SHA.
-The reviewer runs under `-s read-only`, so no writes to the worktree occur.
+**PR worktrees (review stage).** The wrapper runs in
+`.claude/worktrees/pr-<N>`, checked out detached at the pinned PR head.
+In [disposable mode](../../skills/tick/README.md#reviewer-access), the
+Codex client runs commands in a separate project under `pr-<N>-scrub`.
+It can read the original discussion. Harvest uses the wrapper's report
+and discards experimental edits with scrub cleanup. In the other modes,
+commands start in the original worktree with a read-only sandbox.
 
 Worktree creation uses `git worktree add`. Cleanup happens when a tick sees
 a worktree for a merged/closed PR (`git worktree remove`). When the scratch

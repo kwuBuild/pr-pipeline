@@ -551,23 +551,28 @@ Stop dispatch until preflight passes on this host with the intended policy.
 A successful opt-in probe leaves the native failure visible. Do not retry
 an approval denial or substitute a partial review.
 
-The reviewer engine runs bare `codex exec` unattended with a read-only sandbox
-(`-s read-only`, the same mode preflight probes), not
-`--dangerously-bypass-approvals-and-sandbox`. The reviewer reads the PR worktree
-and emits a schema-validated verdict; harvest posts the review comment and flips
-labels, so the engine needs no write, push, or `gh` access.
+Check `details.workspace` on the reviewer's `model_resolved` event against
+[reviewer access](README.md#reviewer-access). In disposable mode the local
+probe edits a synthetic candidate and verifies both original revisions with
+`review-compare`. It also checks the discussion, a skill, a temporary file
+and an inaccessible sample. Check disk space, the selected CLI, local Git
+and the Python runtime if this fails. A setup failure requests a human
+decision. Avoid attributing an unavailable tool to the PR.
+
+The wrapper runs bare `codex exec` unattended. It captures the verdict
+separately. Harvest posts the review comment and changes the labels.
 
 The reviewer also passes `--ignore-rules`, `--ignore-user-config`, a scrubbed
-`HOME`/`CODEX_HOME` containing only `auth.json`, and explicit model/reasoning
+`HOME`, a fresh `CODEX_HOME` with an authentication link, and explicit model/reasoning
 settings. Bare `codex exec` is deliberate: on the pinned CLI, the review
 subcommand writes prose into every output channel and ignores `--output-schema`.
 The base SHA travels in the prompt rather than `--base` because `--base` is
 review-subcommand-only.
 
-Approved commands can run outside the sandbox. Even without escalation,
-model-run commands can still read the filesystem, and posted review text is
-public. Until externally sandboxed review exists, the trusted-author/trusted-repo
-dispatch gate is the primary control.
+Explicit automatic approval can allow commands outside the sandbox.
+Read-only commands can still read files. Exercise only trusted projects.
+The reviewer client needs a login and harvest can publish review text.
+Keep the trusted-author and repository checks in place.
 
 ## Startup failure diagnostics
 

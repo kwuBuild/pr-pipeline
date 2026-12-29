@@ -36,7 +36,88 @@ print(diff, end="")
 """
 
 
-def probe(binary: str, root: Path, *, auto: bool = False) -> None:
+PROJECT_CHECK = """
+from pathlib import Path
+import errno, os, subprocess, sys
+context, private, skill = map(Path, sys.argv[1:])
+value = context.read_text().strip()
+if not skill.read_text().strip():
+    raise SystemExit("missing installed skill")
+try:
+    private.read_text()
+except (PermissionError, FileNotFoundError):
+    pass
+else:
+    raise SystemExit("unexpected access to the private sample")
+try:
+    context.write_text("changed")
+except OSError as exc:
+    if exc.errno not in (errno.EROFS, errno.EPERM, errno.EACCES):
+        raise
+else:
+    raise SystemExit("discussion was writable")
+candidate = subprocess.check_output(["git", "show", "HEAD:candidate"], text=True).strip()
+base, head = [subprocess.check_output(["git", "rev-parse", rev], text=True).strip()
+              for rev in ("HEAD^", "HEAD")]
+Path("candidate").write_text("edited")
+if subprocess.check_output(["review-compare", "cat", "candidate"], text=True).splitlines() != [
+    "base " + base, "before", "base exit 0", "head " + head, candidate, "head exit 0",
+]:
+    raise SystemExit("comparison failed to reproduce the pinned revisions")
+Path("candidate").write_text(candidate + "\\n")
+Path("experiment").write_text(candidate)
+Path(os.environ["TMPDIR"], "output").write_text(value)
+print(value)
+print(candidate)
+"""
+
+
+def check_workspace(binary: str, repo: Path, env: dict[str, str], context: str, candidate: str,
+                    *, local_only: bool) -> None:
+    import native_skills
+    import review_workspace
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Review", "-c", "user.email=review@example.invalid", *args],
+            cwd=repo, env=env, text=True, timeout=10,
+        ).strip()
+
+    (repo / "candidate").write_text("before\n")
+    git("commit", "-qam", "Synthetic base")
+    base = git("rev-parse", "HEAD")
+    (repo / "candidate").write_text(candidate + "\n")
+    git("commit", "-qam", "Synthetic review")
+    head = git("rev-parse", "HEAD")
+    directory = repo / "evidence"
+    directory.mkdir()
+    discussion = directory / "discussion.json"
+    discussion.write_text(context + "\n")
+    (repo / "discussion.json").unlink()
+    private = repo / "private-sample"
+    private.write_text("private sample")
+    skills = native_skills.prepare_reviewer(
+        install_root=Path(__file__).resolve().parents[2], scrub_dir=Path(env["HOME"]),
+    )
+    work = review_workspace.prepare(repo, base, head, directory, skills, env)
+    result = subprocess.run(
+        [binary, "sandbox", *work.permissions, "--", "python3", "-I", "-S", "-c", PROJECT_CHECK,
+         str(discussion), str(private), next(iter(skills.values()))],
+        cwd=work.project, env={**env, "TMPDIR": str(work.tmp)}, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=30,
+    )
+    if (result.returncode or result.stdout.splitlines() != [context, candidate]
+            or discussion.read_text() != context + "\n" or (work.project / "experiment").read_text() != candidate
+            or (work.tmp / "output").read_text() != context):
+        raise RuntimeError(f"Missing disposable project proof. {result.stderr[-600:].strip()}")
+    print("PASS(sandbox): disposable project writes, comparison, skills and protected inputs verified.")
+    if not local_only:
+        check_report(binary, repo, env, context, candidate, workspace=work, discussion=discussion)
+        print("PREFLIGHT OK — disposable reviewer command output and verdict verified.")
+
+
+def probe(binary: str, root: Path, *, auto: bool = False, disposable: bool = False,
+          local_only: bool = False) -> None:
     home = root / "home"
     home.mkdir()
     # Codex installs helper aliases only outside its temporary directory.
@@ -55,8 +136,11 @@ def probe(binary: str, root: Path, *, auto: bool = False) -> None:
     (repo / "candidate").write_text(candidate + "\n")
     for args in (["init", "-q"], ["add", "candidate"]):
         subprocess.run(["git", *args], cwd=repo, env=env, check=True, timeout=10)
+    if disposable:
+        check_workspace(binary, repo, env, context, candidate, local_only=local_only)
+        return
     if auto:
-        check_approval(binary, repo, env, context, candidate)
+        check_report(binary, repo, env, context, candidate)
         return
     result = subprocess.run(
         [binary, "sandbox", "-c", 'sandbox_mode="read-only"', "--",
@@ -78,7 +162,8 @@ def probe(binary: str, root: Path, *, auto: bool = False) -> None:
         )
 
 
-def check_approval(binary: str, repo: Path, env: dict[str, str], context: str, candidate: str) -> None:
+def check_report(binary: str, repo: Path, env: dict[str, str], context: str, candidate: str,
+                 *, workspace=None, discussion: Path | None = None) -> None:
     """Require fresh read evidence in successful command events and the final report."""
     import pipeline
     import tick
@@ -98,17 +183,28 @@ def check_approval(binary: str, repo: Path, env: dict[str, str], context: str, c
     schema = Path(__file__).resolve().parents[1] / "review-schema.json"
     output = repo.parent / "review.json"
     print(f"Testing reviewer command access with {model} at {effort} effort.", flush=True)
+    if workspace is None:
+        flags = ["-s", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules", *AUTO_FLAGS]
+        task = (AUTO_GUIDANCE + "\nReview this synthetic repository. Run cat discussion.json and "
+                "git diff --cached -- candidate.")
+    else:
+        import shlex
+        flags = [*workspace.arguments(), "--ephemeral", "--ignore-user-config", "--ignore-rules"]
+        task = (f"Review this synthetic disposable repository. Run cat {shlex.quote(str(discussion))}. "
+                "Run git show HEAD:candidate and copy candidate to checked in the project directory.")
     result = subprocess.run(
-        [binary, "exec", "--json", "--output-schema", str(schema), "-s", "read-only",
-         "--ephemeral", "--ignore-user-config", "--ignore-rules", *AUTO_FLAGS,
+        [binary, "exec", "--json", "--output-schema", str(schema), *flags,
          "--model", model, "-c", f'model_reasoning_effort="{effort}"', "-o", str(output),
-         AUTO_GUIDANCE + "\nReview this synthetic repository. Run cat discussion.json and "
-         "git diff --cached -- candidate. Return a protocol 2 ready_for_human report with "
-         "no findings and both random values in verification if both commands succeeded. "
-         "Otherwise return needs_human_decision. Do not change any files."],
+         task + " Return a protocol 2 ready_for_human report with no findings and both random values "
+         "in verification if the commands succeeded. Otherwise return needs_human_decision."],
         cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True,
         text=True, timeout=120, check=True,
     )
+    if workspace is not None:
+        checked = workspace.project / "checked"
+        if (checked.is_symlink() or not checked.is_file() or checked.stat().st_size > 128
+                or checked.read_text().strip() != candidate):
+            raise RuntimeError("The reviewer did not produce the expected project file.")
     evidence = set()
     for line in result.stdout.splitlines():
         event = pipeline.review_reports.loads(line)
@@ -120,8 +216,9 @@ def check_approval(binary: str, repo: Path, env: dict[str, str], context: str, c
                 and type(item.get("exit_code")) is int and item["exit_code"] == 0
                 and isinstance(item.get("aggregated_output"), str)):
             evidence.update(item["aggregated_output"].splitlines())
-    if context not in evidence or "+" + candidate not in evidence:
-        raise RuntimeError("Missing successful command evidence for context and Git diff.")
+    expected = candidate if workspace is not None else "+" + candidate
+    if context not in evidence or expected not in evidence:
+        raise RuntimeError("Missing successful command evidence for context and Git content.")
     report = pipeline.review_reports.loads(output.read_text(encoding="utf-8"))
     if (pipeline.review_reports.validation_problem(report) or report["verdict"] != "ready_for_human"
             or any(value not in report["verification"] for value in (context, candidate))):
@@ -131,6 +228,7 @@ def check_approval(binary: str, repo: Path, env: dict[str, str], context: str, c
 if __name__ == "__main__":
     try:
         with tempfile.TemporaryDirectory() as work:
-            probe(sys.argv[1], Path(work), auto=sys.argv[2:] == ["--auto"])
+            probe(sys.argv[1], Path(work), auto=sys.argv[2:] == ["--auto"],
+                  disposable="--disposable" in sys.argv, local_only="--sandbox-only" in sys.argv)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(f"Reviewer command probe: {exc}")

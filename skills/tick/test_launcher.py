@@ -237,6 +237,7 @@ def test_ci_runs_real_linux_reviewer_sandbox_without_model_calls() -> None:
     assert "actions/setup-python" in steps
     assert "bubblewrap" in steps
     assert "npm install" in steps and "@openai/codex@" in steps
+    assert "PASS(sandbox): disposable project" in steps
     assert "bash skills/tick/preflight.sh --sandbox-only" in steps
     assert "secrets." not in steps
 

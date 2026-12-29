@@ -7,8 +7,8 @@
 #   (a) `codex exec` runs to completion here (native dependency installed).
 #   (b) `--output-schema` + `-o` produce a file that validates against
 #       review-schema.json (via the tested `validate-review` helper).
-#   (c) Collects a model-reported read-only denial signal, explicitly UNVERIFIED
-#       because this CLI emits no tool/OS-sourced execution-denial event.
+#   (c) On supported Linux hosts, exercise the disposable reviewer profile.
+#       The legacy model-reported read-only denial signal is UNVERIFIED.
 #
 # Codex needs network access, so run this with the agent sandbox disabled.
 #
@@ -87,6 +87,14 @@ if (( $# > 1 )) || [[ $# == 1 && "$1" != --sandbox-only ]]; then
 fi
 auto="${PR_PIPELINE_REVIEW_AUTO_APPROVAL:-0}"
 if [[ "$(uname -s)" == Linux ]]; then
+  mode="$("$PY" "$SKILL_DIR/lib/review_workspace.py" "$installed_semver")"
+  if [[ "$mode" == disposable && "$auto" != 1 ]]; then
+    if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" --disposable "$@" 2>&1; then
+      echo "FAIL(sandbox): disposable reviewer could not verify command access. See DEBUG.md."
+      exit 1
+    fi
+    exit 0
+  fi
   if "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" 2>&1; then
     echo "PASS(sandbox): $version read context and a Git diff and rejected a workspace write."
   elif [[ $? == 42 && "$auto" == 1 && $# == 0 ]]; then

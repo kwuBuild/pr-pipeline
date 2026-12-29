@@ -123,7 +123,7 @@ base_ref = ""
 # can retain dontAsk for a route that fails the setup probe; the CLI wins over
 # both file layers. No automatic route fallback is performed here.
 # Under auto the allowlist is not a ceiling: use operator-owned deny rules for
-# forbidden operations. The Codex reviewer keeps its separate read-only policy.
+# forbidden operations. See Reviewer access in README.md for the Codex sandbox.
 # Blank or malformed values are startup errors naming this key.
 permission_mode = "auto"
 

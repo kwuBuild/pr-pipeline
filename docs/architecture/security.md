@@ -96,7 +96,7 @@ A classifier denial can still fail verification and the run. Tick does not probe
 or silently change the selected mode; setup's route probe measures route
 behavior, and setup records the operator's chosen fallback per repository. CLI acceptance alone is not evidence of
 provider capability. See [engine permission modes](../../skills/tick/README.md#engine-permission-modes),
-including why Codex's `--approve-for-me` is not applied to the read-only reviewer.
+and the separate [reviewer policy](../../skills/tick/README.md#reviewer-access).
 
 **Permission mode for headless Claude:** implementers and fixers request `auto`
 by default and inherit the operator’s [credentials and settings](../../skills/tick/README.md#background-writer-environment).
@@ -111,20 +111,30 @@ that evidence.
 
 ## Reviewer isolation
 
-The reviewer starts with `-s read-only`. With
+The [reviewer access policy](../../skills/tick/README.md#reviewer-access)
+selects the command sandbox. In disposable mode the launcher gives Codex
+a separate Git repository under the scrub directory. It fetches the two
+pinned histories locally without a shared object store, linked worktree
+or remote. The wrapper and its evidence stay in the original worktree.
+Commands can write in the disposable project and a separate temporary
+directory for comparisons. Other paths use the minimal filesystem profile
+and the read grants below.
+The discussion, installed skills, comparison helper and required runtime
+paths are readable. The profile disables command networking and escalation.
+The Codex client still needs its login and network access to the provider.
+The controller never runs a reviewer-supplied test outside that session.
+
+The compatibility mode starts with `-s read-only`. With
 [operator opt-in](../../skills/tick/README.md#automatic-approval-for-review-commands),
 the launcher adds `approval_policy="on-request"` and
 `approvals_reviewer="auto_review"`. Approved actions can run outside that
 sandbox, including commands that could write files or contact a network.
 The policy covers all eligible requests in the session. The guidance to
 retry only required local checks after startup failure is a prompt rule.
-The controller retains the same candidate gates and environment allowlist.
 
-**Reviewer isolation (trust boundary).** `-s read-only` sandboxes the *filesystem*
-only — not the network and not out-of-process tools — and it still permits *reads*, so
-the reviewer (running over candidate-controlled code, a prompt-injection surface that
-could be induced to read a secret and place it in a finding the tick then posts) is
-locked down with an **allowlist, not a blocklist**:
+All modes use the same environment allowlist and eligibility checks.
+A review can publish text from readable inputs. Protect sensitive data
+in source history and discussion before running a review.
 
 - `env -i` drops the entire inherited environment, then re-adds only `PATH`, a scrub
   `HOME`, `TMPDIR`, `GIT_TERMINAL_PROMPT=0`, and `CODEX_HOME`. A blocklist
@@ -140,8 +150,9 @@ locked down with an **allowlist, not a blocklist**:
   review guidance from `native_skills.REVIEW_SKILLS`. Selection remains optional
   and scope-dependent; this imports no operator plugins, config, tools, or hooks.
 - `HOME` points to a scrub directory. This changes home-relative lookups
-  without preventing reads by absolute path. Authentication uses the explicit
-  `CODEX_HOME` symlink, which is not under `HOME`.
+  without restricting absolute paths by itself. The launcher creates
+  `CODEX_HOME` at `HOME/.codex`. In disposable mode it also places local
+  Python aliases and the comparison helper on the command path.
 
 Scrub state lives at a tick-owned path **outside** the candidate worktree
 (`WT_ROOT/pr-{N}-scrub`, not `wt_dir/.scrub`). This removes the vector where a committed
@@ -150,9 +161,8 @@ trusted-author/trusted-repo eligibility gate below remains as the primary contro
 prevents untrusted candidates from reaching dispatch. See the [reviewer sandbox posture](../../skills/tick/DEBUG.md#reviewer-sandbox-posture)
 for the residual risk of exposing readable content through a posted review.
 
-**Reviewer eligibility boundary (shipped slice).** The credential remains readable to
-the Codex process and its tools, so the review slice is not safe for arbitrary candidate
-content. Before worktree creation or credential exposure, dispatch reads the PR author,
+**Reviewer eligibility boundary.** The client has a live login. The command
+sandbox does not make arbitrary candidate content safe. Before worktree creation or credential exposure, dispatch reads the PR author,
 head repository, and cross-repository flag from GitHub and checks them against the
 operator-owned repository contract: the login the operator declared as
 `[operator] login` (in their own config), the repository resolved from local Git

@@ -80,6 +80,7 @@ import process_control
 import publication
 import reviewer_observability
 import reviewer_sandbox
+import review_workspace
 from pipeline import resolve_target
 from status_evidence import decode_artifact, entry_present, observe_envelope, timestamp
 
@@ -2713,7 +2714,20 @@ def cleanup_scratch(wt_path: str) -> None:
     scrub_dir = os.path.join(os.path.dirname(wt_path),
                              os.path.basename(wt_path) + "-scrub")
     if os.path.isdir(scrub_dir):
-        shutil.rmtree(scrub_dir, ignore_errors=True)
+        try:
+            try:
+                shutil.rmtree(scrub_dir)
+            except PermissionError:
+                # A test can leave nonempty read-only directories. Only
+                # change opened directories in this scrub tree, never the
+                # targets of links to credentials, installed skills or tools.
+                for _, _, _, fd in os.fwalk(scrub_dir, follow_symlinks=False):
+                    mode = stat.S_IMODE(os.fstat(fd).st_mode)
+                    if mode & 0o700 != 0o700:
+                        os.fchmod(fd, mode | 0o700)
+                shutil.rmtree(scrub_dir)
+        except OSError as exc:
+            print(f"tick: could not remove reviewer scratch {scrub_dir}: {exc}", file=sys.stderr)
 
 
 def _surface_retained_scratch_dirs(
@@ -4157,8 +4171,8 @@ def _terminate_marker_engine(
 # that stayed behind. Relocating it the same way would subsume this gate and
 # cover review as well; that is a change to archive ordering and custody, so it
 # is a follow-up rather than a line here. Until then the gate is what holds,
-# and it is sufficient for the reachable hole: the reviewer engine runs
-# `codex exec -s read-only` and cannot write the file at all.
+# and the default reviewer command profiles give no write access to this
+# file. Explicit automatic approval can permit actions outside the sandbox.
 _WRAPPER_ENVELOPE_STAGES = frozenset({"review"})
 
 
@@ -11439,7 +11453,7 @@ def dispatch_reviewers(
 
     # Skip this reviewer phase if Codex fails the minimum version check.
     try:
-        verify_codex_bin()
+        reviewer_binary = verify_codex_bin()
     except RuntimeError:
         if tick_log:
             tick_log.log(
@@ -11576,7 +11590,7 @@ def dispatch_reviewers(
 
         # Launch
         _dispatch_one_reviewer(
-            pr_number=pr_number,
+            pr_number=pr_number, reviewer_binary=reviewer_binary,
             pre_label=pre_label,
             tick_log=tick_log,
             review_model=review_model,
@@ -11682,6 +11696,7 @@ def _write_pr_discussion(
 def _dispatch_one_reviewer(
     *,
     pr_number: int,
+    reviewer_binary: str = "",
     pre_label: str,
     tick_log: TickLog | None = None,
     review_model: str = "",
@@ -12057,6 +12072,26 @@ def _dispatch_one_reviewer(
     review_prompt = native_skills.reviewer_prompt(review_skills) + "\n\n" + review_prompt
 
     auto_approval = os.environ.get("PR_PIPELINE_REVIEW_AUTO_APPROVAL") == "1"
+    workspace_args = ["-s", "read-only"]
+    workspace_mode = "automatic-approval" if auto_approval else "read-only"
+    if sys.platform == "linux" and reviewer_binary and not auto_approval:
+        try:
+            version = _parse_codex_version(codex_version.probe(reviewer_binary, env=reviewer_env))
+            if version >= review_workspace.MIN_CODEX:
+                workspace = review_workspace.prepare(
+                    Path(wt_dir), base_sha, head_sha, Path(context_values["discussion_file"]).parent,
+                    review_skills, reviewer_env,
+                )
+                workspace_args = workspace.arguments()
+                workspace_mode = "disposable"
+                review_prompt = review_workspace.GUIDANCE + "\n\n" + review_prompt
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            _escalate_dispatch_setup_failure(
+                entity="pr", number=pr_number, pre_label=pre_label, stage="review",
+                reason=f"cannot prepare the review project ({type(exc).__name__})",
+                engine="codex", tick_log=tick_log, cleanup_dir=wt_dir,
+            )
+            return
     if auto_approval:
         review_prompt = reviewer_sandbox.AUTO_GUIDANCE + "\n\n" + review_prompt
         if tick_log:
@@ -12076,7 +12111,7 @@ def _dispatch_one_reviewer(
             reason=f"model={resolved_model} effort={resolved_effort}",
             engine="codex",
             dispatch_id=dispatch_id,
-            details={"model": resolved_model, "effort": resolved_effort},
+            details={"model": resolved_model, "effort": resolved_effort, "workspace": workspace_mode},
         )
 
     engine_cmd = [
@@ -12106,12 +12141,7 @@ def _dispatch_one_reviewer(
         "--output-schema",
         os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "..", "review-schema.json"),
-        # Read-only sandbox instead of --dangerously-bypass-approvals-and-
-        # sandbox: `codex exec` is non-interactive by design, and a review
-        # only reads the worktree and emits JSON (the tick posts the comment
-        # at harvest), so the full bypass is unnecessary. Same mode the
-        # preflight probes.
-        "-s", "read-only",
+        *workspace_args,
         "--ephemeral",
         "--ignore-user-config",
         # Block project-level execpolicy .rules from the PR head worktree —

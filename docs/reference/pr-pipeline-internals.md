@@ -20,7 +20,7 @@ and finding references through the existing authenticated comment history.
 | Property | Implementer | Fixer | Reviewer |
 |---|---|---|---|
 | Binary | `claude -p` or opt-in `codex exec` | `claude -p` or opt-in `codex exec` | `codex exec` (via `engine_wrapper.py`) |
-| Permission mode | `--permission-mode auto` (config/CLI can select `dontAsk`) | `--permission-mode auto` (config/CLI can select `dontAsk`) | `-s read-only` (sandbox) |
+| Permission mode | `--permission-mode auto` (config/CLI can select `dontAsk`) | `--permission-mode auto` (config/CLI can select `dontAsk`) | [Reviewer access](../../skills/tick/README.md#reviewer-access) |
 | Pre-approved tools | `--allowedTools` ([`tick._engine_allowed_tools`][tick]); auto may approve more | `--allowedTools` ([`tick._engine_allowed_tools`][tick]); auto may approve more | None pre-approved. See [reviewer](#reviewer) for escalation. |
 | Model (default) | whatever `claude` resolves (no `--model` flag) | whatever `claude` resolves / `deepseek-v4-pro[1m]` (claude-ds) | operator's `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`), else `gpt-5.5` |
 | Engine and model override | `impl_engine`/`impl_model` config keys; `--impl-engine`/`--impl-model` flags | `fix_engine`/`fix_model` config keys; `--fix-engine`/`--fix-model` flags; blank inherits the implementer route (model only on the same engine) | `review_model` config key; `--review-model` flag |
@@ -683,30 +683,18 @@ and no workflow or security decision consumes these telemetry fields.
 
 ### Reviewer
 
-[`tick._dispatch_one_reviewer`][tick] starts with `-s read-only`.
-[Automatic approval](../../skills/tick/README.md#automatic-approval-for-review-commands)
-adds two fixed Codex configuration values. Approved commands can execute
-outside the sandbox. See [reviewer isolation](../architecture/security.md#reviewer-isolation).
+[`tick._dispatch_one_reviewer`][tick] selects the
+[reviewer command profile](../../skills/tick/README.md#reviewer-access).
+Claude's `permission_mode` and the Codex writer preset `--approve-for-me`
+do not apply. In disposable mode, `review_workspace.prepare` creates a
+local project from the base and head. `review-compare` runs a reviewer
+command once in each fresh checkout inside the command sandbox. Neither
+checkout supplies the result file. The wrapper captures the structured
+verdict and harvest owns publication.
 
-Claude's `permission_mode` setting does not apply here. Codex 0.155.1 exposes
-`codex exec --approve-for-me` for automatic approval review, but that shortcut
-selects `workspace-write` and permits reviewed escalation. It would change the
-reviewer's read-only boundary, so dispatch does not use it. The deprecated
-`--full-auto` is a different workspace-write compatibility flag. See the
-[CLI investigation and limits](../../skills/tick/README.md#engine-permission-modes).
-
-The reviewer runs via `codex exec`, which is non-interactive by design. A review
-only reads the worktree and emits structured JSON (the tick posts the review comment
-at harvest, not the reviewer itself). Without escalation the sandbox blocks filesystem
-writes ([reviewer sandbox rationale][design-sandbox-scope]), so the full bypass
-(`--dangerously-bypass-approvals-and-sandbox`) is unnecessary and is not used.
-
-**Residual risk, accepted deliberately:** `-s read-only` sandboxes the filesystem
-only — not the network and not out-of-process tools — and it still permits reads.
-A prompt-injected PR could induce the reviewer to read a secret and place it in a
-finding the tick then posts as a public PR comment. Full isolation would require
-running the reviewer in an externally sandboxed environment. Dispatch provides
-an author/repository trust gate and an optional policy-file gate:
+The client still requires authentication and findings can become public.
+See [reviewer isolation](../architecture/security.md#reviewer-isolation).
+Dispatch provides an author/repository trust gate and an optional policy-file gate.
 
 1. **Trusted-candidate gate** (`pipeline.trusted_review_candidate`,
    [`pipeline.trusted_review_candidate`][pipeline]): the tick only dispatches a review for
@@ -752,7 +740,7 @@ The tick invocation itself (the Claude Code session running `tick.py`) **must us
 allowlist but inherit the OS-level sandbox profile. Under the default macOS sandbox,
 `ps` and `os.killpg` are denied, which breaks process identity verification and
 timeout enforcement (see [parent sandbox diagnostics][skill-trust] for the full
-breakdown). This is a separate concern from the reviewer subprocess's `-s read-only`
+breakdown). This is a separate concern from the reviewer subprocess's command
 sandbox, which is a Codex-level restriction on what the reviewer model can do inside
 its own session.
 
@@ -761,7 +749,7 @@ its own session.
 | Control | Implementer/Fixer | Reviewer |
 |---|---|---|
 | Pre-approved tools | Narrow `--allowedTools`; auto may approve more, deny rules still apply | None pre-approved |
-| Sandbox mode | None imposed by tick (operator settings apply) | Read-only (`-s read-only`) |
+| Sandbox mode | None imposed by tick (operator settings apply) | [Reviewer command profile](../../skills/tick/README.md#reviewer-access) |
 | Env scrub | None (trusted local engine inherits the parent env) | scrub-dir (`HOME`/`CODEX_HOME` redirect) |
 | User config blocked | No | Yes (`--ignore-user-config`) |
 | Project rules blocked | No | Yes (`--ignore-rules`) |

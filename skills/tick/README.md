@@ -162,12 +162,49 @@ three from the same directory. Each checks that the selected Codex can run.
 Stop on failure and follow the [startup diagnostics](DEBUG.md#startup-failure-diagnostics).
 The tick does not run preflight for you.
 
-Codex starts with a read-only sandbox. On Linux, preflight first runs a local command inside the Codex
-sandbox without login or a model call. The command must read a generated
-context value, recover a second value from a staged Git diff and observe a
-denied write. Run `pr-pipeline preflight --sandbox-only` for this check alone.
-If it fails, see [reviewer sandbox diagnostics](DEBUG.md#reviewer-sandbox-posture).
-The authenticated preflight also checks the structured report.
+The `model_resolved` event records the selected mode in `details.workspace`.
+
+| Selection, in order | Mode | What the reviewer can do |
+|---|---|---|
+| Explicit [automatic approval](#automatic-approval-for-review-commands) | `automatic-approval` | Start read-only and request approval to run commands outside the sandbox. |
+| Linux with Codex CLI 0.180.0 or later | `disposable` | Edit and run local tests in a separate project. Commands have no network access or escalation. |
+| Other supported installations | `read-only` | Inspect the submitted worktree using the existing read-only sandbox. |
+
+In disposable mode the controller copies the pinned Git history and checks
+out the submitted head. The copy has no remote. The reviewer can edit inputs,
+write tests and instrument code. It reads the supplied discussion and installed
+skills separately. Only the structured review goes to harvest. The controller
+discards the experiment with the review scratch directory. It retries
+cleanup of read-only directories. If removal still fails, stderr identifies
+the retained directory. Check it before reusing the checkout. Allow local
+disk space for the history, the experiment and one comparison checkout.
+If preparation fails, the controller requests a human decision.
+
+Inside that project, `review-compare PROGRAM [ARG ...]` runs the same command
+on fresh copies of the pinned base and head in sequence. The copies sit
+outside the edited project so test runners cannot inherit its configuration
+from a parent directory. Each command starts with its working directory and
+`PWD` set to the current copy. Use relative paths for the code under test.
+The helper leaves explicit paths and project-specific settings unchanged.
+It prints each commit and exit status. After writing a probe in the editable project,
+run `review-compare sh -c 'python3 - < "$REVIEW_PROJECT/probe.py"'`.
+For a mutation test, first check the expected outcome on the original code.
+Temporarily change a condition in the editable project and rerun the test.
+If the test still passes, the change may preserve behavior or reveal a gap
+in the test. A surviving mutation alone does not justify a verdict.
+Check expected behavior against a requirement, a producer or a valid example.
+Confirm a failure on the unchanged submission and put a repeatable example
+in the finding. The fixer cannot read the experiment. A missing dependency
+or a failure caused by the experiment alone cannot establish a defect.
+
+On Linux, `pr-pipeline preflight --sandbox-only` tests local commands without
+a login or model call. Disposable mode checks project writes, Git comparison,
+access to skills and protection of supplied inputs. The other modes test
+read-only access to context and a staged Git diff, including a denied write.
+The full preflight also checks the structured report. In disposable mode
+it uses the target configuration and requires a successful command with
+fresh values, a file in the project and the same values in the report.
+See [reviewer sandbox diagnostics](DEBUG.md#reviewer-sandbox-posture) on failure.
 
 #### Automatic approval for review commands
 
@@ -1639,7 +1676,7 @@ The prompt cannot restrict the writer's ambient Git or GitHub credentials. Targe
 credential's repository permissions bound GitHub API access.
 
 The writer inherits authentication and native configuration; the
-reviewer's scrubbed HOME and read-only settings are separate. No new project
+reviewer's scrubbed HOME and command permissions are separate. No new project
 trust is persisted. Choose the CLI on PATH explicitly if a shell wrapper
 selects a different installation in the target checkout.
 
@@ -1834,7 +1871,8 @@ settle what a denied command does to an otherwise healthy headless run (design
 open question 12.3); it records only whether the command ran.
 
 **Codex permission controls depend on the stage.** The reviewer runs with
-`-s read-only`, `--ignore-user-config` and `--ignore-rules`. See [reviewer access](#reviewer-access) for opt-in escalation. The optional
+`--ignore-user-config` and `--ignore-rules`. See [reviewer access](#reviewer-access)
+for the command sandbox and opt-in escalation. The optional
 implementer and fixer use `--approve-for-me`, which selects workspace-write
 and automatic review for actions that need escalation. The Codex dispatch
 marker records this preset. See [Optional Codex write stages](#optional-codex-write-stages)
@@ -2187,7 +2225,8 @@ These installed skills are optional: the reviewer follows target `AGENTS.md`
 routing and selects only applicable guidance. Control-plane, durability, and
 cadence reviews apply to pr-pipeline changes. Plain catalog names avoid activating
 every skill through a dollar-prefixed mention. No operator configuration, hooks,
-plugins, or additional credentials are imported; the read-only sandbox remains.
+plugins or additional credentials are imported. The selected
+[reviewer command profile](#reviewer-access) applies.
 The links share the existing reviewer scratch lifecycle.
 
 Repeat commands for the opt-in real-engine checks are at the top of
@@ -2458,8 +2497,7 @@ abandoned write as `pr_body_revision_withheld`.
 The implementer needs no envelope of its own. It also writes `.pr-body.md` after
 its final commit, so the body describes the candidate — but the harvest
 uses that file to *open* a PR that does not exist yet, so there is no live body to
-clobber and no undo to be missing. The reviewer runs read-only and pushes nothing
-at all.
+clobber and no undo to be missing. The reviewer only submits a verdict.
 
 ### Transient quota and limit results
 
