@@ -56,7 +56,7 @@ contract into adjacent owners when needed; a wording fix needs no runtime tour.
 | Cut a release or bump the plugin version | [Release process](docs/guides/release-process.md) |
 | Dispatch, harvest, launch or GitHub mutation review | [Control-plane review](skills/automation-control-plane-review/SKILL.md) |
 | Marker custody, evidence retention or recovery review | [Durability review](skills/durability-boundary-review/SKILL.md) |
-| Loop scheduling, liveness or stop-condition review | [Cadence review](skills/loop-cadence-contract-review/SKILL.md) |
+| Loop scheduling, liveness, stop conditions or how status and events interpret scheduler records | [Cadence review](skills/loop-cadence-contract-review/SKILL.md) |
 | Runtime or workflow proof | [Definition of done](skills/definition-of-done/SKILL.md) |
 | Respond to review findings | [Review response hygiene](skills/review-response-hygiene/SKILL.md) |
 | Issues, PRs, review publication, labels | Relevant section of [PR guidelines](docs/guides/pr-guidelines.md) |
@@ -128,6 +128,14 @@ uv run --python 3.13 --with pytest --with pytest-xdist python -m pytest skills/ 
 Never use bare `python3` or a bare `pytest` selected through `uv run --python`:
 PATH can resolve them to Python 3.9. `gh`, `git`, and `codex` must resolve on PATH
 for the startup probe; their real invocations are mocked in tests.
+
+For [retained scheduler records](skills/loop-cadence-contract-review/SKILL.md#retained-scheduler-records),
+run the focused reader checks from the repository root. Use the supported
+interpreter with the test dependencies, as above.
+
+```bash
+python3.13 -m pytest skills/status/test_events.py -k both_readers -q
+```
 
 Keep fixtures first, tests next, and module-level helpers last under
 `# --- Helpers ---`; helper names have neither `_` nor `test_` prefixes.

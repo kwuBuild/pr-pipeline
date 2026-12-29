@@ -51,6 +51,9 @@ repository owns that, in its `CLAUDE.md` or `AGENTS.md` or in a skill that it
 names. Where the repository states a testing contract, that contract controls
 the construction and this skill still controls the bar.
 
+Maintainers can [describe a project-specific check](references/project-verification.md)
+once and route affected tasks to it from the repository instructions.
+
 For a workflow-only change, exercise the guidance through its actual consumer
 on a representative task or handoff. Record what the agent or operator could
 establish, including failures. Do not invent an application entry point or claim
