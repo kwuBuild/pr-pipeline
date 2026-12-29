@@ -27,7 +27,8 @@ from issue pickup to human review.
 | Who controls credentials, permissions and settings? | [Security](architecture/security.md) |
 
 - [Pipeline internals](reference/pr-pipeline-internals.md) maps those decisions to code.
-- [Reviewer report contract](reference/reviewer-report-contract.md) defines review scope and evidence.
+- [Reviewer report contract](reference/reviewer-report-contract.md) defines review scope and evidence,
+  and the [triage of follow-ups](reference/reviewer-report-contract.md#follow-up-triage) into draft issues.
 - [Dashboard snapshots](../skills/status/SNAPSHOT.md), [events](../skills/status/EVENTS.md),
   [loop status](../skills/status/LOOP-STATUS.md) and [configuration export](../skills/status/CONFIG.md)
   describe the data available to monitoring tools.

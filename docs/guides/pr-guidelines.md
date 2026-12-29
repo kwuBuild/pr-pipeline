@@ -570,6 +570,9 @@ An agent that drafts or plans work for the operator in an interactive session:
   [Pipeline label authority](#pipeline-label-authority));
 - before the operator starts an issue, checks that no open PR already closes it.
 
+To draft issues from the bugs that a review left out of a PR, follow
+[follow-up triage](../reference/reviewer-report-contract.md#follow-up-triage).
+
 An agent that implements an issue itself follows the manual pickup under
 [Transitions](#transitions). That pickup moves the issue to `ai:implementing`
 directly. It never adds `ai:available` first, because `tick` can dispatch an

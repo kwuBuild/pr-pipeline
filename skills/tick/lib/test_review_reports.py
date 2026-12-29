@@ -586,7 +586,39 @@ def test_real_reviewer_dispatch_pins_protocol_through_wrapper_and_completion(rep
         assert report["findings"][0]["evidence"] in body
 
 
-def test_real_no_change_handoff_preserves_original_report_and_finding_identity(report_repo, report):
+@pytest.mark.parametrize("blocked", [False, True], ids=["alone", "beside-a-blocker"])
+def test_follow_up_changes_neither_the_verdict_nor_the_fixer_findings(report_repo, report, blocked):
+    root, env = report_repo
+    report["risks"] = (
+        "### Follow-up N1: Exported dates use the wrong day\n\n"
+        "Export at 23:30 UTC. Expected the UTC day, got the next day.\n\n"
+        "- Base `b1`, traced: `export.py:9` formats local time.\n- Head `a1`, traced: unchanged.\n\n"
+        "The task changes retries, not dates."
+    )
+    if blocked:
+        report["findings"][0].update(
+            explanation="Automatic retry sends the export twice. On the base this needed a manual retry.",
+            evidence="Drop the first reply. Base: one export until a person retries. Head: two exports.")
+    else:
+        report.update(verdict="ready_for_human", findings=[])
+    worktree = seed_wrapper(root, env, report, 2)
+    run_report_tick(root, env)
+
+    [body] = json.loads((root / "reports.json").read_text())
+    assert report["risks"] in body
+    if blocked:
+        handoff = json.loads((worktree / "dispatch.json").read_text())["review_handoff"]
+        assert [ref.rsplit(":", 1)[1] for ref in handoff["finding_refs"]] == ["F1"]
+        assert json.dumps(handoff) in (worktree / "prompt.txt").read_text()
+    else:
+        assert (root / "label").read_text() == pipeline.LABEL_READY_FOR_HUMAN
+        assert not worktree.exists() and not (root / "consumed-prompt.txt").exists()
+    calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+    assert not [call for call in calls if call[:2] == ["gh", "issue"] and call[2] != "list"]
+
+
+@pytest.mark.parametrize("decision", ["withdrawn", "kept", "undecided"])
+def test_real_no_change_handoff_preserves_original_report_and_finding_identity(report_repo, report, decision):
     root, env = report_repo
     claude = Path(env["PATH"].split(os.pathsep)[0]) / "claude"
     claude.write_text(f"#!{sys.executable}\n" + '''import json, sys
@@ -614,9 +646,14 @@ print(json.dumps(event))
     body = json.loads((root / "reports.json").read_text())[0]
     snapshot = json.loads((worktree / "dispatch.json").read_text())["review_handoff"]
     [reference] = snapshot["finding_refs"]
-    disposition = f"{reference} — withdrawn. A rejected post left the result available for retry."
+    disposition = f"{reference} — {decision}. A rejected post left the result available for retry."
     followup = dict(report, verdict="ready_for_human", findings=[], reasoning="The retry path is intact.",
                     verification=disposition)
+    if decision == "kept":
+        kept = dict(report["findings"][0], explanation=f"Continues {reference}. The PR retries without a person.")
+        followup.update(verdict="changes_requested", findings=[kept])
+    elif decision == "undecided":
+        followup.update(verdict="needs_human_decision", reasoning="The requirement does not say who may retry.")
     install_reviewer_shim(root, env, followup)
     wait_for_engine_result(worktree)
     run_report_tick(root, env)
@@ -636,8 +673,21 @@ print(json.dumps(event))
     assert len(published) == 3  # Initial review, fixer recheck, independent re-review.
     assert disposition in published[-1]
     assert published[0].splitlines()[1] != published[-1].splitlines()[1]
-    assert pipeline.count_review_rounds([comment(body) for body in published], trusted_author="test-owner") == 2
-    assert (root / "label").read_text() == pipeline.LABEL_READY_FOR_HUMAN
+    rounds = pipeline.count_review_rounds([comment(body) for body in published], trusted_author="test-owner")
+    label = (root / "label").read_text()
+    if decision == "undecided":
+        # The operator owns the disagreement, so no fixer runs on it.
+        assert (rounds, label) == (1, pipeline.LABEL_NEEDS_HUMAN) and not worktree.exists()
+        return
+    assert rounds == 2
+    if decision == "withdrawn":
+        assert label == pipeline.LABEL_READY_FOR_HUMAN
+        return
+    # The dispute did not discharge the blocker: the next fixer receives it again.
+    assert label == pipeline.LABEL_FIXING
+    renewed = json.loads((worktree / "dispatch.json").read_text())["review_handoff"]
+    assert renewed == pipeline.review_reports.handoff(published[-1]) and renewed != snapshot
+    assert reference in (worktree / "prompt.txt").read_text()
 
 
 def test_grouped_cases_keep_one_reference_and_separate_repairs_keep_their_own(report):

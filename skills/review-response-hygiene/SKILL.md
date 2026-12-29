@@ -46,6 +46,32 @@ A patch that handles only the cited example is incomplete when another governed
 case still fails. If the evidence does not support a finding, use the existing
 no-change or unresolved response.
 
+### Decide whether the failure belongs to the PR
+
+Run or trace the same trigger on the merge base and on the PR head. The trigger
+includes what starts it. Compare the effect that a user or operator sees.
+
+| Result | Decision |
+|---|---|
+| The head introduces the failure, makes it easier to reach or makes it worse | It belongs to the PR. Report a finding and repair it. |
+| The change breaks a requirement or an explicit promise | It belongs to the PR, even if the base fails too. |
+| The failure is unchanged, has real impact and falls outside the task | The reviewer nominates a [follow-up](../../docs/reference/reviewer-report-contract.md#follow-up-nominations). The fixer leaves it alone. |
+| Evidence for one revision is missing | Investigate. If the gap prevents a defensible verdict, request a human decision. |
+| No evidence connects a trigger to an effect | Record an observation. |
+
+For example, an export can run twice after a lost reply. On the base, a person
+must press Retry to cause it. The PR adds automatic retry, so the head sends the
+second export without anyone acting. A test that retries by hand fails on both
+revisions and hides the difference. The duplicate export belongs to the PR.
+A wrong date in the same file, with the same effect on both revisions, does not.
+
+A fixer who disputes the scope gives this comparison under the exact finding
+reference and uses the no-change disposition. The next independent review checks
+it and either resolves that reference or keeps it open. If neither the code nor
+the requirements settle a material disagreement, the reviewer states both
+positions and requests a human decision. A follow-up or a filed issue never
+resolves a finding.
+
 ### Origin of a new finding on re-review
 
 Inspect the full PR on every round. When a re-review raises a new blocker or
