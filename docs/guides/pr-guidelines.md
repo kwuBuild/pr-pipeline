@@ -386,9 +386,10 @@ holds genuinely human.
 
 The controller publishes commits and manages labels. The implementer
 and fixer inherit the operator's GitHub credentials, so their prompts
-forbid pushes and label edits. The reviewer starts in a read-only
-sandbox with a scrubbed environment and no GitHub token. Its prompt
-also forbids `gh`.
+forbid pushes and label edits. The reviewer runs with a scrubbed environment
+and no GitHub token. Its prompt also forbids `gh`. Experiments in a
+[disposable project](../../skills/tick/README.md#reviewer-access) cannot
+replace a submitted revision.
 
 Because dispatched engines read this repository's workflow docs alongside their
 prompt, the label commands throughout this document are for interactive agents

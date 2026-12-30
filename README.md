@@ -52,8 +52,9 @@ out of its rules.
   worktree with a fresh context. The agents decide what to change and how. A
   fixer can even push back on a finding with evidence, and the next review
   decides.
-- **No agent grades its own work.** A separate Codex reviewer runs read-only:
-  it can judge the code but not change it. Author self-review does not approve a PR.
+- **No agent grades its own work.** A separate Codex session reviews the
+  submitted commit. On supported Linux hosts it can write and run tests in
+  a disposable copy. The controller discards those edits.
 - **The pipe never forgets.** Each item's state is a GitHub label plus a small
   record on disk, not a conversation. A crash or `/clear` in your session
   loses no workflow state; the next run picks up where the last one stopped.
@@ -151,7 +152,7 @@ work in worktrees. What an ad hoc session lacks is an enforced workflow.
 |---|---|---|
 | What decides the next step | The coordinator model, from its context | A Python program that reads GitHub labels |
 | Where the plan lives | In the coordinator's conversation, which a crash, `/clear`, or compaction can lose | In GitHub labels and on disk. The next run continues from them. |
-| Who reviews the code | Whoever the prompt names, often the same model | Always a different provider (Codex), with a read-only policy |
+| Who reviews the code | Whoever the prompt names, often the same model | A separate Codex session with its own [reviewer policy](skills/tick/README.md#reviewer-access) |
 | Isolation | Worktrees, if you set them up | A git worktree and a fresh context for each agent, always |
 | Where you watch progress | Terminal output | Labels, pull requests, and review comments on GitHub |
 | Record of the work | The session transcript, which only you can read | Pull requests, reviews, fix replies, and label history on GitHub |
@@ -397,7 +398,7 @@ prompt.
 or stop the agent processes it starts, and the agents lose network access to
 their model endpoints. The agents therefore run as your user account. Their
 explicit tool grants, their permission mode, and your deny rules limit what
-they can do. The Codex reviewer runs under its own read-only policy. See
+they can do. The Codex reviewer has its own [access policy](skills/tick/README.md#reviewer-access). See
 [engine permission modes](skills/tick/README.md#engine-permission-modes) and
 [why the sandbox is disabled](skills/tick/DEBUG.md#why-dangerouslydisablesandbox-true).
 

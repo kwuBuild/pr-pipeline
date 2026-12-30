@@ -63,7 +63,7 @@ enforce):
   verdict is captured cleanly without scraping interleaved logs. Dispatch does
   not pass this flag itself; `engine_wrapper.py` injects `-o <temp>` and
   handles the file under the [reviewer lifecycle](data-flow.md#reviewer-dispatch-marker-lifecycle).
-- `-s read-only` — initial command sandbox. See [reviewer isolation](security.md#reviewer-isolation) for the opt-in escalation policy.
+- `-s read-only` for the compatibility mode. See [reviewer isolation](security.md#reviewer-isolation) for the other command profiles.
 - `--ephemeral` — no session files persisted to disk.
 - `--ignore-user-config` — the operator's steerable `~/.codex/config.toml` is
   not loaded; auth still resolves via `CODEX_HOME`. Because this discards the
@@ -77,8 +77,11 @@ enforce):
   worktree are not loaded (same vulnerability class as the
   [instruction policy gate](security.md#review-policy)).
 
-The engine runs with its working directory set to the PR worktree (no `-C`
-flag; the wrapper is launched with `cwd` at the worktree root):
+The wrapper starts in the PR worktree. The example below shows the
+read-only mode. In [disposable mode](../../skills/tick/README.md#reviewer-access),
+`review_workspace.prepare` supplies `-C <project>`, a named permissions
+profile and a temporary directory in the project. It disables web search,
+subagents and approval requests. The wrapper retains the same report paths.
 
 ```bash
 # `python` is the tick's own `sys.executable`, inherited rather than
@@ -111,8 +114,8 @@ against a base that moved underneath it.
 **The prompt deliberately does not pin a reading list.** Codex auto-loads the
 worktree's `AGENTS.md` as its project doc — that file carries the binding
 review obligations (review the full change scope against adjacent contracts;
-report the complete set of blocker/major findings) — and the read-only sandbox
-leaves every repo file readable, so the reviewer decides for itself which
+report the complete set of blocker/major findings) — and the project
+contains the submitted files, so the reviewer decides for itself which
 additional standards docs (the target's review checklists and relevant
 architecture sections) to consult, with the same independence as a manually invoked
 codex review. Verified empirically on
@@ -143,7 +146,7 @@ the pre-retarget comment must not suppress the fresh round's post — the posted
 comment is what the next fixer dispatch reads as its findings handoff.
 
 The reviewer gets:
-- Read-only sandbox (`-s read-only`) for commands without escalation
+- A command sandbox selected by the [reviewer policy](../../skills/tick/README.md#reviewer-access)
 - The committed diff, self-scoped against the pinned base SHA
 - Fresh PR and governing issue bodies plus complete eligible discussion,
   fetched by the trusted tick. The prompt points to ignored worktree files under
@@ -402,7 +405,7 @@ The implementer needs no envelope, and the reviewer needs no path at all. The
 implementer also writes `.pr-body.md` after its final commit, so its body describes
 the candidate — but the harvest uses that file to *open* a PR that does
 not exist yet, so there is no live body to clobber and no undo to be missing. The
-reviewer runs read-only and pushes nothing.
+reviewer submits only a verdict and pushes nothing.
 
 ## Skill structure
 

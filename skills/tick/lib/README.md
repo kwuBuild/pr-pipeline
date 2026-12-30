@@ -31,8 +31,10 @@ reviewer argv contract was verified on — ``0.142.5`` for bare ``codex exec``
 with ``--ignore-rules``, ``-s read-only``, and ``--output-schema`` honored for
 the final message (the ``exec review`` subcommand ignores it and emits prose,
 which is why dispatch does not use it). Bump the floor only alongside
-re-verifying the emitted reviewer argv against the newer CLI. The read-only
-denial probe remains model-reported and explicitly unverified.
+re-verifying the emitted reviewer argv against the newer CLI. See
+[reviewer access](../README.md#reviewer-access) for the separate version
+requirement and command proof for the disposable project. The legacy
+model-reported denial probe remains explicitly unverified.
 
 ## CLI
 

@@ -1021,13 +1021,9 @@ def test_operator_grep_lists_carry_the_unresolved_skill_event() -> None:
 
 
 def test_reviewer_prompt_keeps_its_no_credentials_label_boundary() -> None:
-    """The reviewer needs no label-ownership clause because it cannot mutate labels.
+    """Keep the prompt restriction alongside the scrubbed environment.
 
-    ``_dispatch_one_reviewer`` builds a scrubbed allowlist env with no GitHub
-    token and launches codex under ``-s read-only``, so the reviewer is
-    structurally incapable of editing labels. This pins the standing instruction
-    that carries that boundary into the prompt, so the engine-type asymmetry
-    stays deliberate rather than becoming an oversight.
+    The controller owns labels in every reviewer command profile.
     """
     text = (PROMPTS / "reviewer.txt").read_text()
     assert "do not attempt gh commands" in text
