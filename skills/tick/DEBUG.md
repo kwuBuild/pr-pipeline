@@ -542,8 +542,15 @@ checkout. A failure such as `bwrap: loopback: Failed RTM_NEWADDR: Operation not
 permitted` can occur **before** a command starts. An absent output file alone
 cannot distinguish this from a denied write. Check the system Bubblewrap
 package and ask the host administrator to check the kernel audit log for
-AppArmor namespace or capability denials. CI exercises its own Ubuntu runner.
-It cannot attest to a different host's policy.
+AppArmor namespace or capability denials. CI exercises its own Ubuntu and
+macOS runners. It cannot attest to a different host's policy.
+
+On macOS, use the same command in [disposable mode](README.md#reviewer-access).
+If it reports that `xcrun` failed, install Apple's tools with
+`xcode-select --install`. If a command reports `Operation not permitted`,
+the profile lacks a path that the selected Python or Git needs. Run
+`xcrun --find git` and check which Python preflight uses. Set
+`PR_PIPELINE_PYTHON` to try another supported interpreter.
 
 Keep host policy intact. For the loopback denial, see
 [automatic approval](README.md#automatic-approval-for-review-commands).

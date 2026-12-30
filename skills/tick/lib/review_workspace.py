@@ -6,12 +6,16 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import platform
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 
 import review_compare
 
+HOSTS = ("Linux", "Darwin")
 MIN_CODEX = (0, 180, 0)
 
 GUIDANCE = """You have a writable disposable project with the submitted Git history and no
@@ -52,13 +56,44 @@ def python_tools(scrub: Path) -> Path:
     return tools
 
 
-def permissions(context: Path, skills: dict[str, str], tools: Path, comparisons: Path) -> list[str]:
+def macos_git(scrub: Path, tools: Path, env: dict[str, str]) -> set[Path]:
+    """Put Apple's Git on the command path and return the reads it needs.
+
+    /usr/bin/git is a shim that looks up the developer directory and writes a
+    cache. Resolve it here so commands need neither. Homebrew Git would also
+    need grants for its separate libraries.
+    """
+    found = subprocess.run(["xcrun", "--find", "git"], env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+    git = Path(found).resolve(strict=True)
+    # Git finds its helpers relative to the path it was started from.
+    # A symlink in our directory would point it at the wrong prefix.
+    launcher = tools / "bin/git"
+    # Git tolerates missing user configuration but stops when a read is denied.
+    # Linux hides these paths. The macOS sandbox denies them, so supply empty ones.
+    # The scrub directory can hold files from an earlier run. The tools directory
+    # is new for each launch and already readable. Leave any other home alone:
+    # the project's tests can select their own.
+    home = tools / "git-home"
+    (home / ".config/git").mkdir(parents=True)
+    (home / ".gitconfig").touch()
+    launcher.write_text(
+        "#!/bin/bash\n"
+        f'[ "$HOME" != {shlex.quote(str(scrub))} ] || export HOME={shlex.quote(str(home))}\n'
+        f'exec {shlex.quote(str(git))} "$@"\n')
+    launcher.chmod(0o755)
+    prefix = git.parents[1]
+    return {git, prefix / "libexec/git-core", prefix / "share/git-core"}
+
+
+def permissions(context: Path, skills: dict[str, str], tools: Path, comparisons: Path,
+                reads: set[Path] = frozenset()) -> list[str]:
     """Permit local commands in the copy and reads of the supplied evidence and tools."""
-    paths = {context.resolve(), tools, Path(sys.base_prefix).resolve()}
+    paths = {context.resolve(), tools, Path(sys.base_prefix).resolve(), *reads}
     if sys.prefix != sys.base_prefix:
         paths.add(Path(sys.prefix).resolve() / "lib")
     for skill in skills.values():
-        paths.add(Path(skill).parent.parent)  # scrubbed catalog of links
+        paths.add(Path(skill).parent.parent.resolve())  # scrubbed catalog of links
         paths.add(Path(skill).parent.resolve())
     # The npm launcher starts a native executable within its own package.
     # A standalone binary needs no directory grant.
@@ -68,7 +103,7 @@ def permissions(context: Path, skills: dict[str, str], tools: Path, comparisons:
         paths.add(launcher.parents[1] if npm else launcher)
         if npm:
             # Local npm installs can place the binary package beside the launcher.
-            for name in ("codex-linux-x64", "codex-linux-arm64"):
+            for name in ("codex-linux-x64", "codex-linux-arm64", "codex-darwin-x64", "codex-darwin-arm64"):
                 peer = launcher.parents[2] / name
                 if peer.is_dir():
                     paths.add(peer.resolve())
@@ -104,9 +139,12 @@ class Workspace:
 def prepare(
     source: Path, base: str, head: str, context: Path, skills: dict[str, str], env: dict[str, str],
 ) -> Workspace:
-    scrub = Path(env["HOME"])
+    # The macOS sandbox matches physical paths. /var and /tmp are links there.
+    scrub = Path(env["HOME"]).resolve()
+    env["HOME"] = str(scrub)
     project = review_compare.copy_project(source, scrub, base, head)
     tools = python_tools(scrub)
+    reads = macos_git(scrub, tools, env) if platform.system() == "Darwin" else set()
     env["PATH"] = str(tools / "bin") + os.pathsep + env["PATH"]
     tmp = Path(tempfile.mkdtemp(prefix=".review-tmp-", dir=project))
     # Test runners can discover configuration in parent directories.
@@ -118,10 +156,10 @@ def prepare(
     (tools / "pins.json").write_text(json.dumps({
         "base": base, "head": head, "project": str(project), "tmp": str(comparisons),
     }))
-    return Workspace(project, tmp, permissions(context, skills, tools, comparisons))
+    return Workspace(project, tmp, permissions(context, skills, tools, comparisons, reads))
 
 
 if __name__ == "__main__":
     # preflight.sh already validated the three numeric components.
     version = tuple(int(part) for part in sys.argv[1].split("."))
-    print("disposable" if version >= MIN_CODEX else "read-only")
+    print("disposable" if platform.system() in HOSTS and version >= MIN_CODEX else "read-only")

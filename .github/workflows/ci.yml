@@ -130,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-22.04, ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -140,16 +140,20 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Install Linux sandbox and Codex
+      # macOS supplies its own sandbox.
+      - name: Install Linux sandbox
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
+      - name: Install Codex
+        run: |
           npm install --prefix "$RUNNER_TEMP/reviewer" @openai/codex@0.180.0
           echo "$RUNNER_TEMP/reviewer/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Exercise disposable reviewer sandbox without model credentials
         shell: bash
         run: |
-          # Require success on 22.04. Only accept the known 24.04 failure
+          # Require success on 22.04 and macOS. Only accept the known 24.04 failure
           # when an independent Bubblewrap invocation reproduces it.
           if bash skills/tick/preflight.sh --sandbox-only 2>&1 | tee "$RUNNER_TEMP/probe.log"; then
             grep -F 'PASS(sandbox): disposable project' "$RUNNER_TEMP/probe.log"

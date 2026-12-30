@@ -227,16 +227,19 @@ def test_ci_proves_both_ends_of_the_range_the_resolver_will_pick() -> None:
     assert "3.11" in tested, "CI no longer tests the floor the code requires"
 
 
-def test_ci_runs_real_linux_reviewer_sandbox_without_model_calls() -> None:
+def test_ci_runs_real_reviewer_sandboxes_without_model_calls() -> None:
     workflow = CI_YML.read_text()
     job = re.search(r"^  reviewer-sandbox:\n((?:    .*\n|\n)+)", workflow, re.M)
     assert job is not None
     steps = job.group(1)
-    assert "ubuntu-22.04" in steps and "ubuntu-24.04" in steps
+    assert "os: [ubuntu-22.04, ubuntu-24.04, macos-latest]" in steps
+    # Only one Ubuntu image may report a diagnosed host restriction. macOS must pass.
+    assert 'test "${{ matrix.os }}" = ubuntu-24.04' in steps
+    assert "if: runner.os == 'Linux'" in steps
     assert "FAIL(sandbox)" in steps and "Failed RTM_NEWADDR" in steps
     assert "actions/setup-python" in steps
     assert "bubblewrap" in steps
-    assert "npm install" in steps and "@openai/codex@" in steps
+    assert "npm install" in steps and "@openai/codex@0.180.0" in steps
     assert "PASS(sandbox): disposable project" in steps
     assert "bash skills/tick/preflight.sh --sandbox-only" in steps
     assert "secrets." not in steps

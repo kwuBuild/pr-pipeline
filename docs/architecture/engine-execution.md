@@ -221,9 +221,11 @@ never saw.
 
 Run [preflight](../../skills/tick/SKILL.md#run-procedure) on the dispatch
 host as described in [reviewer access](../../skills/tick/README.md#reviewer-access).
-The Linux probe runs a real sandbox command before authenticated
-checks. CI runs that command on Ubuntu independently of the Python test
-matrix, which uses a stub Codex CLI. Ubuntu 22.04 requires successful
+On Linux, and on macOS in disposable mode, the probe runs a real sandbox
+command before authenticated checks. Preflight and launch share the host
+list and minimum version in `review_workspace`. CI runs that command on
+Ubuntu and macOS independently of the Python test matrix, which uses a
+stub Codex CLI. Ubuntu 22.04 and macOS require successful
 reads and a denied write. Ubuntu 24.04 also accepts a diagnosed loopback
 permission failure when a separate Bubblewrap command confirms the same
 host restriction. That outcome prints a warning and verifies detection

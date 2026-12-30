@@ -120,7 +120,12 @@ Commands can write in the disposable project and a separate temporary
 directory for comparisons. Other paths use the minimal filesystem profile
 and the read grants below.
 The discussion, installed skills, comparison helper and required runtime
-paths are readable. The profile disables command networking and escalation.
+paths are readable. On macOS these include Apple's Git and its helper and shared
+directories. Its launcher replaces the scrub `HOME` with an empty Git home in
+the read-only tools directory, which is new for each launch. Git configuration
+left in the scrub directory is neither used nor readable. Grants name
+physical paths because that sandbox does not follow aliases such as `/var`.
+The profile disables command networking and escalation.
 The Codex client still needs its login and network access to the provider.
 The controller never runs a reviewer-supplied test outside that session.
 

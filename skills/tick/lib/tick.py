@@ -12074,7 +12074,7 @@ def _dispatch_one_reviewer(
     auto_approval = os.environ.get("PR_PIPELINE_REVIEW_AUTO_APPROVAL") == "1"
     workspace_args = ["-s", "read-only"]
     workspace_mode = "automatic-approval" if auto_approval else "read-only"
-    if sys.platform == "linux" and reviewer_binary and not auto_approval:
+    if platform.system() in review_workspace.HOSTS and reviewer_binary and not auto_approval:
         try:
             version = _parse_codex_version(codex_version.probe(reviewer_binary, env=reviewer_env))
             if version >= review_workspace.MIN_CODEX:
