@@ -1187,11 +1187,25 @@ def _valid_push_head_ref(head_ref: str) -> bool:
     return True
 
 
-def _verification_prompt(unconfigured: bool, engine: str = "claude") -> str:
-    """Supply the engine's dispatch-bound completion obligation."""
-    if not unconfigured:
+def _verification_prompt(commands: Sequence[str], engine: str = "claude") -> str:
+    """Supply the engine's dispatch-bound completion obligation.
+
+    Args:
+        commands: The ``verify_tools`` entries this dispatch resolved, without their
+            ``Bash(...)`` wrapper. Empty means that none are configured.
+        engine: The writer engine. Claude receives the commands as grants. Codex
+            receives no grants, so its prompt lists the commands.
+    """
+    if commands:
         if engine == "codex":
-            return "Operator verification commands are configured. Run required checks under the Codex approval policy."
+            listed = "\n".join(f"- {command}" for command in commands)
+            return (
+                "Operator verification commands are configured for this repository. "
+                "A trailing ` *` or `:*` is not part of the command; it stands for any further arguments:\n"
+                f"{listed}\n"
+                "Run required checks under the Codex approval policy. "
+                "This list is not evidence of execution."
+            )
         return (
             "Operator verification grants are configured; "
             "grants are not evidence of execution."
@@ -13115,7 +13129,7 @@ def _dispatch_one_implementer(
     prompt = load_prompt_template("implementer", {
         "base_ref": base_ref, "base_sha": base_sha,
         "target_remote": TARGET_REMOTE,
-        "verification_context": _verification_prompt(verification_unconfigured, impl_engine),
+        "verification_context": _verification_prompt(config.verify_tools, impl_engine),
         "issue_number": issue_number,
         "issue_title": issue_title,
         "issue_body": issue_body,
@@ -14165,7 +14179,7 @@ def _dispatch_one_fixer(
             "No operator-defined verification grants. Set verification_waiver to "
             + pipeline.VERIFICATION_WAIVER + "; this waiver is not evidence that checks passed. "
             "Required checks remain mandatory; if unavailable use NEEDS_HUMAN_DECISION."
-            if verification_unconfigured else _verification_prompt(False, impl_engine) + " Required checks must pass."
+            if verification_unconfigured else _verification_prompt(config.verify_tools, impl_engine) + " Required checks must pass."
         ),
         "pr_number": pr_number,
         **context_values,

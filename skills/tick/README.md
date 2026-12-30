@@ -1668,8 +1668,9 @@ duplicate keys, `{}`, file paths and all other settings.
 This setting only turns off Claude's sandbox. Each Claude writer receives it
 once through `--settings`. Codex never receives it and keeps its own sandbox
 and approval reviewer. Other Claude settings can impose restrictions that
-Codex cannot enforce. `verify_tools` grants commands to Claude. The target's
-required verification still applies to both engines.
+Codex cannot enforce. `verify_tools` grants commands to Claude. For a Codex
+writer, the prompt lists the same commands, and nothing enforces them. The
+target's required verification still applies to both engines.
 
 Codex writers prepare local commits. The controller owns publication.
 The prompt cannot restrict the writer's ambient Git or GitHub credentials. Target branch protections backstop protected refs. The inherited

@@ -146,6 +146,52 @@ def test_dispatch_pins_grants_warning_and_completion_requirement(tmp_path, monke
 
 
 @pytest.mark.parametrize("stage", ["implement", "fix"])
+@pytest.mark.usefixtures("managed_fixer_target")
+@pytest.mark.usefixtures("ready_issue")
+def test_codex_prompt_names_the_commands_this_dispatch_resolved(tmp_path, monkeypatch, stage):
+    """Codex gets no grants, so the prompt is its only copy of the operator's commands."""
+    cfg = tmp_path / "operator.toml"
+    commands = ["sh ./check.sh --mode={fast}", "custom-check *", "legacy-check:*"]
+    cfg.write_text(f"[defaults]\nverify_tools = {json.dumps(commands)}\n")
+    monkeypatch.setenv("PR_PIPELINE_CONFIG", str(cfg))
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path / "worktrees"))
+    log = tick.TickLog.open(str(tmp_path / "log"))
+    original_write = pipeline.atomic_write
+
+    def write(path, data):
+        original_write(path, data)
+        if Path(path).name == "dispatch.json":
+            cfg.write_text('[defaults]\nverify_tools = ["changed-check"]\n')
+
+    monkeypatch.setattr(pipeline, "atomic_write", write)
+    with (
+        mock.patch.object(tick, "git", side_effect=fixer_git(tmp_path)),
+        mock.patch.object(tick, "gh_json", side_effect=lambda *args: (
+            {"defaultBranchRef": {"name": "main"}}
+            if args[:2] == ("repo", "view") else fixer_gh_json()(*args)
+        )),
+        mock.patch.object(tick, "gh_text", side_effect=lambda *args: {
+            "baseRefName": "main", "headRefOid": "a" * 40, "headRefName": "feature",
+        }[args[args.index("--json") + 1]]),
+        mock.patch.object(tick.subprocess, "Popen", return_value=mock.Mock(pid=12345)) as launch,
+        mock.patch.object(tick, "relabel"),
+    ):
+        if stage == "implement":
+            tick._dispatch_one_implementer(issue_number=7, issue_title="Work", impl_engine="codex", tick_log=log)
+        else:
+            tick._dispatch_one_fixer(pr_number=7, impl_engine="codex", tick_log=log)
+    launch.assert_called_once()
+    wt = tmp_path / "worktrees" / ("issue-7" if stage == "implement" else "pr-7")
+    prompt = (wt / "prompt.txt").read_text()
+    context = prompt.split("Verification configuration for this dispatch:\n", 1)[1]
+    for command in commands:
+        assert f"\n- {command}\n" in context
+    assert "` *` or `:*` is not part of the command" in context
+    assert "changed-check" not in prompt
+    assert "Bash(" not in context
+
+
+@pytest.mark.parametrize("stage", ["implement", "fix"])
 @pytest.mark.parametrize("waiver", [False, True])
 def test_empty_grant_success_requires_explicit_waiver(stage, waiver):
     if stage == "implement":

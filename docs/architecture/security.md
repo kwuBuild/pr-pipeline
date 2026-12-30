@@ -19,8 +19,10 @@ not name `pytest`, `ruff`, `npm`, or any other stack. A pipeline that hard-coded
 one repo's toolchain would be installable in exactly one repo.
 
 The operator declares verification commands as `verify_tools`, per target where
-they differ. Those entries are pre-approved tool grants, not instructions: the
-prompt still defers to the repo's guides for what to run and in what order.
+they differ. For a Claude writer, those entries are pre-approved tool grants.
+Codex receives no grants, so a Codex writer's prompt lists the entries instead.
+Neither form says which checks are required: the prompt still defers to the
+repo's guides for what to run and in what order.
 Under `dontAsk`, calls needing approval beyond the grants are denied; under the
 default `auto`, they reach the classifier. Approval is not guaranteed. The
 shipped floor is empty. Empty grants still dispatch, with a dispatch-log warning
