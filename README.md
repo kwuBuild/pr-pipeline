@@ -418,6 +418,11 @@ use: `definition-of-done`, `review-response-hygiene`,
 `automation-control-plane-review`, `durability-boundary-review`, and
 `loop-cadence-contract-review`.
 
+To teach agents how to check a rule specific to your project, link the
+relevant test or skill from your repository instructions. See
+[Project verification](skills/definition-of-done/references/project-verification.md)
+for an example that uses two independent sources of evidence.
+
 ## Documentation
 
 Use the [Documentation index](docs/index.md) to find current contracts,

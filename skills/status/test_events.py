@@ -1211,6 +1211,27 @@ def test_both_readers_check_quiescence_before_crediting_recovery(
     assert_summary_recovery(consumer, {"tick_state": recorded}, valid)
 
 
+@pytest.mark.parametrize("workers,omitted", [
+    pytest.param(0, ("queue", "quiescent"), id="quiet-stop-without-queue"),
+    pytest.param(1, ("in_flight",), id="worker-count-omitted"),
+])
+def test_both_readers_preserve_older_scheduler_evidence(consumer, workers, omitted):
+    """Omission from a valid record must not turn a recovery into an unknown."""
+    import pipeline
+
+    state = pipeline.derive_tick_state(
+        status="ok", in_flight_count=workers, has_actionable_queue=False,
+    )
+    decision = pipeline.compute_next_wake(
+        in_flight_count=workers, has_actionable_queue=False,
+        is_quiescent=state.quiescent == "true",
+        consecutive_quiescent_ticks=pipeline.LOOP_QUIESCENT_STOP_AFTER,
+    )
+    assert decision.stop == (workers == 0) and decision.next_wake_seconds > 0
+    recorded = {key: value for key, value in asdict(state).items() if key not in omitted}
+    assert_summary_recovery(consumer, {"tick_state": recorded, "cadence": asdict(decision)}, True)
+
+
 @pytest.mark.parametrize("workers,queued", [(1, False), (0, True)])
 def test_both_readers_check_stop_against_controller_retry(consumer, workers, queued):
     import pipeline

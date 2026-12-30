@@ -1,6 +1,6 @@
 ---
 name: loop-cadence-contract-review
-description: Use when a pr-pipeline change affects self-paced polling, tick cadence emission, quiescence stop behavior, CI/status polling, or any loop contract shared across helper logic, runtime stderr lines, and operator docs
+description: Use when a pr-pipeline change affects self-paced polling, tick cadence emission, quiescence stop behavior, CI/status polling, how status or events interpret scheduler records, or any loop contract shared across helper logic, runtime stderr lines, and operator docs
 ---
 
 # Loop Cadence Contract Review
@@ -79,6 +79,29 @@ Dispatched engines retain their prompt's tool and authority limits.
 - Run the documented loop path and the one-shot path. Do both honor the same
   cadence numbers and stop conditions?
 - Force an empty CI rollup right after a push. Can the PR still promote or sleep?
+
+### Retained scheduler records
+
+For changes to scheduler records or their readers, start with the
+[snapshot contract](../status/SNAPSHOT.md) and the
+[shared record checks](../status/EVENTS.md#reader-health-version-1).
+The scheduler owns the decision. A reader must preserve a valid completion
+as evidence of recovery and reject a contradictory one.
+
+1. Generate a valid state and decision with `pipeline.derive_tick_state`
+   and `pipeline.compute_next_wake`. If these functions change, first
+   check the decision against the documented stop rules.
+2. Compare a quiet stop with a record that says work is queued during
+   that stop. Only the first can establish a successful recovery.
+   Check supported older records too. Omitting an observation can leave
+   a valid stop possible. An explicit `"unknown"` requires a retry.
+3. Exercise both `dispatch-scope --json` and `events.sh --json` with
+   the same history. Check the last successful completion in the snapshot
+   and the health and coverage reported by both readers.
+
+For this repository, use the focused command in `AGENTS.md` to run the
+[reader cases](../status/test_events.py). Other projects own their own
+verification commands.
 
 ## Review Questions
 
