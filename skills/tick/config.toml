@@ -229,7 +229,7 @@ fix_model = ""
 # boundary uses the destination default. Codex accepts low/medium/high/xhigh
 # through model_reasoning_effort; max is rejected. Codex writers require auto.
 # Leave engine_settings blank or use the inline '{"sandbox":{"enabled":false}}' above.
-# verify_tools grants apply to Claude. Codex uses
+# verify_tools grants apply to Claude. A Codex writer's prompt lists them. Codex uses
 # --approve-for-me (workspace-write plus automatic approval review). See the
 # README's "Optional Codex write stages" before adoption.
 impl_effort = ""

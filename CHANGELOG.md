@@ -30,6 +30,11 @@ Before 1.0.0, a minor version can contain breaking changes.
   proceeds without them. On request, an interactive agent
   [turns the ones you select into `ai:proposed` issues](docs/reference/reviewer-report-contract.md#follow-up-triage).
 
+### Changed
+
+- A Codex implementer's or fixer's prompt now lists the target's configured
+  `verify_tools` commands. It said only that commands were configured.
+
 ### Removed
 
 - Only the controller can publish implementer and fixer commits. A writer
