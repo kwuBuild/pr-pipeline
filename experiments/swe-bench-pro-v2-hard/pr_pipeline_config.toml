@@ -1,0 +1,24 @@
+# Workflow C settings for pr-pipeline, for use inside a benchmark sandbox only.
+# validation/pipeline_trial.py loads this file. "bench/task" is its mock GitHub repository.
+[operator]
+login = "bench-operator"
+
+[defaults]
+base_ref = "main"
+permission_mode = "auto"        # required for Codex writers
+max_in_flight = 1
+max_iterations = 5              # shipped default; the task time limit is the real one
+impl_engine = "codex"
+impl_model = "gpt-6-astra"
+impl_effort = "high"
+review_model = "gpt-6-astra"
+review_effort = "high"
+# Each engine keeps the shipped limit of 60 minutes. The Harbor agent limits the whole task.
+
+[repos."bench/task"]
+# Test commands of the benchmark's languages. They only feed the prompts here:
+# Codex writers run without a command filter inside the sandbox.
+verify_tools = ["pytest *", "python -m pytest *", "go test *", "npm test *", "yarn test *", "npx *"]
+loop_short_poll_seconds = 60    # the minimum; the shipped default would waste benchmark time
+loop_max_poll_seconds = 60
+mission_control = false          # the status page is a background process that nobody opens here
