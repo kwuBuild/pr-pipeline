@@ -9,6 +9,40 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("case,seen", [
+    ("completed", 1), ("failed", 0), ("summary", None), ("bad_id", None), ("missing", 0),
+    ("truncated", 1), ("unfinished", None),
+])
+def test_delegation_evidence_counts_only_confirmed_children(tmp_path, case, seen):
+    from reviewer_observability import load_observation, observe_event_stream
+
+    # Codex emits a start/completion pair for the tool and a separate activity summary.
+    spawn = {"id": "item_0", "type": "collab_tool_call", "tool": "spawn_agent",
+             "receiver_thread_ids": [False if case == "bad_id" else "private-id"],
+             "status": "failed" if case == "failed" else "completed", "prompt": "private text"}
+    records = []
+    if case not in ("missing", "summary"):
+        records.append({"type": "item.started", "item": dict(spawn, status="in_progress")})
+        if case != "unfinished":
+            records.extend([{"type": "item.completed", "item": spawn}] * 2)
+    if case in ("completed", "summary"):
+        records.append({"type": "item.completed", "item": {"type": "sub_agent_activity", "kind": "completed"}})
+    records.append({"type": "turn.completed", "usage": {
+        "input_tokens": 40, "cached_input_tokens": 0, "output_tokens": 2,
+    }})
+    raw = b"\n".join(json.dumps(row).encode() for row in records)
+    if case == "truncated":
+        raw += b'\n{"broken"'
+    obs = observe_event_stream(BytesIO(raw), delegation_allowed=True)
+    assert obs["observed_subagents"] == seen and obs["subagent_usage"] == "unknown"
+    assert obs["usage"]["status"] == "partial" and obs["usage"]["input_tokens"] == 40
+    path = tmp_path / "observation"
+    path.write_text(json.dumps(obs))
+    assert "private" not in path.read_text() and load_observation(path) == obs
+    path.write_text(json.dumps(dict(obs, observed_subagents=True)))
+    assert load_observation(path)["status"] == "unavailable"
+
+
 def test_successful_repo_skill_reference_is_observed() -> None:
     """A completed command reference records only its normalized identity."""
     try:

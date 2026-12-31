@@ -603,6 +603,15 @@ and then fails its archive move leaves the next tick with nothing to resume.
 
 ## Iteration counter
 
+For [first AI review eligibility](../../skills/tick/README.md#first-ai-review),
+`pipeline.has_prior_ai_review` checks trusted review, reviewer escalation
+and fixer headers. It also checks the reason in a trusted limit notice.
+Only review harvest can report that a review requested changes.
+Dispatch also checks [local launch evidence](data-flow.md#reviewer-dispatch-marker-lifecycle).
+Approved human requests can consume the fix budget without starting an AI
+review. An interrupted or escalated reviewer can consume first-review
+eligibility without publishing a round.
+
 The controller limits paid rounds with `max_iterations` (default 5).
 `pipeline.count_review_rounds` deduplicates trusted review tokens and
 distinct approved input sources. It also accounts for legacy markers and

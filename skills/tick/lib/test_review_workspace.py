@@ -14,6 +14,7 @@ import pytest
 
 from test_fixer_context import context_repo, issue_ref, write_context  # noqa: F401
 from test_launch_discussion import run_launch
+from test_review_reports import report  # noqa: F401
 from test_smoke_loop import loop_repo  # noqa: F401
 
 
@@ -45,6 +46,385 @@ def candidate(context_repo):
     ))
     (binary / "codex").write_text(f"#!{sys.executable}\n" + REVIEWER)
     return repo, env, base
+
+
+@pytest.fixture
+def opted_in(candidate):
+    repo, env, _ = candidate
+    (repo / "reports.json").write_text("[]")
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as out:
+        out.write('review_model="gpt-6.3-astra"\nreview_effort="medium"\nfirst_review="ultra_with_subagents"\n')
+    return repo, env, repo / ".claude/worktrees/pr-7"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@pytest.mark.parametrize("case,reason", [
+    ("human", "first_ai_review"), ("marked_human", "first_ai_review"), ("previous", "trusted_review"),
+    ("missing_review", "trusted_review"),
+    ("override", "explicit_effort"), ("model", "unsupported_model"),
+    ("auto", "automatic-approval"), ("older", "read-only"), ("off", "standard"),
+])
+def test_first_review_selection(opted_in, case, reason):
+    import pipeline
+    from test_smoke_loop import tick_entries
+
+    repo, env, control = opted_in
+    args = ["pr:7"]
+    if case in ("human", "marked_human", "missing_review"):
+        history = []
+        if case == "missing_review":
+            history.append(pipeline.render_fix_comment(
+                action="recheck", label="ai:revised", sentinel=None,
+                changed_round="b" * 64, review_sha256=pipeline.review_reports.digest(env["LOOP_TEST_REVIEW_BODY"]),
+            ))
+        request = "Please correct the result."
+        if case == "marked_human":
+            request = pipeline.REVIEW_MARKER + "\n" + request
+        fix = pipeline.render_fix_comment(
+            action="recheck", label="ai:revised", sentinel=None,
+            no_change_round="a" * 64, review_sha256=pipeline.review_reports.digest(request),
+            approved_input_sha256=pipeline.approved_input_identity({"id": str(len(history))}),
+        )
+        (repo / "label").write_text("ai:revised")
+        (repo / "reports.json").write_text(json.dumps([*history, request, fix]))
+    elif case == "previous":
+        (repo / "reports.json").write_text(json.dumps([env["LOOP_TEST_REVIEW_BODY"]]))
+    elif case == "override":
+        args += ["--review-effort", "low"]
+    elif case == "model":
+        args += ["--review-model", "gpt-5.5"]
+    elif case == "auto":
+        env["PR_PIPELINE_REVIEW_AUTO_APPROVAL"] = "1"
+    elif case == "older":
+        binary = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+        binary.write_text(binary.read_text().replace("0.180.0", "0.177.4"))
+    elif case == "off":
+        config = Path(env["PR_PIPELINE_CONFIG"])
+        config.write_text('[defaults]\nfirst_review="ultra_with_subagents"\n' +
+                          config.read_text().replace("ultra_with_subagents", "standard"))
+        (repo / "reports.json").write_text(json.dumps(["Use --subagents and ultra."]))
+
+    run_launch(repo, env, args)
+    argv = await_result(control)["argv"]
+    enhanced = case in ("human", "marked_human")
+    effort = "ultra" if enhanced else ("low" if case == "override" else "medium")
+    assert f'model_reasoning_effort="{effort}"' in argv
+    assert ("--subagents" in argv) == enhanced
+    if not enhanced and "-C" in argv:
+        assert "--no-subagents" in argv
+    launch, = [e["details"] for e in tick_entries(repo) if e["action"] == "launch"]
+    assert launch["effort"] == effort and launch["review_reason"] == reason
+    assert launch["delegation_allowed"] is enhanced
+    if enhanced:
+        assert "Please correct the result." in Path(await_result(control)["context"]).read_text()
+    if case == "override":
+        run_launch(repo, env)
+        (repo / "label").write_text("ai:implemented")
+        run_launch(repo, env)
+        assert "--no-subagents" in await_result(control)["argv"]
+
+
+@pytest.mark.parametrize("case,prior", [
+    ("interrupted", True), ("engine_exit", True), ("torn", True), ("unbound", True),
+    ("unknown_failure", True), ("conflicting_result", True),
+    ("missing_binary", False), ("other_pr", False), ("fixer", False),
+])
+def test_archived_review_start_evidence(tmp_path, monkeypatch, case, prior):
+    import tick
+    import pipeline
+    from test_pipeline import envelope, fix_marker, marker
+
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    number = 70 if case == "other_pr" else 7
+    stage = "fix" if case == "fixer" else "review"
+    dispatch = f"{stage}-{number}-123"
+    archive = tmp_path / ".harvest-evidence" / f"pr-{number}-{dispatch}-2"
+    archive.mkdir(parents=True)
+    record = tmp_path / ".review-starts/example+loop-pr-7"
+    make_marker = fix_marker if stage == "fix" else marker
+    data = make_marker(pr_number=number, dispatch_id=dispatch)
+    (archive / "dispatch.json").write_text(json.dumps(data))
+    if case in ("engine_exit", "unbound", "missing_binary", "unknown_failure", "conflicting_result"):
+        failure = envelope(
+            dispatch_id="another" if case == "unbound" else dispatch,
+            wrapper_pid=data["pid"], exit_status=1, result_valid=False,
+            error_class={"engine_exit": "EngineExitError", "unknown_failure": "Unknown"}.get(
+                case, "FileNotFoundError"),
+        )
+        (archive / "completion.json").write_text(json.dumps(failure))
+    if case == "conflicting_result":
+        (archive / "review.json").write_text("{}")
+    if case == "torn":
+        (archive / "completion.json").write_text("{")
+    choice = tick._review_choice("ultra_with_subagents", "gpt-6.3-astra", "disposable", [],
+                                 pipeline.DiscussionPolicy("test-owner"), record, 7)
+    assert choice == ("prior_or_uncertain_launch" if prior else "first_ai_review")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@pytest.mark.parametrize("legacy", [False, True])
+def test_upgrade_preserves_prior_review_after_head_drift(opted_in, legacy):
+    from test_smoke_loop import tick_entries
+
+    repo, env, control = opted_in
+    run_launch(repo, env, ["pr:7", "--review-effort", "medium"])
+    assert "--no-subagents" in await_result(control)["argv"]
+    # Older wrappers wrote the same dispatch and completion without a start record.
+    (control.parent / ".review-starts/example+loop-pr-7").unlink()
+    if legacy:
+        # A still-running unversioned reviewer has no protocol 2 archive gate.
+        for name in ("dispatch.json", "completion.json", "review.json"):
+            path = control / name
+            data = json.loads(path.read_text())
+            for key in ("report_protocol_version", "result_captured", "validation_reason"):
+                data.pop(key, None)
+            path.write_text(json.dumps(data))
+    git(repo, env, "commit", "--allow-empty", "-qm", "Advance before harvest")
+    env["LOOP_TEST_SHA"] = git(repo, env, "rev-parse", "HEAD")
+
+    run_launch(repo, env)
+    argv = await_result(control)["argv"]
+    if not legacy:
+        assert list((control.parent / ".harvest-evidence").glob("pr-7-*/review.json"))
+    assert not (repo / "posted-comment.md").exists()
+    assert 'model_reasoning_effort="medium"' in argv and "--no-subagents" in argv
+    launches = [e["details"] for e in tick_entries(repo) if e["action"] == "launch"]
+    assert launches[-1]["review_reason"] == "prior_or_uncertain_launch"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+def test_final_refusal_preserves_first_review(opted_in):
+    from test_pr_pickup import during_setup
+    from test_smoke_loop import tick_entries
+
+    repo, env, control = opted_in
+    during_setup(env, repo / "label", "ai:implemented\nai:planned")
+    run_launch(repo, env)
+    assert any(e["action"] == "launch_refused" for e in tick_entries(repo))
+    assert not control.exists() and not (control.parent / ".review-starts").exists()
+    (repo / "label").write_text("ai:implemented")
+    run_launch(repo, env)
+    assert "--subagents" in await_result(control)["argv"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@pytest.mark.parametrize("stop", ["timeout", "closed"])
+def test_first_review_cancellation_stops_children_and_preserves_start(opted_in, stop):
+    import process_control
+
+    repo, env, control = opted_in
+    binary = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+    original = binary.read_text()
+    binary.write_text(original.replace("out.write_text(json.dumps({", """
+import signal, subprocess, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+def reap(*_):
+    child.wait(timeout=4)
+    raise SystemExit(1)
+signal.signal(signal.SIGTERM, reap)
+(out.parent / "pids").write_text(f"{os.getpid()} {child.pid}")
+time.sleep(120)
+out.write_text(json.dumps({"""))
+    run_launch(repo, env)
+    for _ in range(300):
+        if (control / "pids").is_file():
+            break
+        time.sleep(0.05)
+    lead, child = map(int, (control / "pids").read_text().split())
+    path = control / "dispatch.json"
+    marker = json.loads(path.read_text())
+    assert os.getpgid(lead) == os.getpgid(child) == marker["pgid"] == marker["pid"]
+    assert "--subagents" in json.loads((control / "proof.json").read_text())["argv"]
+    if stop == "timeout":
+        path.write_text(json.dumps(dict(marker, deadline=time.time() - 1)))
+    else:
+        (repo / "pr-state").write_text("CLOSED")
+    run_launch(repo, env)
+    assert not process_control.pgid_is_alive(marker["pgid"])
+    if stop == "timeout":
+        assert (repo / "label").read_text() == "ai:needs-human-decision"
+        # Timeout establishes the hold. A subsequent tick verifies death before cleanup.
+        run_launch(repo, env)
+    assert not control.exists() and not control.with_name("pr-7-scrub").exists()
+    assert not (repo / "posted-comment.md").exists() or (
+        "No changes requested." not in (repo / "posted-comment.md").read_text()
+    )
+    binary.write_text(original)
+    (repo / "pr-state").write_text("OPEN")
+    (repo / "label").write_text("ai:implemented")
+    run_launch(repo, env)
+    assert "--no-subagents" in await_result(control)["argv"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@pytest.mark.parametrize("verdict", ["needs_human_decision", "invalid", "changes_requested"])
+def test_first_review_uses_published_notice_after_local_history_loss(opted_in, verdict, report):
+    import pipeline
+    from test_smoke_loop import tick_entries
+
+    repo, env, control = opted_in
+    binary = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+    if verdict == "changes_requested":
+        with Path(env["PR_PIPELINE_CONFIG"]).open("a") as out:
+            out.write("max_iterations=1\n")
+        # Return a valid blocking report so harvest also publishes a limit notice.
+        setup, _, _ = binary.read_text().partition("out.write_text(")
+        binary.write_text(setup + f"out.write_text({json.dumps(report)!r})\n")
+    else:
+        binary.write_text(binary.read_text().replace("ready_for_human", verdict))
+    run_launch(repo, env)
+    first = await_result(control)["argv"]
+    assert "--subagents" in first and 'model_reasoning_effort="ultra"' in first
+    run_launch(repo, env)
+    posted = (repo / "posted-comment.md").read_text()
+    if verdict == "changes_requested":
+        assert (repo / "label").read_text() == "ai:max-iterations"
+        assert posted.startswith(pipeline.ITERATION_LIMIT_MARKER + "\n")
+        assert "The review requested changes." in posted
+    else:
+        assert (repo / "label").read_text() == "ai:needs-human-decision"
+        assert posted.startswith(pipeline.ESCALATION_MARKER + "\n")
+        assert ("Unknown review outcome." if verdict == "invalid" else "`needs_human_decision`") in posted
+
+    # A different checkout sees only the controller's published comment.
+    for name in (".review-starts", ".harvest-evidence"):
+        control.with_name(name).rename(repo / name)
+    (repo / "reports.json").write_text(json.dumps([posted]))
+    (repo / "label").write_text("ai:implemented")
+    run_launch(repo, env)
+    argv = await_result(control)["argv"]
+    assert "--no-subagents" in argv and "--subagents" not in argv
+    assert 'model_reasoning_effort="medium"' in argv
+    assert [e["details"]["review_reason"] for e in tick_entries(repo) if e["action"] == "launch"] == [
+        "first_ai_review", "trusted_review",
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@pytest.mark.parametrize("transition", ["hold", "closed", "released", "failed_under_hold"])
+def test_terminal_review_keeps_delegation_evidence(opted_in, transition):
+    from test_smoke_loop import tick_entries
+
+    repo, env, control = opted_in
+    if transition == "failed_under_hold":
+        codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+        with codex.open("a") as out:
+            out.write("\nsys.exit(1)\n")
+    run_launch(repo, env)
+    await_result(control)
+    dispatch_id = json.loads((control / "dispatch.json").read_text())["dispatch_id"]
+    if transition == "closed":
+        (repo / "pr-state").write_text("CLOSED")
+    elif transition == "released":
+        (repo / "label").write_text("ai:ready-for-human")
+    else:
+        (repo / "label").write_text("ai:needs-human-decision")
+    label = (repo / "label").read_text()
+    run_launch(repo, env)
+    assert (repo / "label").read_text() == label
+    assert not control.exists()
+    archive = control.parent / ".harvest-evidence" / f"pr-7-{dispatch_id}"
+    observation = json.loads((archive / "scratch/review-observation.json").read_text())
+    assert observation["observed_subagents"] == 1
+    assert (repo / "posted-comment.md").exists() == (transition == "hold")
+
+    events = review_events(repo, env)
+    assert not any(e["event"] == "review_handoff" for e in events)
+    assert any(e["event"] == "held_result_published" for e in events) == (transition == "hold")
+    launch, = [e for e in events if e["event"] == "launch"]
+    assert launch["details"]["delegation_allowed"] is True
+    result, = [e for e in events if e["event"] == "result"]
+    assert launch["dispatch_id"] == result["dispatch_id"] == dispatch_id
+    details = result["details"]
+    assert details["observed_subagents"] == 1 and details["subagent_usage"] == "unknown"
+    assert details["usage_status"] == "partial"
+    assert (details["input_tokens"], details["cached_input_tokens"], details["output_tokens"]) == (40, 0, 3)
+    logs = tick_entries(repo)
+    logged, = [e for e in logs if e["action"] == "reviewer_skill_observation"]
+    assert logged["dispatch_id"] == dispatch_id and logged["details"] == observation
+    assert "private child" not in json.dumps([logs, events])
+
+
+@pytest.mark.parametrize("case", ["legacy", "malformed_observation", "wrong_dispatch", "no_completion"])
+def test_review_archive_retry_requires_bound_completion(context_repo, case):
+    import tick
+    from test_pipeline import envelope, marker
+
+    repo, env = context_repo
+    root = repo / ".claude/worktrees"
+    work = root / "pr-7"
+    work.mkdir(parents=True)
+    dispatch = marker(pr_number=7)
+    (work / "dispatch.json").write_text(json.dumps(dispatch))
+    if case != "no_completion":
+        completion = envelope(wrapper_pid=dispatch["pid"])
+        if case == "wrong_dispatch":
+            completion["dispatch_id"] = "another"
+        (work / "completion.json").write_text(json.dumps(completion))
+    observation = tick.reviewer_observability.observe_event_lines([json.dumps({
+        "type": "turn.completed", "usage": {"input_tokens": 9, "cached_input_tokens": 0, "output_tokens": 1},
+    }).encode()])
+    if case == "malformed_observation":
+        observation["prompt"] = "private child"
+    (work / "review-observation.json").write_text(json.dumps(observation))
+
+    # Lose the prepared directory just before rename, then retry in a fresh tick.
+    archive = root / ".harvest-evidence/pr-7-retry"
+    for retry in (False, True):
+        if retry:
+            archive.mkdir(parents=True)
+        log = tick.TickLog.open(str(root / ".tick-log"))
+        moved = tick._finalize_harvest_archive(
+            str(work), str(archive), number=7, stage="review", phase="harvest",
+            dispatch_id=dispatch["dispatch_id"], tick_log=log,
+        )
+        assert moved is retry and work.exists() is not retry
+        assert "private child" not in Path(log.path).read_text()
+        results = [e for e in review_events(repo, env) if e["event"] == "result"]
+        if case in ("wrong_dispatch", "no_completion"):
+            assert not results
+        else:
+            result, = results
+            assert result["dispatch_id"] == dispatch["dispatch_id"]
+            assert result["details"]["input_tokens"] == (9 if case == "legacy" else None)
+
+
+@NATIVE
+@pytest.mark.parametrize("host", HOSTS)
+def test_first_review_only_across_harvest_and_restart(opted_in, host, tmp_path):
+    repo, env, control = opted_in
+    if host == "macos":
+        simulate_macos(env, tmp_path)
+    run_launch(repo, env)
+    first = await_result(control)["argv"]
+    assert "--subagents" in first and "--no-subagents" not in first
+    assert 'model_reasoning_effort="ultra"' in first
+    assert first[first.index("--model") + 1] == "gpt-6.3-astra"
+    assert 'approval_policy="never"' in first and "permissions.review.network.enabled=false" in first
+    assert "--ignore-user-config" in first and "--ignore-rules" in first
+    prompt = first[first.index("-o") - 1]
+    assert "lead reviewer" in prompt and 'fork_turns="none"' in prompt
+    assert "--ephemeral" in first and "agents.max_depth=1" in first
+    run_launch(repo, env)
+    assert (repo / "label").read_text() == "ai:ready-for-human"
+    assert not control.exists() and not control.with_name("pr-7-scrub").exists()
+    from test_smoke_loop import tick_entries
+    logs = tick_entries(repo)
+    observed, = [e["details"] for e in logs if e["action"] == "reviewer_skill_observation"]
+    assert observed["observed_subagents"] == 1 and observed["usage"]["status"] == "partial"
+    assert "private child" not in json.dumps(logs)
+    posted = (repo / "posted-comment.md").read_text()
+    assert "No changes requested." in posted and "private child" not in posted
+
+    # No published history available to the next tick. Change the PR and requeue it.
+    git(repo, env, "commit", "--allow-empty", "-qm", "Revise")
+    env["LOOP_TEST_SHA"] = git(repo, env, "rev-parse", "HEAD")
+    (repo / "label").write_text("ai:revised")
+    (repo / "reports.json").write_text("[]")
+    run_launch(repo, env)
+    second = await_result(control)["argv"]
+    assert "--no-subagents" in second and "--subagents" not in second
+    assert 'model_reasoning_effort="medium"' in second
 
 
 @NATIVE
@@ -302,6 +682,44 @@ else:
     assert "PREFLIGHT OK" not in result.stdout
 
 
+@NATIVE
+@pytest.mark.parametrize("host", HOSTS)
+@pytest.mark.parametrize("case", ["supported", "unsupported", "missing-command", "local"])
+def test_first_review_preflight_checks_the_selected_route(opted_in, case, host, tmp_path):
+    repo, env, _ = opted_in
+    if host == "macos":
+        simulate_macos(env, tmp_path)
+    if case in ("unsupported", "local"):
+        config = Path(env["PR_PIPELINE_CONFIG"])
+        config.write_text(config.read_text().replace("gpt-6.3-astra", "gpt-5.5"))
+    binary = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+    record = repo / "preflight.json"
+    binary.write_text(f"#!{sys.executable}\ncase = {case!r}\n" + PREFLIGHT.replace(
+        'assert args[0] == "exec"', f'Path({str(record)!r}).write_text(json.dumps(args))\nassert args[0] == "exec"'))
+    if case != "local":
+        auth = Path(env["HOME"]) / ".codex/auth.json"
+        auth.parent.mkdir()
+        auth.write_text("{}")
+    result = subprocess.run(
+        ["bash", str(Path(__file__).parents[1] / "preflight.sh"),
+         *(["--sandbox-only"] if case == "local" else [])],
+        cwd=repo, env=env, timeout=30, capture_output=True, text=True,
+    )
+    assert (result.returncode == 0) == (case != "missing-command"), result.stdout + result.stderr
+    if case in ("unsupported", "local"):
+        assert "WARN" in result.stdout and "standard review" in result.stdout
+        assert "gpt-5.5" in result.stdout
+    if case == "local":
+        assert not record.exists()
+        return
+    args = json.loads(record.read_text())
+    assert ("--subagents" in args) == (case != "unsupported")
+    assert ("--no-subagents" in args) == (case == "unsupported")
+    assert ('model_reasoning_effort="ultra"' in args) == (case != "unsupported")
+    assert "permissions.review.network.enabled=false" in args
+    assert 'approval_policy="never"' in args
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Simulated macOS selection")
 @pytest.mark.parametrize("version,auto,passes", [
     ("0.180.0", "0", True), ("0.177.4", "0", False), ("0.180.0", "1", False),
@@ -500,6 +918,14 @@ def test_disposable_checkout_preserves_shallow_history_boundaries(candidate, tmp
 # --- Helpers ---
 
 
+def review_events(repo, env):
+    reader = Path(__file__).parents[2] / "status/events.sh"
+    output = subprocess.check_output(
+        ["bash", str(reader), "--json", "pr:7"], cwd=repo, env=env, text=True, timeout=30,
+    )
+    return [json.loads(line) for line in output.splitlines()]
+
+
 def simulate_macos(env, root):
     """Select macOS in child processes. This says nothing about Seatbelt enforcement.
 
@@ -561,6 +987,14 @@ if "-C" in args:
 prompt = next(a for a in args if "Review PR #7" in a)
 context = Path(re.search(r"Read the complete launch context in `([^`]+)`", prompt).group(1))
 discussion = json.loads(context.read_text())
+if "--subagents" in args:
+    print(json.dumps({"type": "item.completed", "item": {"type": "collab_tool_call",
+        "tool": "spawn_agent", "status": "completed", "receiver_thread_ids": ["one"],
+        "prompt": "private child"}}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "sub_agent_activity", "kind": "completed"}}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "private child"}}))
+    print(json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": 40, "cached_input_tokens": 0, "output_tokens": 3}}))
 if Path.cwd() != out.parent:
     Path("answer").write_text("experiment\n")
 (out.parent / "proof.json").write_text(json.dumps({

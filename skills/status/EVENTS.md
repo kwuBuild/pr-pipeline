@@ -226,6 +226,20 @@ Reviewer launch model/effort are joined from a matching retained
 `model_resolved` record when absent on the launch record. Model resolution alone
 does not produce a launch event.
 
+For reviews, `launch.details` can include `workspace`, `delegation_allowed`
+and `review_reason`. The [first AI review policy](../tick/README.md#first-ai-review)
+sets `effort_source` to `first_review` for an enhanced start. A standard
+review retains its normal effort source. A launch describes the wrapper's
+command. It cannot confirm that Codex accepted the command or used a child.
+
+A review `result` can include `observed_subagents` and `subagent_usage`.
+See [per-attempt token usage](../tick/README.md#per-attempt-token-usage)
+for the count and coverage limits. Use the dispatch ID to match results
+to launches. A completed reviewer can report a result even if the PR is
+held, closed, merged or outside reviewer custody. A retry can repeat the
+observation under the same ID. It adds no launch. Only `review_handoff`
+confirms a review handoff.
+
 Review `rounds` is the accounted count **after the confirmed handoff**, from the
 same trusted comment history and approved-input reservations used for admission.
 A replayed publication does not add a round. A discarded stale review leaves the

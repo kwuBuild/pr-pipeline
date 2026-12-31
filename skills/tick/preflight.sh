@@ -87,8 +87,17 @@ if (( $# > 1 )) || [[ $# == 1 && "$1" != --sandbox-only ]]; then
 fi
 auto="${PR_PIPELINE_REVIEW_AUTO_APPROVAL:-0}"
 # The launch uses the same host list and minimum version.
-mode="$("$PY" "$SKILL_DIR/lib/review_workspace.py" "$installed_semver")"
-if [[ "$mode" == disposable && "$auto" != 1 ]]; then
+if [[ "$auto" == 1 ]]; then
+  mode=automatic-approval
+else
+  mode="$("$PY" "$SKILL_DIR/lib/review_workspace.py" "$installed_semver")"
+fi
+# Full disposable and automatic-approval probes resolve the same policy
+# when constructing their authenticated command.
+if [[ "$mode" == read-only || $# == 1 ]]; then
+  "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" --policy "$mode"
+fi
+if [[ "$mode" == disposable ]]; then
   if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" --disposable "$@" 2>&1; then
     echo "FAIL(sandbox): disposable reviewer could not verify command access. See DEBUG.md."
     exit 1

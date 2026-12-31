@@ -1698,6 +1698,31 @@ def test_events_suppresses_replayed_attempt_observations_across_ticks(consumer):
     assert [event["event"] for event in events] == ["result", "pr_handoff", "launch"]
 
 
+def test_events_separate_first_review_permission_from_observed_children(consumer):
+    repo, _ = consumer
+    choice = {"effort": "ultra", "effort_source": "first_review", "review_reason": "first_ai_review",
+              "delegation_allowed": True, "workspace": "disposable"}
+    append(repo, "tick-001.jsonl",
+           row("model_resolved", number=7, stage="review", details=choice),
+           row("launch", number=7, stage="review", details=choice),
+           row("reviewer_skill_observation", number=7, stage="review",
+               details={"usage": {"status": "partial"}, "observed_subagents": 1,
+                        "subagent_usage": "unknown", "prompt": "private"}),
+           row("reviewer_skill_observation", number=8, stage="review",
+               details={"usage": {"status": "unavailable"}, "observed_subagents": False,
+                        "subagent_usage": "private"}))
+    result = run_events(consumer, "--json")
+    assert result.returncode == 0 and "private" not in result.stdout
+    launch, observation, invalid = [json.loads(line) for line in result.stdout.splitlines()]
+    assert launch["event"] == "launch" and launch["details"] == dict(choice, model=None)
+    assert observation["event"] == "result" and observation["details"]["observed_subagents"] == 1
+    assert invalid["details"]["observed_subagents"] is None
+    text = run_events(consumer).stdout
+    for part in ("delegation allowed", "first_ai_review", "subagents observed 1",
+                 "usage partial", "subagent usage unknown", "subagents observed unknown"):
+        assert part in text
+
+
 def test_events_exposes_only_known_launch_setting_sources(consumer):
     repo, _ = consumer
     append(repo, "tick-001.jsonl", row("launch", number=7, stage="implement", engine="claude",

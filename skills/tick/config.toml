@@ -240,6 +240,10 @@ fix_effort = ""
 review_model = ""
 review_effort = ""
 
+# Optional first AI review per PR on supported disposable Codex reviewers.
+# "ultra_with_subagents" can spend additional quota. --review-effort wins.
+first_review = "standard"
+
 # --- Loop cadence ---
 #
 # Seconds, except the stop count. Each wake is at least 60 and never exactly

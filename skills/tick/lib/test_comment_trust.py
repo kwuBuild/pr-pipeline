@@ -581,6 +581,120 @@ def test_cli_edited_approved_comment_with_unknown_editor_keeps_hold(comment_cli)
     assert not list(root.rglob("dispatch.json"))
 
 
+@pytest.mark.parametrize("case,prior", [
+    ("deleted", True), ("other_author", True), ("edited_by_other", True),
+    ("human", False), ("approved", False), ("source_only", False), ("foreign_fix", False), ("quoted", False),
+])
+def test_first_review_checks_trusted_fixer_pins(case, prior):
+    request = {**comment("Correct the answer."), "id": "request"}
+    digest = pipeline.review_reports.digest(request["body"])
+    fix = pipeline.render_fix_comment(
+        action="recheck", label=pipeline.LABEL_REVISED, sentinel=None, no_change_round="a" * 64,
+        review_sha256="" if case == "quoted" else digest,
+        approved_input_sha256=pipeline.approved_input_identity(request) if case == "source_only" else "",
+        engine_report=f"<!-- pr-pipeline:fix-review {digest} -->" if case == "quoted" else "",
+    )
+    history = [comment(fix.replace("\n", "\r\n"), "outsider" if case == "foreign_fix" else "test-owner")]
+    if case in ("human", "approved", "other_author", "edited_by_other"):
+        if case != "human":
+            request["author"] = {"login": "outsider" if case == "other_author" else "alice"}
+        if case == "edited_by_other":
+            request.update(lastEditedAt="2026-10-11T12:00:00Z", editor={"login": "other"})
+        history.insert(0, request)
+    assert pipeline.has_prior_ai_review(
+        history, trusted_author="test-owner", approved_reviewers=["alice"],
+    ) is prior
+
+
+@pytest.mark.parametrize("case,prior", [
+    ("held", True), ("cap", True), ("transient", True), ("ambiguous", True),
+    ("setup", False), ("policy", False), ("fix", False), ("implement", False),
+    ("foreign", False), ("submitted", False), ("quoted", False),
+])
+def test_first_review_distinguishes_trusted_escalations_from_refusals(case, prior):
+    cap = pipeline.render_cap_escalation_comment(stage="review", failures=4)
+    body = cap
+    if case == "held":
+        body = pipeline.render_held_completion_comment(stage="review", outcome="ready_for_human")
+    elif case == "transient":
+        body = pipeline.render_transient_escalation_comment(
+            stage="review", outcome=pipeline.OUTCOME_TRANSIENT_EXHAUSTED, failure_class="quota",
+        )
+    elif case in ("ambiguous", "setup", "policy"):
+        outcome = {"ambiguous": pipeline.OUTCOME_AMBIGUOUS_MARKER,
+                   "setup": pipeline.OUTCOME_DISPATCH_SETUP_FAILED,
+                   "policy": pipeline.OUTCOME_REVIEW_POLICY_TOUCHED}[case]
+        body = pipeline.render_dispatch_escalation_comment(
+            stage="review", outcome=outcome, reason="dispatch marker unreadable",
+        )
+    elif case in ("fix", "implement"):
+        body = pipeline.render_cap_escalation_comment(stage=case, failures=4)
+    elif case == "quoted":
+        body = pipeline.ESCALATION_MARKER + "\n\nExample\n\n" + cap
+    entry = comment(body.replace("\n", "\r\n"), "alice" if case == "foreign" else "test-owner")
+    if case == "submitted":
+        entry["_input_source"] = "review"
+    assert pipeline.count_review_rounds([entry], trusted_author="test-owner") == 0
+    assert pipeline.has_prior_ai_review(
+        [entry], trusted_author="test-owner", approved_reviewers=["alice"],
+    ) is prior
+
+
+@pytest.mark.parametrize("case,prior", [
+    ("review", True), ("mixed", True), ("fix", False), ("foreign", False),
+    ("submitted", False), ("quoted", False), ("wrong_reason", False), ("bad_source", False),
+])
+def test_first_review_checks_limit_notices_without_adding_rounds(case, prior):
+    review = pipeline.render_iteration_limit_notice(stage="review", source="review-7", rounds=3, limit=2)
+    fix = pipeline.render_iteration_limit_notice(stage="fix", source="request", rounds=2, limit=2)
+    body = review
+    if case == "fix":
+        body = fix
+    elif case == "quoted":
+        body = "For example:\n\n" + review
+    elif case == "wrong_reason":
+        body = fix + "\n\n" + review
+    elif case == "bad_source":
+        body = review.replace("pr-pipeline:source ", "pr-pipeline:source invalid")
+    entry = comment(body.replace("\n", "\r\n"), "alice" if case == "foreign" else "test-owner")
+    if case == "submitted":
+        entry["_input_source"] = "review"
+    history = [entry]
+    if case == "mixed":
+        history = [comment(fix), entry, entry, comment("Please retry."), comment(fix)]
+    assert pipeline.count_review_rounds(history, trusted_author="test-owner") == 0
+    assert pipeline.has_prior_ai_review(
+        history, trusted_author="test-owner", approved_reviewers=["alice"],
+    ) is prior
+
+
+@pytest.mark.parametrize("case,prior", [
+    ("missing", True), ("human", False), ("marked_human", False), ("foreign", False),
+])
+def test_first_review_checks_fixer_cap_pins_without_adding_rounds(case, prior):
+    source = "Correct the answer."
+    if case in ("missing", "foreign"):
+        source = pipeline.render_review_comment(
+            verdict="changes_requested", base_sha="b", head_sha="h",
+            findings=[{"severity": "major", "file": "app.py:1", "summary": source}],
+        )
+    elif case == "marked_human":
+        source = pipeline.REVIEW_MARKER + "\n" + source
+    request = {**comment(source), "id": "request"}
+    history = [request] if case in ("human", "marked_human") else []
+    rounds = pipeline.count_review_rounds(history, trusted_author="test-owner")
+    cap = pipeline.decide_fix_harvest(
+        result_obj=None, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+        report_protocol_version=2, dispatch_id="fix-7", cap_failures=4,
+        review_sha256=pipeline.review_reports.digest(source),
+        approved_input_sha256=pipeline.approved_input_identity(request) if case == "marked_human" else "",
+    )["comment_body"]
+    assert cap.startswith(pipeline.ESCALATION_MARKER)
+    history.append(comment(cap, "alice" if case == "foreign" else "test-owner"))
+    assert pipeline.count_review_rounds(history, trusted_author="test-owner") == rounds
+    assert pipeline.has_prior_ai_review(history, trusted_author="test-owner") is prior
+
+
 def test_unmarked_approved_fix_counts_one_review_round():
     approved = "Please rename the helper."
     digest = hashlib.sha256(approved.encode()).hexdigest()

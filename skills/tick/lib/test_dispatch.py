@@ -143,6 +143,7 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
         "authoritative_in_flight": authoritative,
         "review_model": "",
         "review_effort": "",
+        "first_review": "standard",
         "trusted_author": "",
         "approved_reviewers": (),
         "max_in_flight": 3,

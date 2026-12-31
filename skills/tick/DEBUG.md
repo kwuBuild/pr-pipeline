@@ -686,11 +686,13 @@ checkout override; unset it to use the installed plugin again.
 | Startup failures | First two entries of the latest tick log (see above) |
 | OS-level spawn failures | `dmesg` for E2BIG, `ulimit -a` for arg limits |
 
-Reviewer JSONL stdout is drained through a bounded sanitizer. Raw events and
-candidate-controlled output are discarded; only normalized skill-file identities and
-parse counters can reach `review-observation.json` and the
-`reviewer_skill_observation` tick entry. This is successful command-reference evidence,
-not an explicit semantic invocation signal. Reviewer child stderr still goes to
+The wrapper discards raw reviewer events and candidate output. It keeps
+normalized skill-file identities, parse counters and [delegation and usage
+evidence](README.md#per-attempt-token-usage) in `review-observation.json`.
+Match the `reviewer_skill_observation` tick entry to its launch by dispatch ID,
+including [reviews archived without a handoff](../status/EVENTS.md#events-and-confirmation).
+The skill list identifies successful command references. It cannot confirm
+that a skill ran. Reviewer child stderr still goes to
 `DEVNULL`, so `stderr.log` contains only a bounded startup error class or fixed
 `EngineExitError`.
 Use `completion.json` for structured failure evidence. Implementer/fixer engine stderr
@@ -934,7 +936,7 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
   `git remote get-url --push --all <remote>` in that worktree, including its
   `includeIf`, worktree settings and engine `GIT_CONFIG_*` environment. Correct
   the configuration and rerun the tick; do not discard retained review evidence.
-- Configuration errors: a malformed `base_ref`, `permission_mode`,
+- Configuration errors: a malformed `first_review`, `base_ref`, `permission_mode`,
   `[operator] login`, `approved_reviewers`, `verify_tools`, `checklist_paths`, `[scan] repos`, engine
   route (`impl_engine`, `impl_model`, `fix_engine`, `fix_model`, `impl_effort`,
   `fix_effort`, `review_model`, `review_effort`, or the matching flag), or any deadline, stall, round,

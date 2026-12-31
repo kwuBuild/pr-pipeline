@@ -59,6 +59,8 @@ def run_engine(
     heartbeat_path: str | None = None,
     engine_cmd: list[str],
     marker_template: dict[str, object],
+    launch_record: Path | None = None,
+    delegation_allowed: bool = False,
 ) -> int:
     """Run an engine with atomic ownership and completion envelope.
 
@@ -71,6 +73,8 @@ def run_engine(
         heartbeat_path: Optional mtime-only output signal beside the result.
         engine_cmd: The engine command to execute (e.g. codex exec ...).
         marker_template: Marker fields to merge with process identity.
+        launch_record: Controller-owned repository and PR start record outside scratch.
+        delegation_allowed: Require an exclusive first start and report usage limits.
 
     Returns:
         The engine's exit code.
@@ -110,16 +114,17 @@ def run_engine(
 
         # The engine writes to -o <temp_result>, so patch the command's -o flag.
         cmd = _patch_output_flag(engine_cmd, temp_result)
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=(
-                subprocess.PIPE
-                if observation_path is not None or heartbeat_path is not None
-                else subprocess.DEVNULL
-            ),
-            stderr=subprocess.DEVNULL,
-        )
+        with pipeline.reserve_review_launch(launch_record, dispatch_id, delegation_allowed):
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=(
+                    subprocess.PIPE
+                    if observation_path is not None or heartbeat_path is not None
+                    else subprocess.DEVNULL
+                ),
+                stderr=subprocess.DEVNULL,
+            )
     except Exception as exc:
         if temp_result is not None:
             try:
@@ -162,7 +167,9 @@ def run_engine(
     signal.signal(signal.SIGTERM, _forward_sigterm)
     try:
         if observation_path is not None or heartbeat_path is not None:
-            observation = _observe_engine_stdout(proc, heartbeat_path=heartbeat_path)
+            observation = _observe_engine_stdout(
+                proc, heartbeat_path=heartbeat_path, delegation_allowed=delegation_allowed,
+            )
             if observation_path is not None:
                 _write_observation(observation_path, observation)
         proc.wait()
@@ -235,13 +242,14 @@ def _observe_engine_stdout(
     proc: subprocess.Popen[bytes],
     *,
     heartbeat_path: str | None = None,
+    delegation_allowed: bool = False,
 ) -> dict[str, object]:
     """Drain child stdout and return sanitized evidence without affecting custody."""
     if proc.stdout is None:
         return reviewer_observability.unavailable_observation()
     try:
         return reviewer_observability.observe_event_stream(
-            proc.stdout, heartbeat_path=heartbeat_path,
+            proc.stdout, heartbeat_path=heartbeat_path, delegation_allowed=delegation_allowed,
             skill_home=Path(os.environ["HOME"]) if os.environ.get("HOME") else None,
         )
     except Exception:
@@ -330,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Path for a sanitized reviewer skill observation",
     )
+    p_run.add_argument("--launch-record", type=Path)
+    p_run.add_argument("--delegation-allowed", action="store_true")
     p_run.add_argument("--heartbeat", default=None, help="Path for an mtime-only progress heartbeat")
     p_run.add_argument("--stall-seconds", type=int, default=pipeline.ENGINE_STALL_SECONDS)
     p_run.add_argument("--stall-startup-grace-seconds", type=int,
@@ -386,6 +396,8 @@ def main(argv: list[str] | None = None) -> int:
         envelope_path=args.envelope_path,
         observation_path=args.observation_path,
         heartbeat_path=args.heartbeat,
+        launch_record=args.launch_record,
+        delegation_allowed=args.delegation_allowed,
         engine_cmd=engine_cmd,
         marker_template=marker_template,
     )
