@@ -1,4 +1,4 @@
-"""Check native Linux isolation or opt-in authenticated reviewer execution."""
+"""Check native reviewer isolation or opt-in authenticated reviewer execution."""
 
 import os
 from pathlib import Path
@@ -228,7 +228,7 @@ def check_report(binary: str, repo: Path, env: dict[str, str], context: str, can
 if __name__ == "__main__":
     try:
         with tempfile.TemporaryDirectory() as work:
-            probe(sys.argv[1], Path(work), auto=sys.argv[2:] == ["--auto"],
+            probe(sys.argv[1], Path(work).resolve(), auto=sys.argv[2:] == ["--auto"],
                   disposable="--disposable" in sys.argv, local_only="--sandbox-only" in sys.argv)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(f"Reviewer command probe: {exc}")

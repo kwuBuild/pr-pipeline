@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -14,6 +15,11 @@ import pytest
 from test_fixer_context import context_repo, issue_ref, write_context  # noqa: F401
 from test_launch_discussion import run_launch
 from test_smoke_loop import loop_repo  # noqa: F401
+
+
+NATIVE = pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="Native Linux or macOS workspace")
+# Linux also simulates the macOS selection. Only the macOS CI job can prove its sandbox.
+HOSTS = ["native", "macos"] if sys.platform == "linux" else ["native"]
 
 
 @pytest.fixture
@@ -41,9 +47,12 @@ def candidate(context_repo):
     return repo, env, base
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
-def test_review_can_edit_a_separate_copy_and_return_a_pinned_verdict(candidate):
+@NATIVE
+@pytest.mark.parametrize("host", HOSTS)
+def test_review_can_edit_a_separate_copy_and_return_a_pinned_verdict(candidate, host, tmp_path):
     repo, env, base = candidate
+    if host == "macos":
+        developer = simulate_macos(env, tmp_path)
     run_launch(repo, env)
     control = repo / ".claude/worktrees/pr-7"
     proof = await_result(control)
@@ -95,7 +104,9 @@ def test_review_can_edit_a_separate_copy_and_return_a_pinned_verdict(candidate):
             for protected in (control / "dispatch.json", control / "review.json",
                               project.parent / ".codex/auth.json", repo / ".git"):
                 assert not protected.is_relative_to(path)
-
+    if host == "macos":
+        assert fs[str(developer / "bin/git")] == "read"
+        assert str(developer) not in fs and str(developer / "bin") not in fs
 
     run_launch(repo, env)
     assert (repo / "label").read_text() == "ai:ready-for-human"
@@ -106,10 +117,13 @@ def test_review_can_edit_a_separate_copy_and_return_a_pinned_verdict(candidate):
     assert recorded_mode(repo) == "disposable"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@NATIVE
+@pytest.mark.parametrize("host", HOSTS)
 @pytest.mark.parametrize("version,auto", [("0.177.4", False), ("0.180.0", True)])
-def test_legacy_and_explicit_approval_remain_read_only_at_start(candidate, version, auto):
+def test_legacy_and_explicit_approval_remain_read_only_at_start(candidate, version, auto, host, tmp_path):
     repo, env, _ = candidate
+    if host == "macos":
+        simulate_macos(env, tmp_path)
     if auto:
         env["PR_PIPELINE_REVIEW_AUTO_APPROVAL"] = "1"
     codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
@@ -127,11 +141,16 @@ def test_legacy_and_explicit_approval_remain_read_only_at_start(candidate, versi
     assert recorded_mode(repo) == ("automatic-approval" if auto else "read-only")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
-def test_project_copy_failure_holds_the_review_without_launch(candidate):
+@NATIVE
+@pytest.mark.parametrize("fault", ["copy", "macos-tools"])
+def test_project_setup_failure_holds_the_review_without_launch(candidate, fault, tmp_path):
     repo, env, _ = candidate
-    offline = Path(env["PATH"].split(os.pathsep)[0]) / "git-offline"
-    offline.write_text(offline.read_text().replace('os.execv(git, [git, *args])', 'sys.exit(1)'))
+    if fault == "copy":
+        offline = Path(env["PATH"].split(os.pathsep)[0]) / "git-offline"
+        offline.write_text(offline.read_text().replace('os.execv(git, [git, *args])', 'sys.exit(1)'))
+    else:
+        simulate_macos(env, tmp_path)
+        (tmp_path / "bin/xcrun").write_text("#!/bin/sh\nexit 1\n")
 
     run_launch(repo, env)
 
@@ -141,13 +160,14 @@ def test_project_copy_failure_holds_the_review_without_launch(candidate):
     assert not (repo / ".claude/worktrees/pr-7-scrub").exists()
 
 
+@pytest.mark.parametrize("package", ["codex-linux-x64", "codex-darwin-arm64", "codex-darwin-x64"])
 @pytest.mark.parametrize("install", ["node_modules/@openai/codex/bin/codex.js", ".local/bin/codex"])
-def test_profile_exposes_the_codex_runtime_without_granting_home(tmp_path, monkeypatch, install):
+def test_profile_exposes_the_codex_runtime_without_granting_home(tmp_path, monkeypatch, install, package):
     import review_workspace
 
     launcher = tmp_path / install
     launcher.parent.mkdir(parents=True)
-    platform = tmp_path / "node_modules/@openai/codex-linux-x64"
+    platform = tmp_path / "node_modules/@openai" / package
     platform.mkdir(parents=True)
     launcher.write_text("")
     launcher.chmod(0o755)
@@ -166,8 +186,91 @@ def test_profile_exposes_the_codex_runtime_without_granting_home(tmp_path, monke
         assert str(parent) not in fs
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
-def test_preflight_refuses_unrestricted_commands_before_a_model_call(tmp_path):
+def test_workspace_uses_physical_paths_when_scratch_is_an_alias(candidate, tmp_path):
+    """macOS reaches /var through a symlink, but its sandbox matches the target path."""
+    import native_skills
+    import review_workspace
+
+    repo, env, base = candidate
+    physical = tmp_path / "private/scrub"
+    physical.mkdir(parents=True)
+    (tmp_path / "alias").symlink_to(tmp_path / "private", target_is_directory=True)
+    scrub = tmp_path / "alias/scrub"
+    commands = {"PATH": env["PATH"], "HOME": str(scrub)}
+    skills = native_skills.prepare_reviewer(install_root=Path(__file__).parents[2], scrub_dir=scrub)
+    work = review_workspace.prepare(repo, base, env["LOOP_TEST_SHA"], repo, skills, commands)
+
+    assert work.project.parent == physical and work.tmp.parent == work.project
+    assert commands["HOME"] == str(physical)
+    assert commands["PATH"].startswith(str(physical))
+    assert str(tmp_path / "alias") not in " ".join(work.arguments())
+    assert f'"{physical / ".agents/skills"}"="read"' in " ".join(work.permissions)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Simulated macOS tools")
+@pytest.mark.parametrize("retained", [None, ".gitconfig", ".config/git/config"])
+def test_macos_commands_use_developer_git_and_readable_empty_configuration(candidate, tmp_path, monkeypatch, retained):
+    """The /usr/bin/git shim needs caches outside the profile. Git also stops when
+    the sandbox denies its user configuration, which is only missing on Linux."""
+    import review_workspace
+
+    repo, env, base = candidate
+    developer = simulate_macos(env, tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    home = tmp_path / "scrub"
+    home.mkdir()
+    stale = "[format]\n    pretty = format:STALE\n"
+    if retained:
+        (home / retained).parent.mkdir(parents=True, exist_ok=True)
+        (home / retained).write_text(stale)
+    commands = {"PATH": env["PATH"], "HOME": str(home)}
+    work = review_workspace.prepare(repo, base, env["LOOP_TEST_SHA"], repo, {}, commands)
+
+    log = subprocess.check_output(["git", "log", "-1"], cwd=work.project, env=commands, text=True, timeout=30)
+    assert log.startswith("commit " + env["LOOP_TEST_SHA"]), log
+    if retained:
+        assert (home / retained).read_text() == stale
+    result = subprocess.run(["git", "log", "-1", "--format=%H two words"], cwd=work.project, env=commands,
+                            capture_output=True, text=True, timeout=30)
+    assert result.stdout == env["LOOP_TEST_SHA"] + " two words\n", result.stderr
+    assert (developer / "used").exists()
+    fs = tomllib.loads("\n".join(work.permissions[1::2]))["permissions"]["review"]["filesystem"]
+    tools, = home.glob("tools-*")
+    for path in (developer / "bin/git", developer / "libexec/git-core", developer / "share/git-core", tools):
+        assert fs[str(path)] == "read" and path.exists()
+    private = tools / "git-home"
+    assert (private / ".gitconfig").read_text() == "" and not list((private / ".config/git").iterdir())
+    assert str(developer) not in fs
+    for path in fs:
+        for reused in (home / ".gitconfig", home / ".config/git/config"):
+            assert not reused.is_relative_to(path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Simulated macOS tools")
+@pytest.mark.parametrize("variable,settings", [("HOME", ".gitconfig"), ("XDG_CONFIG_HOME", "git/config")])
+def test_macos_git_keeps_configuration_that_a_command_selects(candidate, tmp_path, monkeypatch, variable, settings):
+    """A project's tests can supply their own Git home. Replacing it would change their result."""
+    import review_workspace
+
+    repo, env, base = candidate
+    simulate_macos(env, tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    home = tmp_path / "scrub"
+    home.mkdir()
+    commands = {"PATH": env["PATH"], "HOME": str(home)}
+    work = review_workspace.prepare(repo, base, env["LOOP_TEST_SHA"], repo, {}, commands)
+    own = tmp_path / "own"
+    (own / settings).parent.mkdir(parents=True)
+    (own / settings).write_text("[review]\n    fixture = selected\n")
+
+    result = subprocess.run(["git", "config", "review.fixture"], cwd=work.project,
+                            env={**commands, variable: str(own)}, capture_output=True, text=True, timeout=30)
+    assert result.stdout == "selected\n", result.stderr
+
+
+@NATIVE
+@pytest.mark.parametrize("host", HOSTS)
+def test_preflight_refuses_unrestricted_commands_before_a_model_call(tmp_path, host):
     """A CLI that just runs the supplied check on the host cannot pass."""
     binary = tmp_path / "codex"
     record = tmp_path / "commands"
@@ -183,10 +286,13 @@ else:
     raise SystemExit(9)
 """)
     binary.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "HOME": str(tmp_path), "PR_PIPELINE_PYTHON": sys.executable}
+    if host == "macos":
+        (tmp_path / "bin").mkdir()
+        simulate_macos(env, tmp_path)
     result = subprocess.run(
         ["bash", str(Path(__file__).parents[1] / "preflight.sh")],
-        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "HOME": str(tmp_path),
-             "PR_PIPELINE_PYTHON": sys.executable}, cwd=tmp_path, timeout=30, capture_output=True, text=True,
+        env=env, cwd=tmp_path, timeout=30, capture_output=True, text=True,
     )
     calls = [json.loads(line) for line in record.read_text().splitlines()]
     assert [call[0] for call in calls] == ["--version", "sandbox"]
@@ -196,7 +302,36 @@ else:
     assert "PREFLIGHT OK" not in result.stdout
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@pytest.mark.skipif(sys.platform != "linux", reason="Simulated macOS selection")
+@pytest.mark.parametrize("version,auto,passes", [
+    ("0.180.0", "0", True), ("0.177.4", "0", False), ("0.180.0", "1", False),
+])
+def test_macos_sandbox_only_checks_the_mode_that_launch_selects(candidate, tmp_path, version, auto, passes):
+    repo, env, _ = candidate
+    simulate_macos(env, tmp_path)
+    record = tmp_path / "commands"
+    (tmp_path / "bin/codex").write_text(
+        f"#!{sys.executable}\nimport sys\nopen({str(record)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "case = 'ok'\n" + PREFLIGHT.replace("codex-cli 0.180.0", "codex-cli " + version))
+    physical = tmp_path / "private"
+    physical.mkdir()
+    (tmp_path / "var").symlink_to(physical, target_is_directory=True)
+    env.update(PR_PIPELINE_REVIEW_AUTO_APPROVAL=auto, TMPDIR=str(tmp_path / "var"))
+    result = subprocess.run(
+        ["bash", str(Path(__file__).parents[1] / "preflight.sh"), "--sandbox-only"],
+        cwd=repo, env=env, timeout=30, capture_output=True, text=True,
+    )
+    assert (result.returncode == 0) == passes, result.stdout + result.stderr
+    assert ("PASS(sandbox): disposable project" in result.stdout) == passes
+    calls = record.read_text()
+    assert ("sandbox -c" in calls) == passes and "exec " not in calls
+    # The alias can hide a missing grant until the native sandbox checks the target.
+    assert str(tmp_path / "var") not in calls
+    if not passes:
+        assert "macOS with Codex CLI 0.180.0 or later" in result.stdout
+
+
+@NATIVE
 @pytest.mark.parametrize("case", ["ok", "missing-command", "missing-write", "wrong-report"])
 def test_disposable_preflight_requires_command_write_and_report(candidate, case):
     repo, env, _ = candidate
@@ -306,7 +441,7 @@ def test_comparison_does_not_inherit_the_editable_projects_settings(candidate, t
         assert "head exit 1" in result.stdout.splitlines() and result.returncode == 1
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@NATIVE
 def test_harvest_disposes_of_read_only_experiments(candidate):
     repo, env, _ = candidate
     run_launch(repo, env)
@@ -363,6 +498,32 @@ def test_disposable_checkout_preserves_shallow_history_boundaries(candidate, tmp
 
 
 # --- Helpers ---
+
+
+def simulate_macos(env, root):
+    """Select macOS in child processes. This says nothing about Seatbelt enforcement.
+
+    Changing sys.platform would also change process identity, which the
+    launched wrapper reads outside this environment.
+    """
+    site = root / "macos-site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os\nhost = os.uname()\nos.uname = lambda: os.uname_result(('Darwin', *host[1:]))\n")
+    developer = root / "Xcode beta.app/Contents/Developer/usr"
+    for name in ("bin", "libexec/git-core", "share/git-core"):
+        (developer / name).mkdir(parents=True)
+    git = env.get("LOOP_TEST_GIT") or shutil.which("git")
+    for path, body in (
+        (developer / "bin/git", f'touch "{developer}/used"\nexec "{git}" "$@"\n'),
+        (root / "bin/uname", "echo Darwin\n"),
+        (root / "bin/xcrun", f'[ "$*" = "--find git" ] && echo "{developer}/bin/git"\n'),
+    ):
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+    env["PATH"] = f"{root / 'bin'}:{env['PATH']}"
+    env["PYTHONPATH"] = str(site)
+    return developer
 
 
 def recorded_mode(repo):

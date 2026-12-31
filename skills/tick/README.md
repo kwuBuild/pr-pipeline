@@ -167,7 +167,7 @@ The `model_resolved` event records the selected mode in `details.workspace`.
 | Selection, in order | Mode | What the reviewer can do |
 |---|---|---|
 | Explicit [automatic approval](#automatic-approval-for-review-commands) | `automatic-approval` | Start read-only and request approval to run commands outside the sandbox. |
-| Linux with Codex CLI 0.180.0 or later | `disposable` | Edit and run local tests in a separate project. Commands have no network access or escalation. |
+| Linux or macOS with Codex CLI 0.180.0 or later | `disposable` | Edit and run local tests in a separate project. Commands have no network access or escalation. |
 | Other supported installations | `read-only` | Inspect the submitted worktree using the existing read-only sandbox. |
 
 In disposable mode the controller copies the pinned Git history and checks
@@ -197,10 +197,17 @@ Confirm a failure on the unchanged submission and put a repeatable example
 in the finding. The fixer cannot read the experiment. A missing dependency
 or a failure caused by the experiment alone cannot establish a defect.
 
-On Linux, `pr-pipeline preflight --sandbox-only` tests local commands without
-a login or model call. Disposable mode checks project writes, Git comparison,
-access to skills and protection of supplied inputs. The other modes test
-read-only access to context and a staged Git diff, including a denied write.
+On macOS, disposable mode needs Apple's command line tools or Xcode.
+Commands use the Git that `xcrun --find git` reports, with new, empty user
+configuration for each launch. A command can still select its own through `HOME`
+or `XDG_CONFIG_HOME`. A Homebrew Git is not exposed to them.
+
+On Linux, and on macOS in disposable mode, `pr-pipeline preflight
+--sandbox-only` tests local commands without a login or model call. In other
+macOS modes it fails without running a check. Disposable mode checks project
+writes, Git comparison, access to skills and protection of supplied inputs.
+The other Linux modes test read-only access to context and a staged Git diff,
+including a denied write.
 The full preflight also checks the structured report. In disposable mode
 it uses the target configuration and requires a successful command with
 fresh values, a file in the project and the same values in the report.
@@ -240,8 +247,8 @@ stops before calling the model. Otherwise, it makes one call in a disposable
 repository using the configured reviewer model and effort.
 It requires two fresh values in successful command output and a valid ready
 report. A pass proves those reads worked. It cannot certify isolation or
-guarantee approval for later commands. The separate `--sandbox-only` check
-always tests native access without login. If review evidence remains
+guarantee approval for later commands. On Linux, the separate `--sandbox-only`
+check always tests native access without login. If review evidence remains
 unavailable, the reviewer must request a human decision.
 
 ### Run the pipeline

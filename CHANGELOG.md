@@ -14,8 +14,9 @@ Before 1.0.0, a minor version can contain breaking changes.
 
 ### Added
 
-- Codex reviewers on Linux with CLI 0.180.0 or later can edit a disposable
-  project and replay checks on the unchanged base and head. Run
+- Codex reviewers on Linux and macOS with CLI 0.180.0 or later can edit a disposable
+  project and replay checks on the unchanged base and head. macOS also needs
+  Apple's command line tools or Xcode. Run
   [reviewer preflight](skills/tick/README.md#reviewer-access) again before
   reviewing. Explicit automatic approval keeps its existing behavior.
 - `tick --loop` starts Mission Control, the local read-only status page, and

@@ -7,13 +7,13 @@
 #   (a) `codex exec` runs to completion here (native dependency installed).
 #   (b) `--output-schema` + `-o` produce a file that validates against
 #       review-schema.json (via the tested `validate-review` helper).
-#   (c) On supported Linux hosts, exercise the disposable reviewer profile.
+#   (c) On supported Linux and macOS hosts, exercise the disposable reviewer profile.
 #       The legacy model-reported read-only denial signal is UNVERIFIED.
 #
 # Codex needs network access, so run this with the agent sandbox disabled.
 #
-# On Linux, check actual sandbox command execution before paid probes.
-# --sandbox-only runs only the local Linux command check.
+# In disposable mode and on Linux, check actual sandbox command execution
+# before paid probes. --sandbox-only runs only that local command check.
 # Usage: bash $PR_PIPELINE_HOME/skills/tick/preflight.sh [--sandbox-only]
 
 set -euo pipefail
@@ -36,7 +36,7 @@ if ! PY="$(pr_pipeline_resolve_python)"; then
   exit 1
 fi
 
-# The Linux and automatic approval probes change cwd. Preserve the launcher
+# The sandbox and automatic approval probes change cwd. Preserve the launcher
 # and its interpreter, including PATH entries with whitespace or newlines.
 if ! IFS= read -r -d '' PATH < <("$PY" "$SKILL_DIR/lib/codex_version.py" --path); then
   echo "FAIL: cannot resolve PATH for Codex."
@@ -86,15 +86,16 @@ if (( $# > 1 )) || [[ $# == 1 && "$1" != --sandbox-only ]]; then
   exit 2
 fi
 auto="${PR_PIPELINE_REVIEW_AUTO_APPROVAL:-0}"
-if [[ "$(uname -s)" == Linux ]]; then
-  mode="$("$PY" "$SKILL_DIR/lib/review_workspace.py" "$installed_semver")"
-  if [[ "$mode" == disposable && "$auto" != 1 ]]; then
-    if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" --disposable "$@" 2>&1; then
-      echo "FAIL(sandbox): disposable reviewer could not verify command access. See DEBUG.md."
-      exit 1
-    fi
-    exit 0
+# The launch uses the same host list and minimum version.
+mode="$("$PY" "$SKILL_DIR/lib/review_workspace.py" "$installed_semver")"
+if [[ "$mode" == disposable && "$auto" != 1 ]]; then
+  if ! "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" --disposable "$@" 2>&1; then
+    echo "FAIL(sandbox): disposable reviewer could not verify command access. See DEBUG.md."
+    exit 1
   fi
+  exit 0
+fi
+if [[ "$(uname -s)" == Linux ]]; then
   if "$PY" "$SKILL_DIR/lib/reviewer_sandbox.py" "$CODEX_BIN" 2>&1; then
     echo "PASS(sandbox): $version read context and a Git diff and rejected a workspace write."
   elif [[ $? == 42 && "$auto" == 1 && $# == 0 ]]; then
@@ -105,7 +106,7 @@ if [[ "$(uname -s)" == Linux ]]; then
   fi
   if [[ ${1:-} == --sandbox-only ]]; then exit 0; fi
 elif [[ ${1:-} == --sandbox-only ]]; then
-  echo "FAIL(sandbox): --sandbox-only requires Linux."
+  echo "FAIL(sandbox): --sandbox-only requires Linux, or macOS with Codex CLI 0.180.0 or later and automatic approval off."
   exit 1
 fi
 

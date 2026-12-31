@@ -53,7 +53,7 @@ out of its rules.
   fixer can even push back on a finding with evidence, and the next review
   decides.
 - **No agent grades its own work.** A separate Codex session reviews the
-  submitted commit. On supported Linux hosts it can write and run tests in
+  submitted commit. On supported Linux and macOS hosts it can write and run tests in
   a disposable copy. The controller discards those edits.
 - **The pipe never forgets.** Each item's state is a GitHub label plus a small
   record on disk, not a conversation. A crash or `/clear` in your session
