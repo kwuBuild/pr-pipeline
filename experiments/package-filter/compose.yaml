@@ -1,0 +1,34 @@
+# Starts the package filter next to a benchmark container. README.md explains each setting.
+services:
+  packages:
+    image: python:3.13-slim-bookworm
+    command:
+      - python3
+      - -I
+      - /filter/package_filter.py
+      - --before=${PACKAGE_FILTER_BEFORE:?Set the date of the task, such as 2024-05-01}
+      - --project=${PACKAGE_FILTER_PROJECT:?Name the packages of the project under test, or write none}
+      # One log per trial. Harbor gives every trial its own Compose project.
+      - --log=/log/${COMPOSE_PROJECT_NAME}.jsonl
+    init: true
+    volumes:
+      - type: bind
+        source: ${PACKAGE_FILTER_DIR:?Set the absolute path of the folder with package_filter.py}
+        target: /filter
+        read_only: true
+        bind:
+          create_host_path: false
+      # A folder on the host, because Harbor deletes the volumes of a finished trial.
+      - type: bind
+        source: ${PACKAGE_FILTER_LOGS:?Set the absolute path of an existing folder for the logs}
+        target: /log
+        bind:
+          create_host_path: false
+    # Without this line, Harbor gives the filter the blocked network of the task.
+    networks: [default]
+    # Harbor waits for this check, so a wrong setting stops the trial before the agent starts.
+    healthcheck:
+      test: [CMD, python3, -I, -c, "import socket; socket.create_connection(('127.0.0.1', 8080), 5)"]
+      interval: 2s
+      timeout: 10s
+      retries: 15
