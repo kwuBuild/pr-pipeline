@@ -1,0 +1,26 @@
+# Workflows A, B and C all use this file. It differs from the official v2/tooling/configs/codex_config.toml
+# in two ways: it uses Codex's own ChatGPT login instead of an API endpoint, and it describes the limits of the container.
+model_reasoning_effort = "high"
+# Codex searches on the provider's side when this is unset, and the network allowlist cannot stop that.
+web_search = "disabled"
+# Without this, pr-pipeline stops for a human when one of the repository's checks cannot pass in the container.
+developer_instructions = """
+This container has no internet access by design. Some of the repository's own checks cannot pass here: they need a
+download or a tool that is not installed, or they already fail without your change. Those checks are not required
+and are no reason to stop. Run the relevant checks that work, make sure that your change adds no new failure, and
+name the checks that could not run or already failed."""
+
+# A ChatGPT login also offers the account's connected apps and plugins. They could expose private data
+# or look up the original fix.
+[features]
+apps = false
+plugins = false
+remote_plugin = false
+plugin_sharing = false
+tool_suggest = false
+image_generation = false
+browser_use = false
+browser_use_external = false
+computer_use = false
+in_app_browser = false
+skill_mcp_dependency_install = false

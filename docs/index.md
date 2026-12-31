@@ -53,6 +53,10 @@ for delivery status.
   Its [component inventory](designs/2026/11/mission-control/components.md) defines data sources and display rules.
 - [Mission Control visual language decision](decisions/2026/12/mission-control-visual-language.md) explains the two Goals drawings and the color rule.
 
+## Run an experiment
+
+- [SWE-Bench Pro V2 Hard comparison](guides/swe-bench-pro-v2-hard.md) compares standalone Codex, Codex with one review, and pr-pipeline on 51 public tasks.
+
 ## Read trial records
 
 - [22 November 2026 · Codex write stages](research/2026/11/codex-write-stage-validation.md) records one host's implementation and repair trial.
