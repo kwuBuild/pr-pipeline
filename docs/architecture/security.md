@@ -128,6 +128,10 @@ physical paths because that sandbox does not follow aliases such as `/var`.
 The profile disables command networking and escalation.
 The Codex client still needs its login and network access to the provider.
 The controller never runs a reviewer-supplied test outside that session.
+Only operator policy can enable [delegation](engine-execution.md#reviewer-codex).
+Native children share the disposable profile with a depth limit of one.
+They receive no separate credentials, report path or publication authority.
+The wrapper and the controller retain the sole completion and publication paths.
 
 The compatibility mode starts with `-s read-only`. With
 [operator opt-in](../../skills/tick/README.md#automatic-approval-for-review-commands),

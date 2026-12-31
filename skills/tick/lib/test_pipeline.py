@@ -7312,6 +7312,22 @@ def test_resolve_config_keeps_the_stall_threshold_between_its_bounds(
     ), config.errors
 
 
+def test_first_review_layers_independently_of_normal_effort(monkeypatch, tmp_path):
+    operator_config(monkeypatch, tmp_path, "")
+    assert pipeline.resolve_config("owner/name").first_review == "standard"
+    operator_config(monkeypatch, tmp_path, (
+        '[defaults]\nfirst_review = "ultra_with_subagents"\nreview_effort = "medium"\n'
+        '[repos."owner/name"]\nfirst_review = "standard"\n'
+    ))
+    default = pipeline.resolve_config("owner/other")
+    project = pipeline.resolve_config("owner/name")
+    assert not default.errors and not project.errors
+    assert (default.first_review, project.first_review) == ("ultra_with_subagents", "standard")
+    assert default.review_effort == project.review_effort == "medium"
+    operator_config(monkeypatch, tmp_path, '[defaults]\nfirst_review = "ultra"\n')
+    assert any("first_review" in error for error in pipeline.resolve_config("owner/name").errors)
+
+
 def test_resolve_config_resolves_the_engine_routes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

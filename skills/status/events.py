@@ -33,7 +33,7 @@ STARTUP_FAILURES = {
 }
 SETTING_SOURCES = (
     "cli", "repository", "defaults", "packaged", "implementer",
-    "codex_config", "pipeline_fallback", "provider_default",
+    "codex_config", "pipeline_fallback", "provider_default", "first_review",
 )
 FIXER_CONFIRMATIONS = {
     "fixer_confirmation_delayed": "Git confirmed the push. GitHub PR head confirmation is delayed.",
@@ -170,6 +170,15 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
         for field in ("model_source", "effort_source"):
             if details.get(field) in SETTING_SOURCES:
                 data[field] = details[field]
+        if stage == "review" and type(details.get("delegation_allowed")) is bool:
+            data["delegation_allowed"] = details["delegation_allowed"]
+            if details.get("workspace") in ("disposable", "read-only", "automatic-approval"):
+                data["workspace"] = details["workspace"]
+            if details.get("review_reason") in (
+                "standard", "first_ai_review", "trusted_review", "prior_or_uncertain_launch",
+                "explicit_effort", "unsupported_model", "read-only", "automatic-approval",
+            ):
+                data["review_reason"] = details["review_reason"]
         message = f"{actor} launched" if kind == "launch" else "model resolved"
     elif kind in FIXER_CONFIRMATIONS:
         if stage != "fix":
@@ -191,6 +200,11 @@ def normalize(entry: dict[str, Any], event_id: str, repo: str) -> tuple[dict[str
             data[key] = count(usage.get(key))
             malformed |= usage.get(key) is not None and data[key] is None
         malformed |= cost is not None and reported_cost is None
+        if stage == "review" and "observed_subagents" in details:
+            seen = count(details["observed_subagents"])
+            data["observed_subagents"] = seen
+            malformed |= details["observed_subagents"] is not None and seen is None
+            data["subagent_usage"] = "unknown"
         message = f"{actor} result reported"
     elif kind == "pr_handoff":
         issue, pr = identity(details.get("issue_number")), identity(details.get("pr_number"))
@@ -688,7 +702,16 @@ def render(event: dict[str, Any]) -> str:
     if (event["event"] == "terminal" and data.get("rounds") is not None
             and data.get("max_iterations") is not None):
         extras.append(f"round {data['rounds']}/{data['max_iterations']}")
+    if "delegation_allowed" in data:
+        extras.append("delegation allowed" if data["delegation_allowed"] else "standard permissions")
+        extras.extend(data[key] for key in ("workspace", "review_reason") if key in data)
     if event["event"] == "result":
+        if "observed_subagents" in data:
+            seen = data["observed_subagents"]
+            extras.append(f"subagents observed {seen if seen is not None else 'unknown'}")
+            extras.append("subagent usage unknown")
+        if data["usage_status"] != "complete":
+            extras.append(f"usage {data['usage_status']}")
         cost, duration = data["reported_cost"], data["duration_ms"]
         extras.append(f"reported cost {cost['amount']:g} USD" if cost is not None else "cost unknown")
         extras.append(f"duration {duration / 1000:g}s" if duration is not None else "duration unknown")

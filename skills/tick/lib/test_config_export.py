@@ -47,6 +47,14 @@ def export_install(tmp_path):
                            home=home, config=config, env=env)
 
 
+def test_config_previews_first_review_without_replacing_normal_effort(export_install):
+    case = export_install
+    case.config.write_text('[defaults]\nfirst_review="ultra_with_subagents"\nreview_effort="low"\n')
+    data = json.loads(run_export(case).stdout)["config"]
+    assert data["first_review"] == "ultra_with_subagents"
+    assert data["routes"]["review"]["effort"] == "low"
+
+
 def test_config_exports_exact_allowlist_without_writes(export_install):
     case = export_install
     case.config.write_text('''[operator]

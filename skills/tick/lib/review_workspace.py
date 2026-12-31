@@ -18,6 +18,30 @@ import review_compare
 HOSTS = ("Linux", "Darwin")
 MIN_CODEX = (0, 180, 0)
 
+# Exact Codex catalog IDs with ultra effort and native subagent support.
+# A provider prefix, a similar name or an operator effort string proves neither.
+ULTRA_MODELS = {
+    "gpt-6-astra", "gpt-6-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+    "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
+}
+
+
+def first_review_fallback(model: str, mode: str) -> str:
+    """Share the disposable CLI/host gate and model policy with preflight."""
+    if mode != "disposable":
+        return mode
+    return "" if model in ULTRA_MODELS else "unsupported_model"
+
+
+LEAD_GUIDANCE = """You are the lead reviewer. You may delegate distinct failure hypotheses to
+native subagents. Start each with fork_turns="none" because this ephemeral
+session has no saved history. Supply the pins, context file path, offline
+restrictions and deadline to each child. Ask for evidence only. Keep experiments
+separate. No agent may publish, request escalation or delegate further.
+Verify the evidence yourself against the full PR and the unmodified submission.
+Stop outstanding work by the deadline. Only you return the single structured
+report. The controller handles publication and follow-up triage."""
+
 GUIDANCE = """You have a writable disposable project with the submitted Git history and no
 remote. Work offline. Do not publish. Challenge the claim most likely to affect
 a user's decision. Use an independent source for the expected result.
@@ -126,10 +150,11 @@ class Workspace:
     tmp: Path
     permissions: list[str]
 
-    def arguments(self) -> list[str]:
+    def arguments(self, *, delegate: bool = False) -> list[str]:
         """Run Codex here. Its wrapper still owns the original worktree."""
         return [
-            "-C", str(self.project), "--web-search", "disabled", "--no-subagents",
+            "-C", str(self.project), "--web-search", "disabled",
+            *(["--subagents", "-c", "agents.max_depth=1"] if delegate else ["--no-subagents"]),
             "-c", 'approval_policy="never"',
             "-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(self.tmp), ensure_ascii=False),
             *self.permissions,

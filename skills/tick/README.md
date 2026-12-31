@@ -556,6 +556,7 @@ have been checked for a usable setting.
 | `fix_effort` | — | `""` | blank, or a level allowed for `impl_effort` on the fixer engine | engine-native effort; blank inherits `impl_effort` within the Claude family or within Codex |
 | `review_model` | — | `""` | blank (codex config, then `gpt-5.5`), or a model id | reviewer `--model` |
 | `review_effort` | — | `""` | blank (codex config, then `high`), or a bare token | reviewer `model_reasoning_effort` |
+| `first_review` | — | `"standard"` | `"standard"` or `"ultra_with_subagents"` | [First AI review](#first-ai-review) per PR |
 | `loop_short_poll_seconds` | seconds | 270 | integer ≥ 60, not 300 | wake while work is queued, at capacity, or state is unknown |
 | `loop_max_poll_seconds` | seconds | 270 | integer ≥ 60, not 300 | longest wait while an engine is in flight |
 | `loop_heartbeat_seconds` | seconds | 1800 | integer ≥ 60, not 300 | wake while quiescent |
@@ -605,9 +606,10 @@ stop comes sooner than the configured interval implies. `--loop` has no clamp.
 
 **Invocation lifetime.** At startup the tick selects all six values and
 records the [setting sources](../status/CONFIG.md#success) in the tick log
-under `role_settings`. A native `--loop` reuses those choices for every
-launch. A new one-shot tick, including each harness `/loop` iteration,
-selects again. Restart the native loop to adopt changed preferences.
+under `role_settings`. A native `--loop` retains those normal settings.
+The tick evaluates the [first AI review policy](#first-ai-review) for
+each PR. A new one-shot tick, including each harness `/loop` iteration,
+selects again. Restart the native loop to adopt changed model or effort preferences.
 The controller validates configuration on every tick. Invalid settings or
 a changed target or effective writer engine stop the loop before HARVEST
 with exit 3. Trust, holds, permission checks, provider cooldowns, deadlines
@@ -1450,8 +1452,71 @@ may reach it. A missing, malformed, or wrong-typed config falls back to the
 pins rather than aborting the dispatch or silently handing the review to
 codex's own built-in defaults.
 
-The reviewer logs the invocation choices before launch (`model_resolved`)
-and again on a successful launch (`launch`).
+### First AI review
+
+To let the lead reviewer investigate several failure hypotheses in parallel,
+set `first_review` in the [operator configuration](#configuration). For example,
+enable it by default and opt one repository out with `standard`.
+
+```toml
+[defaults]
+first_review = "ultra_with_subagents"
+
+[repos."owner/notes-app"]
+first_review = "standard"
+```
+
+To enable it for one repository only, put `ultra_with_subagents` in that
+repository's section and leave the default at `standard`. Run
+`pr-pipeline preflight` from the target checkout before enabling a run.
+The full disposable probe uses the selected profile and checks commands
+and the report. Both the probe and the first AI review can use **additional
+quota**. Delegation is optional. No extra review round or deadline is granted.
+
+The tick requests `ultra` and allows subagents only in
+[disposable mode](#reviewer-access) with a supported model. The current
+list is `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-terra`, `gpt-6.1-sol`,
+`gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-6.3-astra`. Other models, older
+supported CLIs, other hosts and automatic approval get a preflight warning
+and the normal review settings. Failed checks still stop the run. The tick
+keeps the selected model. An explicit `--review-effort` disables the
+enhancement for that invocation, even if the flag requests `ultra`.
+
+The first AI review can follow a human-requested fix. A trusted pipeline
+review comment rules out the enhancement. The same rule applies when the
+reviewer asks for a human decision or the controller rejects the report.
+Trusted notices of a held review, a reviewer harvest failure or an
+ambiguous prior reviewer dispatch also rule out enhancement. These
+escalations still apply in a fresh checkout. They add no review round.
+
+If the review comment is gone, a trusted [limit notice](#comment-trust-and-incomplete-history)
+can still show that the reviewer requested changes. That notice rules out
+enhancement. A notice that the budget was already exhausted when the fixer
+was requested can result from human requests alone. It preserves eligibility
+unless other evidence indicates a prior reviewer launch.
+
+The tick also checks earlier fixer headers in case the original review
+is gone. A fixer that reaches its retry cap can still identify its input
+in the escalation header. An authenticated source ID identifies a human
+request even if it starts with a review marker. For a fingerprint without
+a source ID, the tick must find a matching unmarked request from an eligible
+author. Unresolved fingerprints and ambiguous review headers rule out the
+enhancement.
+
+A setup or policy refusal before launch preserves eligibility. A standard
+launch, timeout, retry after a start, changed commit or base, or reopening
+cannot reset it.
+Keep [local launch records](../../docs/architecture/data-flow.md#reviewer-dispatch-marker-lifecycle)
+in `.claude/worktrees/.review-starts/` and retain `.harvest-evidence/` when
+upgrading. A reviewer archive can be the only evidence of an unpublished
+start from an older installation. A separate clone or host cannot see
+these files. Without shared history, two independent hosts can each spend
+the enhancement. Use one checkout for the trial.
+
+Run `pr-pipeline events pr:81` for the [launch and result fields](../status/EVENTS.md#events-and-confirmation).
+The launch shows the requested effort, the reason and permission to delegate.
+The result shows [observed starts and usage limits](#per-attempt-token-usage).
+Neither proves how the provider applied the effort or billed the work.
 
 ### Expressive reviewer reports
 
@@ -2783,9 +2848,9 @@ advance to `ai:ready-for-human`. The count includes approved inputs, so it
 can exceed the number of reviewer runs and even the configured limit.
 
 The notice uses the reserved first line `<!-- pr-pipeline:iteration-limit -->`.
-It neither counts as a review nor answers or replaces a pending fixer input.
-The tick leaves the original report and its finding references intact. It
-checks trusted PR history for the same notice on retry. A plain comment from
+It adds no round and leaves the pending fixer input and its finding references
+intact. Its reason matters for [first AI review eligibility](#first-ai-review).
+On retry, the tick checks trusted PR history for the same notice. A plain comment from
 the operator can become new fixer input. Use the controller notice to
 explain the stop and reserve ordinary replies for actual instructions.
 
@@ -3384,8 +3449,9 @@ The collector records at most 64 names from native calls with matching successfu
 tool results. Older wrappers recorded attempted calls, so historical rows must
 not be reclassified as successful loading. Neither form proves compliance.
 
-Codex keeps its existing schema version 2 `review-observation.json`; version 1
-remains readable. Its normalized names describe successful commands referencing
+Codex writes `review-observation.json` using version 2 or
+[version 3](#per-attempt-token-usage). Version 1 remains readable.
+Its normalized names describe successful commands referencing
 skill files, including the installed discovery links classified as `plugin`.
 Even an `echo` of a path qualifies; these are not native invocation events.
 Raw commands, output, and paths are discarded.
@@ -3427,6 +3493,13 @@ feature does not reconstruct missing usage or aggregate `modelUsage` on top of
 `usage`. See [Claude result accounting](https://code.claude.com/docs/en/agent-sdk/cost-tracking),
 [Claude cache semantics](https://platform.claude.com/docs/en/build-with-claude/prompt-caching),
 and the [Codex terminal schema](https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs).
+
+For a review that permits delegation, version 3 of `reviewer_skill_observation`
+records `observed_subagents` and `subagent_usage`. The count is a lower bound
+from distinct successful Codex child starts. Zero means no observed start.
+A missing or indeterminate count means unknown. A child activity summary
+cannot establish a new start. Child usage remains unknown, so treat the
+reported tokens as partial even when the lead reports all three counters.
 
 The Codex collector keeps the last terminal snapshot without summing events.
 Multiple terminals make usage `partial` because no stable event identity is
@@ -3496,7 +3569,7 @@ Every dispatched engine gets a `dispatch.json` in its worktree:
     dispatch.json      ← reviewer marker
     review.json        ← reviewer typed verdict (lands when engine exits)
     completion.json    ← engine wrapper exit proof
-    review-observation.json ← bounded sanitized skill-file and usage evidence
+    review-observation.json ← sanitized skill, delegation and usage evidence
     stderr.log         ← bounded sanitized wrapper diagnostics only
 ```
 
@@ -3504,9 +3577,11 @@ The reviewer runs with `codex exec --json`. Its stdout is streamed through a bou
 sanitizer; raw JSONL, prompts, model messages, commands, command output, and absolute
 paths are never retained. `review-observation.json` contains only normalized identities
 for `SKILL.md` paths referenced by successful command executions, parser counters,
-and the optional terminal usage snapshot described above.
+and the [delegation and usage evidence](#per-attempt-token-usage) described above.
 HARVEST validates that exact shape and writes it to the tick log as
-`reviewer_skill_observation` before cleanup. This is evidence of successful command
+`reviewer_skill_observation` before cleanup. This includes [completed reviews
+archived without a handoff](../status/EVENTS.md#events-and-confirmation).
+The skill list is evidence of successful command
 references, not a skill-file read or semantic invocation event: the current Codex CLI
 exposes no explicit invocation event. An empty `observed_skills` list means no
 successful command reference

@@ -51,6 +51,10 @@ class _ObservationBuilder:
         self.observed: dict[tuple[str, str], dict[str, str]] = {}
         self.usage = codex_usage(None)
         self.terminal_count = 0
+        self.children: set[str] = set()
+        self.child_activity = False
+        self.pending_spawns = 0
+        self.uncertain_children = False
         self.installed = []
         if skill_home is not None:
             for link in sorted((skill_home / ".agents/skills").glob("*"))[:64]:
@@ -72,10 +76,29 @@ class _ObservationBuilder:
             self.terminal_count += 1
             self.usage = codex_usage(event.get("usage"))
             return
-        if event.get("type") != "item.completed":
-            return
         item = event.get("item")
         if not isinstance(item, dict):
+            return
+        spawn = item.get("type") == "collab_tool_call" and item.get("tool") == "spawn_agent"
+        if event.get("type") == "item.started" and spawn:
+            self.pending_spawns += 1
+        if event.get("type") != "item.completed":
+            return
+        if item.get("type") == "sub_agent_activity":
+            # Summaries can repeat and carry no child identity.
+            self.child_activity = True
+            return
+        if spawn:
+            self.pending_spawns = max(0, self.pending_spawns - 1)
+            if item.get("status") == "failed":
+                return
+            ids = item.get("receiver_thread_ids")
+            if (item.get("status") != "completed" or not isinstance(ids, list) or len(ids) != 1
+                    or not isinstance(ids[0], str) or not 0 < len(ids[0]) <= 128
+                    or len(self.children) >= 64):
+                self.uncertain_children = True
+            else:
+                self.children.add(ids[0])
             return
         exit_code = item.get("exit_code")
         if (
@@ -101,17 +124,27 @@ class _ObservationBuilder:
         self.event_count += 1
         self.oversized_events_skipped += 1
 
-    def payload(self) -> dict[str, object]:
+    def payload(self, delegation_allowed: bool = False) -> dict[str, object]:
         partial = (
             self.parse_errors > 0
             or self.oversized_events_skipped > 0
             or self.skills_truncated > 0
         )
         usage = dict(self.usage)
-        if (partial or self.terminal_count > 1) and usage["status"] == "complete":
+        # Codex reports a terminal snapshot for the lead. It does not attest
+        # to child token coverage, even when no spawn was observable.
+        delegation = {}
+        incomplete = self.uncertain_children or self.child_activity or self.pending_spawns
+        if delegation_allowed or self.children or incomplete:
+            # Positive evidence remains a lower bound even on a truncated stream.
+            unknown = not self.children and (partial or not self.terminal_count or incomplete)
+            delegation = {"observed_subagents": None if unknown else len(self.children),
+                          "subagent_usage": "unknown"}
+        if (partial or self.terminal_count > 1 or delegation) and usage["status"] == "complete":
             usage["status"] = "partial"
         return {
-            "schema_version": 2,
+            "schema_version": 3 if delegation else 2,
+            **delegation,
             "status": "partial" if partial else "complete",
             "evidence_contract": "successful_command_referencing_skill_file",
             "explicit_invocation_events_supported": False,
@@ -160,6 +193,7 @@ def observe_event_stream(
     max_event_bytes: int = 256 * 1024,
     skill_home: Path | None = None,
     heartbeat_path: str | None = None,
+    delegation_allowed: bool = False,
 ) -> dict[str, object]:
     """Drain a Codex JSONL stream while bounding memory per logical event.
 
@@ -186,7 +220,7 @@ def observe_event_stream(
         builder.skip_oversized()
         while chunk and not chunk.endswith(b"\n"):
             chunk = stream.readline(max_event_bytes + 1)
-    return builder.payload()
+    return builder.payload(delegation_allowed)
 
 
 def unavailable_observation() -> dict[str, object]:
@@ -225,12 +259,18 @@ def _valid_observation(payload: object) -> bool:
     if not isinstance(payload, dict):
         return False
     version = payload.get("schema_version")
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         return False
-    keys = _OBSERVATION_KEYS | {"usage"} if version == 2 else _OBSERVATION_KEYS
+    keys = _OBSERVATION_KEYS | {"usage"} if version >= 2 else _OBSERVATION_KEYS
+    if version == 3:
+        keys |= {"observed_subagents", "subagent_usage"}
+        seen = payload.get("observed_subagents")
+        if (payload.get("subagent_usage") != "unknown"
+                or (seen is not None and (type(seen) is not int or not 0 <= seen <= 64))):
+            return False
     if set(payload) != keys:
         return False
-    if version == 2 and not valid_codex_usage(payload.get("usage")):
+    if version >= 2 and not valid_codex_usage(payload.get("usage")):
         return False
     if (
         payload.get("evidence_contract")
@@ -289,8 +329,10 @@ def _valid_observation(payload: object) -> bool:
         return False
     if status == "unavailable" and (observed or any(counters)):
         return False
-    if version == 2:
+    if version >= 2:
         usage_status = payload["usage"]["status"]
+        if version == 3 and usage_status == "complete":
+            return False
         if status == "unavailable" and usage_status != "unavailable":
             return False
         if status == "partial" and usage_status == "complete":

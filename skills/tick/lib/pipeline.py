@@ -44,6 +44,7 @@ if sys.version_info < _PYTHON_FLOOR:  # pragma: no cover - not reached above the
 
 import argparse
 import datetime
+import fcntl
 import glob
 import hashlib
 import json
@@ -55,6 +56,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -488,13 +490,21 @@ _ROUND_MARKER_PREFIX = "<!-- pr-pipeline:round:"
 # comments (see :func:`_sanitize_engine_report`) for the same reason.
 FIX_MARKER = "<!-- pr-pipeline:fix -->"
 
-# Fixed header for the attempt-cap escalation comment. Distinct from both markers
-# above for the same reason: it is published by every stage's harvest, not only the
-# fixer's, and it must never be counted as a review round.
+# All stages can publish escalations. A reviewer escalation can establish a
+# prior launch without counting as a completed review round.
 ESCALATION_MARKER = "<!-- pr-pipeline:escalation -->"
 
 # An informational notice does not answer or consume a pending fixer input.
 ITERATION_LIMIT_MARKER = "<!-- pr-pipeline:iteration-limit -->"
+_REVIEW_LIMIT_REASON = "The review requested changes."
+# Both stages use the same marker and opaque source fingerprint. Only the
+# reason in the controller's opening paragraphs identifies review harvest.
+_REVIEW_LIMIT_NOTICE_RE = re.compile(
+    re.escape(ITERATION_LIMIT_MARKER)
+    + r"\n<!-- pr-pipeline:source [a-f0-9]{64} -->\n\n"
+    + r"\*\*Review limit reached \([0-9]+/[0-9]+\)\*\* · `ai:max-iterations`\n\n"
+    + re.escape(_REVIEW_LIMIT_REASON)
+)
 
 # Budget for the historical unversioned report parser only.
 # Fixer dispatches use fixer_reports.AUTHOR_ALLOWANCE and the shared rendered bound.
@@ -1899,6 +1909,118 @@ def approved_input_rounds(comments: list[object], *, trusted_author: str) -> set
     ) if (pin := approved_input_pin(entry["body"]))}
 
 
+@contextmanager
+def reserve_review_launch(path: Path | None, dispatch_id: str, delegate: bool):
+    """Record a reviewer start, including ordinary starts and legacy completions.
+
+    A crash leaves a permanent reservation. Only a known failed exec can undo
+    our own create. Serialize that short window so a concurrent ordinary start
+    cannot depend on a reservation about to disappear.
+    """
+    if path is None:
+        yield
+        return
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        except FileExistsError:
+            if delegate:
+                raise
+            yield
+            return
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(dispatch_id + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.fsync(directory)
+            yield
+        except OSError:
+            os.unlink(path.name, dir_fd=directory)
+            raise
+    finally:
+        os.close(directory)
+
+
+def _fix_review_pins(body: str) -> list[str]:
+    """Read fingerprints only from the controller header, including at the fixer cap."""
+    header = body.replace("\r\n", "\n").split("\n\n", 1)[0]
+    return _FIX_REVIEW_PIN_RE.findall(header)
+
+
+def _legacy_review_pins(comments: list[object], *, trusted_author: str) -> set[str]:
+    """Body fingerprints without an approved source ID, from fix headers only."""
+    pins: set[str] = set()
+    for comment in trusted_marker_comments(comments, FIX_MARKER, trusted_author=trusted_author):
+        if not approved_input_pin(comment["body"]):
+            pins.update(_fix_review_pins(comment["body"]))
+    return pins
+
+
+def _review_escalation(body: str) -> bool:
+    """Read only the controller fields of a trusted escalation, never quoted prose."""
+    parts = body.replace("\r\n", "\n").split("\n\n", 3)
+    if parts[0].startswith(ESCALATION_MARKER + "\n" + review_reports.METADATA_PREFIX):
+        return True  # Protocol 2 reviewer requested a human decision.
+    if parts[0] != ESCALATION_MARKER or len(parts) < 2:
+        return False
+    if parts[1] in {
+        "Review report requires a human decision.",
+        "**Pipeline escalation** (`review` harvest)",
+        "**Pipeline escalation** (`review` reconciliation)",
+    }:
+        return True
+    # Setup and policy refusals precede launch. An ambiguous marker leaves
+    # an earlier start uncertain even though this dispatch did not launch.
+    return (parts[1] == "**Pipeline escalation** (`review` dispatch)"
+            and len(parts) == 4
+            and parts[3].startswith(f"- Outcome: `{OUTCOME_AMBIGUOUS_MARKER}` "))
+
+
+def has_prior_ai_review(
+    comments: list[object], *, trusted_author: str, approved_reviewers: Sequence[str] = (),
+) -> bool:
+    """Check trusted review history independently of the numerical fix budget.
+
+    A source ID distinguishes a marked human request from a review. Older
+    body-only pins can outlive the review they answered. Only an eligible
+    unmarked original can establish human input for such a pin.
+    """
+    approved = approved_input_rounds(comments, trusted_author=trusted_author)
+    unresolved = _legacy_review_pins(comments, trusted_author=trusted_author)
+    for entry in trusted_marker_comments(comments, ESCALATION_MARKER, trusted_author=trusted_author):
+        body = entry["body"]
+        if _review_escalation(body):
+            return True
+        # A capped fixer can preserve the only pin for an earlier review.
+        if pins := _fix_review_pins(body):
+            if source := approved_input_pin(body):
+                approved.add(source)
+            else:
+                unresolved.update(pins)
+    for entry in trusted_marker_comments(comments, REVIEW_MARKER, trusted_author=trusted_author):
+        if (entry.get("id") and _approved_input_body(entry["body"])
+                and approved_input_identity(entry) in approved):
+            continue
+        return True
+    for entry in trusted_marker_comments(comments, ITERATION_LIMIT_MARKER, trusted_author=trusted_author):
+        if _REVIEW_LIMIT_NOTICE_RE.match(entry["body"].replace("\r\n", "\n")):
+            return True
+    if not unresolved:
+        return False
+    policy = DiscussionPolicy(trusted_author, approved_reviewers)
+    for entry in comments:
+        if not isinstance(entry, dict) or carries_pipeline_marker(entry["body"]):
+            continue
+        digest = review_reports.digest(entry["body"])
+        if digest in unresolved and policy.allows_text(entry):
+            unresolved.remove(digest)
+    return bool(unresolved)
+
+
 def count_review_rounds(
     comments: list[object], marker: str = REVIEW_MARKER, *, trusted_author: str,
     approved_input_reservations: Iterable[str] = (),
@@ -1926,11 +2048,7 @@ def count_review_rounds(
             legacy += 1
     if marker != REVIEW_MARKER:
         return legacy + len(tokens)
-    legacy_pins: set[str] = set()
-    for comment in trusted_marker_comments(comments, FIX_MARKER, trusted_author=trusted_author):
-        if not approved_input_pin(comment["body"]):
-            header = comment["body"].replace("\r\n", "\n").split("\n\n", 1)[0]
-            legacy_pins.update(_FIX_REVIEW_PIN_RE.findall(header))
+    legacy_pins = _legacy_review_pins(comments, trusted_author=trusted_author)
     return (legacy + len(tokens) + len(legacy_pins - review_digests)
             + len((approved_input_rounds(comments, trusted_author=trusted_author)
                    | set(approved_input_reservations)) - review_sources))
@@ -2513,6 +2631,7 @@ _CONFIG_KEYS = (
     "fix_model",
     "review_model",
     "review_effort",
+    "first_review",
     "effort",
     "fix_effort",
 )
@@ -2683,6 +2802,7 @@ class ResolvedConfig:
             default otherwise: a model id belongs to one provider.
         review_model: The reviewer model; ``""`` resolves the operator's
             codex config, then the pinned fallback.
+        first_review: Optional first AI review policy, independent of review effort.
         review_effort: The reviewer reasoning effort, resolved like
             ``review_model``.
         effort: Resolved ``impl_effort`` (legacy internal field name),
@@ -2749,6 +2869,7 @@ class ResolvedConfig:
     fix_model: str = ""
     review_model: str = ""
     review_effort: str = ""
+    first_review: str = "standard"
     effort: str = ""
     fix_effort: str = ""
     requested_routes: tuple[tuple[str, str], ...] = ()
@@ -3452,6 +3573,13 @@ def resolve_config(
     if problem:
         errors.append(problem)
 
+    first_review, problem = _resolve_string(
+        _pick(layers, "first_review"), "first_review", "standard",
+        lambda value: value in ("standard", "ultra_with_subagents"),
+    )
+    if problem:
+        errors.append(problem)
+
     tuning_errors: list[str] = []
     max_in_flight, problem = _resolve_max_in_flight(_pick(layers, "max_in_flight"))
     if problem:
@@ -3521,6 +3649,7 @@ def resolve_config(
         fix_model=routes["fix_model"],
         review_model=routes["review_model"],
         review_effort=routes["review_effort"],
+        first_review=first_review,
         effort=routes["effort"],
         fix_effort=routes["fix_effort"],
         requested_routes=tuple(requested_routes.items()),
@@ -4699,7 +4828,7 @@ def fixer_original_review(
 def render_iteration_limit_notice(*, stage: str, source: str, rounds: int, limit: int) -> str:
     """Identify a budget decision independently of the review report and its size bound."""
     fingerprint = hashlib.sha256(f"{stage}:{source}".encode()).hexdigest()
-    reason = ("The review requested changes." if stage == "review"
+    reason = (_REVIEW_LIMIT_REASON if stage == "review"
               else "The review budget was already exhausted when the fixer was requested.")
     return (
         f"{ITERATION_LIMIT_MARKER}\n<!-- pr-pipeline:source {fingerprint} -->\n\n"

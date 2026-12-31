@@ -3151,6 +3151,13 @@ def _finalize_harvest_archive(
     scratch_dir = os.path.join(archive_dir, "scratch")
     if not os.path.isdir(wt_dir) or os.path.lexists(scratch_dir):
         return False
+    # Terminal reconciliation can bypass ordinary reviewer harvest. Log before
+    # the move removes the marker from the next tick's reconciliation set.
+    if stage == "review":
+        _log_reviewer_skill_observation(
+            tick_log=tick_log, number=number, wt_dir=wt_dir, dispatch_id=dispatch_id,
+            phase=phase, check_completion=True,
+        )
     try:
         os.rename(wt_dir, scratch_dir)
     except OSError:
@@ -3292,25 +3299,52 @@ def _log_skill_context(
         )
 
 
+def _completed_review_dispatch(wt_dir: str, number: int, dispatch_id: str) -> bool:
+    """Bind telemetry to a finished wrapper even when no verdict is harvested."""
+    try:
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
+        if (not isinstance(marker, dict) or marker.get("dispatch_id") != dispatch_id
+                or not pipeline.valid_marker(marker, expected_pr=number, expected_stage="review")):
+            return False
+        envelope = publication.read(Path(wt_dir, "completion.json"))
+        version = marker.get("report_protocol_version")
+        return pipeline.validate_envelope(
+            envelope=envelope, dispatch_id=dispatch_id, report_protocol_version=version,
+        ) or pipeline.validate_failure_envelope(
+            envelope, expected_dispatch_id=dispatch_id, report_protocol_version=version,
+        )
+    except (OSError, ValueError, OverflowError):
+        return False  # Unavailable telemetry cannot prevent archival.
+
+
 def _log_reviewer_skill_observation(
     *,
     tick_log: "TickLog | None",
     number: int,
     wt_dir: str,
     dispatch_id: str,
+    phase: str = "harvest",
+    check_completion: bool = False,
 ) -> None:
-    """Persist sanitized Codex skill-file evidence before scratch cleanup."""
-    if not tick_log:
+    """Report one sanitized observation per review in this tick.
+
+    Ordinary harvest already established completion. Generic archive paths
+    also move stale or unstarted scratch, so they must check the binding.
+    """
+    if not tick_log or (number, dispatch_id) in tick_log.observed_reviews:
+        return
+    if check_completion and not _completed_review_dispatch(wt_dir, number, dispatch_id):
         return
     observation = reviewer_observability.load_observation(
         os.path.join(wt_dir, "review-observation.json"),
     )
     # Version 1 artifacts retain their skill evidence and honestly lack usage.
     observation.setdefault("usage", engine_usage.codex_usage(None))
-    observation["schema_version"] = 2
+    if observation["schema_version"] == 1:
+        observation["schema_version"] = 2
     tick_log.log(
         pr=number,
-        phase="harvest",
+        phase=phase,
         stage="review",
         action="reviewer_skill_observation",
         reason=f"observation_status={observation['status']}",
@@ -3318,6 +3352,7 @@ def _log_reviewer_skill_observation(
         dispatch_id=dispatch_id,
         details=observation,
     )
+    tick_log.observed_reviews.add((number, dispatch_id))
 
 
 def _log_engine_result_summary(
@@ -3769,6 +3804,7 @@ class TickLog:
         """
         self.path = path
         self.roles: Mapping[str, RoleSettings] = {}
+        self.observed_reviews: set[tuple[int, str]] = set()
 
     @staticmethod
     def open(log_dir: str, keep: int = 50) -> "TickLog":
@@ -3822,10 +3858,9 @@ class TickLog:
             "engine": engine,
             "dispatch_id": dispatch_id,
         }
-        # Keep the actual flag/env values from the launch site. Only the
-        # provenance comes from this tick's invocation.
+        # A first review can override both effort and its source for this launch.
         if action in ("launch", "model_resolved") and stage in self.roles:
-            details = {**(details or {}), **self.roles[stage].sources()}
+            details = {**self.roles[stage].sources(), **(details or {})}
         if details is not None:
             entry["details"] = details
         try:
@@ -7722,6 +7757,14 @@ def _harvest_one_reviewer(
     )
 
     archive_dir = ""
+    if "report_protocol_version" not in marker:
+        # Legacy reports can go straight to cleanup, including on drift.
+        # Preserve the completed start before releasing the pickup label.
+        try:
+            with pipeline.reserve_review_launch(_review_start_path(wt_root, n), dispatch_id, delegate=False):
+                pass
+        except OSError:
+            return  # Keep the original marker and result for the next harvest.
     if "report_protocol_version" in marker or harvest_result.get("rendered_report"):
         rendered = str(harvest_result.get("rendered_report") or harvest_result.get("comment_body", ""))
         try:
@@ -11405,6 +11448,7 @@ def dispatch_reviewers(
     *,
     only: Sequence[tuple[str, int]] | None = None,
     approved_reviewers: Sequence[str] = (),
+    first_review: str = "standard",
 ) -> None:
     """Dispatch reviewer engines for PRs at ai:implemented / ai:revised.
 
@@ -11427,6 +11471,7 @@ def dispatch_reviewers(
             "resolve from the operator's codex config".
         review_effort: Reasoning-effort override for the reviewer engine.
             Empty means "resolve from the operator's codex config".
+        first_review: Operator policy, or explicit_effort for a run-level override.
         approved_reviewers: Additional eligible discussion authors for this target.
         trusted_author: The operator login this tick resolved and validated.
             The tick always passes it, so admission uses the identity startup
@@ -11595,6 +11640,7 @@ def dispatch_reviewers(
             tick_log=tick_log,
             review_model=review_model,
             review_effort=review_effort,
+            first_review=first_review,
             trusted_author=trusted_author,
             approved_reviewers=approved_reviewers,
             timeout_seconds=timeout_seconds,
@@ -11693,6 +11739,77 @@ def _write_pr_discussion(
         return None
 
 
+def _review_start_path(root: str, number: int) -> Path:
+    identity = TRUSTED_HEAD_REPO.casefold().replace("/", "+")
+    return Path(root) / ".review-starts" / f"{identity}-pr-{number}"
+
+
+def _archived_review_started(root: Path, number: int) -> bool:
+    """Older wrappers left no start record. Check this checkout's PR archives.
+
+    A published reviewer marker precedes exec, so even without a result the
+    start is uncertain. Only a bound startup failure can clear that dispatch.
+    """
+    archives = root / ".harvest-evidence"
+    if entry_present(archives) is False:
+        return False
+    prefix = f"pr-{number}-"
+    for archive in archives.iterdir():
+        if not archive.name.startswith(prefix):
+            continue
+        marker = publication.read(archive / "dispatch.json")
+        # Fixers share the PR namespace. A damaged reviewer bundle can still
+        # be identified by its dispatch name or by retained reviewer output.
+        stage = marker.get("stage") if isinstance(marker, dict) else None
+        named_review = archive.name.startswith(prefix + "review-")
+        if stage == "fix" and not named_review:
+            continue
+        if any(entry_present(archive / name) is not False for name in ("review.json", "review-rejected.json")):
+            return True
+        if not isinstance(marker, dict) or not pipeline.valid_marker(
+            marker, expected_pr=number, expected_stage="review",
+        ):
+            if named_review or stage == "review" or entry_present(archive / "completion.json") is not False:
+                return True
+            continue
+
+        envelope = publication.read(archive / "completion.json")
+        if not isinstance(envelope, dict) or not pipeline.validate_failure_envelope(
+            envelope, expected_dispatch_id=marker["dispatch_id"],
+            report_protocol_version=marker.get("report_protocol_version"),
+        ):
+            return True
+        # The wrapper reports EngineExitError after exec. Unknown failure
+        # classes must not be interpreted as proof that exec failed.
+        if (envelope["wrapper_pid"] != marker.get("pid") or envelope["exit_status"] != 1
+                or envelope["error_class"] not in {
+                    "FileNotFoundError", "PermissionError", "NotADirectoryError",
+                    "IsADirectoryError", "FileExistsError", "OSError", "ValueError",
+                }):
+            return True
+    return False
+
+
+def _review_choice(policy: str, model: str, mode: str, comments: list[object],
+                   discussion: pipeline.DiscussionPolicy, record: Path, number: int) -> str:
+    """Use authenticated history and local starts, never labels or the fix budget."""
+    if policy != "ultra_with_subagents":
+        return "explicit_effort" if policy == "explicit_effort" else "standard"
+    if fallback := review_workspace.first_review_fallback(model, mode):
+        return fallback
+    if pipeline.has_prior_ai_review(comments, trusted_author=discussion.operator,
+                                    approved_reviewers=discussion.approved_reviewers):
+        return "trusted_review"
+    try:
+        record.lstat()
+    except FileNotFoundError:
+        if _archived_review_started(Path(WT_ROOT), number):
+            return "prior_or_uncertain_launch"
+        return "first_ai_review"
+    # Existence alone disqualifies a repeat, even for an interrupted write.
+    return "prior_or_uncertain_launch"
+
+
 def _dispatch_one_reviewer(
     *,
     pr_number: int,
@@ -11701,6 +11818,7 @@ def _dispatch_one_reviewer(
     tick_log: TickLog | None = None,
     review_model: str = "",
     review_effort: str = "",
+    first_review: str = "standard",
     trusted_author: str = "",
     approved_reviewers: Sequence[str] = (),
     timeout_seconds: int = REVIEW_TIMEOUT,
@@ -11725,6 +11843,7 @@ def _dispatch_one_reviewer(
             operator config" (see :func:`resolve_reviewer_model_settings`).
         review_effort: Resolved reviewer reasoning effort. Empty means
             "resolve from the operator config".
+        first_review: Operator policy, or explicit_effort for a run-level override.
         approved_reviewers: Additional eligible discussion authors for this target.
         trusted_author: The operator login this tick resolved. Empty falls
             back to the active tick's :data:`TRUSTED_REVIEW_AUTHOR`, for the
@@ -11812,9 +11931,10 @@ def _dispatch_one_reviewer(
     if not head_sha:
         return
 
+    discussion_policy = pipeline.DiscussionPolicy(trusted_author, approved_reviewers)
     inputs = _read_pr_discussion(
         pr_number, stage="review", engine="codex", tick_log=tick_log,
-        policy=pipeline.DiscussionPolicy(trusted_author, approved_reviewers),
+        policy=discussion_policy,
         include_reviews=pre_label == pipeline.LABEL_REVISED,
     )
     if inputs is None:
@@ -12072,7 +12192,7 @@ def _dispatch_one_reviewer(
     review_prompt = native_skills.reviewer_prompt(review_skills) + "\n\n" + review_prompt
 
     auto_approval = os.environ.get("PR_PIPELINE_REVIEW_AUTO_APPROVAL") == "1"
-    workspace_args = ["-s", "read-only"]
+    workspace = None
     workspace_mode = "automatic-approval" if auto_approval else "read-only"
     if platform.system() in review_workspace.HOSTS and reviewer_binary and not auto_approval:
         try:
@@ -12082,7 +12202,6 @@ def _dispatch_one_reviewer(
                     Path(wt_dir), base_sha, head_sha, Path(context_values["discussion_file"]).parent,
                     review_skills, reviewer_env,
                 )
-                workspace_args = workspace.arguments()
                 workspace_mode = "disposable"
                 review_prompt = review_workspace.GUIDANCE + "\n\n" + review_prompt
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -12104,6 +12223,28 @@ def _dispatch_one_reviewer(
     resolved_model, resolved_effort = resolve_reviewer_model_settings(
         model_override=review_model, effort_override=review_effort,
     )
+    record = _review_start_path(WT_ROOT, pr_number)
+    try:
+        choice = _review_choice(first_review, resolved_model, workspace_mode,
+                                fix_comments, discussion_policy, record, pr_number)
+    except (OSError, ValueError):
+        _escalate_dispatch_setup_failure(
+            entity="pr", number=pr_number, pre_label=pre_label, stage="review",
+            reason="cannot establish first review history",
+            engine="codex", tick_log=tick_log, cleanup_dir=wt_dir,
+        )
+        return
+    delegate = choice == "first_ai_review"
+    if delegate:
+        resolved_effort = "ultra"
+        review_prompt = (review_workspace.LEAD_GUIDANCE + f"\nDeadline (Unix seconds) {int(deadline)}.\n\n"
+                         + review_prompt)
+    workspace_args = workspace.arguments(delegate=delegate) if workspace else ["-s", "read-only"]
+    review_details = {
+        "model": resolved_model, "effort": resolved_effort, "workspace": workspace_mode,
+        "review_reason": choice, "delegation_allowed": delegate,
+        **({"effort_source": "first_review"} if delegate else {}),
+    }
     if tick_log:
         tick_log.log(
             pr=pr_number, phase="dispatch", stage="review",
@@ -12111,7 +12252,7 @@ def _dispatch_one_reviewer(
             reason=f"model={resolved_model} effort={resolved_effort}",
             engine="codex",
             dispatch_id=dispatch_id,
-            details={"model": resolved_model, "effort": resolved_effort, "workspace": workspace_mode},
+            details=review_details,
         )
 
     engine_cmd = [
@@ -12121,6 +12262,8 @@ def _dispatch_one_reviewer(
         "--result-path", result_path,
         "--envelope-path", envelope_path,
         "--observation-path", observation_path,
+        "--launch-record", str(record),
+        *(["--delegation-allowed"] if delegate else []),
         "--heartbeat", _heartbeat_path(wt_dir),
         "--stall-seconds", str(stall_seconds),
         "--stall-startup-grace-seconds", str(stall_startup_grace_seconds),
@@ -12269,7 +12412,7 @@ def _dispatch_one_reviewer(
             engine="codex",
             dispatch_id=dispatch_id,
             details={"head_sha": head_sha[:8], "base_ref": base_ref,
-                     "model": resolved_model, "effort": resolved_effort},
+                     **review_details},
         )
 
 
@@ -16619,6 +16762,7 @@ def _cmd_config(argv: list[str]) -> int:
         )
     values: dict[str, object] = {
         "operator_login": config.login,
+        **({"first_review": config.first_review} if config.first_review != "standard" else {}),
         "routes": role_preview(resolve_role_settings(config, quiet=True)),
     }
     for key in (
@@ -17752,6 +17896,8 @@ def _run_tick_body(
                 authoritative_in_flight=authoritative_in_flight,
                 review_model=review_model,
                 review_effort=review_effort,
+                first_review=("explicit_effort" if dict(tuning.route_sources).get("review_effort") == "cli"
+                              else tuning.first_review),
                 trusted_author=trusted_author,
                 approved_reviewers=tuning.approved_reviewers,
                 max_in_flight=max_in_flight,

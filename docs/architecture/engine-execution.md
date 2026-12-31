@@ -80,8 +80,13 @@ enforce):
 The wrapper starts in the PR worktree. The example below shows the
 read-only mode. In [disposable mode](../../skills/tick/README.md#reviewer-access),
 `review_workspace.prepare` supplies `-C <project>`, a named permissions
-profile and a temporary directory in the project. It disables web search,
-subagents and approval requests. The wrapper retains the same report paths.
+profile and a temporary directory in the project. It disables web search and
+approval requests. The default `--no-subagents` changes to `--subagents` only
+for an eligible [first AI review](../../skills/tick/README.md#first-ai-review).
+The lead starts fresh child contexts because ephemeral sessions have no
+saved conversation to fork. Each child inherits the command sandbox.
+The lead checks the entire PR and returns the sole report. The wrapper
+keeps the same process group, deadline, validation and report paths.
 
 ```bash
 # `python` is the tick's own `sys.executable`, inherited rather than
@@ -232,7 +237,13 @@ host restriction. That outcome prints a warning and verifies detection
 only. A successful probe establishes access for the tested command on
 that host. It cannot establish complete reviewer isolation.
 
-The default authenticated probe validates the review schema and separately
+The disposable probe checks command execution, a project write and a
+protocol 2 report with the configured model. When the [first AI review
+policy](../../skills/tick/README.md#first-ai-review) applies, it requests
+ultra and permits delegation. It does not require the lead to start a child.
+Preflight warns when the model or workspace requires a standard review.
+
+The legacy read-only probe validates the review schema and separately
 reports an **unverified model-reported signal** about write denial.
 With [automatic approval](../../skills/tick/README.md#automatic-approval-for-review-commands),
 preflight checks fresh context and diff evidence from successful Codex

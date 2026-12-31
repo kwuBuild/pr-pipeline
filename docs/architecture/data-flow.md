@@ -69,7 +69,7 @@ Each worktree contains pipeline state files:
 ├── result.json        # Implementer or fixer output from the writer adapter
 ├── review.json        # Captured reviewer output, possibly invalid in protocol 2
 ├── review-observation.json
-│                      # bounded sanitized reviewer skill-file evidence
+│                      # sanitized skill, delegation and usage evidence
 ├── stderr.log         # Reviewer: bounded sanitized wrapper diagnostics only;
 │                      # implementer/fixer engine stderr remains captured
 ├── prompt.txt         # The prompt that was dispatched
@@ -102,8 +102,14 @@ remains authoritative and the pipeline retains scratch for operator recovery.
 
 **Reviewer output suppression and observability.** Reviewer JSONL stdout is drained
 through a bounded sanitizer; raw events, prompts, messages, commands, output, and
-absolute paths are discarded. `review-observation.json` retains only normalized
-`SKILL.md` identities referenced by successful command events and fixed counters.
+absolute paths are discarded. `review-observation.json` retains normalized
+`SKILL.md` identities referenced by successful command events, parser counters
+and [delegation and usage evidence](../../skills/tick/README.md#per-attempt-token-usage).
+When reconciliation bypasses ordinary harvest, the archive finalizer checks
+the reviewer marker and the matching success or failure envelope before
+logging the observation. It logs before moving scratch because the move
+removes the dispatch marker from the next tick's search. A retry uses the
+same dispatch ID.
 Dispatch records requested skill names separately in the audit log; see
 [skill observations](../../skills/tick/README.md#skill-observations).
 The current CLI exposes no explicit invocation event, so this is command-reference
@@ -183,6 +189,26 @@ reconcile set (HARVEST unions local markers with the label query) and is cleaned
 there.
 
 ## Reviewer dispatch marker lifecycle
+
+The [first AI review](../../skills/tick/README.md#first-ai-review) has a separate
+local record. Every reviewer wrapper, including a standard one, reserves
+`.claude/worktrees/.review-starts/<owner>+<repo>-pr-<number>` immediately
+before starting Codex. The repository name is case-insensitive. Under a
+short directory lock, the wrapper creates the file exclusively and flushes
+the dispatch ID and directory before spawn. An enhanced wrapper that lost
+the race must stop. A confirmed spawn failure removes only its own new
+record. Any surviving entry, even an interrupted reservation, prevents
+another enhanced start. Scratch cleanup never removes this evidence.
+It provides no authority to publish, signal a process or advance a label.
+
+Older wrappers left no start record. Before granting an enhancement,
+dispatch checks the PR's reviewer bundles in `.harvest-evidence/`, including
+those archived earlier in the same tick. A result or an uncertain reviewer
+start rules out the enhancement. A matching wrapper startup failure can
+establish that Codex never started. An unversioned review can reach cleanup
+without an archive, so harvest records its completed start before releasing
+the PR. Neither a fixer dispatch nor another PR's archive counts.
+
 0. Label eligibility, before the marker is even read: dispatch point-reads the
    candidate's complete label set and requires exactly one pickup label across
    all stages — this stage's — with no hold, in-flight label, planning label

@@ -18,6 +18,25 @@ import pipeline  # noqa: E402
 import process_control  # noqa: E402
 
 
+def test_only_confirmed_spawn_failure_releases_first_review(tmp_path):
+    record = tmp_path / "starts" / "pr-1"
+    args = dict(
+        dispatch_id="d-start", marker_path=str(tmp_path / "dispatch.json"),
+        result_path=str(tmp_path / "review.json"), envelope_path=str(tmp_path / "completion.json"),
+        marker_template=marker_template(), launch_record=record, delegation_allowed=True,
+    )
+    assert engine_wrapper.run_engine(**args, engine_cmd=[str(tmp_path / "missing")]) != 0
+    assert not record.exists()
+    assert engine_wrapper.run_engine(**args, engine_cmd=[sys.executable, "-c", "raise SystemExit(2)"]) == 2
+    assert record.is_file()
+    # Even a torn reservation from a competing start cannot be spent again.
+    record.write_bytes(b"")
+    touched = tmp_path / "duplicate"
+    cmd = [sys.executable, "-c", f"open({str(touched)!r}, 'w').close()"]
+    assert engine_wrapper.run_engine(**args, engine_cmd=cmd) != 0
+    assert not touched.exists() and record.read_bytes() == b""
+
+
 def test_wrapper_writes_marker_with_process_identity(tmp_path: Path) -> None:
     run_wrapper_with_echo(tmp_path, exit_code=0, valid_review=True)
     marker = json.loads((tmp_path / "dispatch.json").read_text())

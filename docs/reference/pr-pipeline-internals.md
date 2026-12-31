@@ -143,8 +143,11 @@ Invalid pipeline settings stop startup. The controller names a rejected
 Codex key on stderr without printing its value. Missing, malformed or
 wrongly typed Codex settings fall back to the reviewer pins.
 
-Each reviewer dispatch logs the resolved pair (`action=model_resolved`), so a
-review's provenance survives a later edit to the operator config.
+After normal resolution, `tick._review_choice` applies
+[first AI review policy](../../skills/tick/README.md#first-ai-review).
+Both `model_resolved` and `launch` give the effective pair and decision.
+The [wrapper reservation](../architecture/data-flow.md#reviewer-dispatch-marker-lifecycle)
+protects the first start even when harvest has no result.
 
 ## 3. Hook applicability
 
@@ -666,8 +669,9 @@ equivalent explicit `Skill` tool event. Reviewer dispatch adds `--json`; the eng
 wrapper drains that stream and recognizes successful command-execution events that
 reference normalized repository or installed-plugin `SKILL.md` paths. It retains no
 raw event, prompt, model message, command, output, or absolute path. The strict bounded
-summary (including a sanitized terminal token-usage snapshot in schema version 2)
-is logged at HARVEST as `reviewer_skill_observation`. Its
+summary includes terminal token usage from version 2 and
+[delegation evidence](../../skills/tick/README.md#per-attempt-token-usage)
+in version 3. HARVEST logs it as `reviewer_skill_observation`. Its
 `explicit_invocation_events_supported` field is `false`: `observed_skills` is
 successful command-reference evidence, not proof of a read or semantic invocation,
 and an empty list does not prove skills were unavailable. Missing or malformed
@@ -851,6 +855,7 @@ passes the validated startup configuration as a single
 | `max_iterations` | `harvest_reviewers` → `pipeline.harvest_review(threshold=…)`; hold release and all fixer dispatch → `tick._fix_within_budget`, using the [shared round budget](../../skills/tick/README.md#comment-trust-and-incomplete-history) |
 | `transient_cooldown_seconds`, `transient_cooldown_reset_buffer_seconds` | implementer/fixer harvest → `transient_cooldown_until` |
 | `impl_engine`, `impl_model`, `fix_engine`, `fix_model`, `impl_effort`, `fix_effort`, `review_model`, `review_effort` | the implementer, fixer, and reviewer dispatchers |
+| `first_review` | Reviewer dispatch and preflight, subject to the disposable workspace and model checks |
 | `mission_control` | `_run_single_tick_locked` on the first tick of a native loop, after the startup checks. `_start_mission_control` runs `monitor.py --background` and reports the address. A malformed value is a warning that leaves the page off. |
 | `loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`, `loop_quiescent_stop_after` | `pipeline.compute_next_wake` in the tick body, through `ResolvedConfig.cadence()`; `_run_loop_locked` consumes the returned `TickOutcome.cadence` unchanged |
 

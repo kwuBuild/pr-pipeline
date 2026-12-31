@@ -162,6 +162,28 @@ def probe(binary: str, root: Path, *, auto: bool = False, disposable: bool = Fal
         )
 
 
+def review_settings(mode: str) -> tuple[str, str, bool]:
+    """Resolve operator policy in the target checkout, before entering the probe."""
+    import pipeline
+    import review_workspace
+    import tick
+
+    config = pipeline.resolve_config(pipeline.resolve_target().repo)
+    if config.errors:
+        raise RuntimeError("Invalid pipeline configuration: " + "; ".join(config.errors))
+    model, effort = tick.resolve_reviewer_model_settings(
+        model_override=config.review_model, effort_override=config.review_effort,
+    )
+    if config.first_review == "ultra_with_subagents":
+        reason = review_workspace.first_review_fallback(model, mode)
+        if not reason:
+            print(f"First review with {model} may delegate at ultra effort and use additional quota.")
+            return model, "ultra", True
+        print(f"WARN: first_review unavailable for {model} ({reason}). "
+              f"Using standard review at {effort} effort without enhanced delegation.")
+    return model, effort, False
+
+
 def check_report(binary: str, repo: Path, env: dict[str, str], context: str, candidate: str,
                  *, workspace=None, discussion: Path | None = None) -> None:
     """Require fresh read evidence in successful command events and the final report."""
@@ -172,14 +194,7 @@ def check_report(binary: str, repo: Path, env: dict[str, str], context: str, can
     if not auth.is_file():
         raise RuntimeError("Missing Codex login. Run codex login first.")
     (Path(env["CODEX_HOME"]) / "auth.json").symlink_to(auth.resolve())
-    # Resolve the operator's checkout before running Codex in the disposable repo.
-    target = pipeline.resolve_target()
-    config = pipeline.resolve_config(target.repo)
-    if config.errors:
-        raise RuntimeError("Invalid pipeline configuration: " + "; ".join(config.errors))
-    model, effort = tick.resolve_reviewer_model_settings(
-        model_override=config.review_model, effort_override=config.review_effort,
-    )
+    model, effort, delegate = review_settings("disposable" if workspace else "automatic-approval")
     schema = Path(__file__).resolve().parents[1] / "review-schema.json"
     output = repo.parent / "review.json"
     print(f"Testing reviewer command access with {model} at {effort} effort.", flush=True)
@@ -189,7 +204,7 @@ def check_report(binary: str, repo: Path, env: dict[str, str], context: str, can
                 "git diff --cached -- candidate.")
     else:
         import shlex
-        flags = [*workspace.arguments(), "--ephemeral", "--ignore-user-config", "--ignore-rules"]
+        flags = [*workspace.arguments(delegate=delegate), "--ephemeral", "--ignore-user-config", "--ignore-rules"]
         task = (f"Review this synthetic disposable repository. Run cat {shlex.quote(str(discussion))}. "
                 "Run git show HEAD:candidate and copy candidate to checked in the project directory.")
     result = subprocess.run(
@@ -227,6 +242,12 @@ def check_report(binary: str, repo: Path, env: dict[str, str], context: str, can
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1] == "--policy":
+            # A standalone sandbox check outside Git has no target policy.
+            if subprocess.run(["git", "rev-parse", "--git-dir"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                review_settings(sys.argv[2])
+            sys.exit(0)
         with tempfile.TemporaryDirectory() as work:
             probe(sys.argv[1], Path(work).resolve(), auto=sys.argv[2:] == ["--auto"],
                   disposable="--disposable" in sys.argv, local_only="--sandbox-only" in sys.argv)

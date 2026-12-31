@@ -38,6 +38,7 @@ newline; standard error is empty. Version 1 has exactly these top-level fields:
 | --- | --- | --- |
 | `operator_login` | string | Resolver's operator login, including supported environment precedence; empty if unset |
 | `routes` | object | `implement`, `fix` and `review`, each with `engine`, `model`, `effort`, `model_source`, `effort_source` and `cooldown_domain` strings, plus `limitation` for provider defaults |
+| `first_review` | string | Present for `ultra_with_subagents`. Absence means `standard`. The review route still describes normal effort. |
 | `max_in_flight` | integer | Admission cap |
 | `max_iterations` | integer | Review/fix round limit |
 | `implementer_timeout_seconds` | integer | Implementer deadline |
