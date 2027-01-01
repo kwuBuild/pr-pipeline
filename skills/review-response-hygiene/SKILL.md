@@ -113,6 +113,29 @@ valid finding still needs a repair.
      satisfies that exact contract, not just the illustrative example in the
      comment.
 
+### When to suggest a project check
+
+As the fixer, keep the usual regression test for an ordinary first defect
+without adding a proposal. Use only evidence already available to you.
+Suggest a reusable check if either condition below holds.
+
+- Two distinct, confirmed failures violate the same requirement. They can
+  come from different PRs. Repeated comments about one failure and extra
+  review rounds alone do not count.
+- One confirmed failure risks serious harm, such as an unauthorized push
+  or a duplicate worker launch.
+
+Choose at most one suggestion for the whole revision. Trace the decision
+from its source to the final effect. Identify where a caller can lose or
+bypass it. Reuse an existing check if it covers that path. Otherwise suggest
+lint for a rule visible in code or a behavior test for timing or recovery.
+
+In the existing revision note, use the relevant finding's response
+(`assessment` in a dispatched report). Name the requirement, the smallest
+check that would catch the failure, a valid case it must preserve and where
+contributors can run it. The project owner decides what becomes mandatory.
+Accepted checks belong in the project's test suite or lint configuration.
+
 ## Revision Pass Checklist
 
 1. Restate each blocker as the violated rule, in one sentence.
