@@ -37,6 +37,12 @@ Version 1 records contain:
 | `recorded_at` | Initial publication timestamp in epoch seconds. |
 | `host` | Local `platform.node()` value; records from a different host cannot verify local identity. |
 | `scope` | Requested scope: `{"mode":"full","targets":[]}`, `{"mode":"target","targets":["#117"]}`, or `{"mode":"only","targets":["#117","pr:118"]}`. |
+| `revision` | Optional. The commit of the activated [release channel](../tick/README.md#release-channels) revision that the loop runs. The launcher sends this loop's helpers to that revision, and only if the operator's own channel state lists it and its copy is intact. Absent for a plugin, a checkout or a release before channels. The launcher then compares the command line of the recorded process with the installs that the operator's channel state and host plugins list. |
+
+Only a `running` result with `identity_verified` can select an install for a
+helper. The launcher compares the invocation ID, host, PID, start time,
+recording time and revision with the candidate record. It retries lookup if
+these differ. An expanded scope alone keeps the same invocation.
 
 Scope records normalized operator tokens in order. It is the requested scope,
 not a new GitHub query or the latest target expansion. Use tick logs for the

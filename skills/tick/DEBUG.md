@@ -590,6 +590,33 @@ missing vocabulary labels. For read errors, restore GitHub access and retry.
 The check repeats each tick, and `--loop` stops on failure. Unknown `ai:` labels
 do not block startup; inspect the dashboard's **PARKED ITEMS** section.
 
+`startup_revision_stale` exits 3 before the tick lock. The target's
+[release channel](README.md#release-channels) selects another revision than the
+one this command came from. Run the `pr-pipeline:tick` skill again, or read the
+`SKILL.md` that the message names and use its root. If the message names
+`PR_PIPELINE_HOME`, that variable selects another install or none: fix it or
+unset it. If the message says that no revision is active or that the active one
+is missing, run `pr-pipeline update`, which restores it. If a copy changed on
+disk, stop the loops that use it, remove that directory and run
+`pr-pipeline update`, or return to stable. Launcher commands and session checks
+refuse such a copy for the same reason, also with exit 3.
+
+If a command says that it cannot name the target repository, another repository
+has its own channel, so the operator default can be wrong here. Fix the reported
+Git problem, run the command in the target checkout, or set `PIPELINE_REPO`.
+If the repository changes between channel selection and controller startup,
+the tick stops with `startup_target_invalid`. Confirm the remote before retrying.
+If the initial selection read fails, `startup_config_invalid` stops the tick
+before the lock. Fix the file or its permissions, then start a new tick.
+
+If `channels/state.json` is missing or damaged, preserve a copy of the damaged
+file outside the store and move it out of the way. Rebuild online with
+`pr-pipeline update stable`, then `pr-pipeline update edge` if any target uses
+edge. An edge update also restores a missing stable copy. A stable update
+alone leaves edge unconfigured. Check `pr-pipeline version` in each target.
+Rebuilding restores the current upstream revisions. It cannot recover rollback
+history or a pause recorded only in the lost file.
+
 `startup_repo_unconfigured` exits 6 before the label check, HARVEST, and
 DISPATCH. The resolved target has no `[repos."owner/name"]` section in the
 operator config. Run `/pr-pipeline:setup` for that repository. Do not add the
@@ -671,7 +698,15 @@ checkout override; unset it to use the installed plugin again.
   `/plugin marketplace update` installs a new cache version that session keeps
   running the *previous* version's `tick.py` — with no error and no version
   mismatch to notice. Restart the session (or reinvoke the skill in a fresh
-  one) before concluding that an upgrade did not take effect.
+  one) before concluding that an upgrade did not take effect. With a selected
+  [release channel](README.md#release-channels) the tick detects this and logs
+  [`startup_revision_stale`](#startup-failure-diagnostics) instead.
+- **A command runs an unexpected revision.** Run
+  `~/.claude/pr-pipeline/bin/pr-pipeline version` in the target checkout. It
+  shows the channel, the rule that selected it, the revision, the install of a
+  running loop and the last failed update. If `version` is an unknown command,
+  an older release replaced the launcher. See
+  [loops, sessions and helpers](README.md#loops-sessions-and-helpers).
 
 ## Debugging pointers
 

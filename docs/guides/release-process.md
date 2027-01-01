@@ -37,7 +37,10 @@ For Claude Code, follow these steps.
 
 The version in `plugin.json` is the update key. If a change merges to `main`
 without a version change, existing installs do not receive it, although new
-installs do. The marketplace entry must not declare a second `version`.
+installs do. To get it before the next release, a user must
+[uninstall and install the plugin again](../../skills/tick/README.md#select-a-channel).
+Codex replaces its files with `codex plugin add`, also for the same version.
+The marketplace entry must not declare a second `version`.
 `test_plugin_manifest_is_the_only_version_field` enforces this rule.
 
 The update keeps the user's state:
@@ -46,8 +49,24 @@ The update keeps the user's state:
 |---|---|---|
 | Operator configuration | `~/.claude/pr-pipeline/config.toml` | Unchanged; it is outside the install |
 | Launcher | `~/.claude/pr-pipeline/bin/pr-pipeline` | Claude discovery updates automatically. Refresh the Codex override. |
+| Release channels | `~/.claude/pr-pipeline/channels/` | Unchanged; a selected channel does not run the host's plugin |
 | Running `tick --loop` | Process memory | Runs the old code until restarted |
 | Labels and dispatch markers | Target repositories | Unchanged |
+
+### Release channels
+
+Operators can select a [channel](../../skills/tick/README.md#release-channels)
+instead of the host's plugin update. `stable` takes the newest version from
+GitHub's latest published release, so an operator on `stable` receives a version
+only after you [publish the GitHub release](#tagging-the-release). `edge` takes a
+`main` commit without a release.
+
+An edge commit must pass every check named in
+[`required-checks.json`](../../skills/tick/required-checks.json). When you add,
+rename or remove a CI job or matrix leg, change that file in the same PR.
+`test_required_checks_are_every_job_that_ci_runs` fails if the two differ. A
+`main` commit with a failed check never becomes edge: fix forward, or rerun the
+failed job.
 
 ## Choosing the version
 
@@ -113,10 +132,11 @@ test -n "$SHA" \
   && git push origin "v$VERSION"
 ```
 
-Optionally, publish a GitHub release from the changelog section:
-`gh release create "v$VERSION" --verify-tag --notes-file <file>`. Claude Code
-does not read tags or releases. They give users a changelog anchor and give
-maintainers a comparison base for the next release.
+Then publish a GitHub release from the changelog section:
+`gh release create "v$VERSION" --verify-tag --notes-file <file>`. The `stable`
+channel follows this release and its tag. The hosts' plugin managers read
+neither. They also give users a changelog anchor and give maintainers a
+comparison base for the next release.
 
 ## Upgrade smoke test
 
@@ -143,10 +163,9 @@ users who installed after it run a later commit under the same number. The test
 does not cover how `marketplace update` fetches from GitHub.
 
 The test uses a temporary `CLAUDE_CONFIG_DIR`, so your own Claude Code
-installation and operator configuration do not change. It does not run
-`install-launcher.sh`: that script writes to `$HOME/.claude` even when
-`CLAUDE_CONFIG_DIR` is set. The test copies the launcher into the temporary
-directory instead.
+installation and operator configuration do not change. `install-launcher.sh`
+writes to `$HOME/.claude` even when `CLAUDE_CONFIG_DIR` is set, so the test
+runs it with a temporary `HOME`.
 
 The test also unsets `PR_PIPELINE_HOME` and `PR_PIPELINE_CONFIG`. When
 `PR_PIPELINE_HOME` is set, the launcher runs that checkout and does not read
@@ -179,7 +198,7 @@ SOURCE_CONFIG=<absolute path to your operator configuration>
 SMOKE="$(mktemp -d)"
 export CLAUDE_CONFIG_DIR="$SMOKE/claude"
 unset PR_PIPELINE_HOME PR_PIPELINE_CONFIG
-mkdir -p "$CLAUDE_CONFIG_DIR/pr-pipeline/bin"
+mkdir -p "$CLAUDE_CONFIG_DIR/pr-pipeline" "$SMOKE/home"
 git clone --quiet https://github.com/kwuBuild/pr-pipeline.git "$SMOKE/marketplace"
 git -C "$SMOKE/marketplace" checkout --quiet "v$PREVIOUS"
 claude plugin marketplace add "$SMOKE/marketplace"
@@ -188,7 +207,7 @@ OLD="$(claude plugin list --json | jq -r '.[] | select(.id == "pr-pipeline@pr-pi
 claude plugin list --json | jq -e --arg v "$PREVIOUS" '.[] | select(.id == "pr-pipeline@pr-pipeline") | .version == $v'
 diff -rq -x .git "$SMOKE/marketplace" "$OLD"
 cp "$SOURCE_CONFIG" "$CLAUDE_CONFIG_DIR/pr-pipeline/config.toml"
-install -m 755 "$OLD/skills/tick/pr-pipeline.sh" "$CLAUDE_CONFIG_DIR/pr-pipeline/bin/pr-pipeline"
+HOME="$SMOKE/home" bash "$OLD/skills/tick/install-launcher.sh"
 (cd "$CLAUDE_CONFIG_DIR" && shasum -a 256 pr-pipeline/config.toml > config.sha256)
 ```
 
@@ -224,7 +243,7 @@ claude plugin details pr-pipeline | grep -x "pr-pipeline $VERSION"
 claude plugin details pr-pipeline | grep 'Skills ('
 
 # 3. The copied launcher selects the install and runs the read-only dashboard.
-(cd "$TARGET_CHECKOUT" && "$CLAUDE_CONFIG_DIR/pr-pipeline/bin/pr-pipeline" status)
+(cd "$TARGET_CHECKOUT" && "$SMOKE/home/.claude/pr-pipeline/bin/pr-pipeline" status)
 
 # 4. The operator configuration is unchanged and the new code parses it.
 (cd "$CLAUDE_CONFIG_DIR" && shasum -a 256 -c config.sha256)

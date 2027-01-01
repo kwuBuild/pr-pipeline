@@ -96,6 +96,13 @@ PROGRESS_VERDICTS=$("$PY" "$TICK_LIB/tick.py" engine-progress \
                       --wt-root "$WT_ROOT" 2>/dev/null || true)
 
 echo "PR PIPELINE  ·  $(date '+%Y-%m-%d %H:%M:%S')  ·  repo $REPO"
+# Which revision draws this dashboard, and which one new loops use.
+if [[ -n "$PY" ]] && REVISION=$("$PY" -B "$TICK_LIB/channels.py" status-line \
+    "$SKILL_DIR/../.." 2>/dev/null); then
+  echo "REVISION: $REVISION"
+else
+  echo "REVISION: unavailable — run pr-pipeline version"
+fi
 echo "================================================================"
 
 # --- LOOP PROCESS (local identity evidence) -------------------------------

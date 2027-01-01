@@ -2634,9 +2634,12 @@ def test_main_loop_mode_uses_locked_loop_runner(
 
     # Every flag is forwarded unresolved: each tick resolves the config for
     # itself, so an edit mid-loop applies on the next tick.
+    invocation = run_loop.call_args.kwargs["invocation"]
+    assert isinstance(invocation, tick.InvocationSettings)
+    assert not invocation.roles
     run_loop.assert_called_once_with(
         None, "", "", "", "", "", fix_engine="", fix_model="", only=None,
-        effort="", fix_effort="",
+        effort="", fix_effort="", invocation=invocation,
     )
     run_single.assert_not_called()
 

@@ -8,6 +8,7 @@ probe directory rather than being claimed in the model's reply.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import json
@@ -23,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+import channels
 import pipeline
 import setup_flow
 import tick
@@ -1162,6 +1164,7 @@ def test_write_config_keeps_everything_else_the_operator_wrote(doubles) -> None:
     path.write_text(
         '[operator]\nlogin = "operator-a"\n'
         '\n[defaults]\nverify_tools = ["make check"]\nallow_touching = false\n'
+        '\n[channel]\ndefault = "edge"\n[channel.repos]\n"other/app" = "stable"\n'
         '\n[repos."other/app"]\nbase_ref = "master"\n'
         '\n[repos."OWNER/WIDGET"]\nchecklist_paths = ["docs/review.md"]\n',
     )
@@ -1173,6 +1176,7 @@ def test_write_config_keeps_everything_else_the_operator_wrote(doubles) -> None:
     assert result.returncode == 0, result.stderr
     written = tomllib.loads(path.read_text())
     assert written["defaults"] == {"verify_tools": ["make check"], "allow_touching": False}
+    assert written["channel"] == {"default": "edge", "repos": {"other/app": "stable"}}
     assert written["repos"]["other/app"] == {"base_ref": "master"}
     # The existing section is updated in place, whatever case it was written in.
     assert set(written["repos"]) == {"other/app", "OWNER/WIDGET"}
@@ -1189,6 +1193,42 @@ def test_write_config_keeps_everything_else_the_operator_wrote(doubles) -> None:
         "probed_fix_model": "",
     }
     assert path.with_name("config.toml.bak").exists()
+
+
+@pytest.mark.parametrize("paused", ["setup", "channel"])
+def test_setup_and_channel_changes_keep_each_other(monkeypatch: pytest.MonkeyPatch, paused: str) -> None:
+    """Stop one writer just before its replacement, and start the other one."""
+    path, _ = existing_config(monkeypatch)
+    # Without the channel, the launcher still has an install to run.
+    monkeypatch.setenv(channels.HOME_ENV, str(TICK_PY.parents[3]))
+    with path.open("a") as config:
+        config.write('\n[channel.repos]\n"o/b" = "stable"\n')
+    started: list[subprocess.Popen[str]] = []
+
+    def start_other(source: str) -> None:
+        if not started:
+            started.append(subprocess.Popen([sys.executable, "-c", source], text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                started[0].wait(timeout=3)
+
+    if paused == "setup":
+        back_up = setup_flow._back_up
+        monkeypatch.setattr(setup_flow, "_back_up", lambda file: (
+            start_other(CHANNEL_WRITER.format(lib=str(TICK_PY.parent))), back_up(file)))
+        write_auto_config()
+    else:
+        replace = channels._atomic_write
+        monkeypatch.setattr(channels, "_atomic_write", lambda file, text: (
+            start_other(SETUP_WRITER.format(lib=str(SETUP_PY.parent), repo=REPO)), replace(file, text)))
+        assert channels.main(["channel", "unset", "--repo", "o/b"]) == 0
+    output = started[0].communicate(timeout=60)[0]
+    assert started[0].returncode == 0, output
+
+    written = tomllib.loads(path.read_text())
+    assert "channel" not in written, "the removed choice must not come back"
+    assert set(written["repos"]) == {"other/app", REPO}
+    assert not pipeline.resolve_config(REPO).errors
 
 
 def test_write_config_backs_up_the_config_when_the_existence_check_fails(
@@ -2106,6 +2146,20 @@ def isolated_codex_path(tmp_path: Path, doubles: dict[str, Path],
     monkeypatch.setenv("PATH", f"{doubles['bin']}{os.pathsep}{tools}")
     monkeypatch.setenv("PR_PIPELINE_PYTHON", sys.executable)
     return tools
+
+
+CHANNEL_WRITER = """
+import sys; sys.path.insert(0, {lib!r})
+import channels
+sys.exit(channels.main(["channel", "unset", "--repo", "o/b"]))
+"""
+SETUP_WRITER = """
+import sys; sys.path.insert(0, {lib!r})
+import setup_flow
+setup_flow._read_probe_record = lambda repo: dict(impl_engine="claude", model="", verify_tools=[], outcome="pass")
+print(setup_flow.write_config({repo!r}, login="operator-a", verify_tools=[], permission_mode="auto",
+                              base_ref="main", dry_run=False))
+"""
 
 
 def report_missing(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:

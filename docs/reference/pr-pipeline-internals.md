@@ -798,7 +798,48 @@ worktree settings cannot make the dashboard and controller disagree.
 `PIPELINE_REPO` selects a matching remote and cannot override `[scan] repos`.
 Missing or ambiguous matches, unsafe names, and conflicting push destinations
 fail startup. `status.sh` invokes this same helper before resolving Python and
-reads no TOML. `[target] repo` is no longer read.
+uses a separate channel lookup for the revision line. `[target] repo` is no longer read.
+
+`channels.config_location` owns the location of the operator config, and
+`channels.parse_selection` owns its `[channel]` tables. The copied launcher runs
+`lib/channels.py` before any revision is selected, so that module imports only
+the standard library. `resolve_config` reports a malformed selection like any
+other configuration error. `main` calls `channels.stale_reason` once, before
+`TickLock`, and a loop does not ask again between ticks. A per-repository
+channel needs the target there, so a target that does not resolve is refused at
+the same point with `startup_target_invalid` and exit 3. An unreadable selection
+produces `startup_config_invalid` there. `InvocationSettings.channel_target`
+retains the repository used for selection. The controller checks that identity
+after its binary probe, before it applies policy or reads the queue.
+`_publish_loop_record`
+stores the revision, and `channels.running_loop` reads it back for the
+launcher's helpers. For a record without one, it matches the recorded process
+with a known install. `channels.choose_for_command` asks for the running loop
+before it reads the selection, so an unusable selection cannot hide the loop.
+`channels._active` is the one way to a selected copy, and it compares the copy
+with the digest in `state.json` first. `Store.read` refuses a state in which a
+channel names a revision without evidence for that channel. After digest
+verification, `Store.check_intact` compares edge evidence with the copy's
+own policy. This also covers rollback and Mission Control.
+`channels._write_committed_files` writes a new copy from Git's objects, so that
+no Git attribute changes it. `channels.target_repo` raises if the target has no
+single name, and `channels.selected_channel` asks it only if a repository has its
+own choice. `PR_PIPELINE_HOME` is not an operator's pin if `PR_PIPELINE_SELECTED`
+has the same value, or if it names a checked root (`channels.pinned`). The
+launcher, the loop's start of Mission Control and a page that moves to another
+revision set both (`channels.handover`). `channels._checked_root` builds the
+directory from which sessions and the launcher run a release without
+`stale_reason`. It checks each link destination and generated file. Its
+`tick.sh` runs `start-release`, which passes the checked repository through
+`PIPELINE_REPO` to the legacy resolver. Its `status.sh` runs `status-release`
+to add the revision to the legacy dashboard. Without a channel, `pr-pipeline.sh` finds
+the install. `channel unset` asks that script, through its internal
+`fallback-root` command, for an install that covers the affected scope.
+`_tree_version` checks the required files for both fallback and activation.
+Fallback also runs the install's `tick.sh loop-status`. See
+[release channels](../../skills/tick/README.md#release-channels) for the operator
+contract and the [decision](../decisions/2026/12/release-channels.md)
+for the reasons.
 
 The controller binds this identity for the tick: `gh` adds
 `--repo github.com/owner/name` (including the host), all fetches
@@ -964,9 +1005,11 @@ before the label check. Under `--loop` the reason says the repository was
 skipped, and the loop returns without observing cadence. Neither path reads
 input.
 
-The setup skill (`skills/setup/lib/setup_flow.py`) is the only writer of the
-operator file. It merges one repository's section into the parsed document and
-serialises the result. It validates the result by resolving a staged copy
+Two writers edit the operator file, and both hold `channels.config_lock` from
+their read to their replacement. `pr-pipeline channel` changes only the
+`[channel]` tables. The setup skill (`skills/setup/lib/setup_flow.py`) writes
+everything else: it merges one repository's section into the parsed document
+and serialises the result. It validates the result by resolving a staged copy
 through `resolve_config` with `$PR_PIPELINE_CONFIG` pointed at it, so it
 cannot leave a file the tick refuses. Only then does it replace the file.
 

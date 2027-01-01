@@ -68,6 +68,7 @@ from typing import Any, Literal, NamedTuple, TypedDict, cast, overload
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import channels
 import claude_stream_wrapper
 import codex_version
 import discussion_context
@@ -83,6 +84,9 @@ import reviewer_sandbox
 import review_workspace
 from pipeline import resolve_target
 from status_evidence import decode_artifact, entry_present, observe_envelope, timestamp
+
+# The one tree that supplies this process's code, prompts and engine skills.
+INSTALL_ROOT = Path(__file__).resolve().parents[3]
 
 # --- Repo anchoring (must precede the constants that derive from it) ---
 
@@ -1022,6 +1026,12 @@ class InvocationSettings:
     def __init__(self) -> None:
         self.repo = ""
         self.roles: dict[str, RoleSettings] = {}
+
+    def channel_target(self) -> str:
+        """Bind the first controller lookup to the target used for selection."""
+        if not self.repo:
+            self.repo = resolve_target().repo
+        return self.repo
 
     def apply(self, repo: str, config: pipeline.ResolvedConfig) -> pipeline.ResolvedConfig:
         """Overlay the first tick's choices on this tick's live policy."""
@@ -14970,6 +14980,22 @@ def main(
         sys.stderr.flush()
         return 1
 
+    # Once per invocation. A running loop keeps the revision it started with,
+    # so its later ticks never ask this question again.
+    invocation = InvocationSettings()
+    try:
+        stale = channels.stale_reason(
+            INSTALL_ROOT, invocation.channel_target, before_loop=loop,
+        )
+    except channels.ChannelError as exc:
+        return _refuse_before_lock("startup_config_invalid", f"invalid configuration: {exc}",
+                                   parsed_target, parsed_only)
+    except (ValueError, OSError) as exc:
+        return _refuse_before_lock("startup_target_invalid", f"target resolution failed: {exc}",
+                                   parsed_target, parsed_only)
+    if stale:
+        return _refuse_before_lock("startup_revision_stale", stale, parsed_target, parsed_only)
+
     tick_lock = TickLock(TICK_LOCK_PATH)
     if not tick_lock.acquire():
         _log_lock_held()
@@ -14989,17 +15015,43 @@ def main(
             return _run_loop_locked(
                 parsed_target, impl_engine, model,
                 review_model, review_effort, permission_mode,
+                invocation=invocation,
                 fix_engine=fix_engine, fix_model=fix_model, only=parsed_only,
                 effort=effort, fix_effort=fix_effort,
             )
         return _run_single_tick_locked(
             parsed_target, impl_engine, model, review_model, review_effort,
             permission_mode, fix_engine=fix_engine, fix_model=fix_model,
+            invocation=invocation,
             only=parsed_only, effort=effort, fix_effort=fix_effort,
         ).exit_code
     finally:
         _checked_git = None
         tick_lock.release()
+
+
+def _refuse_before_lock(
+    action: str,
+    reason: str,
+    parsed_target: tuple[str, int] | None,
+    only: Sequence[tuple[str, int]] | None,
+) -> int:
+    """Leave the startup evidence of a refusal. Take no lock and read no label."""
+    msg = f"tick: {reason}"
+    print(msg, file=sys.stderr)
+    tick_log = None
+    try:
+        os.makedirs(TICK_LOG_DIR, exist_ok=True)
+        tick_log = TickLog.open(TICK_LOG_DIR)
+        _log_requested_scope(tick_log, parsed_target, only)
+        tick_log.log(pr=None, phase="startup", stage="", action=action, reason=msg)
+    except (OSError, FileExistsError):
+        pass
+    tick_state = pipeline.derive_tick_state(status="FAILED")
+    _log_tick_summary(tick_log, reconcile_ok=False, tick_state=tick_state)
+    print(tick_state.format_line(), file=sys.stderr)
+    sys.stderr.flush()
+    return 3
 
 
 def _lock_held_cadence() -> pipeline.CadenceSettings:
@@ -15162,6 +15214,10 @@ def _run_single_tick_locked(
     TRUSTED_HEAD_REPO = TARGET_REMOTE = ""
     try:
         resolved_target = resolve_target()
+        if invocation and not invocation.roles and invocation.repo and not pipeline.same_repository(
+            resolved_target.repo, invocation.repo
+        ):
+            raise ValueError(f"target changed from {invocation.repo} to {resolved_target.repo} during startup")
     except (ValueError, OSError) as exc:
         msg = f"tick: target resolution failed: {exc}"
         print(msg, file=sys.stderr)
@@ -15410,10 +15466,15 @@ def _start_mission_control(tick_log: TickLog | None) -> None:
     """
     script = Path(__file__).resolve().parents[2] / "status" / "monitor.py"
     url, reason = "", ""
+    env = dict(os.environ)
+    if _channel_revision() and not channels.pinned():
+        # The page's helpers belong to this loop, not to the newest install.
+        # A page under an operator's pin keeps the pin and never follows a loop.
+        env.update(channels.handover(INSTALL_ROOT))
     try:
         started = subprocess.run(
             [sys.executable, "-B", str(script), "--background"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env,
             check=False, timeout=MISSION_CONTROL_TIMEOUT_SECONDS,
         )
         if started.returncode == 0:
@@ -15702,6 +15763,14 @@ def _compute_post_dispatch_state(
     return in_flight_count, has_queue, held_items
 
 
+def _channel_revision() -> str:
+    """Return the activated channel revision this code runs from, else blank."""
+    try:
+        return channels.Store().staged_revision(INSTALL_ROOT)
+    except channels.ChannelError:
+        return ""
+
+
 def _loop_record_path(wt_root: str | None = None) -> str:
     return os.path.join(WT_ROOT if wt_root is None else wt_root, ".tick-state", "loop.json")
 
@@ -15839,6 +15908,10 @@ def _publish_loop_record(
         "process_start_time": start_time, "recorded_at": time.time(),
         "host": platform.node(), "scope": scope,
     }
+    # The launcher sends this loop's helpers to the same revision.
+    revision = _channel_revision()
+    if revision:
+        record["revision"] = revision
     path = _loop_record_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     pipeline.atomic_write(path, json.dumps(record) + "\n")
@@ -16010,6 +16083,7 @@ def _run_loop_locked(
     fix_effort: str = "",
     quiescent_stop_after: int | None = None,
     only: tuple[tuple[str, int], ...] | None = None,
+    invocation: InvocationSettings | None = None,
 ) -> int:
     """Run until interrupted, the target is terminal, or the scope is quiescent.
 
@@ -16021,7 +16095,7 @@ def _run_loop_locked(
     ``--only`` list; each tick expands it again, and its stop is reported as
     list exhaustion rather than full-queue quiescence.
     """
-    invocation = InvocationSettings()
+    invocation = invocation or InvocationSettings()
     stop_event = threading.Event()
     old_sigint = signal.getsignal(signal.SIGINT)
     old_sigterm = signal.getsignal(signal.SIGTERM)

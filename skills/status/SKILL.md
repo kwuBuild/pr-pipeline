@@ -8,11 +8,17 @@ description: Show a read-only PR-pipeline dashboard — in-flight review/fix eng
 **In Codex**, use the absolute path Codex supplied for this skill. Remove
 `/skills/status/SKILL.md` to get the install root. Replace every literal
 `${CLAUDE_PLUGIN_ROOT}` below with that root and shell-quote the resulting
-script path. For launcher commands set `PR_PIPELINE_HOME` to the same root
-on each invocation. Never infer the install from the target checkout.
+script path. If no release channel is selected, set `PR_PIPELINE_HOME` to the
+same root for launcher commands. Never infer the install from the target checkout.
 Treat `/pr-pipeline:<name>` as the installed `pr-pipeline:<name>` skill.
 Use Codex's own permission controls for process, filesystem and network
 access. Claude Bash options apply only in Claude Code.
+
+**Match the selected revision first.** Before anything else, run:
+```bash
+bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/pr-pipeline.sh session status
+```
+On `session: switch`, stop using this text. Read the printed `skill` file in full and follow it with the printed `root` for `${CLAUDE_PLUGIN_ROOT}`. On failure, report the reason and stop. See [release channels](../tick/README.md#release-channels).
 
 Read-only dashboard for the PR pipeline driven by the `pr-pipeline:tick` skill. It
 makes **no writes** — it never edits labels, dispatches engines, or touches markers —
@@ -45,6 +51,13 @@ It reads only the state sources the pipeline externalizes:
    presence and source health. A missing record does not prove no loop exists;
    `not_running` only refutes the recorded identity and says nothing about work
    completion. See the [record and classifier contract](LOOP-STATUS.md).
+5. **Release channel** (operator state): the **REVISION** line names the
+   effective channel, version and revision. While a loop runs an earlier
+   revision, the dashboard uses that revision and also names the one that new
+   loops use, or the reason that it cannot run. `pr-pipeline version` shows the
+   same choice with its source. A checkout pinned with `PR_PIPELINE_HOME`
+   shows `override`, even when the path is a stored revision. For release
+   0.4.0, use the printed root so the revision line precedes its dashboard.
 
 ## Run
 

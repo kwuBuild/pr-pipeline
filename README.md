@@ -381,6 +381,8 @@ recovery; the [diagnostics guide](skills/tick/DEBUG.md) explains how.
 - **Setup does not change your repository's files.** It creates the `ai:`
   labels on GitHub. On your machine, it writes only under `~/.claude/`: the
   operator configuration, the launcher, and the deny rules that you approve.
+  A [release channel](skills/tick/README.md#release-channels), if you select
+  one, stores its revisions there too.
   The deny rules go into your Claude Code user settings, so they also apply to
   your own sessions.
 

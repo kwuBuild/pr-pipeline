@@ -43,6 +43,17 @@ operator's `config.toml` defaults.
 
 ## Configuration ownership
 
+**The operator chooses which code runs.** Without a selected
+[release channel](../../skills/tick/README.md#release-channels) the host's plugin
+manager supplies it. `edge` runs upstream `main` commits after CI passes, so it
+trusts everyone who can merge there. The target repository cannot select the
+code: its loop record supplies a revision or a process ID, never a path. The
+launcher uses it only to pick an install that the operator's channel state or
+host plugins already list. A stored copy runs only while its content matches
+the digest from its verification, unless the operator names it with
+`PR_PIPELINE_HOME`. The digest covers the committed bytes, which the operator's
+own Git attributes and filters do not change.
+
 **The operator owns configuration outside both the install and the target
 repository.** An install-relative file disappears when a plugin upgrade moves
 to a new cache directory. A target-owned file lets the PR supply the policy it

@@ -24,6 +24,15 @@ Before 1.0.0, a minor version can contain breaking changes.
   serves the checkout is reused. The page exits one hour after its last view
   or the end of the loop, whichever is later. Set `mission_control = false` in
   the operator config to turn this off.
+- [Release channels](skills/tick/README.md#release-channels) for Claude Code and
+  Codex. `pr-pipeline channel use edge` runs the newest `main` commit that
+  passed its required checks. `channel use stable` runs the latest release. Both
+  accept `--repo owner/name`. `pr-pipeline update`, `version` and
+  `channel rollback` check, show and undo a change. Existing installs keep the
+  host plugin until you select a channel. The new commands need the current
+  plugin files and launcher. In Claude Code an update keeps the files of an
+  unchanged version, so
+  [install the plugin again](skills/tick/README.md#select-a-channel).
 - `pr-pipeline monitor --background` reuses or starts Mission Control, prints
   its address and returns.
 - Reviewers nominate verified bugs that a PR does not own as follow-ups. The PR

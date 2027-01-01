@@ -7,7 +7,9 @@ object on stdout.
 Setup writes exactly three things, all operator-owned and outside every target
 repository:
 
-- ``~/.claude/pr-pipeline/config.toml`` — the only writer of that file;
+- ``~/.claude/pr-pipeline/config.toml`` — the only writer of that file, apart
+  from the ``[channel]`` tables that ``pr-pipeline channel`` edits under the
+  same lock file, ``.config.toml.lock``;
 - probe evidence beside it, under ``setup-probes/``;
 - deny rules in the Claude user ``settings.json``, only when asked.
 
@@ -38,6 +40,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tick" / "lib"))
 
+import channels  # noqa: E402
 import codex_version  # noqa: E402
 import labels  # noqa: E402
 import pipeline  # noqa: E402
@@ -984,9 +987,32 @@ def write_config(
     replaces anything, so setup cannot leave behind a file the tick refuses.
     Nothing is written when the result equals the existing file.
 
+    ``pr-pipeline channel`` rewrites the same file. The shared lock covers the
+    read as well as the replacement, so neither writer undoes the other.
+
     Raises:
         SetupRefused: When the plan or the resolver refuses.
     """
+    try:
+        with channels.config_lock():
+            return _write_config_locked(
+                repo, login=login, verify_tools=verify_tools, permission_mode=permission_mode,
+                base_ref=base_ref, dry_run=dry_run, engine_settings=engine_settings,
+            )
+    except channels.ChannelError as exc:
+        raise SetupRefused(str(exc)) from exc
+
+
+def _write_config_locked(
+    repo: str,
+    *,
+    login: str,
+    verify_tools: Sequence[str],
+    permission_mode: str,
+    base_ref: str | None,
+    dry_run: bool,
+    engine_settings: str,
+) -> dict[str, object]:
     path_text, existing, merged, measured = plan_config(
         repo, login=login, verify_tools=verify_tools,
         permission_mode=permission_mode, base_ref=base_ref,

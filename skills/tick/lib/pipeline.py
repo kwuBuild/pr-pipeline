@@ -61,6 +61,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
+import channels
 import native_skills
 import review_reports
 import fixer_reports
@@ -436,14 +437,6 @@ _POLICY_DIR_SUFFIXES: tuple[tuple[str, ...], ...] = (
 # and `/plugin update` installs the next version at a *different* hash, which
 # would discard it silently. Operator values live in :func:`operator_config_path`.
 _PACKAGED_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.toml"
-
-# Where the operator's own config lives, highest-precedence location first.
-# $PR_PIPELINE_CONFIG names one file outright and exists so tests and one-off
-# runs never write into the operator's real home; $CLAUDE_CONFIG_DIR relocates
-# the Claude home as a whole.
-_OPERATOR_CONFIG_ENV = "PR_PIPELINE_CONFIG"
-_CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
-_OPERATOR_CONFIG_RELATIVE = ("pr-pipeline", "config.toml")
 
 # Logical verdict sentinels the harvest acts on (see design "Sentinel tokens").
 SENTINEL_NO_BLOCKERS = "NO_BLOCKERS_READY_FOR_HUMAN"
@@ -2904,44 +2897,14 @@ class ResolvedConfig:
 def _operator_config_location() -> tuple[Path, str]:
     """Resolve the operator config path, refusing a cwd-relative override.
 
-    ``$PR_PIPELINE_CONFIG`` names the file outright and outranks everything
-    else — it is the explicit testing override, so a test never writes into a
-    real home. Otherwise the file sits under the Claude home,
-    ``$CLAUDE_CONFIG_DIR`` when set and ``~/.claude`` when not.
-
-    Either variable may only name an *absolute* location. A relative one is
-    not a config path, it is a config path per working directory: the tick
-    chdirs to the repository root after this module is imported, so the
-    identity resolved at import and the policy resolved per tick would come
-    from two different files — and an engine's cwd is a checkout of the pull
-    request's own head, which is the one directory a PR could use to supply
-    the policy it is judged under. There is no safe anchor to pick on the
-    operator's behalf, so it is refused rather than guessed at.
+    :func:`channels.config_location` owns the rule: the launcher applies it
+    before any revision of this module is selected, and both must read one file.
 
     Returns:
         ``(path, problem)``. On a problem the path is the default Claude-home
         location and the caller must not read it: it is not what was named.
     """
-    default = Path.home() / ".claude" / Path(*_OPERATOR_CONFIG_RELATIVE)
-    explicit = os.environ.get(_OPERATOR_CONFIG_ENV, "").strip()
-    if explicit:
-        if not Path(explicit).is_absolute():
-            return default, (
-                f"${_OPERATOR_CONFIG_ENV}: {explicit!r} is relative — name the "
-                "file by absolute path, or a change of working directory "
-                "changes which config is read"
-            )
-        return Path(explicit), ""
-    config_dir = os.environ.get(_CLAUDE_CONFIG_DIR_ENV, "").strip()
-    if config_dir:
-        if not Path(config_dir).is_absolute():
-            return default, (
-                f"${_CLAUDE_CONFIG_DIR_ENV}: {config_dir!r} is relative — name "
-                "the directory by absolute path, or a change of working "
-                "directory changes which config is read"
-            )
-        return Path(config_dir).joinpath(*_OPERATOR_CONFIG_RELATIVE), ""
-    return default, ""
+    return channels.config_location()
 
 
 def operator_config_path() -> Path:
@@ -3427,6 +3390,10 @@ def resolve_config(
     else:
         scan_repos, scan_problems = _resolve_scan_repos(declared["scan"])
     errors.extend(scan_problems)
+    # The channel picks which revision runs, so a typo must not pick another.
+    channel_problem = channels.parse_selection(operator)[1]
+    if channel_problem:
+        errors.append(channel_problem)
     repos_table = declared["repos"]
     seen_repos: set[str] = set()
     for name in sorted(repos_table):
@@ -3702,7 +3669,7 @@ def config_error_settings(config: ResolvedConfig, repo: str) -> list[str]:
                 )
                 break
         else:
-            for name in (_OPERATOR_CONFIG_ENV, _CLAUDE_CONFIG_DIR_ENV):
+            for name in (channels.CONFIG_ENV, channels.CLAUDE_CONFIG_DIR_ENV):
                 if problem.startswith(f"${name}:"):
                     setting = name
             for name in ("defaults", "operator", "repos", "scan"):
@@ -3712,6 +3679,8 @@ def config_error_settings(config: ResolvedConfig, repo: str) -> list[str]:
                 setting = "repos"
             elif problem.startswith("[scan] repos:"):
                 setting = "scan.repos"
+            elif problem.startswith("[channel"):
+                setting = "channel"
             elif problem.startswith("packaged config.toml:"):
                 setting = "packaged_config"
             elif problem.startswith("engine_stall_seconds ("):

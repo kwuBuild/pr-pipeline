@@ -29,7 +29,7 @@ EMPTY_NOTICE = "no retained tick logs found; history is unavailable"
 STARTUP_FAILURES = {
     "startup_failed", "startup_probe_failed", "startup_config_invalid",
     "startup_labels_invalid", "startup_repo_unconfigured", "startup_target_invalid",
-    "startup_target_unconfigured",
+    "startup_target_unconfigured", "startup_revision_stale",
 }
 SETTING_SOURCES = (
     "cli", "repository", "defaults", "packaged", "implementer",

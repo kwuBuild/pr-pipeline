@@ -31,6 +31,7 @@ INSTALL = TICK.parents[1]
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(LIB))
+import channels
 from pipeline import (
     ENTITY_PICKUP_LABELS, ENTITY_STAGE_LABELS, LABEL_AVAILABLE, LABEL_MAX_ITERATIONS, LABEL_NEEDS_HUMAN,
     LABEL_READY_FOR_HUMAN, LABEL_REVISED, PLANNING_LABELS, STAGE_IN_FLIGHT_LABELS, STAGE_PICKUP_LABELS)
@@ -45,6 +46,8 @@ READ_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeEr
 # A slow poll never overlaps its successor.
 LOCAL_DEADLINE = 12
 UPDATE_INTERVAL = 180
+# How often the page checks which revision the live loop runs.
+LOOP_INTERVAL = 15
 GITHUB_MAX_AGE = 180
 # A background monitor has no terminal to close. It exits this long after the
 # last page view or the end of the recorded loop, whichever is later.
@@ -670,6 +673,21 @@ class Collector:
         state["python"] = platform.python_version()
         return project(state, current("GitHub"))
 
+    def loop_root(self):
+        """Return the live loop's channel revision, if this page runs another one."""
+        with self.lock:
+            loop = (self.values.get("Engines") or {}).get("loop_process") or {}
+        revision = (loop.get("record") or {}).get("revision")
+        if loop.get("state") != "running" or not isinstance(revision, str):
+            return None
+        store = channels.Store()
+        state = store.read()
+        # The record is target state. It can select a known copy, never a path.
+        if revision not in state["revisions"] or store.path(revision).resolve() == INSTALL:
+            return None
+        store.check_intact(state, revision)  # The page is about to run its code.
+        return store.path(revision)
+
     def loop_running(self):
         """Report a loop only from a current scan, so a failed reader cannot keep the page open."""
         with self.lock:
@@ -1260,6 +1278,8 @@ class Updates:
         self.current = current
         self.error = None
         self.restart = None
+        self.home = None
+        self.loop_error = None
 
     def watch(self, collector):
         # The installed launcher survives removal of this version's cache.
@@ -1277,6 +1297,24 @@ class Updates:
                 self.error = None
             except READ_ERRORS:
                 self.error = f"Plugin update check failed. Mission Control is still running version {self.current}."
+
+    def follow_loop(self, collector):
+        """Move a page kept from an earlier loop to the revision of the live one."""
+        while not collector.stop.wait(LOOP_INTERVAL):
+            try:
+                root = collector.loop_root()
+                if root is None:
+                    self.loop_error = None
+                    continue
+                script = root / "skills/status/monitor.py"
+                # Exercise the other revision before this page stops serving.
+                hand_over = [f"{name}={value}" for name, value in channels.handover(root).items()]
+                json.loads(collector.run(["env", *hand_over, *PY, script, "--check-update", "0.0.0"]))
+                self.home, self.restart = root, [*PY, script]
+                return
+            except (*READ_ERRORS, channels.ChannelError):
+                self.loop_error = ("The loop runs another pr-pipeline revision whose page did not start. "
+                                   f"Mission Control is still running version {self.current}.")
 
 
 class MonitorServer(ThreadingHTTPServer):
@@ -1473,11 +1511,14 @@ def main():
         while not stop.is_set():
             collector = Collector(threading.Event())
             collector.start(args.github_after)
-            if "PR_PIPELINE_HOME" not in os.environ:
+            # An operator's own checkout stays until they restart the page.
+            if not channels.pinned():
+                collector.worker(lambda: updates.follow_loop(collector))
+            if channels.HOME_ENV not in os.environ:
                 collector.worker(lambda: updates.watch(collector))
             server.target = collector.identity()
             server.state = lambda: dict(collector.state(), plugin_version=current, page_id=page_id,
-                                        update_error=updates.error)
+                                        update_error=updates.error or updates.loop_error)
             print(f"http://127.0.0.1:{server.server_port}", flush=True)
             try:
                 while not stop.is_set() and not updates.restart:
@@ -1491,16 +1532,19 @@ def main():
                 collector.close()
             if not stop.is_set() and updates.restart:
                 args.github_after = collector.github_after
+                # Set only for the next page: a failed exec leaves this one unchanged.
+                home = channels.handover(updates.home) if updates.home else {}
                 server.socket.set_inheritable(True)
                 idle_exit = (["--idle-exit", str(args.idle_exit), "--last-viewed", str(server.viewed)]
                              if args.idle_exit else [])
                 try:
-                    os.execv(updates.restart[0], [*updates.restart, "--port", str(server.server_port),
-                                                  "--listener", str(server.fileno()),
-                                                  "--github-after", str(args.github_after), *idle_exit])
+                    os.execve(updates.restart[0], [*updates.restart, "--port", str(server.server_port),
+                                                   "--listener", str(server.fileno()),
+                                                   "--github-after", str(args.github_after), *idle_exit],
+                              dict(os.environ, **home))
                 except OSError:
                     server.socket.set_inheritable(False)
-                    updates.restart = None
+                    updates.restart = updates.home = None
                     updates.error = f"Plugin restart failed. Mission Control is still running version {current}."
 
 

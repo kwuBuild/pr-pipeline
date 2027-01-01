@@ -90,7 +90,7 @@ Standard output still contains one JSON object; standard error is empty.
 | 3 | `invalid_configuration` | `Configuration could not be resolved; check the named settings.` | Sorted, deduplicated safe setting identifiers |
 
 Setting identifiers are known resolver keys (including keys outside the success
-allowlist), `defaults`, `operator`, `repos`, `scan`, `scan.repos`,
+allowlist), `channel`, `defaults`, `operator`, `repos`, `scan`, `scan.repos`,
 `PR_PIPELINE_CONFIG`, `CLAUDE_CONFIG_DIR`, or `packaged_config`. An unreadable
 operator file, malformed TOML, unexpected file/parse failure, or unrecognized
 diagnostic uses `configuration`. A stall/deadline relationship error identifies

@@ -93,7 +93,16 @@ retries at the next check. If the new process starts and then exits,
 run the launcher again with the same port.
 It never installs an update.
 
-Setting `PR_PIPELINE_HOME` disables these checks. After changing code in
+With a [release channel](../tick/README.md#release-channels), the page uses the
+revision of the running loop. If a later loop in the same checkout runs another
+revision, the page checks that revision's monitor and restarts into it on the
+same port. If that check fails, or that revision's copy changed on disk, the
+page keeps running and shows a warning.
+A page that is already open does not move to a loop from release 0.4.0, whose
+monitor does not have the options that the restart needs.
+
+Setting `PR_PIPELINE_HOME` yourself disables both the plugin check and the move
+to another loop's revision: the page stays on that checkout. After changing code in
 that checkout, stop the monitor with Ctrl-C and run the launcher again.
 Supply the previous port number to reconnect open tabs.
 

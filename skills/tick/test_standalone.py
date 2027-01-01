@@ -196,14 +196,14 @@ def test_help_and_unknown_command_need_no_install(installed):
 def test_failed_reinstall_preserves_working_launcher(installed):
     home, target, install, listing, env = installed
     launcher = install_launcher(installed)
-    before = launcher.read_bytes()
+    before = {path: path.read_bytes() for path in launcher.parent.iterdir()}
     write_executable(Path(env["PATH"].split(":")[0]) / "cp",
                      '#!/bin/bash\nprintf broken > "$2"\nexit 1\n')
     result = subprocess.run(["bash", str(install / "skills/tick/install-launcher.sh")],
                             cwd=target, env=env, text=True, capture_output=True)
     assert result.returncode != 0
-    assert launcher.read_bytes() == before
-    assert list(launcher.parent.iterdir()) == [launcher]
+    assert launcher in before
+    assert {path: path.read_bytes() for path in launcher.parent.iterdir()} == before
     assert run(launcher, "labels", "vocabulary", cwd=target, env=env).returncode == 0
 
 

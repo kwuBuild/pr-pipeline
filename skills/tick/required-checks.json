@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "app": "github-actions",
+  "checks": [
+    "test (ubuntu-latest, 3.11)",
+    "test (ubuntu-latest, 3.14)",
+    "test (macos-latest, 3.11)",
+    "test (macos-latest, 3.14)",
+    "reviewer-sandbox (ubuntu-22.04)",
+    "reviewer-sandbox (ubuntu-24.04)",
+    "reviewer-sandbox (macos-latest)",
+    "plugin-manifests",
+    "shellcheck"
+  ]
+}

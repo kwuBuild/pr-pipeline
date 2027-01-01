@@ -45,9 +45,8 @@ Setup confirms the operator login and, for each repository, resolves the
 default branch, provisions the label vocabulary, proposes verification grants
 for the operator to confirm, and runs the [route probe](#setup-route-probe). It
 then writes the repository's section of the operator config, offers
-[deny rules](#engine-permission-modes), and installs the launcher below. It is
-the only writer of the operator config and never writes into a target
-repository.
+[deny rules](#engine-permission-modes), and installs the launcher below. It
+never writes into a target repository.
 
 For implementation and revision work, use `definition-of-done` and
 `review-response-hygiene`. Developers implementing or reviewing changes to
@@ -74,8 +73,8 @@ bash skills/tick/install-launcher.sh
 ```
 
 For a plugin install, have the plugin session run `install-launcher.sh` from
-its resolved `skills/tick/` directory. This copies the launcher outside the
-version cache; it does not write pipeline configuration or target repositories.
+its resolved `skills/tick/` directory. This copies the launcher and its three
+support files outside the version cache; it does not write pipeline configuration or target repositories.
 Run the commands below from the target checkout after that installation step.
 Adding `~/.claude/pr-pipeline/bin` to PATH is optional.
 
@@ -86,7 +85,10 @@ for all launcher commands below, including the milestone watch. Refresh the
 path in a new session after upgrades. The launcher and operator config keep
 their existing locations under `~/.claude/pr-pipeline` even on Codex-only hosts.
 
-**Claude Code terminal use.** Without that override the launcher queries
+The override also bypasses [release channels](#release-channels). Leave it unset
+if you select one.
+
+**Claude Code terminal use.** Without that override or a selected channel, the launcher queries
 `claude plugin list --json` on every invocation and requires
 one enabled `pr-pipeline@pr-pipeline` record with an existing absolute install
 path. Missing, disabled, malformed, or ambiguous installs fail with setup
@@ -95,7 +97,8 @@ invocation resolves the new path; an already running tick keeps its loaded code.
 
 When an upgrade adds a subcommand, such as `enqueue` or `adopt`, rerun
 `skills/tick/install-launcher.sh` from the current install to refresh the copied
-launcher's command list. This is the Launcher step of setup; it does not require
+launcher's command list. A [selected channel](#release-channels) needs no refresh
+for new commands, because each revision runs its own copy of the launcher. This is the Launcher step of setup; it does not require
 rerunning engine probes or rewriting configuration.
 
 `CLAUDE_PLUGIN_ROOT` is substituted only in plugin skill content, not in this
@@ -281,6 +284,202 @@ find .claude/worktrees -maxdepth 2 -name dispatch.json -path '*/issue-*' \
 ~/.claude/pr-pipeline/bin/pr-pipeline tick --loop
 ```
 
+## Release channels
+
+A channel decides which pr-pipeline revision runs for a target. Claude Code,
+Codex and the terminal launcher share the choice.
+
+| Channel | Follows | New revisions arrive |
+|---|---|---|
+| Not selected (default) | The plugin that your host installed | Through the host's plugin update |
+| `stable` | The latest published release | When you run `pr-pipeline update` |
+| `edge` | The newest upstream `main` commit whose required CI checks all passed | Before each new `tick --loop`, or when you run `pr-pipeline update` |
+
+An installation never moves to edge by itself. The commands below use the
+launcher at `~/.claude/pr-pipeline/bin/pr-pipeline`.
+
+```bash
+pr-pipeline channel use edge                          # every target
+pr-pipeline channel use stable --repo owner/name      # one target
+pr-pipeline channel unset [--repo owner/name]         # remove a choice
+pr-pipeline channel                                   # show the choices
+pr-pipeline version [--json]                          # channel, version and revision for this target
+pr-pipeline update [stable|edge]                      # check now
+pr-pipeline channel rollback                          # return edge to its previous revision
+```
+
+### Select a channel
+
+1. Get the current plugin files on each host that you use. The installed
+   skills must contain the session check described below. First stop every loop
+   that runs from the plugin, because these steps replace its files. Then open a
+   new session.
+
+   Claude Code:
+   ```bash
+   claude plugin marketplace update pr-pipeline
+   claude plugin uninstall pr-pipeline@pr-pipeline
+   claude plugin install pr-pipeline@pr-pipeline
+   ```
+   Codex:
+   ```bash
+   codex plugin marketplace upgrade pr-pipeline
+   codex plugin add pr-pipeline@pr-pipeline
+   ```
+   In Claude Code, `plugin update` is not enough. It compares only the version,
+   and `main` keeps the number 0.4.0 until the next release. It then reports
+   "already at the latest version" and keeps the old files. For a plugin in
+   project or local scope, add the same `--scope` to both commands. Your operator
+   config is outside the plugin and does not change.
+2. Refresh the launcher with `skills/tick/install-launcher.sh` from the new
+   plugin files, as in the [quick start](#quick-start-checklist). A launcher from
+   release 0.4.0 or earlier does not know the `channel` command.
+3. Unset `PR_PIPELINE_HOME` in your shell profile. It overrides every channel.
+4. Read the upgrade steps in the [changelog](../../CHANGELOG.md), including the
+   Unreleased section for edge. Changing the revision does not perform them.
+5. Run `pr-pipeline channel use edge`. It verifies that the stable copy is
+   intact and downloads the published release if the copy is missing. This
+   keeps an offline return to stable available. If a copy was edited, follow
+   the [recovery instructions](DEBUG.md#startup-failure-diagnostics).
+
+The first matching rule decides: `PR_PIPELINE_HOME`, the repository's choice,
+the operator default, then the installed plugin. If any repository has its own
+choice, a command must know which repository it runs in. If it cannot name that
+repository, it stops and never uses the default instead. Run it in the target
+checkout, and set `PIPELINE_REPO` if the checkout has several GitHub remotes.
+`channel use`, `update stable`, `update edge` and setup for a named repository
+work from any directory. The choices are two tables in the
+[operator config](#configuration):
+
+```toml
+[channel]
+default = "edge"
+
+[channel.repos]
+"owner/name" = "stable"
+```
+
+`pr-pipeline channel` edits only these tables and keeps the previous file as
+`config.toml.bak`. It takes the same lock as setup's `write-config`, so neither
+command undoes the other. Before it writes, it checks that the target can still
+run something after the change. If not, it exits 1 and the config does not
+change. When `channel unset` leaves no inherited channel, the command checks
+the fallback's files and loads its tick. A project or local Claude Code plugin
+can supply that fallback only for `--repo owner/name` run from that target.
+Removing the operator default or removing another repository's last choice
+requires a user or managed plugin, or a valid `PR_PIPELINE_HOME`. With Codex
+alone, export `PR_PIPELINE_HOME` as in the [quick start](#quick-start-checklist)
+first. Keep it set in shells that need that fallback.
+
+A malformed table stops every command that needs it with exit 3. It never
+selects another channel.
+
+### What an update does
+
+1. Read the commit that upstream `main`, or the latest release tag, names now.
+2. Fetch that commit into a new directory. The files get exactly the committed
+   content and mode. Your personal Git attributes and filters do not apply.
+3. For edge, read the commit's own
+   [required check list](required-checks.json). Every named GitHub Actions
+   check must have the status `completed` and the conclusion `success` for that
+   exact commit. For stable, the plugin manifests must carry the release version.
+4. Check that the release includes the runtime, command scripts, skills,
+   prompts and shared report contract. Move the complete tree to
+   `channels/revisions/<sha>` beside the operator
+   config, then replace `channels/state.json`. That single write activates the
+   launcher commands, skills, prompts and runtime together.
+
+A stored copy skips only the download. Its checks are read again before it
+becomes active, because a CI rerun can fail later. If the channel already runs
+the newest commit, `update` checks that the copy on disk is intact. It restores
+a missing copy through the same steps.
+
+If any step fails, or the update is interrupted, the last revision stays
+active. The command prints the reason and exits 1. Before a loop, the reason
+goes to stderr and the loop starts on the last revision, if its copy is intact.
+`pr-pipeline version` also shows the last failure. A check that is still
+running counts as a failure: update again after CI finishes.
+
+`state.json` records each revision's evidence. Before use or rollback, the
+stored edge checks must match that revision's own list. If the state file is
+damaged, follow [state recovery](DEBUG.md#startup-failure-diagnostics).
+
+### Loops, sessions and helpers
+
+- **A stored copy must be intact.** Each command, tick and session check that
+  follows a channel first compares the copy with the content that was verified.
+  If a file changed, or the copy is missing, nothing runs from it: the command
+  exits 3 and names the repair. `pr-pipeline channel` and `pr-pipeline update`
+  keep working. A new edge loop checks for an update first, which restores a
+  missing copy or moves on to a newer revision. The check does not repeat
+  between the ticks of a running loop. `PR_PIPELINE_HOME` skips it.
+- **A running loop** keeps its revision until it stops. `enqueue`, `status`,
+  `events` and `monitor` use the same revision while it runs, even if the
+  selected revision is missing or changed, or the selection is malformed. The
+  launcher requires a verified local process and retries if the invocation
+  changed during lookup. An unknown process remains visible in diagnostics
+  and cannot redirect a command. The next loop uses the selected revision.
+  [Mission Control](../status/MONITOR.md) moves
+  with it. If the running loop's own copy changed, these commands print a
+  warning and use the selected revision.
+- **A loop from release 0.4.0 or from a host's plugin** does not record a
+  revision. The launcher compares the loop's process with the stored revisions
+  and the installed Claude Code and Codex plugins, and its helpers use the
+  match. A host plugin's loop is found even if `state.json` is missing or damaged.
+  A loop from any other install, such as a checkout, prints a warning.
+  Set `PR_PIPELINE_HOME` to that install to use its code. A command that the
+  older release does not have, such as `enqueue`, is refused until the loop stops.
+- **A host session** can hold skill text from another revision. The `setup`,
+  `status` and `tick` skills therefore start with `session <skill>`. It prints
+  `session: current`, or `session: switch` with the skill file and root to use
+  instead. This works for each new revision without a host plugin update.
+- **Setup** can configure any repository from any directory. Its shared steps
+  follow the operator default. For each repository it runs
+  `session setup --repo owner/name`. `session: delegate` names the revision
+  that sets up that repository only.
+- **A tick from the wrong revision** does not start. It logs
+  `startup_revision_stale` and exits 3 before the tick lock, any label and any
+  worktree. Run the skill again. A direct `tick --loop` makes the edge update
+  check too, so it can refuse when that check activates a new revision.
+  `PR_PIPELINE_HOME` exempts only a tick from the install that it names.
+- **Release 0.4.0 predates channels.** The launcher and the host skills use
+  a directory under `channels/checked/` for the release's tick and status.
+  They verify the links and scripts before reuse. If a read-only session
+  reports a damaged directory, run `pr-pipeline update stable` from a writable
+  shell. The generated `tick.sh` checks the selection before each start. If
+  the target has switched revisions, it exits 3 without a tick log. Setting
+  `PR_PIPELINE_HOME` to this directory does not skip the check. The generated
+  `status.sh` prints the revision before running the release's own dashboard.
+  An explicit pin to the actual release directory appears as `override`.
+
+Release 0.4.0 installs a launcher without the channel commands. If it replaces
+the shared launcher, for example through an older plugin on your other host,
+the next session check of a current skill puts it back. To do that yourself, run
+`skills/tick/install-launcher.sh` from a current install. The setup of release
+0.4.0 also does not take the config lock. Do not change a channel while it
+writes the config.
+
+A host learns skill names and descriptions from its installed plugin. Refresh
+the plugin to see a skill that a newer revision adds.
+
+### Go back
+
+- `pr-pipeline channel use stable` returns to the release, for every target or
+  with `--repo` for one.
+- `pr-pipeline channel rollback` returns edge to the previous verified
+  revision. It pauses automatic updates until you run `pr-pipeline update`,
+  even if a new loop was already checking for one.
+
+Both work offline. Neither changes other settings, labels, worktrees or
+markers. Running loops continue. Before you go back across a changelog upgrade
+step, let in-flight engines finish: an older revision can lack the code to
+harvest a newer run.
+
+Revisions are never edited or deleted automatically, because a loop or an
+engine can still read them. Each is about 6 MB. To free space, stop every loop
+and engine on this machine, then remove directories under `channels/revisions`
+that `state.json` does not name as `active` or `earlier`.
+
 ## Document split
 
 Three files, each with a clear job:
@@ -358,6 +557,8 @@ Per-repository keys override `[defaults]`; lists replace wholesale, so
 `verify_tools = []` grants no verification commands. Explicit CLI overrides win.
 The [resolver contract](../../docs/reference/pr-pipeline-internals.md#7-operator-configuration-resolution)
 owns the complete precedence and validation rules.
+The `[channel]` tables choose which revision runs. See
+[release channels](#release-channels).
 
 ### Read-only configuration export
 

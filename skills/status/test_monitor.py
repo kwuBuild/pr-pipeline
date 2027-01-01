@@ -1,4 +1,5 @@
 """Read-only Mission Control boundaries and status rules."""
+import contextlib
 import errno
 import http.client
 import importlib.util
@@ -172,6 +173,67 @@ def test_update_rejects_a_candidate_removed_during_the_probe(tmp_path):
     updates.watch(SimpleNamespace(stop=SimpleNamespace(wait=lambda _: next(waits)),
                                   run=lambda args: json.dumps(candidate)))
     assert updates.error and updates.restart is None
+
+
+@pytest.mark.parametrize("revision", ["activated", "handed over", "pinned", "broken", "changed", "unlisted", "partial"])
+def test_page_follows_only_an_activated_revision_of_the_live_loop(target, installs, monkeypatch, revision):
+    """A page kept from an earlier loop moves with the loop, and keeps its port.
+
+    Only an operator's own checkout stays. The launcher and the loop set the
+    same variable to hand a selected install to the page.
+    """
+    old, new = installs
+    (target.parent / "gh").write_text('#!/bin/sh\necho "$*" >> ../calls\necho "[[]]"\n')
+    config = target.parent / "config.toml"
+    config.write_text('[operator]\nlogin = "octocat"\n')
+    monkeypatch.setenv("PR_PIPELINE_CONFIG", str(config))
+    page = old / "skills/status/monitor.py"
+    page.write_text(page.read_text().replace("LOOP_INTERVAL = 15", "LOOP_INTERVAL = 0.5"))
+    sha = "a" * 40
+    copy = target.parent / "channels/revisions" / sha
+    shutil.copytree(new, copy)
+    for manifest in (".claude-plugin/plugin.json", "plugin.json"):
+        (copy / manifest).write_text(json.dumps(dict(name="pr-pipeline", version="0.10.0")))
+    if revision == "broken":
+        (copy / "skills/tick/lib/tick.py").write_text("raise SystemExit(1)")
+    checks = json.loads((copy / monitor.channels.POLICY_PATH).read_text())["checks"]
+    listed = {} if revision == "unlisted" else {
+        sha: dict(version="0.10.0", digest=monitor.channels.tree_digest(copy), evidence=dict(
+            edge=dict(verified_at="2026-12-31T00:00:00+00:00", checks=checks[:1] if revision == "partial" else checks)))}
+    if revision in ("handed over", "pinned"):
+        monkeypatch.setenv("PR_PIPELINE_HOME", str(old))
+    if revision == "handed over":
+        monkeypatch.setenv("PR_PIPELINE_SELECTED", str(old))
+    if revision == "changed":
+        (copy / "skills/tick/SKILL.md").write_text("edited")
+    (target.parent / "channels/state.json").write_text(json.dumps(dict(
+        schema_version=1, channels={}, revisions=listed)))
+    record = target / ".claude/worktrees/.tick-state/loop.json"
+    record.parent.mkdir(parents=True)
+    with subprocess.Popen([sys.executable, page, "--port", "0"], stdout=subprocess.PIPE,
+                          text=True) as child:
+        try:
+            port = int(child.stdout.readline().strip().rsplit(":", 1)[1])
+            assert wait_state(port, lambda s: s.get("tick"))["plugin_version"] == "0.9.0"
+            record.write_text(json.dumps(dict(
+                schema_version=1, invocation_id="test", pid=os.getpid(), host=platform.node(),
+                process_start_time=process_control.get_process_start_time(os.getpid()),
+                recorded_at=time.time(), scope=dict(mode="full", targets=[]), revision=sha)))
+            if revision in ("activated", "handed over"):
+                wait_state(port, lambda s: s.get("plugin_version") == "0.10.0" and s["tick"])
+                assert b"Updated monitor" in request(port)[2]
+                return
+            if revision in ("broken", "changed", "partial"):
+                state = wait_state(port, lambda s: s.get("update_error"))
+                assert "another pr-pipeline revision" in state["update_error"]
+            else:
+                wait_state(port, lambda s: (s.get("loop") or {}).get("state") == "running")
+                time.sleep(2)
+                state = json.loads(request(port, "/api/state")[2])
+                assert state["update_error"] is None
+            assert state["plugin_version"] == "0.9.0"
+        finally:
+            child.kill()
 
 
 @pytest.mark.parametrize("failure", ["inventory", "broken", "malformed", "single", "buffered", "clock", "checkout"])
@@ -1773,11 +1835,13 @@ def until(check):
 
 
 def wait_state(port, ready):
-    end = time.monotonic() + 30
+    end, state = time.monotonic() + 30, None
     while time.monotonic() < end:
-        state = json.loads(request(port, "/api/state")[2])
-        if ready(state):
-            return state
+        # A page that restarts keeps its socket and answers only when it is back.
+        with contextlib.suppress(TimeoutError):
+            state = json.loads(request(port, "/api/state")[2])
+            if ready(state):
+                return state
         time.sleep(0.05)
     pytest.fail(str(state))
 

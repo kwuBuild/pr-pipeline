@@ -8,15 +8,26 @@ description: Point pr-pipeline at a GitHub repository - confirm the operator log
 **In Codex**, use the absolute path Codex supplied for this skill. Remove
 `/skills/setup/SKILL.md` to get the install root. Replace every literal
 `${CLAUDE_PLUGIN_ROOT}` below with that root and shell-quote the resulting
-script path. For launcher commands set `PR_PIPELINE_HOME` to the same root
-on each invocation. Never infer the install from the target checkout.
+script path. If no release channel is selected, set `PR_PIPELINE_HOME` to the
+same root for launcher commands. Never infer the install from the target checkout.
 Treat `/pr-pipeline:<name>` as the installed `pr-pipeline:<name>` skill.
 Use Codex's own permission controls for process, filesystem and network
 access. Claude Bash options apply only in Claude Code.
 
+**Match the selected revision first.** Before anything else, run:
+```bash
+bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/pr-pipeline.sh session setup
+```
+On `session: switch`, stop using this text. Read the printed `skill` file in full and follow it with the printed `root` for `${CLAUDE_PLUGIN_ROOT}`. On failure, report the reason and stop. See [release channels](../tick/README.md#release-channels).
+
+This check covers the shared steps: prerequisites, login, deny rules and the
+launcher. It uses the operator default, not the working directory. Each
+repository can use another revision, so step 4 checks again for each one.
+
 Setup turns an installed plugin into a pipeline pointed at named repositories.
-It is the only writer of `~/.claude/pr-pipeline/config.toml`
-(`$CLAUDE_CONFIG_DIR/pr-pipeline/config.toml` when that is set). It reads each
+It writes `~/.claude/pr-pipeline/config.toml`
+(`$CLAUDE_CONFIG_DIR/pr-pipeline/config.toml` when that is set) and keeps its
+`[channel]` tables, which `pr-pipeline channel` owns. It reads each
 target through the GitHub API and never writes into a target repository.
 
 In Claude Code, `${CLAUDE_PLUGIN_ROOT}` is already
@@ -63,7 +74,17 @@ not work around it.
    Omitted values keep their configuration layer. A blank model or effort
    continues to the next applicable setting. See the
    [precedence and migration rules](../tick/README.md#deadlines-stall-limits-routing-and-cadence).
-4. **Each repository**, in order:
+4. **Each repository**, in order. First run:
+   ```bash
+   bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/pr-pipeline.sh session setup --repo <owner/name>
+   ```
+   On `session: current`, continue below. On `session: delegate`, read
+   "Each repository" in the printed `skill` file and follow that step alone
+   for this repository, with the printed `root` for `${CLAUDE_PLUGIN_ROOT}`.
+   Then return to this text for the next repository and for steps 5 to 7.
+   Never run the launcher step of the other file: an older release installs a
+   launcher without the channel commands. On failure, report the reason and
+   skip this repository.
    1. `setup.sh inspect <owner/name>`. Use the returned `repo` spelling from
       here on. Report `default_branch`: a blank `base_ref` resolves it at each
       dispatch, so pin it (`--base-ref`) only if the operator wants a
@@ -167,11 +188,14 @@ not work around it.
    `--force-with-lease` pushes. Deletion written as `git push <remote> :branch`
    is not covered: its rule would also deny ordinary user pushes. Install
    the rules only on an explicit yes: `setup.sh deny-rules --install`.
-6. **Launcher.** Run `bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/install-launcher.sh`.
+6. **Launcher.** After every repository is done, run
+   `bash ${CLAUDE_PLUGIN_ROOT}/skills/tick/install-launcher.sh`.
    It installs `~/.claude/pr-pipeline/bin/pr-pipeline` for shell use.
    In Codex, give the operator a shell-quoted `export PR_PIPELINE_HOME=...`
    with this install root. Refresh it after plugin updates. Without the
-   override the launcher looks for the Claude plugin.
+   override the launcher looks for the Claude plugin. An operator who selects a
+   [release channel](../tick/README.md#release-channels) must unset the
+   override: both hosts then share the selected revision.
 7. **Report** for each repository: login, default branch, labels created and
    unknown `ai:` labels, grants, route and probe outcome, recorded
    `permission_mode`. Also report the deny-rule decision and the launcher path.

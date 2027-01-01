@@ -10,6 +10,7 @@ The guides and references below describe this branch. Check the
 | --- | --- |
 | Connect a target repository | [Setup](../skills/setup/SKILL.md) |
 | Configure, start or stop a run | [Operator guide](../skills/tick/README.md) |
+| Choose stable or edge, update or roll back | [Release channels](../skills/tick/README.md#release-channels) |
 | Inspect the queue and local workers | [Status](../skills/status/SKILL.md) |
 | Monitor the pipeline in a local browser | [Mission Control](../skills/status/MONITOR.md) |
 | Diagnose a failure or recover interrupted work | [Diagnostics](../skills/tick/DEBUG.md) |
@@ -47,6 +48,7 @@ for delivery status.
 - [Plugin distribution](designs/2026/09/plugin-distribution.md) defines trust boundaries and independence criteria.
 - [Planning and dependencies](designs/2026/11/planning-and-dependencies.md) proposes how Goals, blockers and operator approval interact.
 - [Interactive planning decision](decisions/2026/12/interactive-planning.md) explains why the operator controls starts.
+- [Release channels decision](decisions/2026/12/release-channels.md) explains where edge and stable revisions live and what verifies them.
 - [Local mode](designs/2026/12/local-mode.md) proposes keeping the `ai:` labels on the operator's computer for shared repositories.
   Its [decision record](decisions/2026/12/local-labels.md) lists the exceptions to earlier rules.
 - [Mission Control](designs/2026/11/mission-control/design.md) describes the monitor and Goals views.
