@@ -14,12 +14,17 @@ decides what the next review covers:
 
 | Setting | The review covers | An older problem elsewhere in the PR |
 |---|---|---|
-| `"changes"` (default) | Every finding of the review that the fixer answered, and what changed since that review | A [follow-up](#follow-up-nominations). It is a finding only if merging it would lose data, expose a secret or defeat the main purpose of the PR. |
+| `"changes"` (default) | Every finding of the review that the fixer answered, what changed since that review, and serious older problems in the rest of the PR | A finding if it is serious. Otherwise a [follow-up](#follow-up-nominations). |
 | `"full"` | The complete PR again, including every original finding | A finding |
 
 An older problem is one that no original finding named, in code that the fix did
 not change. A further case of an original finding's rule counts as one too. The
 fixer is still expected to repair [the whole rule](../../skills/review-response-hygiene/SKILL.md#investigate-the-rule-behind-a-finding).
+
+An older problem is serious in either of these cases:
+
+- Merging the PR would lose data, expose a secret or defeat the main purpose of the PR.
+- It breaks normal use without another failure first.
 
 The controller limits a review to changes only when it knows the exact commit
 that the earlier review covered and can fetch it. Otherwise the review covers
@@ -90,7 +95,7 @@ the task. A nomination has no effect on the verdict. It is not a finding, so
 the fixer receives no reference for it.
 
 A later review that is limited to changes also nominates an older problem that
-it leaves out. If that problem belongs to the PR, the report says so. The owner
+is not serious. If that problem belongs to the PR, the report says so. The owner
 decides before the merge whether to have it fixed there. Triage it as an issue
 only after the merge, because the default branch does not have it until then.
 

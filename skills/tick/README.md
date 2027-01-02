@@ -1521,16 +1521,17 @@ Neither proves how the provider applied the effort or billed the work.
 
 ### Later reviews
 
-After a fix, the next review checks two things by default: whether each earlier
-finding is resolved, and what changed since that review. It does not search the
-rest of the PR again.
+After a fix, the next review checks three things by default:
 
-The cost is that an approved PR can contain an older problem. If the reviewer
-notices a severe one, it still blocks. Any other goes under **Remaining risks and
-follow-ups**, and the report says so if it belongs to the PR. Read that section
-before you merge.
+- whether each earlier finding is resolved
+- what changed since that review
+- whether the rest of the PR has a serious problem that the earlier review missed
 
-To review the whole PR again in every round, set `later_reviews` to `full` in the
+An older problem that is not serious does not block. It goes under **Remaining
+risks and follow-ups**, and the report says so if it belongs to the PR. Read that
+section before you merge.
+
+To block on every older problem too, set `later_reviews` to `full` in the
 [operator configuration](#configuration), for one repository or in `[defaults]`:
 
 ```toml
@@ -1539,7 +1540,7 @@ later_reviews = "full"
 ```
 
 The [review scope](../../docs/reference/reviewer-report-contract.md#review-scope)
-gives the exact rules, including when a review covers the whole PR anyway.
+says what counts as serious, and when a review covers the whole PR anyway.
 The **Scope** section of each limited review names the commit it started from.
 
 ### Expressive reviewer reports
@@ -1978,8 +1979,8 @@ for configuration checks, push authority and setup evidence.
 
 The controller publishes one current commit for each implementation or changed
 fix. GitHub's default squash preview then uses its subject and body. The first
-review covers the entire diff. [Later reviews](#later-reviews) check what changed,
-unless you choose the entire diff. The owner alone merges. There is no
+review covers the entire diff. [Later reviews](#later-reviews) check what changed
+and look for serious older problems, unless you choose the entire diff. The owner alone merges. There is no
 append-only setting.
 
 1. Dispatch fetches the target base. For a fix it checks
