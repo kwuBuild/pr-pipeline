@@ -182,6 +182,13 @@ def record_conflict_notice(root: str, number: int, body: str) -> None:
         write(_conflict_path(root, number), {**record, "notice": _text_key(body)})
 
 
+def answers_setup(root: str, number: int, review: str, notices: Sequence[str]) -> bool:
+    """Only the saved setup question can authorize a replacement at hold release."""
+    record = _conflict_record(root, number)
+    return bool(record and record["review"] == _text_key(review)
+                and record["notice"] in map(_text_key, notices))
+
+
 def clear_conflict(root: str, number: int) -> None:
     """A receipt took custody, a new review superseded it, or no work remains."""
     _conflict_path(root, number).unlink(missing_ok=True)

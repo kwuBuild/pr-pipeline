@@ -584,6 +584,23 @@ def test_cleanup_reaps_live_group_before_reporting_damaged_evidence(smoke_repo, 
         path.write_bytes(original)  # Keep the fixture finalizer usable on failure.
 
 
+def test_git_probe_keeps_target_tip_separate_from_pr_head(loop_repo):
+    repo, env = loop_repo
+    target = env["LOOP_TEST_SHA"]
+    # A new PR commit must not advance main on the simulated server.
+    subprocess.run([env["LOOP_TEST_GIT"], "commit", "--allow-empty", "-qm", "PR change"],
+                   cwd=repo, env=env, check=True, timeout=5)
+    env["LOOP_TEST_SHA"] = subprocess.check_output(
+        [env["LOOP_TEST_GIT"], "rev-parse", "HEAD"], cwd=repo, env=env, text=True, timeout=5,
+    ).strip()
+    assert env["LOOP_TEST_SHA"] != target
+    tip = subprocess.check_output(
+        ["git", "ls-remote", "--refs", "origin", "refs/heads/main"],
+        cwd=repo, env=env, text=True, timeout=5,
+    )
+    assert tip == target + "\trefs/heads/main\n"
+
+
 def test_git_probe_only_reads_the_fixture_head(smoke_repo):
     repo, env = smoke_repo
     check = ["git", "ls-remote", "--exit-code", "origin"]
@@ -1486,23 +1503,28 @@ if args == ["ls-remote", "--exit-code", "origin", "HEAD"]:
     print(os.environ.get("LOOP_TEST_SHA", "a" * 40) + "\\tHEAD")
     sys.exit(0)
 if args == ["ls-remote", "--refs", "origin", "refs/heads/main"] and not os.environ.get("LOOP_TEST_REMOTE"):
-    print(os.environ["LOOP_TEST_SHA"] + "\\trefs/heads/main")
+    # Match the tracking ref that the simulated fetch below leaves in place.
+    import subprocess
+    target = subprocess.check_output(
+        [os.environ["LOOP_TEST_GIT"], "-C", os.environ["LOOP_TEST_ROOT"],
+         "show-ref", "--verify", "--hash", "refs/remotes/origin/main"], text=True,
+    ).strip()
+    print(target + "\\trefs/heads/main")
     sys.exit(0)
 if "fetch" in args:
+    branch = args[-1].removeprefix("+").partition(":")[0].removeprefix("refs/heads/")
     if os.environ.get("LOOP_TEST_FETCH_REMOTE"):
-        import subprocess
-        # Only the GitHub pull ref needs translation. Pass the real branch
-        # refspec through so the fixture cannot fix an ambiguous fetch.
-        spec = "refs/heads/fix" if args[-1] == "pull/7/head" else args[-1]
-        ref = spec.partition(":")[0].removeprefix("+refs/heads/").removeprefix("refs/heads/")
-        if os.environ.get("FAIL_FETCH") == ref:
+        if args[-1] == "pull/7/head":
+            args[-1], branch = "refs/heads/fix", "fix"
+        if os.environ.get("FAIL_FETCH") == branch:
             sys.exit(128)
-        sys.exit(subprocess.call([git, "-c", "remote.fixture.url=" + os.environ["LOOP_TEST_REMOTE"],
-            "-c", "remote.fixture.fetch=+refs/heads/*:refs/remotes/origin/*", "fetch", "-q", "fixture", spec]))
+        # Route only the transport to the bare server. Let Git apply the
+        # caller's refspec and the checkout's actual remote.origin.fetch.
+        route = "url." + os.environ["LOOP_TEST_REMOTE"] + ".insteadOf=https://github.com/example/loop.git"
+        os.environ.update(GIT_CONFIG_COUNT="0", GIT_ALLOW_PROTOCOL="file")
+        os.execv(git, [git, "-c", route, *args])
     # Remote refs were seeded in the real local git repository.
-    assert args[-2] == "origin" and args[-1] in (
-        "+refs/heads/main:refs/remotes/origin/main", "refs/heads/fix", os.environ.get("LOOP_TEST_PR_HEAD"),
-    ), args
+    assert args[-2] == "origin" and branch in ("main", "fix", os.environ.get("LOOP_TEST_PR_HEAD")), args
     sys.exit(0)
 if "push" in args or "ls-remote" in args:
     import subprocess
@@ -1686,6 +1708,8 @@ elif a[:2] == ["api", "graphql"]:
         bodies = [item["comments"][0]["body"]]
         if (root / "reports.json").exists():
             bodies = json.loads((root / "reports.json").read_text())
+        elif (root / "posted-comment.md").exists():
+            bodies.append((root / "posted-comment.md").read_text())
         pr_pages["comments"] = [[body if isinstance(body, dict) else {
             "id": str(i), "url": "https://example.invalid/" + str(i),
             "body": body, "author": {"login": "test-owner"}, "createdAt": "2026-01-01T00:00:00Z",
@@ -1774,12 +1798,19 @@ elif a[:2] == ["pr", "edit"] and "--body-file" in a:
     (root / "live-body").write_text(Path(a[a.index("--body-file") + 1]).read_text())
     sys.exit(0)
 elif a[:2] == [kind, "edit"]:
-    assert "--add-label" in a, a
-    (root / "label").write_text(a[a.index("--add-label") + 1])
+    if "--add-label" in a:
+        (root / "label").write_text(a[a.index("--add-label") + 1])
+    else:
+        removed = {a[i+1] for i, flag in enumerate(a) if flag == "--remove-label"}
+        assert removed, a
+        (root / "label").write_text("\\n".join(name for name in label.splitlines() if name not in removed))
     sys.exit(0)
 elif a[:2] == [kind, "comment"]:
     if "--body-file" in a:
         (root / "posted-comment.md").write_text(Path(a[a.index("--body-file") + 1]).read_text())
+        if os.environ.get("LOOP_TEST_ECHO_REVIEW"):
+            history = root / "reports.json"
+            history.write_text(json.dumps(json.loads(history.read_text()) + [(root / "posted-comment.md").read_text()]))
     print("https://example.invalid/comment/1"); sys.exit(0)
 else:
     (root / "unexpected").write_text(repr(a))

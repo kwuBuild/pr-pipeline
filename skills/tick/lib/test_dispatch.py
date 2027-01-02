@@ -133,7 +133,7 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
         "transient_cooldown_seconds": 3600,
         "transient_cooldown_reset_buffer_seconds": 300,
     }
-    hr.assert_called_once_with(None, ("pr", 551), max_iterations=5)
+    hr.assert_called_once_with(None, ("pr", 551), max_iterations=5, approved_reviewers=())
     hi.assert_called_once_with(None, ("issue", 462), **cooldown)
     hf.assert_called_once_with(None, ("pr", 551), confirmations=mock.ANY, approved_reviewers=(), **cooldown)
     assert isinstance(hf.call_args.kwargs["confirmations"], _FixerConfirmations)
@@ -1327,7 +1327,10 @@ def test_dispatch_one_reviewer_escalates_on_base_fetch_failure(
     def git_side_effect(*args: str) -> str:
         if args == ("rev-parse", "--show-toplevel"):
             return str(repo_root)
-        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"):
+        if args == ("check-ref-format", "--branch", "main"):
+            return "main"
+        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin",
+                    "+refs/heads/main:refs/remotes/origin/main"):
             raise subprocess.CalledProcessError(1, ["git", "fetch"])
         raise AssertionError(f"unexpected git call: {args!r}")
 
@@ -1531,6 +1534,8 @@ def test_dispatch_one_fixer_escalates_on_worktree_creation_failure(
     def git_side_effect(*args: str) -> str:
         if args == ("rev-parse", "--show-toplevel"):
             return str(repo_root)
+        if args == ("check-ref-format", "--branch", "main"):
+            return "main"
         if args[:2] in (("-C", str(repo_root)), ("-C", os.getcwd())) and args[2:] == (
             "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main",
         ):

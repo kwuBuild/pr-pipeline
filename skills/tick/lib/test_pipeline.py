@@ -618,7 +618,8 @@ def test_decide_posts_fresh_review_when_same_shas_new_base_ref() -> None:
     ) is True
 
 
-def test_decide_replay_suppressed_for_same_base_ref() -> None:
+@pytest.mark.parametrize("tip", ["tip1", "tip2"])
+def test_decide_replay_suppressed_for_same_base_ref(tip) -> None:
     # Same identity including the ref: an interrupted tick re-reading the
     # same result must not re-post or double-count the round.
     posted = pipeline.render_review_comment(
@@ -633,7 +634,7 @@ def test_decide_replay_suppressed_for_same_base_ref() -> None:
         review_obj=changes_review(),
         comments=[{"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": posted}],
         pinned_base="tip1",
-        current_base="tip1",
+        current_base=tip,
         pinned_head="h1",
         current_head="h1",
         diff_base_sha="mb1",
@@ -642,6 +643,8 @@ def test_decide_replay_suppressed_for_same_base_ref() -> None:
         trusted_author="test-owner",
     )
     assert d["post_comment"] is False
+    assert d["action"] == "request_changes" and d["rounds_after"] == 1
+    assert d["base_drift"] == (tip != "tip1")
 
 
 def test_decide_promotes_clean_review() -> None:

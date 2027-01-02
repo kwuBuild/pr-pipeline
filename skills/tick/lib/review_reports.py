@@ -192,6 +192,16 @@ def handoff(body: str, *, allow_empty: bool = False) -> dict:
     return snapshot
 
 
+def ready_outcome(body: str) -> bool:
+    """Read the fixed verdict line of a selected pipeline review. Handoff validation still applies."""
+    lines = body.replace("\r\n", "\n").split("\n")
+    if len(lines) < 6 or lines[0] != "<!-- pr-pipeline:review -->":
+        return False
+    if lines[2].startswith(METADATA_PREFIX):
+        return lines[3:5] == ["", "**Outcome:** `ready_for_human`"]
+    return lines[2] == "" and lines[5] == "✅ No blockers — ready for human review."
+
+
 def comment_handoff(body: str) -> dict:
     """Pin an approved input body as one finding.
 

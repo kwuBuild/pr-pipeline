@@ -374,6 +374,7 @@ def test_wrapper_failure_envelope_classifies_and_harvests_terminally(
 
     template = marker_template()
     template["pr_number"] = 99
+    template["head_sha"] = "a" * 40
     assert engine_wrapper.run_engine(
         dispatch_id="d-wrapper-failure",
         marker_path=str(wt_dir / "dispatch.json"),
@@ -392,13 +393,17 @@ def test_wrapper_failure_envelope_classifies_and_harvests_terminally(
             )
     assert state == "failed"
 
-    with mock.patch(
-        "tick._converge_pipeline_labels", return_value=True,
-    ) as converge_mock:
+    with (
+        mock.patch("tick.gh_json", return_value=dict(
+            number=99, state="OPEN", isCrossRepository=False, baseRefName="main",
+            headRefOid=marker["head_sha"], labels=[{"name": "ai:reviewing"}],
+        )),
+        mock.patch("tick._converge_pipeline_labels", return_value=True) as converge_mock,
+    ):
         assert tick._harvest_failed_reviewer(99, str(wt_root)) is True
     converge_mock.assert_called_once_with(
         "pr", 99, "ai:needs-human-decision",
-        tick_log=None, phase="harvest", stage="review",
+        tick_log=None, phase="harvest", stage="review", review_labels=["ai:reviewing"],
     )
     assert not wt_dir.exists()
     archives = list((wt_root / ".harvest-evidence").glob("pr-99-d-wrapper-failure"))

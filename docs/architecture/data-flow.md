@@ -59,7 +59,7 @@ Each worktree contains pipeline state files:
 ├── dispatch.json      # Published around engine start; carries process identity
 │                      # {engine, pid, start_time, pgid, stage, deadline, dispatch_id,
 │                      #  pr_number, base_ref, base_sha, head_sha, pre_label,
-│                      #  base_tip_sha (review only: base tip freshness anchor;
+│                      #  base_tip_sha (review only: target tip at dispatch;
 │                      #  base_sha is then the merge-base diff anchor),
 │                      #  fix_round (review only, after a controlled fix or no-change),
 │                      #  publication (required for both writers, target, branch and tree
@@ -91,15 +91,16 @@ marker is mid-write.
 [reviewer lifecycle steps 3–5](#reviewer-dispatch-marker-lifecycle) to
 distinguish a captured report, a failed process and a stale dispatch.
 
-**Failed reviewer evidence custody.** The terminal branch is archive before relabel:
-copy and validate the dispatch evidence first, then relabel `ai:reviewing` to
-`ai:needs-human-decision`, then clear the attempt counter, then finalize the archive
-by moving scratch. The counter clears before the move so a crash between the two
-cannot strand a stale durable count after the marker is gone. Archive failure before
-relabel retains scratch and the in-flight label. Relabel failure retains both the
-pre-transition archive and scratch so a later tick retries the terminal route without
-redispatch. If final archive completion fails after relabel, the terminal label
-remains authoritative and the pipeline retains scratch for operator recovery.
+**Failed reviewer evidence custody.** Harvest copies and validates the evidence,
+then verifies [review ownership](control-plane.md#transitions) again. For the
+same head and target branch, it applies `ai:needs-human-decision`. A push or
+retarget under review custody restores the pickup label for a fresh review.
+A transfer or hold stops the edit. The next reconciliation handles cleanup.
+Archive or relabel failure retains the source scratch. Harvest discards an
+unpublished archive copy if the edit fails and prepares it again on retry.
+After a confirmed edit, harvest clears the attempt counter before moving
+scratch so a crash cannot strand the count. If the final move fails, the
+remote label remains authoritative and scratch remains available for recovery.
 
 **Reviewer output suppression and observability.** Reviewer JSONL stdout is drained
 through a bounded sanitizer; raw events, prompts, messages, commands, output, and
@@ -153,10 +154,10 @@ for implement/fix), a known `stage` matching the directory's PR/stage, a finite
 (`ai:available` for implementers, `ai:changes-requested` for fixers,
 `ai:implemented` or `ai:revised` for reviewers), and **exactly one**
 ownership signal (a usable `pid` XOR a `launching` state). The optional
-`base_tip_sha` (review markers only; the two-SHA freshness anchor) is likewise
-validated as provenance when present — it must be a canonical 40-hex commit OID,
-since a malformed value would silently degrade the drift guard to the merge-base
-fallback. The optional review-only `fix_round` holds the lowercase 64-hex
+`base_tip_sha` identifies the target tip at review dispatch. When present
+it must be a canonical 40-hex commit OID. Older markers use `base_sha`
+for both [review anchors](engine-execution.md#base-and-head-refresh).
+The optional review-only `fix_round` holds the lowercase 64-hex
 SHA-256 digest of the fixer dispatch ID. Controlled rewrites prefix it with
 `changed:`. No-change rounds retain the bare digest to preserve replay keys.
 Both writer stages require `publication` with nonempty `repo`, `remote`,
@@ -269,11 +270,12 @@ the PR. Neither a fixer dispatch nor another PR's archive counts.
    round or retrying the review. A missing file differs from an empty file.
    A bare result cannot establish completion. Harvest archives the source,
    rendered report and manifest before publication and cleans up only after
-   the required remote transition.
+   the required remote transition. A completed reviewer marker blocks
+   dispatch even if the original pickup label remains.
 5. A dispatch-bound failure envelope (`exit_status != 0`, `result_valid=False`,
    non-empty `error_class`) plus a dead reviewer classifies as `failed`. HARVEST
-   archives evidence, terminally relabels to `ai:needs-human-decision`, and finalizes
-   cleanup under the custody rules above. It never reverts for reviewer redispatch.
+   applies the failed reviewer custody rules above. It never retries the same
+   review on the strength of a failure envelope.
 5a. If `dispatch.json` exists but no valid success or failure envelope and the PID
    is dead (identity `mismatched` or process gone) → stale dispatch: tick reverts the in-flight label to
    its pre-dispatch label so the next dispatch phase re-queues it. Liveness uses

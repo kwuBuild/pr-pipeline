@@ -20,7 +20,7 @@ from test_fixer_reports import revision_for, review_at
 from test_review_reports import (
     comment, install_reviewer_shim, report, report_repo, wait_for_artifact, wait_for_engine_result,
 )
-from test_smoke_loop import loop_repo, run_until_reported_stop, scope_item, scope_pr, tick_log_text
+from test_smoke_loop import loop_repo, run_until_reported_stop, scope_item, scope_pr, tick_entries, tick_log_text
 
 
 @pytest.fixture
@@ -67,6 +67,952 @@ def branches(report_repo, report):
     return root, env, git, advance
 
 
+def test_clean_target_advances_keep_one_review(branches):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    original = env["LOOP_TEST_BASE"]
+    run_tick(root, env, "pr:7")
+    (root / "independent").write_text("another change\n")
+    git("add", "independent")
+    advance(False)
+    advance(False)
+    tip = advance(False)
+    wait_for_artifact(work / "completion.json")
+    run_tick(root, env, "pr:7")
+    assert label(root) == "ai:ready-for-human"
+    body, = reports(root)
+    assert f"base tip `{original}`" in body and env["LOOP_TEST_SHA"] in body
+    cache = work.parent / ".tick-state/mergeability/pr-7.json"
+    assert json.loads(cache.read_text())["base_sha"] == tip
+    later = advance(False)
+    assert "stop=true" in run_tick(root, env, "--only", "pr:7").stderr
+    assert json.loads(cache.read_text())["base_sha"] == later
+    assert [e["stage"] for e in tick_entries(root) if e["action"] == "launch"] == ["review"]
+    assert workflow_edits(root) == ["ai:reviewing", "ai:ready-for-human"]
+    assert reports(root) == [body] and not (root / "launches").exists()
+
+
+@pytest.mark.parametrize("finding,pickup", [
+    (False, ""), (True, ""), (False, "ai:implemented"), (True, "ai:revised"),
+])
+def test_review_retries_unknown_merge_and_lost_post_across_advances(branches, report, finding, pickup):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    if pickup:
+        (root / "label").write_text(pickup)
+    if finding:
+        install_reviewer_shim(root, env, report)
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    marker = (work / "dispatch.json").read_bytes()
+    if pickup:
+        # Simulate interruption between marker publication and the pickup edit.
+        assert json.loads(marker)["pre_label"] == pickup
+        (root / "label").write_text(pickup)
+    if not finding:
+        advance(False)
+    shim = Path(env["PATH"].split(os.pathsep)[0]) / "git"
+    script = shim.read_text()
+    shim.write_text(script.replace('case "$arg" in', 'case "$arg" in\n        merge-tree) exit 1 ;;'))
+    run_tick(root, env, "pr:7")
+    assert reports(root) == [] and workflow_edits(root) == ["ai:reviewing"]
+    assert (work / "dispatch.json").read_bytes() == marker
+    shim.write_text(script)
+    run_tick(root, dict(env, LOSE_RESPONSE="1"), "pr:7")
+    original, = reports(root)
+    assert label(root) == (pickup or "ai:reviewing") and (work / "dispatch.json").read_bytes() == marker
+    assert [e["stage"] for e in tick_entries(root) if e["action"] == "launch"] == ["review"]
+    assert ("changes_requested" if finding else "ready_for_human") in original
+    advance(False)
+    if finding and not pickup:
+        # A failed pickup edit leaves review custody at the marker's pre-label.
+        (root / "label").write_text("ai:implemented")
+    if pickup and not finding:
+        run_tick(root, env, "pr:7")
+    else:
+        harvest_without_dispatch(root, env)
+    expected = "ai:changes-requested" if finding else "ai:ready-for-human"
+    assert workflow_edits(root) == ["ai:reviewing", expected]
+    assert reports(root) == [original] and not (work / "dispatch.json").exists()
+    archive = work.parent / ".harvest-evidence" / ("pr-7-" + json.loads(marker)["dispatch_id"])
+    assert (archive / "review-rendered.md").read_text() == original
+    handoff, = [e for e in tick_entries(root) if e["action"] == "review_handoff"]
+    assert handoff["details"]["rounds"] == 1
+
+
+@pytest.mark.parametrize("failure,owner", [
+    (False, "ai:fixing"), (False, "ai:fixing\nai:changes-requested"),
+    (True, "ai:fixing"), (True, "ai:reviewing\nai:fixing"), (True, "ai:reviewing"),
+])
+def test_reviewer_reconciliation_respects_transfer(branches, failure, owner):
+    root, env, _, _ = branches
+    work = root / ".claude/worktrees/pr-7"
+    if failure:
+        codex = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+        codex.write_text(codex.read_text().split("schema = json.loads")[0] + "sys.exit(1)\n")
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    if failure:
+        assert json.loads((work / "completion.json").read_text())["exit_status"] == 1
+        # Transfer after reconciliation has classified a wrapper failure.
+        gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+        hook = 'label = (root / "label").read_text()'
+        gh.write_text(gh.read_text().replace(hook, f'''
+if not (root / "archived").exists() and any((work.parent / ".harvest-evidence").glob("pr-7-*/completion.json")):
+    (root / "label").write_text({owner!r})
+    (root / "archived").touch()
+''' + hook))
+    else:
+        (root / "label").write_text(owner)
+    harvest_without_dispatch(root, env)
+    assert not failure or (root / "archived").exists()
+    authorized = owner == "ai:reviewing"
+    assert workflow_edits(root) == ["ai:reviewing"] + ["ai:needs-human-decision"] * authorized
+    assert reports(root) == []
+    assert label(root) == ("ai:needs-human-decision" if authorized else owner)
+    if not failure or authorized:
+        assert not (work / "dispatch.json").exists()
+    else:
+        assert (work / "completion.json").exists()
+
+
+@pytest.mark.parametrize("outcome,when,change", [
+    ("human", "history", "transfer"), ("human", "posted", "transfer"),
+    ("invalid", "history", "closed"), ("invalid", "posted", "head"),
+    ("human", "history", "retarget"), ("human", "posted", "unknown"),
+    ("invalid", "history", "hold"),
+] + [(outcome, when, change) for outcome in ("ready", "changes") for when, change in [
+    ("initial", "malformed"),
+    ("history", "head"), ("history", "closed"), ("history", "transfer"),
+    ("posted", "head"), ("posted", "retarget"), ("posted", "closed"),
+    ("posted", "hold"), ("posted", "transfer"), ("posted", "unknown"),
+]])
+def test_review_publication_rechecks_authority(branches, report, outcome, when, change):
+    root, env, _, _ = branches
+    if outcome == "human":
+        report.update(verdict="needs_human_decision", findings=[])
+    elif outcome == "invalid":
+        report.update(findings=[])
+    if outcome != "ready":
+        install_reviewer_shim(root, env, report)
+        if outcome == "changes" and change == "hold":
+            with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+                config.write("max_iterations=1\n")
+    run_tick(root, env, "pr:7")
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_artifact(work / "completion.json")
+    marker = (work / "dispatch.json").read_bytes()
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    # Change the PR during history pagination or between publication and relabel.
+    hook = 'if (root / "live-body").exists():'
+    gh.write_text(gh.read_text().replace(hook, f'''
+changed = root / "changed"
+history = "--slurp" in a and any("comments(first:" in arg for arg in a)
+if {when!r} == "initial" or (history if {when!r} == "history" else reports):
+    changed.touch()
+if changed.exists():
+    change = {change!r}
+    if change in ("transfer", "hold"):
+        owner = "ai:fixing" if change == "transfer" else "ai:needs-human-decision"
+        (root / "label").write_text(owner)
+        item["labels"] = [dict(name=owner)]
+    elif change == "closed":
+        item["state"] = "CLOSED"
+    elif change == "retarget":
+        item["baseRefName"] = "release"
+    elif change == "malformed":
+        item["headRefOid"] = "unavailable"
+    else:
+        item["headRefOid"] = "d" * 40 if change == "head" else None
+''' + hook))
+    run_tick(root, env, "pr:7")
+    assert (root / "changed").exists()
+    assert len(reports(root)) == int(when == "posted")
+    assert workflow_edits(root) == ["ai:reviewing"]
+    assert (work / "dispatch.json").read_bytes() == marker
+    assert (work / "review.json").exists()
+
+
+@pytest.mark.parametrize("retry", ["transfer", "cap-transfer", "head", "lost", "pre-label"])
+def test_review_escalation_rechecks_pending_intent(branches, report, retry):
+    root, env, _, advance = branches
+    install_reviewer_shim(root, env, dict(report, verdict="needs_human_decision", findings=[]))
+    run_tick(root, env, "pr:7")
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_artifact(work / "completion.json")
+    intent = Path(tick._terminal_intent_path(str(work.parent), "pr", 7))
+    if retry == "lost":
+        run_tick(root, dict(env, LOSE_RESPONSE="1"), "pr:7")
+    elif retry == "cap-transfer":
+        (work.parent / "7-attempts").write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS))
+        (root / "fail-comment").touch()
+        (root / "fail-label").touch()
+        run_tick(root, env, "pr:7")
+        (root / "fail-comment").unlink()
+        (root / "fail-label").unlink()
+        assert json.loads(intent.read_text())["kind"] == "cap"
+    else:
+        failure = root / ("fail-label" if retry == "head" else "fail-comment")
+        failure.touch()
+        run_tick(root, env, "pr:7")
+        failure.unlink()
+    assert intent.exists() and label(root) == "ai:reviewing"
+    prior = reports(root)
+    assert len(prior) == int(retry in ("head", "lost"))
+    advance(False)
+    if retry == "lost":
+        gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+        script = gh.read_text()
+        gh.write_text(script.replace('if (root / "live-body").exists():', '''
+if "--slurp" in a and any("comments(first:" in arg for arg in a):
+    sys.exit(1)
+if (root / "live-body").exists():'''))
+        harvest_without_dispatch(root, env)
+        assert intent.exists() and label(root) == "ai:reviewing" and reports(root) == prior
+        gh.write_text(script)
+    if retry.endswith("transfer"):
+        (root / "label").write_text("ai:fixing")
+    if retry == "head":
+        (root / "published-head").write_text("a" * 40)
+    if retry == "pre-label":
+        (root / "label").write_text("ai:implemented")
+    harvest_without_dispatch(root, env)
+    if retry == "head" or retry.endswith("transfer"):
+        assert reports(root) == prior
+        assert label(root) == ("ai:implemented" if retry == "head" else "ai:fixing")
+    else:
+        assert len(reports(root)) == 1
+        assert label(root) == "ai:needs-human-decision"
+    assert not intent.exists() and not (work / "dispatch.json").exists()
+
+
+@pytest.mark.parametrize("conflict_first,capped", [(False, False), (True, False), (False, True)])
+def test_review_retries_partial_edit_after_merge_result_changes(branches, conflict_first, capped):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    ready, changes = "ai:ready-for-human", "ai:changes-requested"
+    first, final = (changes, ready) if conflict_first else (ready, changes)
+    if capped:
+        final = "ai:max-iterations"
+        with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+            config.write("max_iterations=1\n")
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    if conflict_first:
+        advance()
+    interrupt_review_edit(root, env)
+    body, = reports(root)
+    assert label(root).splitlines() == ["ai:reviewing", first]
+    assert (work / "dispatch.json").exists()
+    if conflict_first:
+        git("revert", "--no-edit", "HEAD")
+    advance(not conflict_first)
+    harvest_without_dispatch(root, env)
+    assert label(root) == final and reports(root)[0] == body
+    assert len(reports(root)) == 1 + capped
+    if capped:
+        assert reports(root)[1].startswith(pipeline.ITERATION_LIMIT_MARKER)
+    assert not (work / "dispatch.json").exists()
+    calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+    edit = [args for args in calls if args[:3] == ["gh", "pr", "edit"]][-1]
+    removed = [edit[i + 1] for i, flag in enumerate(edit) if flag == "--remove-label"]
+    assert sorted(removed) == sorted([first, "ai:reviewing"])
+    if final == changes:
+        run_tick(root, env, "pr:7")
+        wait_for_engine_result(work)
+        assert (root / "launches").read_text() == "fix\n"
+
+
+@pytest.mark.parametrize("kind", ["comment", "submitted", "outsider", "none"])
+def test_successful_review_post_rechecks_new_request(branches, kind):
+    root, env, _, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write('approved_reviewers=["alice"]\n')
+    advance(False)
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    # GitHub accepts the approval, then another reviewer speaks before the label edit.
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    original = gh.read_text()
+    hook = '    if os.environ.get("LOSE_RESPONSE"):'
+    assert original.count(hook) == 1
+    request = newer_request(kind)
+    gh.write_text(original.replace(hook, f'''
+    (root / "delivered").touch()
+    if {kind!r} == "comment":
+        (root / "reports.json").write_text(json.dumps(reports + [{request!r}]))
+    elif {kind!r} != "none":
+        (root / "context.json").write_text(json.dumps({request!r}))
+''' + hook))
+    harvest_without_dispatch(root, env)
+    assert (root / "delivered").exists()
+    assert len(reports(root)) == 1 + (kind == "comment")
+    assert not (work / "dispatch.json").exists() and not (root / "launches").exists()
+    assert label(root) == ("ai:changes-requested" if kind in ("comment", "submitted") else "ai:ready-for-human")
+
+
+@pytest.mark.parametrize("change", [
+    "comment", "submitted", "lost-reply", "outsider", "reapplied", "corrupt", "unreadable",
+    "conflict", "conflict-reapplied",
+])
+def test_partial_review_handoff_rechecks_request(branches, change):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write('approved_reviewers=["alice"]\n')
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    advance()
+    if change == "lost-reply":
+        harvest_without_dispatch(root, dict(env, LOSE_RESPONSE="1"))
+    else:
+        interrupt_review_edit(root, env)
+    partial = label(root)
+    assert partial.splitlines() == ["ai:reviewing"] + ["ai:changes-requested"] * (change != "lost-reply")
+    marker = (work / "dispatch.json").read_bytes()
+    if not change.startswith("conflict"):
+        git("revert", "--no-edit", "HEAD")
+        advance(False)
+    request = "Check the timeout."
+    if change in ("comment", "lost-reply"):
+        (root / "reports.json").write_text(json.dumps(reports(root) + [request]))
+    elif change in ("submitted", "outsider"):
+        reviewer = "alice" if change == "submitted" else "bob"
+        review = dict(source("A", body=request), author={"login": reviewer},
+                      state="CHANGES_REQUESTED", submittedAt="2026-01-02T00:00:00Z", commit=None)
+        (root / "context.json").write_text(json.dumps({
+            "pr": {"body": "PR", "closingIssuesReferences": []}, "issues": {},
+            "discussion": {"PR": {"reviews": [[review]]}},
+        }))
+    elif change.endswith("reapplied"):
+        set_label_events(root, "ai:changes-requested", "ai:changes-requested")
+    elif change == "corrupt":
+        (work.parent / ".tick-state/conflict-handoffs/pr-7.json").write_text("{")
+    elif change == "unreadable":
+        (root / "fail-pickup").touch()
+    history = reports(root)
+    harvest_without_dispatch(root, env)
+    assert reports(root) == history
+    if change in ("reapplied", "conflict-reapplied", "corrupt", "unreadable"):
+        assert label(root) == partial and (work / "dispatch.json").read_bytes() == marker
+    elif change == "outsider":
+        assert label(root) == "ai:ready-for-human" and not work.exists()
+    elif change == "conflict":
+        assert label(root) == "ai:changes-requested" and not work.exists()
+    else:
+        assert label(root) == "ai:changes-requested" and not work.exists()
+        run_tick(root, env, "pr:7")
+        dispatch = json.loads((work / "dispatch.json").read_text())
+        assert dispatch["review_sha256"] == pipeline.review_reports.digest(request)
+
+
+@pytest.mark.parametrize("with_request", [False, True])
+def test_capped_recovery_keeps_a_request_before_the_first_label_write(branches, with_request):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write("max_iterations=1\n")
+    advance()
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    harvest_without_dispatch(root, dict(env, LOSE_RESPONSE="1"))
+    review, = reports(root)
+    if with_request:
+        (root / "reports.json").write_text(json.dumps([review, "Keep the timeout."]))
+    (root / "fail-label").touch()
+    harvest_without_dispatch(root, env)
+    assert label(root) == "ai:reviewing"
+    notice = reports(root)[-1]
+    assert notice.startswith(pipeline.ITERATION_LIMIT_MARKER)
+    (root / "fail-label").unlink()
+    (root / "reports.json").write_text(json.dumps([review, notice]))
+    git("revert", "--no-edit", "HEAD")
+    advance(False)
+    for _ in range(2):
+        harvest_without_dispatch(root, env)
+        if with_request:
+            assert label(root) == "ai:reviewing" and (work / "dispatch.json").exists()
+        else:
+            assert label(root) == "ai:ready-for-human" and not work.exists()
+        assert reports(root) == [review, notice]
+        assert not (root / "launches").exists()
+    if not with_request:
+        (root / "reports.json").write_text(json.dumps([review, notice, "A later independent comment."]))
+        run_tick(root, env, "pr:7")
+        assert label(root) == "ai:ready-for-human" and not (root / "launches").exists()
+
+
+@pytest.mark.parametrize("change,conflict", [
+    ("same", False), ("replace", False), ("replace", True), ("edit", True), ("withdraw", True),
+    ("budget", False), ("answer", False), ("setup", False), ("lost-setup", False),
+    ("modified-question", False), ("changed-answer", False),
+])
+def test_clean_approval_request_must_match_at_fixer_pickup(branches, change, conflict):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    harvest_without_dispatch(root, dict(env, LOSE_RESPONSE="1"))
+    review, = reports(root)
+    request = source("selected", body="Keep the timeout.")
+    (root / "reports.json").write_text(json.dumps([review, request]))
+    harvest_without_dispatch(root, env)
+    assert label(root) == "ai:changes-requested" and not work.exists()
+    record = json.loads((work.parent / ".tick-state/conflict-handoffs/pr-7.json").read_text())
+    assert record["approved_request"]["source"] == pipeline.approved_input_identity(request)
+    if conflict:
+        advance()
+    if change == "budget":
+        with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+            config.write("max_iterations=1\n")
+    if change in ("answer", "setup", "lost-setup", "modified-question", "changed-answer"):
+        if change == "answer":
+            run_tick(root, dict(env, RESOLUTION="ambiguous"), "pr:7")
+            assert launched_refs(root) == {"C1"}
+            run_tick(root, env, "pr:7")
+        else:
+            (root / "protected").touch()
+            if change == "lost-setup":
+                assert tick_with(root, env, """
+relabel = tick._relabel_with_context
+def stop(*args, **kwargs):
+    relabel(*args, **kwargs)
+    os.kill(os.getpid(), signal.SIGKILL)
+tick._relabel_with_context = stop""").returncode < 0
+            else:
+                run_tick(root, env, "pr:7")
+            (root / "protected").unlink()
+        assert label(root) == "ai:needs-human-decision", reports(root)
+        reply = "Use the longer timeout."
+        history = reports(root)
+        if change == "modified-question":
+            history[-1] += " Updated."
+        (root / "reports.json").write_text(json.dumps([*history, reply]))
+        if change == "changed-answer":
+            assert tick_with(root, env, "tick._dispatch_one_fixer = lambda **kwargs: None").returncode == 0
+            assert label(root) == "ai:changes-requested"
+            (root / "reports.json").write_text(json.dumps([*history, "Ignore the timeout."]))
+        if change in ("modified-question", "changed-answer"):
+            for _ in range(2):
+                run_tick(root, env, "pr:7")
+                assert not (root / "launches").exists()
+            return
+        run_tick(root, env, "pr:7")
+        assert label(root) == "ai:fixing", tick_log_text(root)
+        wait_for_engine_result(work)
+        assert reply in (work / "prompt.txt").read_text()
+        return
+    if change in ("replace", "budget"):
+        request = dict(request, id="replacement", body="Remove the timeout.")
+    elif change == "edit":
+        request = dict(request, body="Remove the timeout.")
+    (root / "reports.json").write_text(json.dumps([review] if change == "withdraw" else [review, request]))
+    run_tick(root, env, "pr:7")
+    if change == "same":
+        assert launched_refs(root) == {"C1"}
+    else:
+        for _ in range(3):
+            assert not (root / "launches").exists(), label(root)
+            assert label(root) in ("ai:changes-requested", "ai:needs-human-decision")
+            assert not (root / "pushes.jsonl").exists()
+            assert not any(isinstance(c, str) and c.startswith(pipeline.ITERATION_LIMIT_MARKER) for c in reports(root))
+            run_tick(root, env, "pr:7")
+
+
+
+@pytest.mark.parametrize("change", ["withdraw", "replace", "same", "before-add", "submitted-edit"])
+def test_request_selected_during_review_recovery_survives_another_failure(branches, change):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    marker = work / "dispatch.json"
+    record = work.parent / ".tick-state/conflict-handoffs/pr-7.json"
+    fail = root / "fail-label"
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write('approved_reviewers=["alice"]\n')
+    advance()
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    if change == "before-add":
+        fail.touch()
+        harvest_without_dispatch(root, env)
+    else:
+        interrupt_review_edit(root, env)
+    partial = label(root)
+    assert partial == ("ai:reviewing" if change == "before-add" else "ai:reviewing\nai:changes-requested")
+    approved, = reports(root)
+    original = json.loads(record.read_text())
+    dispatch = marker.read_bytes()
+    request = source("selected", body="Keep the timeout.")
+    if change == "submitted-edit":
+        context = newer_request("submitted")
+        request = context["discussion"]["PR"]["reviews"][0][0]
+        (root / "context.json").write_text(json.dumps(context))
+    else:
+        (root / "reports.json").write_text(json.dumps([approved, request]))
+    fail.touch()
+    harvest_without_dispatch(root, env)
+    fail.unlink()
+    assert label(root) == partial and marker.read_bytes() == dispatch
+    saved = json.loads(record.read_text())
+    git("revert", "--no-edit", "HEAD")
+    advance(False)
+    if change == "replace":
+        (root / "reports.json").write_text(json.dumps([approved, dict(request, id="replacement")]))
+    elif change == "submitted-edit":
+        context["discussion"]["PR"]["reviews"][0][0] = dict(request, body="Remove the timeout.")
+        (root / "context.json").write_text(json.dumps(context))
+    elif change != "same":
+        (root / "reports.json").write_text(json.dumps([approved]))
+    history = reports(root)
+    harvest_without_dispatch(root, env)
+    if change == "same":
+        assert label(root) == "ai:changes-requested" and not marker.exists()
+    else:
+        assert label(root) == partial and marker.read_bytes() == dispatch
+        harvest_without_dispatch(root, env)
+        assert label(root) == partial and json.loads(record.read_text()) == saved
+    assert reports(root) == history and not (root / "launches").exists()
+    assert saved == {**original, "approved_request": {
+        "source": pipeline.approved_input_identity(request),
+        "body": pipeline.review_reports.digest(request["body"]),
+    }}
+
+
+@pytest.mark.parametrize("current_conflict,change", [(True, "withdraw"), (False, "withdraw"), (True, "replace")])
+def test_withdrawal_after_review_handoff_cannot_start_a_conflict_fix(branches, current_conflict, change):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    advance()
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    interrupt_review_edit(root, env)
+    approved, = reports(root)
+    request = source("selected", body="Keep the timeout.")
+    (root / "reports.json").write_text(json.dumps([approved, request]))
+    harvest_without_dispatch(root, env)
+    assert label(root) == "ai:changes-requested" and not work.exists()
+    if not current_conflict:
+        git("revert", "--no-edit", "HEAD")
+        advance(False)
+    replacement = [dict(request, id="replacement")] if change == "replace" else []
+    (root / "reports.json").write_text(json.dumps([approved, *replacement]))
+    run_tick(root, env, "pr:7")
+    assert label(root) == "ai:needs-human-decision"
+    assert "request" in reports(root)[-1] and "missing" in reports(root)[-1]
+    history = reports(root)
+    run_tick(root, env, "pr:7")
+    assert not (root / "launches").exists() and reports(root) == history
+    assert not (root / "pushes.jsonl").exists() and not (work / "dispatch.json").exists()
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_failed_approval_restoration_uses_existing_attempts_and_cap(branches, recover):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    marker = work / "dispatch.json"
+    counter = work.parent / "7-attempts"
+    intent = Path(tick._terminal_intent_path(str(work.parent), "pr", 7))
+    advance()
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    interrupt_review_edit(root, env)
+    approval, = reports(root)
+    assert label(root) == "ai:reviewing\nai:changes-requested"
+    assert counter.read_text().strip() == "1"
+    git("revert", "--no-edit", "HEAD")
+    advance(False)
+    fail = root / "fail-label"
+    fail.touch()
+    dispatch = marker.read_bytes()
+    for attempt in range(2, 3 if recover else pipeline.MAX_DISPATCH_ATTEMPTS + 1):
+        harvest_without_dispatch(root, env)
+        assert int(counter.read_text()) == attempt and not intent.exists()
+        assert marker.read_bytes() == dispatch and reports(root) == [approval]
+    if not recover:
+        harvest_without_dispatch(root, env)
+        assert json.loads(intent.read_text())["kind"] == "cap"
+        saved = intent.read_bytes()
+        harvest_without_dispatch(root, env)
+        assert intent.read_bytes() == saved and marker.read_bytes() == dispatch
+        assert reports(root) == [approval, pipeline.render_cap_escalation_comment(
+            stage="review", failures=pipeline.MAX_DISPATCH_ATTEMPTS + 1,
+        )]
+    fail.unlink()
+    harvest_without_dispatch(root, env)
+    assert label(root) == ("ai:ready-for-human" if recover else "ai:needs-human-decision")
+    assert not marker.exists() and not intent.exists() and not counter.exists()
+    assert len(reports(root)) == (1 if recover else 2) and not (root / "launches").exists()
+
+
+@pytest.mark.parametrize("kind,initial,change,target", [
+    ("comment", "lost", "retry", "clean"), ("submitted", "ready", "retry", "clean"),
+    ("comment", "released", "retry", "clean"), ("submitted", "released", "reapplied", "clean"),
+    ("comment", "lost", "withdrawn", "clean"), ("submitted", "ready", "replaced", "clean"),
+    ("comment", "lost", "retry", "conflict"), ("submitted", "ready", "retry", "conflict"),
+    ("comment", "lost", "withdrawn", "conflict"), ("submitted", "ready", "replaced", "conflict"),
+    ("submitted", "ready", "reapplied", "conflict"),
+    ("comment", "lost", "withdrawn", "capped"), ("comment", "lost", "retry", "capped"),
+])
+def test_interrupted_handoff_to_new_request(branches, kind, initial, change, target):
+    root, env, _, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    busy, ready, requested = "ai:reviewing", "ai:ready-for-human", "ai:changes-requested"
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write('approved_reviewers=["alice"]\n')
+    advance(False)
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    if initial == "lost":
+        harvest_without_dispatch(root, dict(env, LOSE_RESPONSE="1"))
+    else:
+        interrupt_review_edit(root, env)
+    old = [busy] if initial == "lost" else [busy, ready]
+    assert label(root).splitlines() == old
+    approval, = reports(root)
+    request = newer_request(kind)
+    if kind == "comment":
+        (root / "reports.json").write_text(json.dumps([approval, request]))
+    else:
+        (root / "context.json").write_text(json.dumps(request))
+    set_label_events(root, *old)
+    # The replacement adds requested before the transport fails. GitHub may
+    # already have removed the reviewing label when the reply is lost.
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    original = gh.read_text()
+    hook = 'if a[:2] == ["pr", "edit"] and (root / "fail-label").exists():'
+    partial = ([ready] if initial == "released" else old) + [requested]
+    gh.write_text(original.replace(hook, f'''
+if a[:2] == ["pr", "edit"] and "ai:changes-requested" in a:
+    (root / "label").write_text({chr(10).join(partial)!r})
+    sys.exit(1)
+''' + hook))
+    harvest_without_dispatch(root, env)
+    gh.write_text(original)
+    assert label(root).splitlines() == partial
+    set_label_events(root, *old, requested, *([requested] if change == "reapplied" else []))
+    if change == "withdrawn":
+        (root / "reports.json").write_text(json.dumps([approval]))
+    if change == "replaced":
+        request["discussion"]["PR"]["reviews"][0][0]["id"] = "replacement"
+        (root / "context.json").write_text(json.dumps(request))
+    if target != "clean":
+        advance()
+    if target == "capped":
+        with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+            config.write("max_iterations=1\n")
+    history = reports(root)
+    marker = (work / "dispatch.json").read_bytes() if initial != "released" else None
+    # Only the launch matters here. Stop the fixture after recording it
+    # instead of running the conflict resolver.
+    (gh.parent / "claude").write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\n"
+        f"with Path({str(root / 'launches')!r}).open('a') as log:\n    log.write('fix\\n')\n"
+        "print('{}')\n"
+    )
+    if initial == "released":
+        run_tick(root, env, "pr:7")
+    else:
+        harvest_without_dispatch(root, env)
+    if target == "capped" and change == "retry":
+        assert label(root) == "ai:max-iterations" and not (root / "launches").exists()
+        assert reports(root)[:-1] == history
+        assert reports(root)[-1].startswith(pipeline.ITERATION_LIMIT_MARKER)
+        return
+    assert reports(root) == history
+    if change != "retry":
+        assert label(root).splitlines() == partial and not (root / "launches").exists()
+        assert marker is None or (work / "dispatch.json").read_bytes() == marker
+        return
+    if initial != "released":
+        assert label(root) == requested and not (work / "dispatch.json").exists()
+        run_tick(root, env, "pr:7")
+    assert label(root) == "ai:fixing"
+    dispatch = json.loads((work / "dispatch.json").read_text())
+    assert dispatch["review_sha256"] == pipeline.review_reports.digest("Check the timeout.")
+    wait_for_engine_result(work)
+    assert (root / "launches").read_text() == "fix\n"
+
+
+@pytest.mark.parametrize("stage,change", [
+    ("branch", "transfer"), ("branch", "clean"), ("branch", "posted"),
+    ("branch", "owned"), ("stage", "transfer"), ("stage", "owned"),
+])
+def test_rediscovered_conflict_rechecks_ownership_before_refusal(branches, stage, change):
+    root, env, _, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    clean = env["LOOP_TEST_BASE"]
+    advance()
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    harvest_without_dispatch(root, env)
+    assert label(root) == "ai:changes-requested" and not work.exists()
+    # The current pair must protect the handoff even if there is no cached result.
+    (work.parent / ".tick-state/mergeability/pr-7.json").unlink()
+    binary = Path(env["PATH"].split(os.pathsep)[0])
+    if stage == "branch":
+        gh = binary / "gh"
+        hook = 'elif a[:2] == ["api", "repos/example/loop/branches/fix"]:'
+        posted = '    if os.environ.get("LOSE_RESPONSE"):'
+        gh.write_text(gh.read_text().replace(hook, hook + '''
+    (root / "refused").touch()
+    if os.environ["CHANGE"] == "transfer":
+        (root / "label").write_text("ai:fixing")
+    if os.environ["CHANGE"] == "clean":
+        import subprocess
+        subprocess.run([os.environ["LOOP_TEST_GIT"], "--git-dir", os.environ["LOOP_TEST_REMOTE"],
+                        "update-ref", "refs/heads/main", os.environ["CLEAN"]], check=True)
+''').replace(posted, '''
+    if os.environ["CHANGE"] == "posted":
+        (root / "label").write_text("ai:fixing")
+''' + posted))
+        (root / "protected").touch()
+    else:
+        shim = binary / "git"
+        hook = 'case "$arg" in'
+        shim.write_text(shim.read_text().replace(hook, hook + '''
+        --squash)
+            : >"$LOOP_TEST_ROOT/refused"
+            if [ "$CHANGE" = transfer ]; then printf %s ai:fixing >"$LOOP_TEST_ROOT/label"; fi
+            exit 128 ;;
+'''))
+    before = workflow_edits(root)
+    run_tick(root, dict(env, CHANGE=change, CLEAN=clean), "pr:7", check=False)
+    assert (root / "refused").exists() and not (root / "launches").exists()
+    assert not (work / "dispatch.json").exists()
+    assert len(reports(root)) == 1 + (change in ("owned", "posted"))
+    if change == "owned":
+        assert label(root) == "ai:needs-human-decision"
+    else:
+        assert "ai:needs-human-decision" not in workflow_edits(root)[len(before):]
+        assert label(root) == ("ai:changes-requested" if change == "clean" else "ai:fixing")
+
+
+@pytest.mark.parametrize("conflict_first", [False, True])
+def test_interrupted_replacement_releases_review_source_first(branches, conflict_first):
+    root, env, git, advance = branches
+    ready, changes = "ai:ready-for-human", "ai:changes-requested"
+    first, second = (changes, ready) if conflict_first else (ready, changes)
+    work = root / ".claude/worktrees/pr-7"
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    if conflict_first:
+        advance()
+    interrupt_review_edit(root, env)
+    assert label(root).splitlines() == ["ai:reviewing", first]
+    body, = reports(root)
+    if conflict_first:
+        git("revert", "--no-edit", "HEAD")
+    advance(not conflict_first)
+    # The replacement adds its destination and drops reviewing, then fails
+    # before removing the earlier destination. Review custody ends here.
+    set_label_events(root, "ai:reviewing", first)
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    original = gh.read_text()
+    hook = 'if a[:2] == ["pr", "edit"] and (root / "fail-label").exists():'
+    gh.write_text(original.replace(hook, f'''
+if a[:2] == ["pr", "edit"] and "ai:reviewing" in a:
+    (root / "label").write_text({first!r} + "\\n" + a[a.index("--add-label") + 1])
+    sys.exit(1)
+''' + hook))
+    harvest_without_dispatch(root, env)
+    gh.write_text(original)
+    assert label(root).splitlines() == [first, second]
+    set_label_events(root, "ai:reviewing", first, second)
+    run_tick(root, env, "pr:7")
+    assert reports(root) == [body]
+    assert label(root) == (ready if conflict_first else "ai:fixing")
+
+
+@pytest.mark.parametrize("retry", ["reviewing", "pickup", "push", "transfer", "destination", "wrong-record"])
+def test_attempt_cap_recovers_partial_review_edit(branches, retry):
+    root, env, _, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    marker = work / "dispatch.json"
+    intent = Path(tick._terminal_intent_path(str(work.parent), "pr", 7))
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    dispatch = marker.read_bytes()
+    (work.parent / "7-attempts").write_text(str(pipeline.MAX_DISPATCH_ATTEMPTS - 1))
+    interrupt_review_edit(root, env)
+    verdict, = reports(root)
+    assert label(root) == "ai:reviewing\nai:ready-for-human"
+
+    # A conflict changes the destination. Both the replacement and hold edits fail.
+    advance()
+    failure = root / "fail-label"
+    failure.touch()
+    harvest_without_dispatch(root, env)
+    assert json.loads(intent.read_text())["kind"] == "cap" and marker.read_bytes() == dispatch
+    path = work.parent / ".tick-state/review-labels/pr-7.json"
+    record = path.read_bytes()
+    assert json.loads(record)["destinations"] == ["ai:changes-requested", "ai:ready-for-human"]
+    before = reports(root)
+    edits = workflow_edits(root)
+    if retry == "pickup":
+        (root / "label").write_text("ai:implemented\nai:ready-for-human")
+    elif retry == "push":
+        (root / "published-head").write_text("a" * 40)
+    elif retry in ("transfer", "destination"):
+        (root / "label").write_text("ai:reviewing\nai:fixing" if retry == "transfer" else "ai:ready-for-human")
+    elif retry == "wrong-record":
+        path.write_text(json.dumps(dict(json.loads(record), dispatch_id="another-review")))
+        harvest_without_dispatch(root, env)
+        assert reports(root) == before and workflow_edits(root) == edits
+        assert intent.exists() and marker.read_bytes() == dispatch
+        path.write_bytes(record)
+    else:
+        # A failed resume must keep both the dispatch and its terminal decision.
+        harvest_without_dispatch(root, env)
+        assert intent.exists() and marker.read_bytes() == dispatch
+        assert reports(root) == before and len(before) == 2
+
+    failure.unlink()
+    previous = label(root)
+    harvest_without_dispatch(root, env)
+    if retry in ("transfer", "destination"):
+        assert label(root) == previous and reports(root) == before and workflow_edits(root) == edits
+    elif retry == "push":
+        assert label(root) == "ai:implemented" and reports(root) == before
+    else:
+        assert label(root) == "ai:needs-human-decision"
+        assert reports(root) == [verdict, pipeline.render_cap_escalation_comment(
+            stage="review", failures=pipeline.MAX_DISPATCH_ATTEMPTS + 1,
+        )]
+        calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+        edit = [args for args in calls if args[:3] == ["gh", "pr", "edit"]][-1]
+        removed = [edit[i + 1] for i, flag in enumerate(edit) if flag == "--remove-label"]
+        assert sorted(removed) == sorted(previous.splitlines())
+    assert not marker.exists() and not intent.exists() and not path.exists()
+
+
+@pytest.mark.parametrize("extra", ["ai:ready-for-human", "ai:fixing"])
+def test_review_refuses_unproven_partial_edit(branches, extra):
+    root, env, _, advance = branches
+    run_tick(root, env, "pr:7")
+    work = root / ".claude/worktrees/pr-7"
+    wait_for_artifact(work / "completion.json")
+    run_tick(root, dict(env, LOSE_RESPONSE="1"), "pr:7")
+    body, = reports(root)
+    advance()
+    (root / "label").write_text("ai:reviewing\n" + extra)
+    harvest_without_dispatch(root, env)
+    assert workflow_edits(root) == ["ai:reviewing"] and reports(root) == [body]
+    assert (work / "dispatch.json").exists()
+
+
+@pytest.mark.parametrize("target", ["--all", "main:other", "@{-1}", "bad..ref", "refs/heads/*"])
+def test_review_rejects_malformed_target_before_fetch(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
+    monkeypatch.setattr(tick, "gh_text", lambda *args: target)
+    monkeypatch.setattr(tick, "_fetch", lambda *args: pytest.fail("unsafe target reached fetch"))
+    tick._dispatch_one_reviewer(pr_number=7, pre_label="ai:implemented")
+
+
+@pytest.mark.parametrize("target,retarget", [("release/v1+patch", False), ("版本/修正", True)])
+def test_review_git_target_through_ready_refresh(branches, target, retarget):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    git("check-ref-format", "--branch", target)
+    # A local tag can shadow the shorthand name of a remote-tracking ref.
+    git("tag", f"origin/{target}", env["LOOP_TEST_SHA"])
+    git("push", env["LOOP_TEST_REMOTE"], f"main:refs/heads/{target}")
+    if retarget:
+        run_tick(root, env, "pr:7")
+        wait_for_artifact(work / "completion.json")
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    gh.write_text(gh.read_text().replace('"baseRefName": "main"', f'"baseRefName": "{target}"'))
+    if retarget:
+        harvest_without_dispatch(root, env)
+        assert label(root) == "ai:implemented" and not reports(root)
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    marker = json.loads((work / "dispatch.json").read_text())
+    assert marker["base_ref"] == target
+    assert marker["base_sha"] == marker["base_tip_sha"] == env["LOOP_TEST_BASE"]
+    run_tick(root, env, "pr:7")
+    assert label(root) == "ai:ready-for-human"
+    tip = advance(False)
+    git("push", env["LOOP_TEST_REMOTE"], f"main:refs/heads/{target}")
+    assert "stop=true" in run_tick(root, env, "--only", "pr:7").stderr
+    cache = work.parent / ".tick-state/mergeability/pr-7.json"
+    assert json.loads(cache.read_text())["base_sha"] == tip
+    assert len(reports(root)) == 1 and target in reports(root)[0]
+
+
+@pytest.mark.parametrize("when", ["before-post", "after-post"])
+def test_target_conflict_during_publication_rechecks_before_approval(branches, when):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    old = env["LOOP_TEST_BASE"]
+    new = advance()
+    if when == "before-post":
+        # A fetch can succeed without updating a remote-tracking ref.
+        stale = env.copy()
+        del stale["LOOP_TEST_FETCH_REMOTE"]
+        run_tick(root, stale, "pr:7")
+        assert reports(root) == []
+    else:
+        git("--git-dir", env["LOOP_TEST_REMOTE"], "update-ref", "refs/heads/main", old)
+        gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+        hook = 'if os.environ.get("LOSE_RESPONSE"):'
+        gh.write_text(gh.read_text().replace(hook, f'''
+    import subprocess
+    subprocess.run([os.environ["LOOP_TEST_GIT"], "--git-dir", os.environ["LOOP_TEST_REMOTE"],
+                    "update-ref", "refs/heads/main", {new!r}], check=True)
+    {hook}'''))
+        run_tick(root, env, "pr:7")
+        original, = reports(root)
+    assert workflow_edits(root) == ["ai:reviewing"] and (work / "review.json").exists()
+    run_tick(root, env, "pr:7")
+    wait_for_engine_result(work)
+    if when == "after-post":
+        assert reports(root) == [original]
+    assert workflow_edits(root) == ["ai:reviewing", "ai:changes-requested", "ai:fixing"]
+    assert json.loads((work / "dispatch.json").read_text())["base_sha"] == new
+
+
+@pytest.mark.parametrize("case", ["clean", "no-review", "new-conflict", "conflict"])
+def test_ready_refresh_uses_fetched_tip_with_narrow_mapping(branches, case):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    if case == "no-review":
+        # A spurious conflict here would publish a setup refusal and take a hold.
+        (root / "label").write_text("ai:ready-for-human")
+    else:
+        run_tick(root, env, "pr:7")
+        wait_for_artifact(work / "completion.json")
+        run_tick(root, env, "pr:7")
+    assert label(root) == "ai:ready-for-human"
+    previous = reports(root)
+    edits = [] if case == "no-review" else workflow_edits(root)
+    original = env["LOOP_TEST_BASE"]
+    conflict = advance()
+    git("config", "remote.origin.fetch", "+refs/heads/fix:refs/remotes/origin/fix")
+    git("update-ref", "refs/remotes/origin/main", original if case == "new-conflict" else conflict)
+    if case in ("clean", "no-review"):
+        git("revert", "--no-edit", "HEAD")
+        tip = advance(False)
+    else:
+        tip = conflict
+
+    run_tick(root, env)
+    if tip == conflict:
+        assert label(root) == "ai:fixing"
+        wait_for_engine_result(work)
+        assert json.loads((work / "dispatch.json").read_text())["base_sha"] == tip
+        assert workflow_edits(root) == edits + ["ai:changes-requested", "ai:fixing"]
+        assert (root / "launches").read_text() == "fix\n"
+    else:
+        assert label(root) == "ai:ready-for-human" and workflow_edits(root) == edits
+        assert not (root / "launches").exists()
+    cache = work.parent / ".tick-state/mergeability/pr-7.json"
+    assert json.loads(cache.read_text())["base_sha"] == tip
+    assert reports(root) == previous
+
+
 def test_stopped_review_reopens_once_for_conflicting_base(branches):
     root, env, git, advance = branches
     work = root / ".claude/worktrees/pr-7"
@@ -109,15 +1055,18 @@ def test_stopped_review_reopens_once_for_conflicting_base(branches):
     assert pipeline.count_review_rounds([comment(s) for s in history], trusted_author="test-owner") == 2
 
 
-@pytest.mark.parametrize("finding", [False, True])
-def test_conflict_at_review_preserves_verdict_and_all_findings(branches, report, finding):
+@pytest.mark.parametrize("finding,during", [(False, False), (True, False), (False, True)])
+def test_conflict_at_review_preserves_verdict_and_all_findings(branches, report, finding, during):
     root, env, git, advance = branches
-    base = advance()
+    if not during:
+        base = advance()
     if finding:
         install_reviewer_shim(root, env, report)
     run_tick(root, env, "pr:7")
     work = root / ".claude/worktrees/pr-7"
     wait_for_artifact(work / "completion.json")
+    if during:
+        base = advance()
     result = run_tick(root, env, "pr:7")
     assert label(root) == "ai:fixing", result.stderr
     wait_for_engine_result(work)
@@ -130,6 +1079,342 @@ def test_conflict_at_review_preserves_verdict_and_all_findings(branches, report,
     assert base in (work / "prompt.txt").read_text()
     assert "ai:ready-for-human" not in workflow_edits(root)
     assert "stop=false" in result.stderr
+    if during:
+        run_tick(root, env, "pr:7")
+        wait_for_artifact(work / "completion.json")
+        run_tick(root, env, "pr:7")
+        assert label(root) == "ai:ready-for-human"
+        assert (root / "launches").read_text() == "fix\n"
+        candidate = (root / "published-head").read_text()
+        assert candidate != env["LOOP_TEST_SHA"] and candidate in reports(root)[-1]
+
+
+@pytest.mark.parametrize("route,verdict", [
+    ("harvest", "empty"), ("refresh", "minor"), ("harvest", "major"),
+    ("refresh", "new-request"), ("harvest", "minor"), ("refresh", "empty"),
+    ("harvest", "lost-crlf"), ("refresh", "minor-disagreement"),
+])
+def test_clean_target_after_conflict_handoff(branches, report, route, verdict):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    if verdict in ("minor", "minor-disagreement"):
+        report.update(verdict="ready_for_human")
+        report["findings"][0]["severity"] = "minor"
+    if verdict in ("major", "minor", "minor-disagreement"):
+        install_reviewer_shim(root, env, report)
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    if route == "refresh":
+        run_tick(root, env, "pr:7")
+        assert label(root) == "ai:ready-for-human"
+    advance()
+    if route == "refresh":
+        # Defer fixer admission after the successful handoff.
+        gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+        original = gh.read_text()
+        hook = 'if (root / "fail-pickup").exists():'
+        gh.write_text(original.replace(hook, 'if label == "ai:changes-requested": sys.exit(1)\n    ' + hook))
+        run_tick(root, env, "pr:7")
+        gh.write_text(original)
+    else:
+        if verdict == "lost-crlf":
+            harvest_without_dispatch(root, dict(env, LOSE_RESPONSE="1"))
+            posted, = reports(root)
+            (root / "reports.json").write_text(json.dumps([posted.replace("\n", "\r\n")]))
+        harvest_without_dispatch(root, env)
+    assert label(root) == "ai:changes-requested" and not work.exists()
+    body, = reports(root)
+    assert ("changes_requested" if verdict == "major" else "ready_for_human") in body
+    git("revert", "--no-edit", "HEAD")
+    advance(False)
+    if verdict == "new-request":
+        (root / "reports.json").write_text(json.dumps([body, "Check the timeout."]))
+    if verdict == "minor" and route == "refresh":
+        # No paid round remains. Only a remaining conflict would need one.
+        with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+            config.write("max_iterations=1\n")
+    if verdict == "minor-disagreement":
+        # A saved conflict can carry review inputs even after the squash
+        # becomes clean. A conflicting merge check needs a retry, not a fixer.
+        result = tick_with(root, env, 'tick._merge_paths = lambda *a, **k: ["worker"]')
+        assert result.returncode == 0, result.stderr
+        assert label(root) == "ai:changes-requested"
+        assert not work.exists() and not (root / "launches").exists()
+    history = reports(root)
+    run_tick(root, env, "--only", "pr:7")
+    assert reports(root) == history
+    if verdict in ("major", "new-request"):
+        assert label(root) == "ai:fixing"
+        marker = json.loads((work / "dispatch.json").read_text())
+        assert "tree" in marker["publication"]
+        assert marker["review_sha256"] == pipeline.review_reports.digest(history[-1])
+    else:
+        assert label(root) == "ai:ready-for-human"
+        assert not work.exists() and not (root / "launches").exists()
+        run_tick(root, env, "pr:7")
+        assert reports(root) == [body]
+        assert [e["stage"] for e in tick_entries(root) if e["action"] == "launch"] == ["review"]
+        if verdict == "empty":
+            (root / "reports.json").write_text(json.dumps([body, "A later independent comment."]))
+            run_tick(root, env, "pr:7")
+            assert label(root) == "ai:ready-for-human" and not (root / "launches").exists()
+
+
+@pytest.mark.parametrize("change", [
+    "tip", "head", "retarget", "transfer", "request", "reapplied", "corrupt", "edit", "fetch",
+])
+def test_restoring_ready_requires_current_conflict_handoff(branches, change):
+    root, env, git, advance = branches
+    work = root / ".claude/worktrees/pr-7"
+    run_tick(root, env, "pr:7")
+    wait_for_artifact(work / "completion.json")
+    conflict = advance()
+    harvest_without_dispatch(root, env)
+    assert label(root) == "ai:changes-requested"
+    body, = reports(root)
+    git("revert", "--no-edit", "HEAD")
+    advance(False)
+    expected = "ai:changes-requested"
+    if change == "corrupt":
+        receipt = work.parent / ".tick-state/conflict-handoffs/pr-7.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text("{")
+    elif change == "reapplied":
+        (root / "label-events.json").write_text(json.dumps([
+            dict(__typename="LabeledEvent", id=event, createdAt="2026-12-06T10:00:00Z",
+                 actor=dict(__typename="User", login="test-owner"), label=dict(name=expected))
+            for event in ("LE_0", "LE_1")
+        ]))
+    elif change == "edit":
+        (root / "fail-label").touch()
+    elif change == "fetch":
+        env["FAIL_FETCH"] = "main"
+    else:
+        # Change authority after the controller reads the discussion.
+        gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+        hook = 'if (root / "live-body").exists():'
+        gh.write_text(gh.read_text().replace(hook, f'''
+if a[:2] == ["api", "graphql"] and "--slurp" in a and any("reviews(first:" in arg for arg in a):
+    with (root / "reads").open("a") as f:
+        f.write("x")
+    if (root / "reads").read_text() == "xx":
+        change = {change!r}
+        if change == "tip":
+            import subprocess
+            subprocess.run([os.environ["LOOP_TEST_GIT"], "--git-dir", os.environ["LOOP_TEST_REMOTE"],
+                            "update-ref", "refs/heads/main", {conflict!r}], check=True)
+        elif change == "head":
+            (root / "published-head").write_text("a" * 40)
+        elif change == "retarget":
+            (root / "retarget").touch()
+        elif change == "transfer":
+            (root / "label").write_text("ai:fixing")
+        else:
+            (root / "reports.json").write_text(json.dumps(reports + ["Check the timeout."]))
+if (root / "retarget").exists():
+    item["baseRefName"] = "release"
+''' + hook))
+        if change == "transfer":
+            expected = "ai:fixing"
+    edits = workflow_edits(root)
+    run_tick(root, env, "pr:7")
+    assert workflow_edits(root) == edits and label(root) == expected
+    assert reports(root) == [body] + ["Check the timeout."] * (change == "request")
+    assert not work.exists() and not (root / "launches").exists()
+    if change in ("edit", "fetch"):
+        (root / "fail-label").unlink(missing_ok=True)
+        env.pop("FAIL_FETCH", None)
+        run_tick(root, env, "pr:7")
+        assert label(root) == "ai:ready-for-human" and reports(root) == [body]
+
+
+@pytest.mark.parametrize("direction,result", [
+    ("request", "clean"), ("request", "conflict"), ("request", "reapplied"),
+    ("restore", "clean"), ("restore", "conflict"), ("restore", "new-request"),
+    ("restore", "reapplied"), ("restore", "missing"), ("restore", "unproven-request"),
+    ("restore", "unknown-event"), ("request", "other-actor"),
+    # An approved request and a conflict both preceded the interrupted edit.
+    ("request", "withdrawn"), ("request", "withdrawn-conflict"), ("request", "replaced"),
+    ("request", "same-request"), ("request", "same-request-conflict"), ("request", "same-request-reapplied"),
+    ("request", "withdrawn-on-retry"), ("restore", "withdrawn-on-retry"),
+])
+def test_interrupted_conflict_transition(branches, report, direction, result):
+    root, env, git, advance = branches
+    ready, changes = "ai:ready-for-human", "ai:changes-requested"
+    report.update(verdict="ready_for_human", findings=[])
+    body = review_at(report, env["LOOP_TEST_BASE"], env["LOOP_TEST_SHA"], "main")
+    requested = result != "withdrawn-on-retry" and result.startswith(("withdrawn", "replaced", "same-request"))
+    (root / "reports.json").write_text(json.dumps([body] + ["Check the timeout."] * requested))
+    (root / "label").write_text(ready)
+    set_label_events(root, ready)
+    advance()
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    original = gh.read_text()
+    hook = 'if a[:2] == ["pr", "edit"] and (root / "fail-label").exists():'
+    # Keep the actual order and IDs of historical additions across label removal.
+    gh.write_text(original.replace(hook, r'''
+if a[:2] == ["pr", "edit"]:
+    destination = a[a.index("--add-label") + 1]
+    events = root / "label-events.json"
+    timeline = json.loads(events.read_text())
+    timeline.append(dict(timeline[0], id="LE_" + str(len(timeline)), label=dict(name=destination)))
+    events.write_text(json.dumps(timeline))
+    if destination == os.environ["INTERRUPT_LABEL"]:
+        labels = root / "label"
+        labels.write_text(labels.read_text() + "\n" + destination)
+        sys.exit(1)
+''' + hook))
+    env["INTERRUPT_LABEL"] = changes if direction == "request" else ready
+    if direction == "restore":
+        # Stop pickup after the forward edit finishes.
+        (root / "protected-after-edit").touch()
+        gh.write_text(gh.read_text().replace('if (root / "fail-pickup").exists():',
+            'if label == "ai:changes-requested" and (root / "protected-after-edit").exists(): sys.exit(1)\n'
+            '    if (root / "fail-pickup").exists():'))
+        run_tick(root, env, "pr:7")
+        (root / "protected-after-edit").unlink()
+        assert label(root) == changes
+        git("revert", "--no-edit", "HEAD")
+        advance(False)
+    run_tick(root, env, "pr:7")
+    gh.write_text(original)
+    partial = label(root)
+    assert set(partial.splitlines()) == {ready, changes}
+    assert not (root / ".claude/worktrees/pr-7/dispatch.json").exists()
+    receipt = root / ".claude/worktrees/.tick-state/conflict-handoffs/pr-7.json"
+    assert receipt.exists()
+    if result == "withdrawn-on-retry":
+        first = json.loads(receipt.read_text())
+        (root / "reports.json").write_text(json.dumps([body, "Check the timeout."]))
+        (root / "fail-label").touch()
+        run_tick(root, env, "--only", "pr:7")
+        (root / "fail-label").unlink()
+        assert label(root) == partial
+        saved = json.loads(receipt.read_text())
+        assert saved["edit"] == first["edit"] and saved["previous_requests"] == first["previous_requests"]
+        assert "approved_request" not in first and "approved_request" in saved
+    if direction == "request" and not result.endswith("conflict"):
+        git("revert", "--no-edit", "HEAD")
+        advance(False)
+    elif direction == "restore" and result == "conflict":
+        advance()
+    if result in ("new-request", "unproven-request"):
+        (root / "reports.json").write_text(json.dumps([body, "Check the timeout."]))
+    elif result.startswith("withdrawn"):
+        (root / "reports.json").write_text(json.dumps([body]))
+    elif result == "replaced":
+        (root / "reports.json").write_text(json.dumps([body, "Check the retry."]))
+    elif result.endswith("reapplied"):
+        set_label_events(root, ready, changes, ready, ready)
+    elif result in ("unknown-event", "other-actor"):
+        events = root / "label-events.json"
+        timeline = json.loads(events.read_text())
+        if result == "unknown-event":
+            timeline[-1]["id"] = None
+        else:
+            timeline[-1]["actor"]["login"] = "bob"
+        events.write_text(json.dumps(timeline))
+    if result in ("missing", "unproven-request"):
+        receipt.unlink()
+    history = reports(root)
+    run_tick(root, env, "--only", "pr:7")
+    assert reports(root) == history
+    if (result in ("missing", "unproven-request", "unknown-event", "other-actor", "replaced")
+            or result.startswith("withdrawn") or result.endswith("reapplied")):
+        assert label(root) == partial
+        if result == "withdrawn-on-retry":
+            run_tick(root, env, "pr:7")
+            assert label(root) == partial and json.loads(receipt.read_text()) == saved
+        assert not (root / ".claude/worktrees/pr-7").exists() and not (root / "launches").exists()
+    elif result == "clean":
+        assert label(root) == ready
+        run_tick(root, env, "pr:7")
+        assert label(root) == ready and reports(root) == [body]
+    else:
+        assert label(root) == "ai:fixing"
+        marker = json.loads((root / ".claude/worktrees/pr-7/dispatch.json").read_text())
+        assert marker["review_sha256"] == pipeline.review_reports.digest(history[-1])
+
+
+@pytest.mark.parametrize("when,change", [
+    ("before", "transfer"), ("before", "retarget"), ("before", "clean"),
+    ("before", "request"), ("before", "closed"), ("before", "head"),
+    ("after", "hold"), ("after", "clean"), ("after", "request"), ("after", "answered"),
+    ("after", "answered-head"), ("stable", "lost"), ("stable", "owned"),
+])
+def test_fixer_limit_rechecks_authority(branches, report, when, change):
+    root, env, _, advance = branches
+    clean = env["LOOP_TEST_BASE"]
+    advance()
+    report.update(verdict="ready_for_human", findings=[])
+    body = review_at(report, clean, env["LOOP_TEST_SHA"], "main")
+    (root / "reports.json").write_text(json.dumps([body]))
+    (root / "label").write_text("ai:changes-requested")
+    if change.startswith("answered"):
+        (root / "reports.json").write_text(json.dumps([body, "Please fix this."]))
+        (root / "label").write_text("ai:needs-human-decision")
+    with Path(env["PR_PIPELINE_CONFIG"]).open("a") as config:
+        config.write("max_iterations=1\n")
+    if change == "lost":
+        env["LOSE_RESPONSE"] = "1"
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    hook = 'if (root / "live-body").exists():'
+    gh.write_text(gh.read_text().replace(hook, f'''
+changed = root / "changed"
+if "--slurp" in a and any("reviews(first:" in arg for arg in a):
+    with (root / "reads").open("a") as f:
+        f.write("x")
+    if {when!r} == "before" and (root / "reads").read_text() == "xx":
+        changed.touch()
+if {when!r} == "after" and any(b.startswith("<!-- pr-pipeline:iteration-limit") for b in reports):
+    changed.touch()
+if changed.exists():
+    change = {change!r}
+    if change in ("transfer", "hold", "answered"):
+        owner = "ai:needs-human-decision" if change == "hold" else "ai:fixing"
+        (root / "label").write_text(owner)
+        item["labels"] = [dict(name=owner)]
+    elif change == "retarget":
+        item["baseRefName"] = "release"
+    elif change == "closed":
+        item["state"] = "CLOSED"
+    elif change in ("head", "answered-head"):
+        item["headRefOid"] = "a" * 40
+    elif change == "request" and "Check the timeout." not in reports:
+        (root / "reports.json").write_text(json.dumps(reports + ["Check the timeout."]))
+    elif change == "clean":
+        import subprocess
+        subprocess.run([os.environ["LOOP_TEST_GIT"], "--git-dir", os.environ["LOOP_TEST_REMOTE"],
+                        "update-ref", "refs/heads/main", {clean!r}], check=True)
+''' + hook))
+    run_tick(root, env, "--only", "pr:7")
+    if change == "lost":
+        assert label(root) == "ai:changes-requested" and len(reports(root)) == 2
+        env.pop("LOSE_RESPONSE")
+        run_tick(root, env, "pr:7")
+    assert (root / "changed").exists() is (when != "stable")
+    notices = [b for b in reports(root) if b.startswith(pipeline.ITERATION_LIMIT_MARKER)]
+    assert len(notices) == int(when != "before")
+    assert workflow_edits(root) == (["ai:max-iterations"] if when == "stable" else [])
+    assert not (root / "launches").exists()
+
+
+def test_fixer_checks_a_ready_review_without_a_local_head(branches, report):
+    root, env, git, advance = branches
+    server = env["LOOP_TEST_REMOTE"]
+    # A different checkout published the reviewed commit.
+    head = git("--git-dir", server, "-c", "user.name=Author", "-c", "user.email=a@example.org",
+               "commit-tree", "fix^{tree}", "-p", "fix", "-m", "Follow-up")
+    git("--git-dir", server, "update-ref", "refs/heads/fix", head)
+    env["LOOP_TEST_SHA"] = head
+    seed_managed_pr(root, "example/loop", 7, head)
+    body = review_at(dict(report, verdict="ready_for_human", findings=[]), advance(), head, "main")
+    (root / "reports.json").write_text(json.dumps([body]))
+    (root / "label").write_text("ai:changes-requested")
+    run_tick(root, env, "pr:7")
+    assert label(root) == "ai:fixing"
+    wait_for_engine_result(root / ".claude/worktrees/pr-7")
+    assert (root / "launches").read_text() == "fix\n"
 
 
 @pytest.mark.parametrize("change", ["tip", "attached", "paths"])
@@ -341,12 +1626,12 @@ def test_unavailable_target_preserves_conflict_decision(branches, report, pendin
     before = reports(root)
     # Let discovery observe the conflict. Fail the next target read at fixer pickup.
     shim = Path(env["PATH"].split(os.pathsep)[0]) / "git-offline"
-    hook = 'if os.environ.get("FAIL_FETCH") == ref:'
+    hook = 'if os.environ.get("FAIL_FETCH") == branch:'
     assert shim.read_text().count(hook) == 1
     shim.write_text(shim.read_text().replace(hook, '''
         from pathlib import Path
         root = Path(os.environ["LOOP_TEST_ROOT"])
-        if ref == "main" and (root / "label").read_text() == "ai:changes-requested" and os.getenv("FAIL_TARGET"):
+        if branch == "main" and (root / "label").read_text() == "ai:changes-requested" and os.getenv("FAIL_TARGET"):
             (root / "target-offline").touch()
             sys.exit(128)
         ''' + hook))
@@ -1065,17 +2350,23 @@ def test_clean_ready_retry_uses_the_confirmed_record(branches, report, change):
     elif change == "later-review":
         inputs.append(review_at(dict(ready, reasoning="Later review."), base, head, "main"))
     history.write_text(json.dumps(inputs))
+    edits = workflow_edits(root)
     result = run_tick(root, env, "pr:7")
     if change in ("withdraw", "edit", "missing-review", "damaged"):
         held_without_side_effects(root, env)
         assert len(reports(root)) == len(inputs) + 1 and record.exists()
         reason = "Run a new review" if change in ("missing-review", "damaged") else "missing or changed"
         assert reason in reports(root)[-1]
-    elif change in ("empty", "later-review"):
+    elif change in ("empty", "later-review", "review-only"):
+        # A ready verdict with only a minor observation still authorizes
+        # approval. No label edit or engine is needed when the paths clear.
         assert "stop=true" in result.stderr and label(root) == "ai:ready-for-human"
         assert reports(root) == inputs and not (root / "launches").exists()
+        assert workflow_edits(root) == edits
+        run_tick(root, env, "pr:7")
+        assert workflow_edits(root) == edits and reports(root) == inputs
     else:
-        expected = {"review-only": {"F1"}, "request-only": {"C1"}}.get(change, {"C1", "F1"})
+        expected = {"C1"} if change == "request-only" else {"C1", "F1"}
         assert launched_refs(root) == expected
         run_tick(root, env, "pr:7")
         assert label(root) == "ai:reviewing"
@@ -1373,7 +2664,7 @@ def test_new_request_stops_a_conflict_publication(branches, report, existing, bo
         clear_target_after_squash(root, env, git)
     run_tick(root, dict(env, RESOLUTION="repair" if boundary == "push" else "no-change"), "pr:7")
     assert launched_refs(root) == {"F1"} | ({"C1"} if existing else set()) | ({"merge:1"} if boundary == "push" else set())
-    (root / "target-items.json").write_text(json.dumps({"pr:9": {"number": 9, "state": "CLOSED", "labels": []}}))
+    (root / "target-items.json").write_text(json.dumps({"pr:9": dict(scope_pr(env, 9, None), state="CLOSED")}))
     name = {"push": "publication.Publisher._policy", "before-response": "publication.Publisher.unchanged",
             "after-response": "_post_harvest_comment"}[boundary]
     result = tick_with(root, env, f"""
@@ -1396,7 +2687,6 @@ tick.{name} = introduce""", only="pr:9")
         run_tick(root, env, "--only", "pr:9")
     assert label(root) == "ai:needs-human-decision", reports(root)
     assert not (root / "pushes.jsonl").exists() and "ai:revised" not in workflow_edits(root)
-
 
 
 @pytest.mark.parametrize("existing", [True, False])
@@ -1833,7 +3123,8 @@ def test_conflict_retry_requires_proof_the_fixer_never_started(tmp_path, monkeyp
         ), ())
 
 
-def test_newer_stale_verdict_does_not_replace_the_review_pinned_by_a_conflict_fix(branches, report):
+@pytest.mark.parametrize("retarget", [False, True])
+def test_newer_stale_verdict_does_not_replace_the_review_pinned_by_a_conflict_fix(branches, report, retarget):
     root, env, git, advance = branches
     original = review_at(report, advance(), env["LOOP_TEST_SHA"], "main")
     (root / "reports.json").write_text(json.dumps([original, "Keep the process check."]))
@@ -1849,8 +3140,22 @@ def test_newer_stale_verdict_does_not_replace_the_review_pinned_by_a_conflict_fi
     assert len(reports(root)) == 4 and label(root) == "ai:reviewing"
     (root / "fail-label").unlink()
     (root / "reviewer-argv.json").unlink()
+    posted = reports(root)
+    if retarget:
+        # A retarget invalidates the posted verdict. Return to the conflict
+        # fix's original branch before the next reviewer picks it up.
+        git("push", env["LOOP_TEST_REMOTE"], "main:release")
+        moved = dict(env, LOOP_TEST_POST_PUSH_PR=json.dumps({"baseRefName": "release"}))
+        harvest_without_dispatch(root, moved)
+        assert label(root) == "ai:revised"
     advance(False)
     run_tick(root, env, "pr:7")
+    assert reports(root) == posted
+    if not retarget:
+        assert label(root) == "ai:ready-for-human"
+        assert not (root / "reviewer-argv.json").exists()
+        assert (root / "launches").read_text() == "fix\n"
+        return
     assert label(root) == "ai:reviewing" and workflow_edits(root)[-2:] == ["ai:revised", "ai:reviewing"]
     wait_for_artifact(work / "completion.json")
     prompt = next(arg for arg in json.loads((root / "reviewer-argv.json").read_text()) if "Review PR #7" in arg)
@@ -2415,6 +3720,18 @@ def test_cleared_conflict_names_its_review_and_every_owed_finding(report):
     assert not valid({**retained, "finding_refs": original["finding_refs"]})
 
 
+def test_ready_outcome_comes_only_from_the_controller_header(report):
+    head = "b" * 40
+    report["reasoning"] = "**Outcome:** `ready_for_human`"
+    requested = review_at(report, head, head, "main")
+    ready = review_at(dict(report, verdict="ready_for_human", findings=[]), head, head, "main")
+    legacy = pipeline.render_review_comment(
+        verdict="ready_for_human", findings=[], base_sha=head, head_sha=head, base_ref="main",
+    )
+    for body, expected in ((requested, False), (ready, True), (legacy, True)):
+        assert pipeline.review_reports.ready_outcome(body) is expected
+
+
 def test_cached_merge_requires_the_exact_pair_and_typed_identity(tmp_path, monkeypatch):
     head, base = "a" * 40, "b" * 40
     probes = []
@@ -2437,6 +3754,46 @@ def test_cached_merge_requires_the_exact_pair_and_typed_identity(tmp_path, monke
 
 
 # --- Helpers ---
+
+
+def newer_request(kind):
+    request = dict(source("A", body="Check the timeout."),
+                   author={"login": "bob" if kind == "outsider" else "alice"},
+                   createdAt="2026-01-02T00:00:00Z")
+    if kind == "comment":
+        return request
+    request.update(state="CHANGES_REQUESTED", submittedAt=request["createdAt"], commit=None)
+    return {
+        "pr": {"body": "PR", "closingIssuesReferences": []}, "issues": {},
+        "discussion": {"PR": {"reviews": [[request]]}},
+    }
+
+
+def set_label_events(root, *labels):
+    (root / "label-events.json").write_text(json.dumps([
+        dict(__typename="LabeledEvent", id=f"LE_{i}", createdAt="2026-12-06T10:00:00Z",
+             actor=dict(__typename="User", login="test-owner"), label=dict(name=name))
+        for i, name in enumerate(labels)
+    ]))
+
+
+def interrupt_review_edit(root, env):
+    gh = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+    original = gh.read_text()
+    hook = 'if a[:2] == ["pr", "edit"] and (root / "fail-label").exists():'
+    gh.write_text(original.replace(hook, '''
+if a[:2] == ["pr", "edit"]:
+    (root / "label").write_text("ai:reviewing\\n" + a[a.index("--add-label") + 1])
+    sys.exit(1)
+''' + hook))
+    harvest_without_dispatch(root, env)
+    gh.write_text(original)
+
+
+def harvest_without_dispatch(root, env):
+    """Keep PR 7's next stage queued so the review handoff is directly observable."""
+    (root / "target-items.json").write_text(json.dumps({"pr:9": dict(scope_pr(env, 9, None), state="CLOSED")}))
+    run_tick(root, env, "--only", "pr:9")
 
 
 def workflow_edits(root):

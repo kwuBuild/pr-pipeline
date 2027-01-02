@@ -322,6 +322,12 @@ grep -hE '"action": "(terminal_intent_unresolved|terminal_intent_failed|terminal
   .claude/worktrees/.tick-log/tick-*.jsonl
 ```
 
+For a review with both a source and a destination label, compare
+`.tick-state/review-labels/pr-N.json` under the worktree root with
+`pr-N/dispatch.json`. An unconfirmed [partial review edit](../../docs/architecture/control-plane.md#transitions)
+keeps the terminal intent pending. Preserve both records while checking
+which labels the controller attempted.
+
 Compare the intent, dispatch, comments, receipts and live labels. Keep the
 intent through final archive cleanup. A visible comment alone cannot
 confirm a label change. See [fixer recovery](#delayed-fixer-confirmation)
@@ -330,7 +336,7 @@ could not save the decision and retries ordinary harvest on the next tick.
 
 `terminal_relabel_ambiguous` means a later actor owns the label.
 `terminal_relabel_held` means the controller releases only its own
-in-flight label. In both cases the fixer skips pending comments and
+in-flight label. In both cases the fixer or reviewer skips pending comments and
 completes local cleanup. An earlier comment can already be visible.
 
 Stale in-flight labels are reconciled only when the local marker scan and required
@@ -339,13 +345,11 @@ open closing PR is confirmed. A failed lookup is logged as `side_effect_failed`;
 an invalid response shape is logged as `stale_reconcile_skipped`. Both leave the
 label unchanged for the next tick.
 
-A dispatch-bound failed reviewer completion is terminal evidence, not a redispatch
-candidate. HARVEST first archives `completion.json`, then routes the PR from
-`ai:reviewing` to `ai:needs-human-decision`; it must not be redispatched. On archive failure,
-keep the in-flight label and scratch authoritative. On relabel failure,
-keep both the evidence archive and scratch under pipeline custody; rerun the tick
-after the remote failure clears. If final archive completion fails after relabel,
-the terminal label remains authoritative and scratch is retained for recovery.
+A dispatch-bound failed reviewer completion blocks redispatch of that review.
+After copying `completion.json`, HARVEST checks the open PR and review
+ownership before applying `ai:needs-human-decision`. On archive failure or
+relabel failure, preserve scratch and rerun the tick after the failure clears.
+See [failed reviewer evidence custody](../../docs/architecture/data-flow.md#file-based-handoff).
 
 ## Held engines
 
@@ -863,6 +867,18 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
   `git merge-tree --write-tree`. A failed target fetch at fixer pickup
   retains any pending decision for retry. A source fetch or worktree
   failure after target confirmation follows the setup escalation path.
+- If a ready report still has
+  `ai:changes-requested` after the conflict disappears, compare
+  `.tick-state/conflict-handoffs/pr-N.json` with the latest operator review
+  and label events. If both ready and changes requested remain, compare
+  the recorded `edit.source` and `edit.prior` with the ordered additions of
+  both labels. Preserve the record and retry after read failures. Missing
+  or inconsistent [handoff evidence](../../docs/architecture/control-plane.md#transitions)
+  blocks automatic recovery. Check for newer conversation comments and
+  submitted change requests before intervening. If `approved_request`
+  is present, compare its source and body with the current request. A
+  withdrawn or replaced request needs operator attention, even if the
+  PR still conflicts.
 - If an open ready target stays active, compare the PR number, head, base
   branch and tip in the merge record with the current PR. A mismatch needs
   another tick. For a confirmed conflict, look for `escalation_comment_retry`

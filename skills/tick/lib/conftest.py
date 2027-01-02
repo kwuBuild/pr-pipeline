@@ -658,6 +658,13 @@ def published_implementation(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     return publisher
 
 
+@pytest.fixture
+def clean_review_merge(monkeypatch):
+    """In-process harvest tests have no Git server or merge objects."""
+    monkeypatch.setattr("tick._merge_paths", lambda cwd, base, head: [])
+    monkeypatch.setattr("tick._confirm_target_tip", lambda base_ref, base: None)
+
+
 # --- Helpers ---
 
 

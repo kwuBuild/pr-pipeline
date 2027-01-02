@@ -2001,13 +2001,21 @@ alone merges. There is no append-only setting.
 
 #### Merge conflicts
 
-Before promoting a clean review, the controller checks the reviewed head
+Before publishing either verdict, the controller checks the reviewed head
 against the fetched target tip with `git merge-tree --write-tree`. The
 controller fetches `refs/heads/<base>` into its remote-tracking ref and
 reads that exact ref. A tag with the same name cannot stand in for the
 branch. Git's branch rules apply to the observed target. The stricter
 push restrictions still apply to the branch the controller rewrites.
-Use a Git installation that supports this merge mode. Each subsequent tick checks open
+Use a Git installation that supports this merge mode. When only the target tip
+advances, a clean merge keeps the verdict, including any requests for
+changes. A push to the PR or a retarget requires a fresh review.
+If the controller cannot confirm the PR, its workflow labels or the
+merge result, it retains the review for retry. Required CI checks still
+apply. Harvest checks the discussion again before it applies an approval.
+A newer approved request takes precedence even if the post succeeded.
+
+Each subsequent tick checks open
 `ai:ready-for-human` PRs in scope. A full tick covers the queue. A targeted
 tick or `--only` covers the named PRs and resolved closing PRs. A stopped
 loop checks again when you start it. The controller reuses a clean result
@@ -2030,6 +2038,15 @@ before staging and after a clean squash. No merge cache is required.
 If fixer pickup cannot fetch the target, the controller retains the
 handoff and retries without posting a notice. A changed pair requires
 a fresh decision.
+
+If the conflict disappears while the request waits for a fixer, the
+controller can restore the original approval without starting an engine.
+It verifies the [conflict handoff](../../docs/architecture/control-plane.md#transitions)
+and current review history first. Minor observations alone do not require
+a fixer. A new approved request or an actual changes-requested verdict
+remains actionable. If an interrupted edit leaves both labels, ready
+refresh verifies the recorded edit and the operator's label events before
+removing either label. Fixer pickup waits for this check.
 
 The fixer receives the clean staged edits and unmerged entries from a
 fresh squash on the detached base. This also applies when an ordinary fix
@@ -3030,6 +3047,8 @@ shows counted rounds and the configured limit, explains why no fixer starts,
 and asks the PR owner to decide how to proceed. A clean review can still
 advance to `ai:ready-for-human` if the merge check passes. The count includes approved inputs, so it
 can exceed the number of reviewer runs and even the configured limit.
+Before the notice and again before the label edit, fixer admission
+[checks the pending request and current owner](../../docs/architecture/control-plane.md#iteration-counter).
 
 The notice uses the reserved first line `<!-- pr-pipeline:iteration-limit -->`.
 It adds no round and leaves the pending fixer input and its finding references
@@ -3949,12 +3968,11 @@ is no automatic archive expiry today; operator-controlled retention is tracked
 in [#69](https://github.com/kwuBuild/pr-pipeline/issues/69). A published local
 evidence path is subject to that operator cleanup, not a permanent hosted link.
 
-A dispatch-bound failed reviewer completion is not a retry signal. HARVEST archives
-its completion evidence, relabels the PR from `ai:reviewing` to
-`ai:needs-human-decision`, then finalizes scratch cleanup; it must not be redispatched.
-On archive failure, the in-flight label and scratch remain authoritative. On relabel
-failure, the evidence archive and scratch remain in pipeline custody so a later tick
-can retry the terminal transition without launching another reviewer.
+Only HARVEST can retire a completed reviewer, including when the PR still
+has its pickup label. A dispatch-bound failed reviewer completion takes
+`ai:needs-human-decision` while the same review owns the PR. See
+[failed reviewer evidence custody](../../docs/architecture/data-flow.md#file-based-handoff)
+for the checks after archival and the recovery order.
 
 If invalid UTF-8, an oversized integer or excessive nesting prevents
 decoding `completion.json`, harvest retains the valid reviewer marker and
@@ -4092,7 +4110,7 @@ a reviewer (Codex).
      completed `issue-N` scratch, and transitions labels. Reviewer dispatch owns a
      fresh `pr-PR` worktree. Result-driven escalations publish the report
      described in [Escalation publication coverage](#escalation-publication-coverage).
-   - Reviewer: reads `review.json`, detects base/head drift, posts review comment,
+   - Reviewer: checks the head, target and merge, posts the review,
      enforces idempotent replay, transitions labels.
    - The fixer harvest reads `result.json`, publishes the
      [fixer report](#complete-fixer-reports) and applies the outcome label.
@@ -4115,8 +4133,8 @@ a reviewer (Codex).
    final archive move cannot be quietly replaced by the run's own label. If a
    workflow hold has taken the label in the meantime, the resume releases only
    the pipeline's own in-flight label (`terminal_relabel_held`) rather than
-   re-attempting a converge the hold makes impossible. The reviewer's own
-   escalation is included even though it posts nothing: it converges to a hold
-   label, so an interrupted transition would leave a completed marker under a
-   hold the pipeline set itself, and the held-completion notice the next tick
-   would publish there says a hold was observed while the engine ran.
+   re-attempting a converge the hold makes impossible. Reviewer escalation
+   checks the reviewed head, target branch and custody before publishing
+   a notice or applying a hold. A retry checks authenticated history for a
+   protocol 2 notice if the receipt is missing. A silent legacy escalation
+   also needs the intent so that a restart recognizes the pipeline's own hold.

@@ -248,10 +248,11 @@ def test_https_review_dispatch_and_harvest(https_repo, report):
     assert result.returncode == 0, result.stderr
     assert (repo / "label").read_text() == "ai:ready-for-human", result.stderr
     assert "shell_environment_policy.set" not in (repo / "reviewer-argv.json").read_text()
-    # Probe, two dispatch fetches, harvest freshness, ready PR refresh and final ref check.
+    # Probe, two dispatch fetches, harvest fetch, tip checks before comment
+    # and label edit, ready PR refresh and final ref check.
     assert (repo / "transport").read_text().splitlines() == [
         "https://github.com/example/loop.git"
-    ] * 6
+    ] * 8
 
 
 @pytest.mark.real_gh_helper

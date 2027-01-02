@@ -152,7 +152,7 @@ gh pr view 100 --json author,headRepository,isCrossRepository \
 # ai:implemented or ai:revised for review), a finite numeric deadline (NaN/Infinity
 # rejected), and EXACTLY ONE ownership signal — a usable pid XOR a `launching` lease
 # state (a marker carrying both, or a pid masking an invalid state, is rejected).
-# The optional base_tip_sha (the freshness anchor of the two-SHA model) is validated
+# The optional base_tip_sha (the target tip at dispatch) is validated
 # as provenance when present: review markers only, canonical 40-hex commit OID —
 # a malformed value or the field on an implement/fix marker is rejected. The
 # tick runs this BEFORE classify so a corrupt or mis-targeted marker fails closed
@@ -236,11 +236,15 @@ historical queries can read them.
 | `sentinel` | logical verdict token (`NO_BLOCKERS_READY_FOR_HUMAN` / `BLOCKERS_FOUND`) |
 | `verdict` | validated verdict string, or `null` if the reviewer output was malformed |
 | `base_retarget` | `true` if the PR's base *branch* changed under the review (→ `discard`, checked before SHA drift — a retarget is invisible to the SHA checks when the old ref's tip and the head are unchanged) |
-| `base_drift` | `true` if the base moved under the review (→ `discard`) |
+| `base_drift` | `true` if the target tip changed or is unknown. A tip change alone preserves the verdict when both heads and both branch names are supplied and match. |
 | `head_drift` | `true` if the PR head moved under the review (→ `discard`) |
 | `rounds` | prior recorded review rounds, combining authenticated PR comments and unmatched controller-owned local reservations |
 | `post_comment` | whether to post `comment_body` (`false` on an idempotent replay) |
 | `comment_body` | rendered review comment with the diff-base:base-tip:head:base-ref token and optional `:changed:<digest>` or `:no-change:<digest>` suffix |
+
+The decision is provisional. The tick checks the current target tip and
+[merge result](../README.md#merge-conflicts) before applying it. Uncertain
+reads retain the dispatch for retry. The comment key uses the original tip.
 
 Promotion is gated on the verdict **and** the findings: a `ready_for_human` verdict
 that still carries a blocker/major finding is routed to `request_changes`, never

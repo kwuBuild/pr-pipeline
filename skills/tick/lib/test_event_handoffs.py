@@ -14,7 +14,7 @@ from conftest import comment_pages, implementer_harvest_decision, writer_fields,
 @pytest.mark.parametrize("stage, action", [
     ("implement", "pr_handoff"), ("review", "review_handoff"), ("fix", "revision_handoff"),
 ])
-@pytest.mark.usefixtures("published_implementation")
+@pytest.mark.usefixtures("published_implementation", "clean_review_merge")
 def test_handoff_confirmation_follows_publication(tmp_path, monkeypatch, stage, action):
     events, order = harvest(tmp_path, monkeypatch, stage)
     confirmations = [e for e in events if e["action"] == action]
@@ -33,7 +33,7 @@ def test_handoff_confirmation_follows_publication(tmp_path, monkeypatch, stage, 
     ("implement", "create"), ("implement", "initial_label"), ("implement", "label"),
     ("review", "comment"), ("review", "label"), ("fix", "comment"), ("fix", "label"),
 ])
-@pytest.mark.usefixtures("published_implementation")
+@pytest.mark.usefixtures("published_implementation", "clean_review_merge")
 def test_failed_handoff_never_emits_success(tmp_path, monkeypatch, stage, failure):
     events, order = harvest(tmp_path, monkeypatch, stage, failure=failure)
     assert failure in order
@@ -97,8 +97,9 @@ def harvest(tmp_path: Path, monkeypatch, stage, *, failure=None, existing=False)
             return {"state": "OPEN", "labels": [{"name": "ai:implementing"}]}
         if args[:2] == ("api", "graphql"):
             return comment_pages([])
-        if "baseRefName,headRefOid" in args:
-            return {"baseRefName": "main", "headRefOid": "b" * 40}
+        if stage == "review" and args[:2] == ("pr", "view"):
+            return {"baseRefName": "main", "headRefOid": "b" * 40, "number": 27,
+                    "state": "OPEN", "labels": [{"name": "ai:reviewing"}], "isCrossRepository": False}
         if "headRefOid,body" in args:
             return {"headRefOid": "c" * 40}
         if "labels,headRefOid,body" in args:

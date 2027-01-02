@@ -1036,8 +1036,10 @@ operator runs `labels.py provision` again.
 (`tick._any_dispatchable_item`, `tick._observe_target_state`, and
 `tick._observe_only_state`) call it. It refuses, in this order: a hold label,
 an in-flight label, a planning label, and a stage label that the item's type
-cannot carry (`ENTITY_STAGE_LABELS`). Then it requires exactly one pickup
-label for the entity. The first refusal names the `reason` and the
+cannot carry (`ENTITY_STAGE_LABELS`). It leaves a PR with both approval and
+changes requested to [ready refresh](../architecture/control-plane.md#transitions).
+Then it requires exactly one pickup label for the entity. The first
+refusal names the `reason` and the
 `blocking` labels that the dispatch `skip` log records. The rule ignores
 labels outside the vocabulary. Harvest does not use this rule:
 `tick._converge_pipeline_labels` sets the target label on marker-owned work
