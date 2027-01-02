@@ -37,6 +37,7 @@ from issue pickup to human review.
 
 - [PR guidelines](guides/pr-guidelines.md) cover issues, reviews and workflow labels.
 - [Commit guidelines](guides/commit-guidelines.md) explain how to prepare history.
+- [Developer installation](guides/developer-installation.md) runs one Git checkout in Claude Code, Codex and the terminal.
 - [Release process](guides/release-process.md) covers versioning and validation.
 
 ## Explore design intent

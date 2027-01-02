@@ -277,6 +277,14 @@ a terminal:
 ~/.claude/pr-pipeline/bin/pr-pipeline tick --loop '#42'
 ```
 
+### Run from a Git checkout
+
+Developers who want merged changes before the next release can select one Git
+checkout for Claude Code, Codex and the terminal. The choice applies to every
+target repository on the machine. Follow the
+[developer installation guide](docs/guides/developer-installation.md) to
+install, update or return to the plugin. Everyone else should use the plugin.
+
 ## Choose what runs
 
 The label is the queue. To work on a chosen set of issues, add `ai:available`
