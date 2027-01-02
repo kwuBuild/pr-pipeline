@@ -467,6 +467,7 @@ def test_two_tabs_share_reads_and_failed_github_is_unknown(server, target):
     state = wait_state(server, lambda s: s.get("sources", {}).get("GitHub", {}).get("error")
                        and s.get("sources", {}).get("Engines", {}).get("at"))
     assert state["items"] is None
+    assert state["plan"] is None
     assert state["engines"] == []
     assert state["loop"]["reason"] == "record_missing"
     assert state["counts"]["alarms"] is state["counts"]["tasks"] is None
@@ -967,7 +968,7 @@ print(sys.argv[5], flush=True)
 ])
 def test_stage_order(kind, labels, children, actor, closing, expected):
     item = dict(kind=kind, labels=["ai:" + v for v in labels], children=children,
-                actor=actor, closing=closing)
+                actor=actor, approved=actor == "me" if actor else None, closing=closing)
     assert monitor.stage(item, "me", monitor.WORKFLOW) == expected
 
 
@@ -992,7 +993,7 @@ def test_a_renamed_pipeline_label_keeps_its_meaning(monkeypatch):
     for kind in ("issue", "pr"):
         for first in names:
             for second in names:
-                item = dict(kind=kind, children=0, actor="me", closing=[])
+                item = dict(kind=kind, children=0, actor="me", approved=True, closing=[])
                 assert (renamed.stage(dict(item, labels=[names[first], names[second]]), "me")
                         == monitor.stage(dict(item, labels=[first, second]), "me"))
     for label in names:
@@ -1100,8 +1101,11 @@ if 'graphql' in sys.argv:
     def page(nodes):
         return dict(nodes=nodes, pageInfo=dict(hasNextPage=False, endCursor=None))
     def issue(actor, prs):
+        events = [dict(id=str(t), __typename="LabeledEvent", createdAt=f"2026-01-01T00:00:0{t}Z",
+                       actor=dict(login=login, __typename="User"), label=dict(name="ai:available"))
+                  for t, login in [(2, actor), (1, "alice")]]
         return dict(closedByPullRequestsReferences=page(prs),
-                    timelineItems=page([dict(actor=dict(login=actor), label=dict(name='ai:available'))]))
+                    timelineItems=dict(page(events), filteredCount=2))
     def ref(n):
         return dict(number=n, repository=dict(nameWithOwner='example/consumer'), state='OPEN')
     print(json.dumps(dict(data=dict(repository=dict(i1=issue("alice", [ref(3)]),
@@ -1149,11 +1153,21 @@ def test_operator_source_failure_repeats_and_recovers_without_losing_github(monk
                                    context=dict(kind="standalone_default_invocation"),
                                    config=dict(operator_login=login)))
         if "graphql" in args:
-            actor = dict(actor=dict(login="alice"), label=dict(name="ai:available"))
+            actor = dict(id="e", __typename="LabeledEvent", createdAt="2026-01-01T00:00:01Z",
+                         actor=dict(login="alice", __typename="User"), label=dict(name="ai:available"))
+            if "query Goals" in args[-1]:
+                return json.dumps(dict(data=dict(r0=dict(issue=dict(
+                    number=7, state="OPEN", repository=dict(nameWithOwner=collector.repo),
+                    issueDependenciesSummary=dict(totalBlockedBy=1),
+                    blockedBy=dict(totalCount=1, pageInfo=dict(hasNextPage=False), nodes=[
+                        dict(number=8, title="Prerequisite", repository=dict(nameWithOwner=collector.repo),
+                             state="OPEN", stateReason=None)]),
+                    closedByPullRequestsReferences=dict(totalCount=0, nodes=[], pageInfo=dict(hasNextPage=False)),
+                    timelineItems=dict(filteredCount=1, pageInfo=dict(hasNextPage=False), nodes=[actor]))))))
             page = dict(nodes=[], pageInfo=dict(hasNextPage=False))
-            issue = dict(closedByPullRequestsReferences=page, timelineItems=dict(page, nodes=[actor]))
+            issue = dict(closedByPullRequestsReferences=page, timelineItems=dict(page, filteredCount=1, nodes=[actor]))
             return json.dumps(dict(data=dict(repository=dict(i7=issue))))
-        return '[[{"number":7,"title":"Fix","labels":[{"name":"ai:available"}],"sub_issues_summary":{"total":0}}]]'
+        return '[[{"number":7,"title":"Fix","user":{"login":"alice"},"labels":[{"name":"ai:available"}],"sub_issues_summary":{"total":0}}]]'
 
     collector.run = read
     alarm = dict(source="Operator configuration", text="Operator configuration read failed")
@@ -1175,8 +1189,10 @@ def test_operator_source_failure_repeats_and_recovers_without_losing_github(monk
         else:
             assert state["sources"][alarm["source"]]["status"] == "ok"
         if login or override:
-            assert state["items"]["issue-7"]["stage"] == "Queued" and state["counts"]["queued"] == 1
+            assert state["plan"]["items"]["example/consumer#7"]["status"] == "Blocked"
+            assert state["items"]["issue-7"]["stage"] == "Planning" and state["counts"]["queued"] == 0
         else:
+            assert state["plan"] is None
             assert state["items"]["issue-7"]["stage"] == "Unknown"
             assert all(state["counts"][key] is None for key in ("alarms", "turn", "tasks", "queued"))
 

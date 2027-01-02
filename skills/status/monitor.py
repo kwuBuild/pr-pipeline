@@ -33,7 +33,9 @@ if __name__ == "__main__":
 sys.path.insert(0, str(LIB))
 from pipeline import (
     ENTITY_PICKUP_LABELS, ENTITY_STAGE_LABELS, LABEL_AVAILABLE, LABEL_MAX_ITERATIONS, LABEL_NEEDS_HUMAN,
-    LABEL_READY_FOR_HUMAN, LABEL_REVISED, PLANNING_LABELS, STAGE_IN_FLIGHT_LABELS, STAGE_PICKUP_LABELS)
+    LABEL_READY_FOR_HUMAN, LABEL_REVISED, PLANNING_LABELS, STAGE_IN_FLIGHT_LABELS, STAGE_PICKUP_LABELS,
+    WORKFLOW_LABELS, LABEL_GOAL, LABEL_PLANNED, LABEL_PROPOSED, LABEL_IMPLEMENTING,
+    dependency_verdict, github_item_identity, resolve_pickup_label_actor)
 from status_evidence import decode_artifact, is_symlink, timestamp
 
 PY = [sys.executable, "-B"]
@@ -73,7 +75,7 @@ def command(args, timeout=LOCAL_DEADLINE, *, stop=None):
             except subprocess.TimeoutExpired:
                 continue
         if proc.returncode:
-            raise subprocess.CalledProcessError(proc.returncode, args, stderr=err)
+            raise subprocess.CalledProcessError(proc.returncode, args, output=out, stderr=err)
         return out.decode()
 
 
@@ -327,6 +329,8 @@ PAGE_LABELS = dict(available=LABEL_AVAILABLE, revised=LABEL_REVISED, hold=HOLD,
 
 
 def stage(item, operator, vocabulary=None):
+    if item.get("disputed"):
+        return "Unknown"
     labels = set(item["labels"])
     workflow = labels & WORKFLOW
     planning = labels & PLANNING
@@ -344,9 +348,9 @@ def stage(item, operator, vocabulary=None):
     if LABEL_AVAILABLE in workflow:
         if planning or item["children"] or item["closing"]:
             return "Conflicting labels"
-        if item["actor"] and operator and item["actor"].casefold() != operator.casefold():
+        if item.get("approved") is False:
             return "Conflicting labels"
-        if not (item["actor"] and operator) or item["children"] is None or item["closing"] is None:
+        if not (item.get("approved") and operator) or item["children"] is None or item["closing"] is None:
             return "Unknown"
         return "Queued"
     for name, candidates in STATIONS.items():
@@ -363,6 +367,531 @@ def stage(item, operator, vocabulary=None):
     return "Parked" if vocabulary and labels.isdisjoint(vocabulary) else "Unknown"
 
 
+def pr_state(pr):
+    name = pr["stage"]
+    if name == "Unknown":
+        return "Unavailable"
+    if not name:
+        return "No plan"
+    return ("Needs you: " if name in YOUR_TURN else "In pipeline: ") + name
+
+
+def issue_state(item, operator, items):
+    """Planning §2.4 in precedence order. None excludes a dropped issue."""
+    if item["state"] == "CLOSED":
+        return "Done" if item["reason"] == "COMPLETED" else None
+    outside = "Backlog" if "backlog" in item["labels"] else "No plan"
+    if item["author"] != operator:
+        return outside
+    labels = {label for label in item["labels"] if label.startswith("ai:")}
+    prs = item["prs"]
+    check = "Needs you: check labels"
+    if HOLD in labels:
+        return "Needs you: needs decision"
+    if labels & ENTITY_STAGE_LABELS["pr"]:
+        return check
+    if not labels:
+        if prs is None:
+            return "Unavailable"
+        if len(prs) > 1:
+            return "Needs you: multiple PRs"
+        return pr_state(items[prs[0]]) if prs and items[prs[0]]["stage"] else outside
+    if LABEL_IMPLEMENTING in labels:
+        return "In pipeline"
+    if LABEL_AVAILABLE in labels:
+        if labels & PLANNING:
+            return check
+        if item.get("approved") is None:
+            return "Unavailable"
+        if not item["approved"]:
+            return check
+    if prs is None:
+        return "Unavailable"
+    if prs:
+        return check
+    if LABEL_PROPOSED in labels:
+        return "Proposal"
+    if labels & {LABEL_AVAILABLE, LABEL_PLANNED}:
+        return {"unknown": "Readiness unknown", "waiting": "Blocked",
+                "unresolvable": "Needs you: not sure",
+                "ready": "Needs you: ready to start" if LABEL_PLANNED in labels
+                         else "In pipeline: queued"}[item["verdict"]]
+    return "Needs you: " + ", ".join(sorted(labels))
+
+
+def goal_state(labels, children):
+    """Attention and board section. Dropped children still establish a nonempty Goal."""
+    proposal = LABEL_PROPOSED in labels
+    if children is None:
+        return "Unavailable", "Proposals" if proposal else "Active"
+    attention = "None"
+    if HOLD in labels:
+        attention = "Needs you"
+    elif ENTITY_STAGE_LABELS["pr"].intersection(labels) or (
+            LABEL_AVAILABLE in labels and LABEL_IMPLEMENTING not in labels):
+        attention = "Needs you: check labels"
+    elif LABEL_AVAILABLE not in labels and children and all(s in ("Done", None) for s in children):
+        attention = "Complete"
+
+    if attention.startswith("Needs you") or any(
+            s and s.startswith(("Blocked", "In pipeline", "Needs you")) for s in children):
+        section = "Active"
+    elif proposal or "Proposal" in children:
+        section = "Proposals"
+    elif attention == "Complete":
+        section = "Complete"
+    else:
+        section = "Not started"
+    return attention, section
+
+
+# Keep the issue-side links separate from retained handoffs and PR-side references.
+CLOSING = "closedByPullRequestsReferences"
+IDENTITY = "number title state repository { nameWithOwner }"
+LABEL_FIELDS = "labels(first:100) { totalCount nodes { name } pageInfo { hasNextPage endCursor } }"
+PLAN_FIELDS = {
+    "subIssues": IDENTITY + " stateReason subIssuesSummary { total } author { login } " + LABEL_FIELDS,
+    CLOSING: IDENTITY + " author { login } " + LABEL_FIELDS,
+    "timelineItems": "__typename ... on LabeledEvent { id createdAt actor { __typename login } label { name } }",
+    "blockedBy": IDENTITY + " stateReason",
+    "labels": "name",
+}
+
+
+def plan_query(batch):
+    """Alias repositories so that a page can include children from other repositories."""
+    fields = []
+    for i, (item, pending) in enumerate(batch):
+        owner, name = item["repo"].split("/")
+        entity = "issue" if item["kind"] == "issue" else "pullRequest"
+        selections = [IDENTITY]
+        for field, cursor in pending.items():
+            args = "first:100" + (",after:" + json.dumps(cursor) if cursor else "")
+            if field == "timelineItems":
+                args += ",itemTypes:[LABELED_EVENT]"
+            elif field == CLOSING:
+                args += ",includeClosedPrs:false"
+            elif field == "blockedBy":
+                selections.append("issueDependenciesSummary { totalBlockedBy }")
+            count = "filteredCount" if field == "timelineItems" else "totalCount"
+            selections.append(f"{field}({args}) {{ {count} pageInfo {{ hasNextPage endCursor }} "
+                              f"nodes {{ {PLAN_FIELDS[field]} }} }}")
+        fields.append(f'r{i}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)}) '
+                      f'{{ {entity}(number:{item["number"]}) {{ {" ".join(selections)} }} }}')
+    return "query Goals { " + " ".join(fields) + " }"
+
+
+def plan_pages(requests, run):
+    """Advance each connection independently. Keep the original pages for dispatch's classifier."""
+    pages, seen = {}, set()
+    while requests:
+        batch = requests[:20]
+        try:
+            try:
+                reply = json.loads(run(["gh", "api", "graphql", "-f", "query=" + plan_query(batch)], timeout=25))
+            except subprocess.CalledProcessError as exc:
+                reply = json.loads(exc.stdout or "null")
+                require(reply.get("errors"))
+            errors = reply.get("errors", [])
+            require(isinstance(errors, list) and all(isinstance(e["path"], list) and e["path"] for e in errors))
+        except READ_ERRORS:
+            reply, errors = {}, []
+        for i, (item, pending) in enumerate(batch):
+            alias = f"r{i}"
+            entity = "issue" if item["kind"] == "issue" else "pullRequest"
+            for field in list(pending):
+                key = item["key"], field
+                history = pages.setdefault(key, [])
+                try:
+                    failures = [dict(e, path=["repository", *e["path"][1:]]) for e in errors
+                                if e["path"][0] == alias and
+                                (len(e["path"]) < 3 or e["path"][2] == field)]
+                    source = reply["data"][alias]
+                    history.append(dict(data=dict(repository=source), errors=failures))
+                    if failures:
+                        del pending[field]
+                        continue
+                    node = source[entity]
+                    require(plan_key(node) == item["key"] and node["state"] == item["state"])
+                    connection = node[field]
+                    info = connection["pageInfo"]
+                    if info["hasNextPage"] is False:
+                        del pending[field]
+                        continue
+                    cursor = info["endCursor"]
+                    require(info["hasNextPage"] is True and connection["nodes"] and
+                            isinstance(cursor, str) and cursor and (key, cursor) not in seen)
+                    seen.add((key, cursor))
+                    pending[field] = cursor
+                except READ_ERRORS:
+                    history.append({})
+                    del pending[field]
+        requests = [pair for pair in requests if pair[1]]
+    return pages
+
+
+def plan_key(node):
+    repo, number = github_item_identity(node)
+    return f"{repo}#{number}"
+
+
+def connection_nodes(pages, field, entity="issue"):
+    require(all(not page["errors"] for page in pages))
+    return counted_nodes([page["data"]["repository"][entity][field] for page in pages], field)
+
+
+def counted_nodes(connections, field):
+    result = []
+    total = None
+    for connection in connections:
+        nodes = connection["nodes"]
+        require(isinstance(nodes, list))
+        if field == "timelineItems":
+            count = connection["filteredCount"]
+            require(type(count) is int)
+            count += len(result)  # GitHub filters the remaining events after this cursor.
+        else:
+            count = connection["totalCount"]
+        require(type(count) is int and (total is None or count == total))
+        total = count
+        result.extend(nodes)
+    require(connections and len(result) == total)
+    return result
+
+
+def plan_ref(node):
+    require(node["state"] in ("OPEN", "CLOSED") and isinstance(node["title"], str))
+    return dict(key=plan_key(node), repo=node["repository"]["nameWithOwner"],
+                number=node["number"], title=node["title"], state=node["state"])
+
+
+def issue_reason(node):
+    reason = node["stateReason"]
+    if node["state"] == "CLOSED":
+        require(reason in ("COMPLETED", "NOT_PLANNED", "DUPLICATE"))
+    else:
+        require(reason in (None, "REOPENED"))
+    return reason
+
+
+def plan_item(node, kind, run, operator):
+    item = dict(plan_ref(node), kind=kind, actor=None, prs=[], related=[], edges=[], unreadable=[],
+                edges_complete=True, verdict=None, children=[], goal=False)
+    author = node["author"]["login"]
+    require(isinstance(author, str) and author)
+    item["author"] = author
+    labels = node["labels"]
+    if labels["pageInfo"]["hasNextPage"] is True:
+        # A nested connection needs its own cursor. Re-read from the start on
+        # the child, where subsequent pages no longer repeat the parent list.
+        history = plan_pages([(item, {"labels": None})], run)
+        entity = "issue" if kind == "issue" else "pullRequest"
+        names = connection_nodes(history[item["key"], "labels"], "labels", entity)
+    else:
+        require(labels["pageInfo"]["hasNextPage"] is False)
+        names = labels["nodes"]
+    item["labels"] = [v["name"] for v in names]
+    require(all(isinstance(v, str) and v for v in item["labels"]) and type(labels["totalCount"]) is int
+            and len(set(item["labels"])) == len(names) == labels["totalCount"])
+    if kind == "issue":
+        total = node["subIssuesSummary"]["total"]
+        require(type(total) is int and total >= 0)
+        item.update(reason=issue_reason(node), child_count=total,
+                    goal=author == operator and node["state"] == "OPEN"
+                    and (total > 0 or LABEL_GOAL in item["labels"]))
+    else:
+        require(item["state"] == "OPEN")
+    return item
+
+
+def listed_plan_item(repo, value, kind, operator, total=0):
+    labels = value["labels"]
+    reason = value.get("state_reason")
+    node = dict(value, repository=dict(nameWithOwner=repo), author=value["user"],
+                state="OPEN", stateReason=reason.upper() if reason is not None else None,
+                subIssuesSummary=dict(total=total),
+                labels=dict(nodes=labels, totalCount=len(labels), pageInfo=dict(hasNextPage=False)))
+    return plan_item(node, kind, None, operator)
+
+
+def plan_candidates(repo, raw, operator):
+    items = {}
+    for value in raw:
+        kind = "pr" if "pull_request" in value else "issue"
+        labels = value["labels"]
+        total = value["sub_issues_summary"]["total"] if kind == "issue" else 0
+        require(type(total) is int and total >= 0)
+        names = [v["name"] for v in labels]
+        if not (total or any(v.startswith("ai:") for v in names) or "backlog" in names):
+            continue
+        if value["user"]["login"] != operator and (
+                kind == "pr" or "backlog" not in names or total or LABEL_GOAL in names):
+            continue
+        if kind == "pr" and not any(v.startswith("ai:") for v in names):
+            continue
+        item = listed_plan_item(repo, value, kind, operator, total)
+        items[item["key"]] = item
+    return items
+
+
+def observed_nodes(pages, field, parent):
+    """Include partial evidence. Only connection_nodes can establish completeness."""
+    for page in pages:
+        try:
+            issue = page["data"]["repository"]["issue"]
+            require(plan_key(issue) == parent["key"] and issue["state"] == parent["state"])
+            nodes = issue[field]["nodes"]
+            require(isinstance(nodes, list))
+        except READ_ERRORS:
+            continue
+        yield from nodes
+
+
+def plan_links(item, field, pages, items, run, operator):
+    kind = "pr" if field == CLOSING else "issue"
+    # Even a short connection can contradict several earlier observations.
+    # Inspect each readable node before deciding whether to publish the links.
+    links = {}
+    for node in observed_nodes(pages, field, item):
+        try:
+            linked = plan_item(node, kind, run, operator)
+        except READ_ERRORS:
+            try:
+                item["unreadable"].append(plan_key(node))
+            except READ_ERRORS:
+                pass  # The unreadable node may also lack an identity.
+            continue
+        key = linked["key"]
+        # A partial page can establish a task without proving the full list.
+        previous = items.setdefault(key, linked)
+        if any(previous.get(k) != linked.get(k) for k in
+               ("kind", "state", "reason", "author", "child_count")):
+            previous["disputed"] = True
+            continue
+        if set(previous["labels"]) != set(linked["labels"]):
+            previous["disputed"] = True
+        links[key] = previous
+    if kind == "pr":
+        for linked in links.values():
+            linked["related"].append(item["key"])
+    try:
+        require(len(links) == len(connection_nodes(pages, field)))
+        if field == "subIssues":
+            require(len(links) == item["child_count"])
+    except READ_ERRORS:
+        item["partial_prs" if kind == "pr" else "partial_children"] = list(links)
+        raise
+    return list(links)
+
+
+def read_edges(item, pages):
+    verdict = item["verdict"] = dependency_verdict(pages)
+    item["edges_complete"] = verdict in ("ready", "waiting")
+    for page in pages:
+        try:
+            nodes = page["data"]["repository"]["issue"]["blockedBy"]["nodes"]
+            require(isinstance(nodes, list))
+        except READ_ERRORS:
+            item["edges_complete"] = False
+            continue
+        for node in nodes:
+            try:
+                ref = plan_ref(node)
+                reason = issue_reason(node)
+                if ref["state"] == "OPEN" or reason == "COMPLETED":
+                    item["edges"].append(dict(ref, reason=reason))
+            except READ_ERRORS:
+                item["edges_complete"] = False
+                try:
+                    item["unreadable"].append(plan_key(node))
+                except READ_ERRORS:
+                    pass  # GitHub can omit the identity as well as the blocker.
+
+
+def record_approval(item, events, operator):
+    require(all(event["__typename"] == "LabeledEvent" and isinstance(event["id"], str)
+                and event["id"] for event in events)
+            and len({event["id"] for event in events}) == len(events))
+    # Keep attribution when configuration is unavailable. The resolver needs
+    # a nonempty comparison login, but no decision is possible in that case.
+    decision = resolve_pickup_label_actor(events, label=LABEL_AVAILABLE,
+                                          operator_login=operator or "<unavailable>")
+    require(not decision.unreadable)
+    item["actor"] = decision.actor or ("deleted account" if any(
+        event["label"]["name"] == LABEL_AVAILABLE for event in events) else "no label event")
+    item["approved"] = decision.allowed if operator else None
+
+
+def read_plan(repo, raw, operator, run, errors):
+    items = plan_candidates(repo, raw, operator)
+    visited = set()
+    incomplete = False
+    while True:
+        pending = []
+        for key, item in items.items():
+            if key in visited or item["kind"] == "pr":
+                continue
+            visited.add(key)
+            if item["state"] == "CLOSED" and item["reason"] != "COMPLETED":
+                continue
+            fields = ["blockedBy"]
+            if item["state"] == "OPEN":
+                fields.append(CLOSING)
+                if LABEL_AVAILABLE in item["labels"]:
+                    fields.append("timelineItems")
+                if item["goal"]:
+                    fields.append("subIssues")
+            pending.append((item, dict.fromkeys(fields)))
+        if not pending:
+            break
+        for (key, field), pages in plan_pages(pending, run).items():
+            item = items[key]
+            if field == "blockedBy":
+                read_edges(item, pages)
+                if not item["edges_complete"]:
+                    errors.append(f"{key} · blockers")
+                continue
+            try:
+                if field == "timelineItems":
+                    record_approval(item, connection_nodes(pages, field), operator)
+                else:
+                    links = plan_links(item, field, pages, items, run, operator)
+                    item["children" if field == "subIssues" else "prs"] = links
+            except READ_ERRORS:
+                errors.append(f"{key} · {field}")
+                if field != "timelineItems":
+                    item["children" if field == "subIssues" else "prs"] = None
+                    incomplete = True
+    for key, item in items.items():
+        if item.get("disputed"):
+            errors.append(f"{key} · inconsistent reads")
+            incomplete = True
+    return items, incomplete
+
+
+def reconcile_closing(repo, raw, tasks, shown, nodes, errors):
+    """A later positive link contradicts an earlier complete list that omits it."""
+    listed = {v["number"]: v for v in raw if "pull_request" in v}
+    incomplete = False
+    for task in tasks.values():
+        if task["kind"] != "pr":
+            continue
+        key = f'{repo.casefold()}#{task["number"]}'
+        for number in task["issues"] or []:
+            issue = shown.get(number)
+            if not issue or key in (issue["prs"] or issue.get("partial_prs", [])):
+                continue
+            if issue["prs"] is not None:
+                issue["partial_prs"], issue["prs"] = issue["prs"], None
+                errors.append(f'{issue["key"]} · closing PRs disagree')
+                incomplete = True
+            if key not in nodes:
+                # A linked PR need not qualify as a standalone plan candidate.
+                try:
+                    nodes[key] = listed_plan_item(repo, listed[task["number"]], "pr", None)
+                except READ_ERRORS:
+                    issue["unreadable"].append(key)
+                    continue
+            issue.setdefault("partial_prs", []).append(key)
+            nodes[key]["related"].append(issue["key"])
+    return incomplete
+
+
+def group_plan(items, operator, incomplete):
+    """Count issues for progress, but use one token for each shared closing PR."""
+    for item in items.values():
+        if item.get("disputed"):
+            item.update(labels=[], actor=None, approved=None, verdict=None,
+                        status="Unavailable", stage="Unknown")
+            if item["goal"]:
+                item.update(children=None, section="Active", proposal=False)
+            continue
+        if item["kind"] == "pr":
+            item["stage"] = stage(dict(item, labels=[v for v in item["labels"] if v.startswith("ai:")]),
+                                  operator, WORKFLOW_LABELS)
+            item["status"] = pr_state(item)
+    for item in items.values():
+        if item["kind"] == "issue" and not item["goal"] and not item.get("disputed"):
+            item["status"] = issue_state(item, operator, items)
+
+    def classify(goal, path):
+        if "status" in goal:
+            return goal["status"]
+        require(goal["key"] not in path)
+        children = goal["children"]
+        states = None if children is None else [
+            classify(items[k], path | {goal["key"]}) for k in children]
+        goal["status"], goal["section"] = goal_state(goal["labels"], states)
+        goal["proposal"] = LABEL_PROPOSED in goal["labels"]
+        return goal["status"]
+
+    goals = [item for item in items.values() if item["goal"]]
+    for goal in goals:
+        classify(goal, set())
+    items = {k: v for k, v in items.items() if v["status"] is not None}
+    members = set()
+    for goal in goals:
+        if goal["children"] is not None:
+            goal["children"] = [k for k in goal["children"] if k in items]
+            members.update(goal["children"])
+    # Goal attention and issue state do not replace the item's own Pipeline
+    # stage. Use the original count, even when all children were dropped.
+    for item in items.values():
+        if item["kind"] != "issue" or item["state"] != "OPEN" or item["status"] in ("No plan", "Backlog"):
+            continue
+        labels = [v for v in item["labels"] if v.startswith("ai:")]
+        name = stage(dict(item, labels=labels, children=item["child_count"], closing=item["prs"]),
+                     operator, WORKFLOW_LABELS)
+        if name == "Queued" and item["status"] != "In pipeline: queued":
+            continue
+        if name and name != "Planning":
+            item["stage"] = name
+    order = ("Active", "Proposals", "Complete", "Not started")
+    rows = []
+    for goal in sorted(goals, key=lambda g: order.index(g["section"])) + [None]:
+        key = goal["key"] if goal else ""
+        children = goal["children"] if goal else [
+            k for k, v in items.items() if not v["goal"] and not v["related"] and k not in members]
+        if not goal and incomplete:
+            children = None  # Unknown membership cannot establish standalone work.
+        cells = {}
+
+        def place(k):
+            status = items[k]["status"]
+            column = status.split(":")[0]
+            if column in ("No plan", "Backlog", "None", "Complete"):
+                return
+            if column == "Proposal":
+                column = "Proposals"
+            cell = cells.setdefault(column, [])
+            if k not in cell:
+                cell.append(k)
+
+        if goal:
+            place(key)
+            for pr in goal["prs"] or []:
+                place(pr)
+        for k in children or []:
+            child = items[k]
+            prs = child["prs"] or []
+            for pr in prs:
+                place(pr)
+            # Only a child represented by its single PR needs no token of its own.
+            if len(prs) != 1 or child["status"] != items[prs[0]]["status"]:
+                place(k)
+        rows.append(dict(key=key, section=goal["section"] if goal else "No goal",
+                         members=children, cells=cells,
+                         total=len(children) if children is not None else None,
+                         done=sum(items[k]["status"] == "Done" for k in children) if children is not None else None))
+    return dict(items=items, rows=rows, incomplete=incomplete)
+
+
+def task_item(kind, number, title, labels, children):
+    return dict(number=number, kind=kind, title=title,
+                labels=[name for name in labels if name.startswith("ai:")], children=children,
+                actor=None, closing=None, issues=[])
+
+
 def github_item(raw):
     number = raw["number"]
     require(type(number) is int and number > 0 and isinstance(raw["title"], str))
@@ -371,12 +900,10 @@ def github_item(raw):
     if type(children) is not int or children < 0:
         children = None
     require(isinstance(raw["labels"], list))
-    labels = [v["name"] for v in raw["labels"] if v["name"].startswith("ai:")]
-    return dict(number=number, kind=kind, title=raw["title"], labels=labels, children=children,
-                actor=None, closing=None, issues=[])
+    return task_item(kind, number, raw["title"], (v["name"] for v in raw["labels"]), children)
 
 
-def relationships(repo, items, targets, run):
+def relationships(repo, items, targets, run, operator):
     """Batch independent connections and advance each cursor separately."""
     owner, name = repo.split("/")
     pending = {}
@@ -387,7 +914,7 @@ def relationships(repo, items, targets, run):
             pending[f"p{n}"] = {"closingIssuesReferences": refs}
         elif LABEL_AVAILABLE in item["labels"]:
             pending[f"i{n}"] = {"closedByPullRequestsReferences": refs,
-                               "timelineItems": "... on LabeledEvent { actor { login } label { name } }"}
+                               "timelineItems": PLAN_FIELDS["timelineItems"]}
     for n in targets:
         pending.setdefault(f"i{n}", {"closedByPullRequestsReferences": refs})
     pages, cursors = {}, {}
@@ -400,9 +927,11 @@ def relationships(repo, items, targets, run):
             for field, selection in pending[alias].items():
                 cursor = cursors.get((alias, field))
                 args = "first:100" + (",after:" + json.dumps(cursor) if cursor else "")
+                count = ""
                 if field == "timelineItems":
                     args += ",itemTypes:[LABELED_EVENT]"
-                parts.append(f"{field}({args}) {{ nodes {{ {selection} }} pageInfo {{ hasNextPage endCursor }} }}")
+                    count = "filteredCount "
+                parts.append(f"{field}({args}) {{ {count}nodes {{ {selection} }} pageInfo {{ hasNextPage endCursor }} }}")
             fields.append(f"{alias}:{entity}(number:{alias[1:]}) {{ {' '.join(parts)} }}")
         query = ('query { repository(owner:' + json.dumps(owner) + ',name:' + json.dumps(name)
                  + ') { ' + ' '.join(fields) + ' } }')
@@ -413,7 +942,7 @@ def relationships(repo, items, targets, run):
             for field in list(pending[alias]):
                 connection = node[field]
                 require(isinstance(connection["nodes"], list))
-                pages.setdefault((alias, field), []).extend(connection["nodes"])
+                pages.setdefault((alias, field), []).append(connection)
                 info = connection["pageInfo"]
                 if info["hasNextPage"] is False:
                     del pending[alias][field]
@@ -424,15 +953,12 @@ def relationships(repo, items, targets, run):
             if not pending[alias]:
                 del pending[alias]
     expansion = {}
-    for (alias, field), nodes in pages.items():
+    for (alias, field), connections in pages.items():
         n = int(alias[1:])
         if field == "timelineItems":
-            for event in nodes:
-                if event["label"]["name"] == LABEL_AVAILABLE:
-                    login = (event.get("actor") or {}).get("login")
-                    require(login is None or isinstance(login, str))
-                    items[f"issue-{n}"]["actor"] = login
+            record_approval(items[f"issue-{n}"], counted_nodes(connections, field), operator)
             continue
+        nodes = [node for connection in connections for node in connection["nodes"]]
         links = []
         for node in nodes:
             remote, number = node["repository"]["nameWithOwner"], node["number"]
@@ -451,8 +977,8 @@ def relationships(repo, items, targets, run):
 
 
 def operator_login(repo, run):
-    # Compare issue label actors only in this invocation's context. No author
-    # or provider eligibility is inferred from this standalone configuration.
+    # Use this invocation's operator for plan scope and issue label actors.
+    # This cannot establish the configuration of a running loop.
     data = json.loads(run([*PY, LIB / "tick.py", "config", "--json"]))
     version(data)
     require(data["context"]["kind"] == "standalone_default_invocation" and data["target"]["repo"] == repo)
@@ -488,20 +1014,9 @@ def github(collector):
     scope = (loop.get("record") or {}).get("scope") or {}
     targets = [int(s[1:]) for s in scope.get("targets", []) if re.fullmatch(r"#[1-9]\d*", s)]
     errors = []
-    try:
-        expansion = relationships(collector.repo, items, targets, enrich)
-    except READ_ERRORS as exc:
-        # Keep independent REST stages. Missing relationships cannot establish
-        # an absence of closing PRs or expand the retained loop scope.
-        expansion = {}
-        errors.append("GitHub rate limit" if isinstance(exc, subprocess.CalledProcessError)
-                      and b"rate limit" in exc.stderr.lower() else type(exc).__name__)
-        for item in items.values():
-            item.update(issues=None, closing=None, actor=None)
     operator = operator_error = None
-    # Only a known label actor and an undecided stage need this comparison.
-    # A hold, planning conflict or open closing PR already settles the stage.
-    needs_operator = any(item["actor"] and stage(item, None) == "Unknown" for item in items.values())
+    # Goal scope needs an operator even when there are no available labels.
+    needs_operator = bool(raw)
     if needs_operator:
         try:
             operator = operator_login(collector.repo, enrich)
@@ -509,7 +1024,58 @@ def github(collector):
             operator = os.environ.get("PIPELINE_TRUSTED_AUTHOR", "").strip() or None
             if not operator:
                 operator_error = type(exc).__name__
-    return dict(items=items, expansion=expansion, operator=operator, errors=errors, labels_at=labels_at,
+    plan = nodes = None
+    if not raw or operator:
+        try:
+            nodes, incomplete = read_plan(collector.repo, raw, operator, enrich, errors)
+        except READ_ERRORS:
+            errors.append("Goal scope")
+    # A child can acquire labels or a PR can open after the REST read. Merge
+    # validated local observations before requesting reverse links for PRs.
+    shown = {}
+    for node in (nodes or {}).values():
+        if node["state"] != "OPEN" or node["repo"].casefold() != collector.repo.casefold():
+            continue
+        kind, number = node["kind"], node["number"]
+        task = task_item(kind, number, node["title"], node["labels"], node.get("child_count"))
+        if node.get("disputed"):
+            task.update(disputed=True, labels=[])
+        items[f"{kind}-{number}"] = task
+        if kind == "issue":
+            shown[number] = node
+    other = {key: item for key, item in items.items()
+             if item["kind"] == "pr" or item["number"] not in shown}
+    targets = [n for n in targets if n not in shown]
+    try:
+        expansion = relationships(collector.repo, other, targets, enrich, operator)
+    except READ_ERRORS as exc:
+        # Keep independent REST stages. Missing relationships cannot establish
+        # an absence of closing PRs or expand the retained loop scope.
+        expansion = {}
+        errors.append("GitHub rate limit" if isinstance(exc, subprocess.CalledProcessError)
+                      and b"rate limit" in exc.stderr.lower() else type(exc).__name__)
+        for item in items.values():
+            item.update(issues=None, closing=None, actor=None, approved=None)
+    # Classify only after reconciling both directions of the closing links.
+    if nodes is not None:
+        incomplete = reconcile_closing(collector.repo, raw, items, shown, nodes, errors) or incomplete
+        try:
+            plan = group_plan(nodes, operator, incomplete)
+        except READ_ERRORS:
+            errors.append("Goal scope")
+            shown.clear()
+    # Use one issue-side read for both projections, including failed reads.
+    for number, node in shown.items():
+        local = items[f"issue-{number}"]
+        prs = node["prs"]
+        local["actor"] = node["actor"]
+        local["approved"] = node.get("approved")
+        if prs is not None:
+            linked = [plan["items"][key] for key in prs]
+            local["closing"] = [(pr["repo"], pr["number"]) for pr in linked]
+            expansion[f"#{number}"] = local["closing"]
+    return dict(plan=plan, items=items, expansion=expansion, operator=operator, errors=errors,
+                labels_at=labels_at,
                 needs_operator=needs_operator, operator_error=operator_error)
 
 
@@ -1104,6 +1670,7 @@ def process_evidence(value):
 
 def project(state, github):
     """Combine independent cached reads without mutating any of them."""
+    state["plan"] = (github or {}).get("plan")
     loop = state["loop"] = process_evidence(state["loop"])
     events, sources = state["events"], state["sources"]
     alarms, unavailable = [], []
@@ -1143,6 +1710,16 @@ def project(state, github):
         github = dict(github, items=items)
     scheduling = state["schedule"] = schedule(
         scheduling_tick(tick), loop, state["engines"], github, state["repo"])
+    # Scheduling reports pickup labels. The map only queues ready plan items.
+    plan_items = (state["plan"] or {}).get("items", {})
+    for item in items.values():
+        if item["stage"] != "Queued":
+            continue
+        node = plan_items.get(f'{state["repo"].casefold()}#{item["number"]}')
+        if not node or node["status"] == "Unavailable":
+            item["stage"] = "Unknown"
+        elif node["status"] != "In pipeline: queued":
+            item["stage"] = "Planning"
     if result["level"] == "alarm":
         alarms.append(dict(kind="tick_failed", text=result["text"]))
     if scheduling["level"] == "alarm":
@@ -1155,7 +1732,7 @@ def project(state, github):
         if item.get("kind") == "pr":
             item["handoffs"] = []
         if github is None:
-            item.update(issues=None, closing=None, actor=None)
+            item.update(issues=None, closing=None, actor=None, approved=None)
     for event in events:
         if event["event"] == "pr_handoff":
             details = event["details"]

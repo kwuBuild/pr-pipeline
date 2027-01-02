@@ -218,6 +218,7 @@ test("the task list preserves an unknown total while showing the affected issue"
   const issue = { kind: "issue", number: 2, title: "Check login", stage: "Unknown", labels: ["ai:available"] };
   const state = {
     repo: "example/consumer", items: { "issue-2": issue }, events: [], engines: [], attention: {},
+    plan: {items:{}, rows:[], incomplete:false},
     in_flight: [], your_turn: [], labels, stations: { Queued: ["ai:available"] }, counts: { tasks: null },
     sources: { GitHub: { status: "ok" }, Events: { status: "ok" }, "Operator configuration": { status: "failed" } }
   };
@@ -239,7 +240,281 @@ test("the crowd preview reports a single hidden alarm", () => {
     document: { addEventListener() {}, getElementById: () => ({}) }
   });
   assert.match(preview, /1 alarm not shown/);
+  assert.match(preview, /3 observed Reviewing tasks/);
   assert.match(preview, /more · 1 alarm</);
+});
+
+test("Goals keep unknown readiness separate and escape titles and external links", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  first.status = "Readiness unknown";
+  first.edges_complete = false;
+  plan.rows[0].cells = {"Readiness unknown":[first.key]};
+  draw("Goals");
+  assert.match(boxes.drawing.innerHTML, /Unknown 1/);
+  assert.match(boxes.drawing.innerHTML, /Blocked 0/);
+  assert.doesNotMatch(boxes.drawing.innerHTML, /<img/);
+  draw("Plan map");
+  assert.match(boxes.drawing.innerHTML, /Edges unavailable/i);
+  assert.match(boxes.drawing.innerHTML, /other\/api\/issues\/2/);
+  draw("Goals", null);
+  assert.match(boxes.drawing.innerHTML, /Unavailable/);
+  assert.doesNotMatch(boxes.drawing.innerHTML, /Blocked 0/);
+});
+
+test("plan map follows the deepest blocker and leaves incomplete paths unplaced", () => {
+  const {layout, first, plan} = goalsFixture();
+  const second = {...first,key:"a/b#3", number:3, edges:[first]};
+  const third = {...first,key:"a/b#4", number:4, edges:[first, second]};
+  Object.assign(plan.items, {[second.key]:second, [third.key]:third});
+  assert.equal(layout().get(third.key), 3);
+  first.edges_complete = false;
+  assert.equal(layout().get(third.key), null);
+});
+
+test("Goal filter updates stations and open tasks together and keeps failed selections", () => {
+  const {draw, boxes, plan} = goalsFixture();
+  draw("Pipeline");
+  assert.match(boxes.map.innerHTML, /Queued: 1 task/);
+  assert.match(boxes.tasks.innerHTML, /Build/);
+  assert.doesNotMatch(boxes.tasks.innerHTML, /Standalone/);
+  plan.incomplete = true;
+  plan.items["a/b#2"].prs = null;
+  draw("Pipeline");
+  assert.match(boxes.mapStatus.textContent, /Unavailable/);
+  assert.doesNotMatch(boxes.map.innerHTML, /Queued: 0 tasks/);
+  assert.doesNotMatch(boxes.tasks.innerHTML, /Standalone/);
+  draw("Pipeline", plan, "*");
+  assert.match(boxes.tasks.innerHTML, /Standalone/);
+  assert.match(boxes.tasks.innerHTML, /All tasks · — unknown/);
+  assert.match(boxes.map.innerHTML, /Queued: — unknown tasks/);
+  assert.match(boxes.map.innerHTML, /Reviewing: — unknown tasks/);
+  plan.incomplete = false;
+  plan.items["a/b#2"].prs = [];
+  draw("Pipeline", plan, "*");
+  assert.match(boxes.map.innerHTML, /Queued: 2 tasks/);
+});
+
+for (const failure of ["members", "Goal PRs", "child PRs"]) {
+  test("a named Goal isolates incomplete " + failure, () => {
+    const {draw, boxes, plan, first} = goalsFixture();
+    const goal = {...plan.items["a/b#1"], key:"a/b#3", number:3};
+    const ready = {...first, key:"other/api#4", repo:"other/api", number:4,
+      stage:null, status:"Needs you: ready to start"};
+    const held = {...ready, key:"other/api#5", number:5,
+      stage:"Needs decision", status:"Needs you: needs decision"};
+    Object.assign(plan.items, {[goal.key]:goal, [ready.key]:ready, [held.key]:held});
+    plan.rows.push({key:goal.key, members:[ready.key, held.key]}, {key:"", members:null});
+    plan.incomplete = true;
+    if (failure === "members") plan.rows[0].members = null;
+    else plan.items[failure === "Goal PRs" ? "a/b#1" : first.key].prs = null;
+    for (const scope of ["a/b#1", "*", ""]) {
+      draw("Pipeline", plan, scope);
+      assert.match(boxes.tasks.innerHTML, /All tasks · — unknown/);
+      assert.match(boxes.map.innerHTML, /Queued: — unknown tasks/);
+      assert.match(boxes.planningStrip.innerHTML, /Unavailable/);
+    }
+    draw("Pipeline", plan, goal.key);
+    assert.match(boxes.tasks.innerHTML, /All tasks · 1/);
+    assert.match(boxes.tasks.innerHTML, /other\/api#5/);
+    assert.match(boxes.map.innerHTML, /Needs decision: 1 task/);
+    assert.match(boxes.planningStrip.innerHTML, /Ready to start 1/);
+    assert.doesNotMatch(boxes.mapStatus.textContent, /Unavailable/);
+    draw("Pipeline", plan, "*");
+    assert.match(boxes.tasks.innerHTML, /All tasks · — unknown/);
+  });
+}
+
+for (const part of ["children", "prs"]) {
+  test("a named Goal retains observed " + part + " without counting an incomplete connection", () => {
+    const {draw, boxes, plan, first} = goalsFixture();
+    const held = {...first,key:"other/api#5",repo:"other/api",number:5,kind:part==="prs"?"pr":"issue",
+      stage:"Needs decision", status:"Needs you: needs decision", prs:[]};
+    plan.items[held.key] = held;
+    plan.incomplete = true;
+    if (part === "children") {
+      plan.rows[0].members = null;
+      plan.items["a/b#1"].partial_children = [held.key];
+    } else {
+      first.prs = null;
+      first.partial_prs = [held.key];
+    }
+    for (const scope of ["*", "a/b#1"]) {
+      draw("Pipeline", plan, scope, false, part === "children" ? "a/b#1" : first.key);
+      assert.match(boxes.tasks.innerHTML, /other\/api#5/);
+      assert.match(boxes.tasks.innerHTML, /All tasks · — unknown/);
+      assert.match(boxes.detail.innerHTML, /other\/api#5/);
+      assert.match(boxes.detail.innerHTML, /Unavailable/);
+      assert.match(boxes.planningStrip.innerHTML, /Unavailable/);
+    }
+  });
+}
+
+test("a disputed shared PR makes each linked selection uncertain", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  const pr = {...first,key:"other/api#5",repo:"other/api",number:5,kind:"pr",
+    disputed:true,stage:"Unknown",status:"Unavailable"};
+  plan.items[pr.key] = pr;
+  first.prs = [pr.key];
+  plan.incomplete = true;
+  draw("Pipeline");
+  assert.match(boxes.map.innerHTML, /Reviewing: — unknown tasks/);
+  assert.match(boxes.tasks.innerHTML, /All tasks · — unknown/);
+  assert.match(boxes.tasks.innerHTML, /other\/api#5/);
+  first.prs = [];
+  draw("Pipeline");
+  assert.match(boxes.map.innerHTML, /Reviewing: 0 tasks/);
+  assert.match(boxes.tasks.innerHTML, /All tasks · 1/);
+});
+
+test("All goals preserves known tasks when membership or closing PRs are unavailable", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  const remote = {...first,key:"other/api#2",repo:"other/api",stage:"Reviewing",kind:"pr",
+    status:"In pipeline: Reviewing"};
+  plan.items[remote.key]=remote;
+  plan.items["a/b#1"].prs=[remote.key];
+  plan.incomplete=true;
+  plan.rows[0].members=null;
+  draw("Pipeline");
+  assert.match(boxes.tasks.innerHTML,/other\/api#2/);
+  assert.doesNotMatch(boxes.tasks.innerHTML,/data-task="issue-/);
+  assert.match(boxes.tasks.innerHTML,/All tasks · — unknown/);
+  draw("Pipeline",plan,"*");
+  assert.match(boxes.tasks.innerHTML,/other\/api#2/);
+  assert.match(boxes.tasks.innerHTML,/All tasks · — unknown/);
+  assert.match(boxes.map.innerHTML,/Reviewing: — unknown tasks/);
+  draw("Pipeline",null,"*");
+  assert.match(boxes.tasks.innerHTML,/Standalone/);
+  assert.match(boxes.tasks.innerHTML,/All tasks · — unknown/);
+  plan.incomplete=false;
+  plan.rows[0].members=[first.key];
+  draw("Pipeline",plan,"*");
+  assert.match(boxes.map.innerHTML,/Reviewing: 1 task/);
+  assert.match(boxes.tasks.innerHTML,/All tasks · 3/);
+});
+
+test("Goals details identify unreadable edges and PRs without sending writes", () => {
+  const {draw, boxes, first} = goalsFixture();
+  first.edges_complete=false;
+  first.verdict="unresolvable";
+  first.prs=null;
+  draw("Goals");
+  assert.match(boxes.detail.innerHTML,/other\/api#2/);
+  assert.match(boxes.detail.innerHTML,/PR.*cannot be read/);
+  assert.match(boxes.detail.innerHTML,/Edges unavailable/);
+  assert.equal(script.match(/fetch\(/g).length,1);
+  assert.match(script,/fetch\("\/api\/state",\{cache:"no-store",signal:AbortSignal.timeout\(10000\)\}\)/);
+  assert.doesNotMatch(script,/XMLHttpRequest|sendBeacon|WebSocket|\.submit\(/);
+});
+
+test("show backlog reveals standalone issues on the board", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  first.status="Backlog";
+  plan.rows=[{key:"",section:"No goal",members:[first.key],cells:{}}];
+  draw("Goals");
+  assert.doesNotMatch(boxes.drawing.innerHTML,/Build/);
+  draw("Goals",plan,"*",true);
+  assert.match(boxes.drawing.innerHTML,/Build/);
+});
+
+for (const companion of ["No plan", "Blocked", "In pipeline: queued", "Needs you: check labels"]) {
+  test("backlog with an unavailable child and " + companion, () => {
+    const {draw, boxes, plan, first} = goalsFixture();
+    const row=plan.rows[0];
+    plan.items[row.key].labels=["backlog"];
+    first.status="Unavailable";
+    row.cells={Unavailable:[first.key]};
+    const sibling={...first,key:"a/b#3",number:3,status:companion};
+    plan.items[sibling.key]=sibling;
+    row.members.push(sibling.key);
+    if(companion!=="No plan")row.cells[companion.split(":")[0]]=[sibling.key];
+    for(const view of ["Goals","Plan map"]){
+      draw(view,plan,"*");
+      assert.match(boxes.drawing.innerHTML,/Unavailable/);
+      assert.match(boxes.backlog.textContent,companion==="No plan"?/unknown/:/0 goals/);
+      if(view==="Goals")assert.match(boxes.drawing.innerHTML,/Needs you — unknown/);
+    }
+  });
+}
+
+test("backlog visibility follows the latest child classification", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  const row=plan.rows[0];
+  plan.items[row.key].labels=["backlog"];
+  for(const status of ["Unavailable","Needs you: check labels","In pipeline: queued","No plan"]){
+    first.status=status;
+    row.cells=status==="No plan"?{}:{[status.split(":")[0]]:[first.key]};
+    draw("Goals");
+    if(status==="No plan"){
+      assert.match(boxes.backlog.textContent,/1 goal/);
+      assert.match(boxes.drawing.innerHTML,/No visible Goals/);
+      draw("Goals",plan,"*",true);
+    }else{
+      assert.match(boxes.backlog.textContent,status==="Unavailable"?/unknown/:/0 goals/);
+      assert.match(boxes.drawing.innerHTML,status==="Unavailable"?/Needs you — unknown/:
+        status.startsWith("Needs you")?/Needs you 1/:/In pipeline 1/);
+    }
+    assert.match(boxes.drawing.innerHTML,/heading-a\/b#1/);
+  }
+});
+
+test("an incomplete Goal replaces its cells with a single warning", () => {
+  const {draw, boxes, plan} = goalsFixture();
+  plan.incomplete=true;
+  Object.assign(plan.rows[0],{members:null,total:null,done:null,cells:{}});
+  draw("Goals");
+  assert.doesNotMatch(boxes.drawing.innerHTML,/class="cell"/);
+  assert.match(boxes.drawing.innerHTML,/Unavailable/);
+});
+
+test("Goal detail lists a shared child PR once, apart from direct links", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  const pr={...first,key:"a/b#4",kind:"pr",number:4,status:"Needs you: Ready for you"};
+  plan.items[pr.key]=pr;
+  first.prs=[pr.key];
+  const second={...first,key:"a/b#3",number:3};
+  plan.items[second.key]=second;
+  plan.rows[0].members.push(second.key);
+  draw("Goals",plan,"*",false,"a/b#1");
+  assert.equal(boxes.detail.innerHTML.match(/data-plan="a\/b#4"/g)?.length, 1);
+  plan.items["a/b#1"].prs=[pr.key];
+  draw("Goals",plan,"*",false,"a/b#1");
+  assert.equal(boxes.detail.innerHTML.match(/data-plan="a\/b#4"/g)?.length, 1);
+});
+
+test("a PR closing the Goal and its children has one board token", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  const pr={...first,key:"a/b#4",kind:"pr",number:4,status:"Needs you: Ready for you"};
+  plan.items[pr.key]=pr;
+  plan.items["a/b#1"].prs=[pr.key];
+  first.prs=[pr.key];
+  plan.rows[0].cells={"Needs you":[pr.key]};
+  draw("Goals");
+  assert.equal(boxes.drawing.innerHTML.match(/data-plan="a\/b#4"/g).length, 1);
+  draw("Plan map");
+  assert.match(boxes.drawing.innerHTML, /data-plan="a\/b#4"/);
+});
+
+test("external unknown stage affects only its scope and dependent totals", () => {
+  const {draw, boxes, plan, first} = goalsFixture();
+  const remote = {...first,key:"other/api#2",repo:"other/api",stage:"Unknown",status:"Unavailable"};
+  plan.items[remote.key]=remote;
+  plan.rows[0].members=[remote.key];
+  draw("Pipeline");
+  assert.match(boxes.map.innerHTML, /Queued: — unknown tasks/);
+  assert.match(boxes.map.innerHTML, /Reviewing: 0 tasks/);
+  assert.match(boxes.tasks.innerHTML, /All tasks · — unknown/);
+  assert.doesNotMatch(boxes.tasks.innerHTML, /No labeled open items/);
+  draw("Pipeline", plan, "*");
+  assert.match(boxes.map.innerHTML, /Queued: — unknown tasks/);
+  plan.rows[0].members=[first.key];
+  draw("Pipeline");
+  assert.match(boxes.map.innerHTML, /Queued: 1 task/);
+  remote.stage="Queued";
+  remote.status="In pipeline: queued";
+  plan.rows[0].members=[remote.key];
+  draw("Pipeline");
+  assert.match(boxes.map.innerHTML, /Queued: 1 task/);
+  assert.match(boxes.tasks.innerHTML, /other\/api#2/);
 });
 
 // --- Helpers ---
@@ -260,4 +535,34 @@ function detailFor(issues, events, item = {}, overrides = {}) {
     document: { addEventListener() {}, getElementById: id => id === "detail" ? sheet : {} }
   });
   return sheet.innerHTML;
+}
+
+function goalsFixture() {
+  const boxes = {};
+  const goal = {key:"a/b#1",repo:"a/b",number:1,kind:"issue",title:"<img>",goal:true,
+    status:"None",labels:[],prs:[],edges:[],edges_complete:true,children:["a/b#2"]};
+  const first = {...goal,key:"a/b#2",number:2,goal:false,title:"Build",stage:"Queued",
+    edges:[{key:"other/api#2",repo:"other/api",number:2,state:"OPEN",title:"Release"}],
+    status:"In pipeline: queued"};
+  const plan = {items:{[goal.key]:goal,[first.key]:first}, rows:[
+    {key:goal.key, members:[first.key], cells:{"In pipeline":[first.key]}, total:1, done:0, section:"Active"}
+  ]};
+  const state = {
+    repo:"a/b", items:{"issue-2":{number:2,kind:"issue",title:"Build",stage:"Queued",labels:[]},
+      "issue-9":{number:9,kind:"issue",title:"Standalone",stage:"Queued",labels:[]}},
+    events:[], engines:[], attention:{}, in_flight:[], your_turn:[], labels,
+    stations:{Queued:[],Reviewing:[],"Needs decision":[]},
+    counts:{tasks:2,queued:2}, sources:{GitHub:{status:"ok"}, Events:{status:"ok"}}
+  };
+  const {draw,layout} = runInNewContext(script + `
+    ({draw(view, snapshot=plan, scope=goal.key, show=false, selection="a/b#2") { backlog=show;
+       data={...state, plan:snapshot}; indexTasks(); station="All tasks";
+       workView=view; goalFilter=scope; workRegion(); planSelection=selection; planDetail();
+     }, layout:()=>depths(plan.items)})`, {
+    state, plan, goal, AbortSignal, matchMedia:()=>({}), fetch:()=>new Promise(()=>{}),
+    document:{addEventListener(){}, querySelectorAll:()=>[], getElementById:id=>boxes[id]??={
+      contains:()=>false, querySelectorAll:()=>[]
+    }}
+  });
+  return {draw,layout,boxes,plan,first};
 }

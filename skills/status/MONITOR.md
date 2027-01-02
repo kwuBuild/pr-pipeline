@@ -1,6 +1,6 @@
 # Mission Control
 
-Use Mission Control to check alarms, open work, and engines on this machine.
+Use Mission Control to check Goals, dependencies, alarms and open work.
 The monitor makes read-only GitHub requests and spends no model tokens.
 It cannot start or stop work, change labels, or send instructions to an engine.
 
@@ -144,6 +144,77 @@ private issue titles, event messages and worktree paths.
    animation. **Pause updates** holds the recent event list in place. Both
    leave collection, pipeline loops and engines running.
 
+## Inspect a Goal
+
+1. Select **Goals** to compare progress. The board groups Goals under
+   **Active**, **Proposals**, **Complete** and **Not started**. **No goal**
+   holds standalone work. Select **Show backlog** to include hidden items.
+2. Read across a row for proposals, blocked issues, work in the pipeline,
+   decisions and completed issues. **Needs you** includes planned issues
+   that are ready to start. **Unknown** in the Blocked column has its own
+   count. The monitor could not establish readiness for these issues.
+3. Select a Goal to see its attention, closing PRs and sub-issues. Progress
+   counts each sub-issue, including work outside the pipeline. A shared PR
+   has one token. Select it to see the issues it closes. Issues closed as
+   duplicates or not planned count toward Goal closure but disappear from
+   the board, progress and dependency links.
+4. Select **Plan map** to follow arrows from blockers to dependent issues.
+   Scroll inside the map for longer paths. Select an issue for **Waits for**
+   and **Unblocks**. An item in another repository shows its repository
+   name and links to that repository on GitHub.
+5. From a Goal, select **Pipeline** to filter the stations, task list and
+   planning counts to its work. The filter includes tasks in other
+   repositories, including nested Goals with workflow stages. **All tasks**
+   also lists conflicts, unsupported labels and parked items outside the
+   stations. **All goals** clears the selection. The summary, alarms and
+   **Your turn** still cover the repository.
+
+Use Tab and Enter to open details and Escape to return. The views share
+one snapshot. Changing views makes no GitHub request. Follow **GitHub**
+to change a label, link or issue state there.
+
+### What the board includes
+
+The board identifies the operator's work by matching the author's login
+to the [standalone operator login](CONFIG.md) exactly, including case.
+It shows the operator's open issues with `ai:goal` or sub-issues, plus
+other open issues and PRs by the operator with `ai:` labels. A Goal includes
+other authors' sub-issues and issues without workflow labels. Only the
+operator's nested Goals show their own attention and sub-issues. Another
+author's open child counts toward progress as **No plan** or **Backlog**.
+**Complete** means every sub-issue has closed.
+An empty Goal stays open. A human hold takes precedence over completion.
+
+The board and map hide a Goal labeled `backlog` only when the monitor can
+establish that no child is **Blocked**, **In pipeline** or **Needs you**.
+If a child's state is unavailable and could change that decision, the Goal
+stays visible. The hidden Goal count and affected board totals show **unknown**.
+
+The monitor uses the same blocker verdict as dispatch. An available issue
+with open blockers waits outside the queue. If the Goal scope read fails,
+a pickup label alone cannot establish queue membership. **Not sure** means
+a blocker cannot be read. **Edges unavailable** marks an incomplete
+dependency list. A closed blocker permits work to start even when its
+closure reason is missing and the map cannot show a complete list.
+
+Pipeline includes open local tasks discovered through Goal links after the
+repository scan. It counts a shared PR once. If the reads disagree about
+an item's labels, its plan state is **Unavailable** and its stage is
+**Unknown**. The repository summary withholds totals that depend on a
+disputed local item.
+
+Incomplete membership or closing PRs leave known tasks visible with unknown
+totals in the affected Goal, **All goals** and **No goal**. The detail
+lists the members or PRs the monitor could confirm. If an open PR links
+to an issue missing that PR in its earlier read, the monitor withholds
+the start recommendation and queue entry until the reads agree. Select
+a Goal with complete reads to see its planning counts, stations and task total.
+Missing approval evidence makes the queue and task totals unknown only in
+scopes that contain the affected issue.
+
+A failed or stale GitHub read or an unresolved operator leaves the Goals
+view unavailable. Check **Source health** before acting on a missing item.
+
 ## Evidence and limits
 
 One collector serves all tabs. It samples the [local snapshots](SNAPSHOT.md),
@@ -163,7 +234,7 @@ second and double up to 30 seconds. Local observations become stale after
 The collector reads open GitHub items at most once per minute, with increasing
 delays after errors. GitHub data becomes stale after 180 seconds.
 The GitHub clock starts when the open-item read returns.
-Relationship queries and operator lookup share the remaining time. Once the
+Relationship queries, Goal reads and operator lookup share the remaining time. Once the
 labels expire, current links and pickup counts are unknown. GitHub failures
 do not suspend local polling.
 
@@ -177,15 +248,17 @@ monitor shows the raw labels in **Source health** and the task sheet. The
 affected stage and counts stay unknown until a current vocabulary read.
 Stages established by other evidence, such as **Needs decision**, remain visible.
 
-When an issue's stage depends on who added `ai:available`, the monitor compares
-the latest label actor with the operator for [this standalone invocation](CONFIG.md).
+The monitor uses dispatch's rule for `ai:available`. The newest addition by
+timestamp must come from a user account whose login exactly matches the
+operator for [this standalone invocation](CONFIG.md). The last addition in
+timeline order wins a tie. An unreadable history leaves the decision unknown.
 If the lookup fails and `PIPELINE_TRUSTED_AUTHOR` supplies no login, **Operator
 configuration** shows the error class in **Source health** and raises an alarm.
 A successful read with no login leaves the comparison unknown without raising
 that alarm. In both cases the affected stage and counts stay unknown.
 
 This comparison cannot identify the operator or routes of a running loop.
-Author eligibility, the PR pickup actor and per-item cooldown applicability
+Eligibility for that loop, the PR pickup actor and per-item cooldown applicability
 remain unknown. A provider record shows its file time and recorded end time.
 
 One [event reader](EVENTS.md#replacement-windows) follows retained logs without
