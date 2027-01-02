@@ -1005,6 +1005,24 @@ dispatch continue to use the actual PR base, including stacked PRs.
 
 ## 8. Label vocabulary and setup
 
+The [label store](../../skills/tick/lib/label_store.py) owns GitHub label
+requests for setup, dispatch, harvest, publication, adoption and the monitor.
+It reads labels together with any fields needed for the same decision.
+For the Goals view, `label_store.plan_page` requests each batch of issues,
+closing PRs and label events. The monitor advances the page cursors and
+reports missing data for each relationship. For work outside the board,
+`label_store.relationship_pages` returns the full label event pages. The
+monitor checks their counts before identifying the operator.
+Callers supply the GitHub transport and enforce the workflow rules. The
+[read-only shell functions](../../skills/tick/lib/label_store.sh) serve
+`status.sh` even when Python is unavailable.
+
+GitHub needs no reservation before launch. The tick changes the stage label
+after the worker starts. At implementation handoff, the store adds
+`ai:implemented` only if the PR has no workflow label, then asks the tick to
+clear the issue's pipeline labels. If that step fails, the tick retains the
+marker and retries without resetting the PR's stage.
+
 `pipeline.WORKFLOW_LABELS` derives from the `LABEL_*` constants. It has three
 groups. `HOLD_LABELS` are the holds. `PLANNING_LABELS` are `ai:goal`,
 `ai:proposed`, and `ai:planned`. `STAGE_LABELS` are all the others, and
@@ -1071,7 +1089,7 @@ which PR is work. It makes one paginated GraphQL read (`tick._read_pr_pickup`)
 of the PR's state, labels, and `LABELED_EVENT` timeline items. The read proves
 completeness from `filteredCount`, which counts the label events after the
 cursor. GitHub's `totalCount` ignores the event-type filter. If `gh` cannot
-start, `_read_pr_pickup` converts the OS error to `ValueError`. Incomplete,
+start, `label_store.pr_pickup` converts the OS error to `ValueError`. Incomplete,
 changed or malformed responses and an `unreadable` actor verdict also raise
 `ValueError`. Dispatch refuses the PR and cadence stays warm.
 

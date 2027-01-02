@@ -222,6 +222,7 @@ jobs:
           bash -n skills/tick/pr-pipeline.sh
           bash -n skills/tick/install-launcher.sh
           bash -n skills/tick/preflight.sh
+          bash -n skills/tick/lib/label_store.sh
           bash -n skills/status/status.sh
           bash -n skills/status/events.sh
           bash -n skills/setup/setup.sh
@@ -250,6 +251,7 @@ jobs:
             skills/tick/pr-pipeline.sh \
             skills/tick/install-launcher.sh \
             skills/tick/preflight.sh \
+            skills/tick/lib/label_store.sh \
             skills/status/status.sh \
             skills/status/events.sh \
             skills/setup/setup.sh

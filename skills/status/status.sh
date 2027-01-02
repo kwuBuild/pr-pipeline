@@ -174,15 +174,9 @@ done
 # The REST issues endpoint includes PRs. Read all pages once so older parked
 # items cannot disappear behind the most recent 100 issues or pull requests.
 # A failed or malformed read is unavailable, never an empty pipeline.
-if ! ITEMS=$(gh api --hostname github.com \
-    "repos/$REPO/issues?state=open&per_page=100" --paginate --slurp \
-    | jq -ce '
-        if type == "array" and all(.[]; type == "array")
-          and all(.[][]; type == "object" and (.number | type) == "number"
-            and (.title | type) == "string" and (.labels | type) == "array"
-            and all(.labels[]; type == "object" and (.name | type) == "string"))
-        then [.[][]] else error("invalid open-item response") end
-      '); then
+# shellcheck source=../tick/lib/label_store.sh
+. "$TICK_LIB/label_store.sh"
+if ! ITEMS=$(label_store_open_items "$REPO"); then
   ITEMS=""
   echo "WARN: GitHub pipeline state unavailable; could not read all open items." >&2
 fi
@@ -250,7 +244,6 @@ done
 HANDOFF_BATCH=100
 HANDOFF_FIELDS='number closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {'
 HANDOFF_FIELDS+=' pageInfo { hasNextPage } nodes { id number state repository { nameWithOwner } } }'
-HANDOFF_LABEL_FIELDS='id number labels(first: 100) { pageInfo { hasNextPage } nodes { name } }'
 
 # Print READER's validated results for each slice of up to HANDOFF_BATCH
 # elements of the JSON array $1, joined with jq's `+` onto the start value $3.
@@ -311,35 +304,6 @@ read_linkage_batch() {
         else error("invalid closing-PR linkage response") end'
 }
 
-# $1: a JSON array of PRs, each {id, number} from the linkage read. Prints an
-# object that maps each ID to the PR's ai: labels. The IDs travel as a GraphQL
-# variable in the request body on stdin, so the query text holds no response
-# data. Each node must repeat the linkage read's number for its ID. A label
-# name with a control character is rejected: a tab or newline breaks the row.
-read_label_batch() {
-  printf '%s' "$1" \
-    | jq -c --arg fields "$HANDOFF_LABEL_FIELDS" '
-        {query: "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { \($fields) } } }",
-         variables: {ids: map(.id)}}' \
-    | gh api --hostname github.com graphql --input - \
-    | jq -ce --argjson want "$1" '
-        def label_name: type == "string" and all(explode[]; . >= 32 and . != 127);
-        def pull($pr): type == "object" and .id == $pr.id and .number == $pr.number
-          and (.labels | type == "object")
-          and (.labels.pageInfo | type == "object")
-          and .labels.pageInfo.hasNextPage == false
-          and (.labels.nodes | type == "array")
-          and all(.labels.nodes[]; type == "object" and (.name | label_name));
-        if type == "object" and (.data | type == "object")
-          and (.data.nodes | type == "array")
-          and (.data.nodes | length) == ($want | length)
-          and ([range(0; $want | length) as $k | .data.nodes[$k] | pull($want[$k])] | all)
-        then .data.nodes
-             | map({key: .id, value: [.labels.nodes[].name | select(startswith("ai:"))]})
-             | from_entries
-        else error("invalid closing-PR label response") end'
-}
-
 echo
 echo "HANDED-OFF ISSUES (open issues with no ai: label → open closing PR and its label)"
 if [[ -z "$ITEMS" ]]; then
@@ -365,7 +329,7 @@ elif ! HANDOFFS=$(read_in_batches "$HANDOFF_CANDIDATES" read_linkage_batch '[]')
   echo "WARN: GitHub closing-PR linkage unavailable; handed-off issues are not shown." >&2
 elif ! HANDOFF_UNREAD=$(printf '%s' "$HANDOFFS" \
           | jq -c '[.[].prs[] | select(.labels == null) | {id, number}] | unique') \
-     || ! HANDOFF_LABELS=$(read_in_batches "$HANDOFF_UNREAD" read_label_batch '{}'); then
+     || ! HANDOFF_LABELS=$(read_in_batches "$HANDOFF_UNREAD" label_store_pr_batch '{}'); then
   echo "  (unavailable — GitHub closing-PR label read failed)"
   echo "WARN: GitHub closing-PR labels unavailable; handed-off issues are not shown." >&2
 elif ! HANDOFF_ROWS=$(printf '%s' "$ITEMS" | jq -r --argjson handoffs "$HANDOFFS" \

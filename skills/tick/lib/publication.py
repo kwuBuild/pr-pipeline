@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
+import label_store
 import pipeline
 from status_evidence import regular_opener
 
@@ -283,7 +284,7 @@ class Publisher:
         return sha
 
     def _open(self, kind: str, number: int, fields: str) -> tuple[dict, set[str]]:
-        item = self.github(kind, "view", str(number), "--json", "state,labels" + fields)
+        item = label_store.publication_snapshot(self.github, kind, number, fields)
         labels = self.labels(item)
         if labels is None or item.get("state") != "OPEN":
             raise Refused(f"Cannot verify that {kind} #{number} is open with readable workflow labels.")

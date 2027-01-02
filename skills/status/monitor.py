@@ -31,6 +31,7 @@ INSTALL = TICK.parents[1]
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(LIB))
+import label_store
 from pipeline import (
     ENTITY_PICKUP_LABELS, ENTITY_STAGE_LABELS, LABEL_AVAILABLE, LABEL_MAX_ITERATIONS, LABEL_NEEDS_HUMAN,
     LABEL_READY_FOR_HUMAN, LABEL_REVISED, PLANNING_LABELS, STAGE_IN_FLIGHT_LABELS, STAGE_PICKUP_LABELS,
@@ -295,13 +296,6 @@ def observations(root):
     return dict(counters=counters, cooldowns=cooldowns, errors=errors)
 
 
-def open_items(repo, run):
-    pages = json.loads(run(["gh", "api", f"repos/{repo}/issues?state=open&per_page=100",
-                                "--paginate", "--slurp"], timeout=25))
-    require(isinstance(pages, list) and pages and all(isinstance(page, list) for page in pages))
-    return [item for page in pages for item in page]
-
-
 # pipeline.py owns the label names. The monitor owns the station names and order.
 HOLD = LABEL_NEEDS_HUMAN
 STATIONS = {
@@ -446,39 +440,7 @@ def goal_state(labels, children):
 
 
 # Keep the issue-side links separate from retained handoffs and PR-side references.
-CLOSING = "closedByPullRequestsReferences"
-IDENTITY = "number title state repository { nameWithOwner }"
-LABEL_FIELDS = "labels(first:100) { totalCount nodes { name } pageInfo { hasNextPage endCursor } }"
-PLAN_FIELDS = {
-    "subIssues": IDENTITY + " stateReason subIssuesSummary { total } author { login } " + LABEL_FIELDS,
-    CLOSING: IDENTITY + " author { login } " + LABEL_FIELDS,
-    "timelineItems": "__typename ... on LabeledEvent { id createdAt actor { __typename login } label { name } }",
-    "blockedBy": IDENTITY + " stateReason",
-    "labels": "name",
-}
-
-
-def plan_query(batch):
-    """Alias repositories so that a page can include children from other repositories."""
-    fields = []
-    for i, (item, pending) in enumerate(batch):
-        owner, name = item["repo"].split("/")
-        entity = "issue" if item["kind"] == "issue" else "pullRequest"
-        selections = [IDENTITY]
-        for field, cursor in pending.items():
-            args = "first:100" + (",after:" + json.dumps(cursor) if cursor else "")
-            if field == "timelineItems":
-                args += ",itemTypes:[LABELED_EVENT]"
-            elif field == CLOSING:
-                args += ",includeClosedPrs:false"
-            elif field == "blockedBy":
-                selections.append("issueDependenciesSummary { totalBlockedBy }")
-            count = "filteredCount" if field == "timelineItems" else "totalCount"
-            selections.append(f"{field}({args}) {{ {count} pageInfo {{ hasNextPage endCursor }} "
-                              f"nodes {{ {PLAN_FIELDS[field]} }} }}")
-        fields.append(f'r{i}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)}) '
-                      f'{{ {entity}(number:{item["number"]}) {{ {" ".join(selections)} }} }}')
-    return "query Goals { " + " ".join(fields) + " }"
+CLOSING = label_store.CLOSING
 
 
 def plan_pages(requests, run):
@@ -488,7 +450,7 @@ def plan_pages(requests, run):
         batch = requests[:20]
         try:
             try:
-                reply = json.loads(run(["gh", "api", "graphql", "-f", "query=" + plan_query(batch)], timeout=25))
+                reply = label_store.plan_page(batch, run)
             except subprocess.CalledProcessError as exc:
                 reply = json.loads(exc.stdout or "null")
                 require(reply.get("errors"))
@@ -904,54 +866,7 @@ def github_item(raw):
 
 
 def relationships(repo, items, targets, run, operator):
-    """Batch independent connections and advance each cursor separately."""
-    owner, name = repo.split("/")
-    pending = {}
-    refs = "number state repository { nameWithOwner }"
-    for item in items.values():
-        n = item["number"]
-        if item["kind"] == "pr":
-            pending[f"p{n}"] = {"closingIssuesReferences": refs}
-        elif LABEL_AVAILABLE in item["labels"]:
-            pending[f"i{n}"] = {"closedByPullRequestsReferences": refs,
-                               "timelineItems": PLAN_FIELDS["timelineItems"]}
-    for n in targets:
-        pending.setdefault(f"i{n}", {"closedByPullRequestsReferences": refs})
-    pages, cursors = {}, {}
-    while pending:
-        batch = list(pending)[:20]
-        fields = []
-        for alias in batch:
-            entity = "issue" if alias[0] == "i" else "pullRequest"
-            parts = []
-            for field, selection in pending[alias].items():
-                cursor = cursors.get((alias, field))
-                args = "first:100" + (",after:" + json.dumps(cursor) if cursor else "")
-                count = ""
-                if field == "timelineItems":
-                    args += ",itemTypes:[LABELED_EVENT]"
-                    count = "filteredCount "
-                parts.append(f"{field}({args}) {{ {count}nodes {{ {selection} }} pageInfo {{ hasNextPage endCursor }} }}")
-            fields.append(f"{alias}:{entity}(number:{alias[1:]}) {{ {' '.join(parts)} }}")
-        query = ('query { repository(owner:' + json.dumps(owner) + ',name:' + json.dumps(name)
-                 + ') { ' + ' '.join(fields) + ' } }')
-        result = json.loads(run(["gh", "api", "graphql", "-f", "query=" + query], timeout=25))
-        require(not result.get("errors"))
-        for alias in batch:
-            node = result["data"]["repository"][alias]
-            for field in list(pending[alias]):
-                connection = node[field]
-                require(isinstance(connection["nodes"], list))
-                pages.setdefault((alias, field), []).append(connection)
-                info = connection["pageInfo"]
-                if info["hasNextPage"] is False:
-                    del pending[alias][field]
-                else:
-                    cursor = info["endCursor"]
-                    require(info["hasNextPage"] is True and cursor and cursor != cursors.get((alias, field)))
-                    cursors[alias, field] = cursor
-            if not pending[alias]:
-                del pending[alias]
+    pages = label_store.relationship_pages(repo, items.values(), targets, run)
     expansion = {}
     for (alias, field), connections in pages.items():
         n = int(alias[1:])
@@ -988,7 +903,7 @@ def operator_login(repo, run):
 
 
 def github(collector):
-    raw = open_items(collector.repo, collector.run)
+    raw = label_store.open_items(collector.repo, collector.run)
     # Labels and their enrichment form one snapshot. Date it by the oldest
     # read, and share its remaining lifetime across all follow-up commands.
     labels_at = time.time()
