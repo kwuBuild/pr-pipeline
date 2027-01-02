@@ -5231,7 +5231,7 @@ def test_reconcile_engine_rejects_json_object_lines_from_wrong_jq(tmp_path: Path
 # --- Adversarial review: B1 — _execute_reconcile_actions with pr_number ---
 
 
-def test_execute_reconcile_actions_relabels_when_pr_number_present() -> None:
+def test_execute_reconcile_actions_relabels_when_pr_number_present(tmp_path: Path) -> None:
     """_execute_reconcile_actions must call relabel when pr_number is set."""
     from pipeline import StageConfig  # type: ignore[attr-defined]
     from tick import _execute_reconcile_actions  # type: ignore[import-untyped]
@@ -5251,8 +5251,13 @@ def test_execute_reconcile_actions_relabels_when_pr_number_present() -> None:
             "pr_number": 42,
         },
     ]
-    with mock.patch("tick.relabel") as relabel_mock:
-        _execute_reconcile_actions(decisions, config, wt_root="/tmp")
+    scratch = tmp_path / "pr-42"
+    scratch.mkdir()
+    write_stale_review_marker(scratch, pr=42, dispatch_id="review-42")
+    decisions[0]["dispatch_id"] = "review-42"
+    with mock.patch("tick.gh_json", side_effect=reviewer_live_identity("main", "a" * 40)), \
+            mock.patch("tick.relabel") as relabel_mock:
+        _execute_reconcile_actions(decisions, config, wt_root=str(tmp_path))
         relabel_mock.assert_called_once_with("pr", 42, "ai:reviewing", "ai:implemented")
 
 
@@ -5280,7 +5285,7 @@ def test_revert_confirmation_requires_an_observed_label_transition(tmp_path, res
     }.get(result, {"labels": [{"name": "ai:implemented"}]})
     with (
         mock.patch("tick.gh_text", return_value="OPEN"),
-        mock.patch("tick.gh_json", side_effect=[before, after]),
+        mock.patch("tick.gh_json", side_effect=[before, review_pr(before), after]),
         mock.patch("tick.gh", side_effect=failure if result == "edit failed" else None) as edit,
     ):
         decision = tick._reconcile_one(
@@ -6533,6 +6538,34 @@ def test_reconcile_one_archives_terminal_marker_when_pid_is_dead(
     assert decision["identity"] == "dead"
 
 
+@pytest.mark.parametrize("classification,labels,live", [
+    ("stale", ["ai:reviewing"], ["ai:fixing"]),
+    ("hung", ["ai:implemented"], ["ai:fixing", "ai:changes-requested"]),
+    ("launching", ["ai:reviewing"], ["ai:reviewing", "ai:fixing"]),
+    ("stale", ["ai:reviewing", "ai:implemented"], ["ai:fixing"]),
+    ("stale", ["ai:reviewing", "ai:revised"], ["ai:reviewing", "ai:revised"]),
+])
+def test_reviewer_recovery_requires_live_custody(tmp_path, classification, labels, live):
+    import tick
+
+    scratch = tmp_path / "pr-42"
+    scratch.mkdir()
+    write_stale_review_marker(scratch, pr=42, dispatch_id="review-42")
+    before = {"labels": [{"name": name} for name in labels]}
+    after = review_pr({"labels": [{"name": name} for name in live]})
+    config = tick._REVIEWER_CONFIG
+    with (
+        mock.patch("tick.gh_text", return_value="OPEN"),
+        mock.patch("tick.gh_json", side_effect=[before, after, after]),
+        mock.patch("tick.gh") as edit,
+        mock.patch("tick._classify_marker", return_value=(classification, "unknown", classification == "hung")),
+    ):
+        decision = tick._reconcile_one(42, str(scratch), config, tick_log=None)
+        tick._execute_reconcile_actions([decision], config, str(tmp_path))
+    edit.assert_not_called()
+    assert (scratch / "dispatch.json").exists()
+
+
 def test_reconcile_one_archives_scratch_after_dual_label_escalation(
     tmp_path: Path,
 ) -> None:
@@ -6551,11 +6584,11 @@ def test_reconcile_one_archives_scratch_after_dual_label_escalation(
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
     (wt_dir / "recovery.txt").write_text("dual-label evidence")
     dual_labels = {
-        "labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}],
+        "labels": [{"name": "ai:reviewing"}, {"name": "ai:implemented"}],
     }
     label_reads = [
         dual_labels,  # reconciliation observes the conflict
-        dual_labels,  # convergence proves no pre-existing human hold
+        review_pr(dual_labels),  # convergence proves no pre-existing human hold
         {"labels": [{"name": "ai:needs-human-decision"}]},  # our mutation landed
     ]
 
@@ -6591,10 +6624,10 @@ def test_reconcile_one_dual_label_escalation_uses_single_mutation(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
-    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
+    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:implemented"}]}
     label_reads = [
         dual,
-        dual,
+        review_pr(dual),
         {"labels": [{"name": "ai:needs-human-decision"}]},
     ]
     gh_calls: list[tuple[str, ...]] = []
@@ -6613,7 +6646,7 @@ def test_reconcile_one_dual_label_escalation_uses_single_mutation(
         "pr", "edit", "42",
         "--add-label", "ai:needs-human-decision",
         "--remove-label", "ai:reviewing",
-        "--remove-label", "ai:revised",
+        "--remove-label", "ai:implemented",
     )]
     assert not wt_dir.exists()
 
@@ -6637,10 +6670,10 @@ def test_reconcile_one_dual_label_escalation_clears_attempts_before_move(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
-    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
+    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:implemented"}]}
     label_reads = [
         dual,
-        dual,
+        review_pr(dual),
         {"labels": [{"name": "ai:needs-human-decision"}]},
     ]
     attempts = mock.Mock()
@@ -6678,11 +6711,11 @@ def test_reconcile_one_dual_label_escalation_failure_retains_scratch(
     wt_dir = tmp_path / "pr-42"
     wt_dir.mkdir()
     write_stale_review_marker(wt_dir, pr=42, dispatch_id="review-42-dual-label")
-    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:revised"}]}
+    dual = {"labels": [{"name": "ai:reviewing"}, {"name": "ai:implemented"}]}
     attempts = mock.Mock()
 
     with mock.patch("tick.gh_text", return_value="OPEN"):
-        with mock.patch("tick.gh_json", side_effect=[dual, dual]):
+        with mock.patch("tick.gh_json", side_effect=[dual, review_pr(dual)]):
             with mock.patch(
                 "tick.gh",
                 side_effect=subprocess.CalledProcessError(1, ["gh"]),
@@ -6902,6 +6935,7 @@ def test_reconcile_one_escalates_overdue_unknown_live_group_without_killing(
         "label": "ai:needs-human-decision",
         "identity": "unknown",
         "pr_number": 42,
+        "dispatch_id": "review-42",
     }
     kill_group.assert_not_called()
     assert (wt_dir / "dispatch.json").is_file()
@@ -13504,10 +13538,12 @@ def test_harvest_implementers_routes_harvest_decisions_to_helper(
 # --- Reviewer harvest side effects ---
 
 
+@pytest.mark.usefixtures("clean_review_merge")
 def test_harvest_one_reviewer_promotes_and_posts_comment(
     tmp_path: Path,
 ) -> None:
     """_harvest_one_reviewer posts comment, relabels, and cleans up on promote."""
+    import pipeline
     from tick import _harvest_one_reviewer  # type: ignore[import-untyped]
 
     wt_root = tmp_path / "worktrees"
@@ -13523,8 +13559,8 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
         "pr_number": 42,
         "deadline": 9999999999.0,
         "base_ref": "main",
-        "base_sha": "abc123",
-        "head_sha": "def456",
+        "base_sha": "b" * 40,
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-42",
         "pid": 12345,
@@ -13557,12 +13593,22 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     side_effect_order: list[str] = []
     tick_log.log.side_effect = lambda **_kwargs: side_effect_order.append("log")
 
+    published = []
+    review = pipeline.render_review_comment(
+        verdict="ready_for_human", findings=[], base_sha="b" * 40, head_sha="a" * 40, base_ref="main",
+    )
+
+    def save_post(*args):
+        if args[:2] == ("pr", "comment"):
+            published.append({"author": {"login": TRUSTED_AUTHOR}, "body": Path(args[-1]).read_text(),
+                              "createdAt": "2026-01-01T00:00:00Z"})
+
     with mock.patch("tick._merge_paths", return_value=[]) as merge, mock.patch("tick.pipeline.harvest_review") as harvest_review:
         harvest_review.return_value = {
             "action": "promote",
             "label": "ai:ready-for-human",
             "post_comment": True,
-            "comment_body": "✅ No blockers",
+            "comment_body": review,
             "base_drift": False,
             "head_drift": False,
             "rounds": 1,
@@ -13570,9 +13616,9 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
             "verdict": "ready_for_human",
         }
         with mock.patch("tick.git") as git_mock:
-            git_mock.return_value = "abc123"  # current_base == pinned_base → no drift
+            git_mock.return_value = "b" * 40  # current_base == pinned_base → no drift
             with mock.patch("tick.gh_json") as gh_json_mock:
-                gh_json_mock.side_effect = reviewer_live_identity("main", "def456")
+                gh_json_mock.side_effect = reviewer_live_identity("main", "a" * 40, published)
                 with mock.patch(
                     "tick._converge_pipeline_labels", return_value=True,
                 ) as converge_mock:
@@ -13580,7 +13626,7 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
                         "tick.cleanup_scratch",
                         side_effect=lambda _path: side_effect_order.append("cleanup"),
                     ) as cleanup_mock:
-                        with mock.patch("tick.gh") as gh_mock:
+                        with mock.patch("tick.gh", side_effect=save_post) as gh_mock:
                             _harvest_one_reviewer(
                                 decision, str(wt_root),
                                 tick_log=tick_log, attempts=None,
@@ -13589,13 +13635,13 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     # harvest_review was called with correct args
     harvest_review.assert_called_once()
     call_kwargs = harvest_review.call_args[1]
-    assert call_kwargs["pinned_base"] == "abc123"
-    assert call_kwargs["current_base"] == "abc123"
-    assert call_kwargs["pinned_head"] == "def456"
-    assert call_kwargs["current_head"] == "def456"
+    assert call_kwargs["pinned_base"] == "b" * 40
+    assert call_kwargs["current_base"] == "b" * 40
+    assert call_kwargs["pinned_head"] == "a" * 40
+    assert call_kwargs["current_head"] == "a" * 40
     assert call_kwargs["pre_label"] == "ai:implemented"
 
-    merge.assert_called_once_with(str(wt_dir), "abc123", "def456")
+    merge.assert_called_once_with(str(wt_dir), "b" * 40, "a" * 40)
     # Comment posted via gh pr comment
     gh_mock.assert_any_call(
         "pr", "comment", "42", "--body-file", mock.ANY,
@@ -13605,7 +13651,7 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     converge_mock.assert_called_once_with(
         "pr", 42, "ai:ready-for-human",
         tick_log=tick_log, phase="harvest", stage="review",
-        rounds=2, max_iterations=5,
+        rounds=2, max_iterations=5, review_labels=["ai:reviewing"],
     )
 
     observation_call = next(
@@ -13622,6 +13668,7 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     cleanup_mock.assert_called_once_with(str(wt_dir))
 
 
+@pytest.mark.usefixtures("clean_review_merge")
 def test_harvest_one_reviewer_requests_changes(
     tmp_path: Path,
 ) -> None:
@@ -13642,7 +13689,7 @@ def test_harvest_one_reviewer_requests_changes(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:revised",
         "dispatch_id": "d-7",
         "pid": 12345,
@@ -13670,7 +13717,7 @@ def test_harvest_one_reviewer_requests_changes(
         with mock.patch("tick.git") as git_mock:
             git_mock.return_value = "b1"
             with mock.patch("tick.gh_json") as gh_json_mock:
-                gh_json_mock.side_effect = reviewer_live_identity("main", "h1")
+                gh_json_mock.side_effect = reviewer_live_identity("main", "a" * 40)
                 with mock.patch(
                     "tick._converge_pipeline_labels", return_value=True,
                 ) as converge_mock:
@@ -13684,12 +13731,13 @@ def test_harvest_one_reviewer_requests_changes(
     converge_mock.assert_called_once_with(
         "pr", 7, "ai:changes-requested",
         tick_log=None, phase="harvest", stage="review",
-        rounds=2, max_iterations=5,
+        rounds=2, max_iterations=5, review_labels=["ai:reviewing"],
     )
     cleanup_mock.assert_called_once()
 
 
-def test_harvest_one_reviewer_discards_on_base_drift(
+@pytest.mark.usefixtures("clean_review_merge")
+def test_harvest_one_reviewer_discards_on_head_drift(
     tmp_path: Path,
 ) -> None:
     """_harvest_one_reviewer relabels to pre_label on discard (no comment)."""
@@ -13707,7 +13755,7 @@ def test_harvest_one_reviewer_discards_on_base_drift(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "pinned_base_sha",
-        "head_sha": "pinned_head_sha",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-3",
         "pid": 12345,
@@ -13720,44 +13768,21 @@ def test_harvest_one_reviewer_discards_on_base_drift(
         "identity": "matched", "pr_number": 3,
     }
 
-    with mock.patch("tick.pipeline.harvest_review") as harvest_review:
-        harvest_review.return_value = {
-            "action": "discard",
-            "label": "ai:implemented",
-            "post_comment": False,
-            "comment_body": "",
-            "base_drift": True,
-            "head_drift": False,
-            "rounds": 0,
-            "rounds_after": 0, "max_iterations": 5,
-            "verdict": "ready_for_human",
-        }
-        with mock.patch("tick.git") as git_mock:
-            git_mock.return_value = "abc123"  # base advanced
-            with mock.patch("tick.gh_json") as gh_json_mock:
-                gh_json_mock.side_effect = reviewer_live_identity(
-                    "main", "pinned_head_sha",
-                )
-                with mock.patch(
-                    "tick._converge_pipeline_labels", return_value=True,
-                ) as converge_mock:
-                    with mock.patch("tick.cleanup_scratch") as cleanup_mock:
-                        with mock.patch("tick.gh") as gh_mock:
-                            _harvest_one_reviewer(
-                                decision, str(wt_root),
-                                tick_log=None, attempts=None,
-                            )
+    with (
+        mock.patch("tick.git", return_value="abc123"),
+        mock.patch("tick.gh_json", side_effect=reviewer_live_identity("main", "b" * 40)),
+        mock.patch("tick._converge_pipeline_labels", return_value=True) as converge_mock,
+        mock.patch("tick.cleanup_scratch") as cleanup_mock,
+        mock.patch("tick.gh") as gh_mock,
+    ):
+        _harvest_one_reviewer(decision, str(wt_root))
 
-    # No comment posted on discard
-    for call_args in gh_mock.call_args_list:
-        arg0 = call_args[0][0] if call_args[0] else ""
-        assert arg0 != "pr" or "comment" not in str(call_args)
-
+    gh_mock.assert_not_called()
     # Relabeled back to pre_label
     converge_mock.assert_called_once_with(
         "pr", 3, "ai:implemented",
         tick_log=None, phase="harvest", stage="review",
-        rounds=0, max_iterations=5,
+        rounds=0, max_iterations=5, review_labels=["ai:reviewing"],
     )
     cleanup_mock.assert_called_once()
 
@@ -13788,7 +13813,7 @@ def test_harvest_one_reviewer_discards_on_base_retarget(
         "base_ref": "main",
         "base_sha": "b1",
         "base_tip_sha": "t1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-9",
         "pid": 12345,
@@ -13804,7 +13829,7 @@ def test_harvest_one_reviewer_discards_on_base_retarget(
     with mock.patch("tick.git") as git_mock:
         with mock.patch("tick.gh_json") as gh_json_mock:
             # Retargeted: live base is develop, old tip and head unchanged.
-            gh_json_mock.side_effect = reviewer_live_identity("develop", "h1")
+            gh_json_mock.side_effect = reviewer_live_identity("develop", "a" * 40)
             with mock.patch(
                 "tick._converge_pipeline_labels", return_value=True,
             ) as converge_mock:
@@ -13817,7 +13842,7 @@ def test_harvest_one_reviewer_discards_on_base_retarget(
 
     # The old base ref may be deleted after retarget — its tip must not be
     # required for the discard (no git fetch/rev-parse of the old ref).
-    git_mock.assert_not_called()
+    git_mock.assert_called_once_with("check-ref-format", "--branch", "develop")
 
     # No comment posted; the review is discarded, never promoted.
     for call_args in gh_mock.call_args_list:
@@ -13825,11 +13850,12 @@ def test_harvest_one_reviewer_discards_on_base_retarget(
     converge_mock.assert_called_once_with(
         "pr", 9, "ai:implemented",
         tick_log=None, phase="harvest", stage="review",
-        rounds=0, max_iterations=5,
+        rounds=0, max_iterations=5, review_labels=["ai:reviewing"],
     )
     cleanup_mock.assert_called_once_with(str(wt_dir))
 
 
+@pytest.mark.usefixtures("clean_review_merge")
 def test_harvest_one_reviewer_posts_fresh_comment_when_same_shas_new_base_ref(
     tmp_path: Path,
 ) -> None:
@@ -13864,7 +13890,7 @@ def test_harvest_one_reviewer_posts_fresh_comment_when_same_shas_new_base_ref(
         "base_ref": "main",
         "base_sha": "mb1",
         "base_tip_sha": "t1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-17",
         "pid": 12345,
@@ -13878,13 +13904,13 @@ def test_harvest_one_reviewer_posts_fresh_comment_when_same_shas_new_base_ref(
         findings=[],
         base_sha="mb1",
         base_tip_sha="t1",
-        head_sha="h1",
+        head_sha="a" * 40,
         base_ref="feat-1",
     )
 
     def gh_json_side_effect(*args: str) -> object:
-        if "baseRefName,headRefOid" in args:
-            return {"baseRefName": "main", "headRefOid": "h1"}
+        if args[:2] == ("pr", "view"):
+            return reviewer_live_identity("main", "a" * 40)(*args)
         return comment_pages([{"author": {"login": "test-owner"}, "body": stale_comment}])
 
     posted_bodies: list[str] = []
@@ -13919,13 +13945,13 @@ def test_harvest_one_reviewer_posts_fresh_comment_when_same_shas_new_base_ref(
     assert "boom" in posted_bodies[0]
     assert pipeline.review_already_posted(
         [{"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": posted_bodies[0]}],
-        "mb1", "h1", base_tip_sha="t1", base_ref="main",
+        "mb1", "a" * 40, base_tip_sha="t1", base_ref="main",
         trusted_author="test-owner",
     ) is True
     converge_mock.assert_called_once_with(
         "pr", 17, "ai:changes-requested",
         tick_log=None, phase="harvest", stage="review",
-        rounds=2, max_iterations=5,
+        rounds=2, max_iterations=5, review_labels=["ai:reviewing"],
     )
 
 
@@ -13949,7 +13975,7 @@ def test_harvest_one_reviewer_threads_base_refs_to_pipeline(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-11",
         "pid": 12345,
@@ -13973,7 +13999,7 @@ def test_harvest_one_reviewer_threads_base_refs_to_pipeline(
             git_mock.return_value = "b1"
             with mock.patch("tick.gh_json") as gh_json_mock:
                 gh_json_mock.side_effect = [
-                    {"baseRefName": "main", "headRefOid": "h1"},
+                    {"baseRefName": "main", "headRefOid": "a" * 40},
                     comment_pages([]),  # first complete comment traversal
                     comment_pages([]),  # matching confirmation traversal
                 ]
@@ -13990,7 +14016,7 @@ def test_harvest_one_reviewer_threads_base_refs_to_pipeline(
     call_kwargs = harvest_review.call_args[1]
     assert call_kwargs["pinned_base_ref"] == "main"
     assert call_kwargs["current_base_ref"] == "main"
-    assert call_kwargs["current_head"] == "h1"
+    assert call_kwargs["current_head"] == "a" * 40
 
 
 def test_reviewer_escalation_finalize_failure_resumes_next_tick_not_held_replay(
@@ -14035,7 +14061,7 @@ def test_reviewer_escalation_finalize_failure_resumes_next_tick_not_held_replay(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "rev-11-1",
     }))
@@ -14063,10 +14089,10 @@ def test_reviewer_escalation_finalize_failure_resumes_next_tick_not_held_replay(
         with mock.patch("tick.git", return_value="b1"):
             with mock.patch("tick.gh_json") as gh_json_mock:
                 gh_json_mock.side_effect = [
-                    {"baseRefName": "main", "headRefOid": "h1"},
+                    {"baseRefName": "main", "headRefOid": "a" * 40},
                     comment_pages([]),  # first complete comment traversal
                     comment_pages([]),  # matching confirmation traversal
-                    {"labels": [{"name": "ai:reviewing"}]},  # converge read
+                    reviewer_live_identity("main", "a" * 40)("pr", "view", "11"),
                     {"labels": [{"name": LABEL_NEEDS_HUMAN}]},  # verification
                 ]
                 with mock.patch("tick.gh", side_effect=gh_mock):
@@ -14142,7 +14168,7 @@ def test_reviewer_escalation_is_gated_on_its_terminal_intent(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "rev-11-1",
     }))
@@ -14165,7 +14191,7 @@ def test_reviewer_escalation_is_gated_on_its_terminal_intent(
         with mock.patch("tick.git", return_value="b1"):
             with mock.patch("tick.gh_json") as gh_json_mock:
                 gh_json_mock.side_effect = [
-                    {"baseRefName": "main", "headRefOid": "h1"},
+                    {"baseRefName": "main", "headRefOid": "a" * 40},
                     comment_pages([]),  # first complete comment traversal
                     comment_pages([]),  # matching confirmation traversal
                 ]
@@ -14214,7 +14240,7 @@ def test_harvest_one_reviewer_retains_marker_on_malformed_point_read(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-13",
         "pid": 12345,
@@ -14230,7 +14256,7 @@ def test_harvest_one_reviewer_retains_marker_on_malformed_point_read(
     with mock.patch("tick.git") as git_mock:
         git_mock.return_value = "b1"
         with mock.patch("tick.gh_json") as gh_json_mock:
-            gh_json_mock.return_value = {"headRefOid": "h1"}  # no baseRefName
+            gh_json_mock.return_value = {"headRefOid": "a" * 40}  # no baseRefName
             with mock.patch(
                 "tick._converge_pipeline_labels", return_value=True,
             ) as converge_mock:
@@ -14268,7 +14294,7 @@ def test_harvest_one_reviewer_uses_base_tip_sha_as_pinned_base(
         "base_ref": "main",
         "base_sha": "merge_base_sha",
         "base_tip_sha": "main_tip_at_dispatch",
-        "head_sha": "pr_head_sha",
+        "head_sha": "a" * 40,
         "pre_label": "ai:revised",
         "dispatch_id": "d-77",
         "pid": 12345,
@@ -14299,7 +14325,7 @@ def test_harvest_one_reviewer_uses_base_tip_sha_as_pinned_base(
             git_mock.return_value = "main_tip_at_dispatch"  # no drift
             with mock.patch("tick.gh_json") as gh_json_mock:
                 gh_json_mock.side_effect = reviewer_live_identity(
-                    "main", "pr_head_sha",
+                    "main", "a" * 40,
                 )
                 with mock.patch(
                     "tick._converge_pipeline_labels", return_value=True,
@@ -14316,10 +14342,11 @@ def test_harvest_one_reviewer_uses_base_tip_sha_as_pinned_base(
     harvest_review.assert_called_once()
     call_kwargs = harvest_review.call_args[1]
     assert call_kwargs["pinned_base"] == "main_tip_at_dispatch"
-    assert call_kwargs["pinned_head"] == "pr_head_sha"
+    assert call_kwargs["pinned_head"] == "a" * 40
     assert call_kwargs["diff_base_sha"] == "merge_base_sha"
 
 
+@pytest.mark.usefixtures("clean_review_merge")
 def test_harvest_one_reviewer_skips_cleanup_when_comment_post_fails(
     tmp_path: Path,
 ) -> None:
@@ -14340,7 +14367,7 @@ def test_harvest_one_reviewer_skips_cleanup_when_comment_post_fails(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-5",
         "pid": 12345,
@@ -14367,7 +14394,7 @@ def test_harvest_one_reviewer_skips_cleanup_when_comment_post_fails(
         with mock.patch("tick.git") as git_mock:
             git_mock.return_value = "b1"
             with mock.patch("tick.gh_json") as gh_json_mock:
-                gh_json_mock.side_effect = reviewer_live_identity("main", "h1")
+                gh_json_mock.side_effect = reviewer_live_identity("main", "a" * 40)
                 with mock.patch(
                     "tick._converge_pipeline_labels", return_value=True,
                 ) as converge_mock:
@@ -14394,6 +14421,7 @@ def test_harvest_one_reviewer_skips_cleanup_when_comment_post_fails(
     cleanup_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("clean_review_merge")
 def test_harvest_one_reviewer_escalates_after_repeated_comment_failures(
     tmp_path: Path,
 ) -> None:
@@ -14419,7 +14447,7 @@ def test_harvest_one_reviewer_escalates_after_repeated_comment_failures(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-5",
         "pid": 12345,
@@ -14450,7 +14478,7 @@ def test_harvest_one_reviewer_escalates_after_repeated_comment_failures(
         with mock.patch("tick.git") as git_mock:
             git_mock.return_value = "b1"
             with mock.patch("tick.gh_json") as gh_json_mock:
-                gh_json_mock.side_effect = reviewer_live_identity("main", "h1")
+                gh_json_mock.side_effect = reviewer_live_identity("main", "a" * 40)
                 with mock.patch(
                     "tick._converge_pipeline_labels", return_value=True,
                 ) as converge_mock:
@@ -14634,7 +14662,7 @@ def test_harvest_one_reviewer_returns_early_on_git_fetch_failure(
         "deadline": 9999999999.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": "d-9",
         "pid": 12345,
@@ -14649,9 +14677,9 @@ def test_harvest_one_reviewer_returns_early_on_git_fetch_failure(
 
     with mock.patch("tick.pipeline.harvest_review") as harvest_review:
         with mock.patch("tick.git") as git_mock:
-            git_mock.side_effect = subprocess.CalledProcessError(1, ["git"])
+            git_mock.side_effect = ["main", subprocess.CalledProcessError(1, ["git", "fetch"])]
             with mock.patch("tick.gh_json") as gh_json_mock:
-                gh_json_mock.side_effect = reviewer_live_identity("main", "h1")
+                gh_json_mock.side_effect = reviewer_live_identity("main", "a" * 40)
                 with mock.patch("tick.cleanup_scratch") as cleanup_mock:
                     _harvest_one_reviewer(
                         decision, str(wt_root),
@@ -14659,7 +14687,8 @@ def test_harvest_one_reviewer_returns_early_on_git_fetch_failure(
                     )
 
     # The base-tip fetch was reached (live identity read succeeded first)
-    git_mock.assert_called()
+    git_mock.assert_called_with("-C", str(wt_dir), "fetch", "--quiet", "origin",
+                                "+refs/heads/main:refs/remotes/origin/main")
     # harvest_review must not be called — git fetch failed
     harvest_review.assert_not_called()
     # Cleanup must not be called — marker must survive
@@ -14737,7 +14766,7 @@ def test_harvest_failed_reviewer_archives_before_terminal_relabel(
     wt_root = tmp_path / "worktrees"
     wt_dir = wt_root / "pr-5"
     wt_dir.mkdir(parents=True)
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "d-5"}))
+    write_stale_review_marker(wt_dir, pr=5, dispatch_id="d-5")
     (wt_dir / "completion.json").write_text("failure")
     (wt_dir / "stderr.log").write_text("engine failed\n")
     (wt_dir / "review-observation.json").write_text(json.dumps({
@@ -14763,8 +14792,9 @@ def test_harvest_failed_reviewer_archives_before_terminal_relabel(
         assert wt_dir.is_dir()
         return True
 
-    with mock.patch(
-        "tick._converge_pipeline_labels", side_effect=assert_archive_exists,
+    with (
+        mock.patch("tick.gh_json", side_effect=reviewer_live_identity("main", "a" * 40)),
+        mock.patch("tick._converge_pipeline_labels", side_effect=assert_archive_exists),
     ):
         assert _harvest_failed_reviewer(
             5, str(wt_root), tick_log=tick_log, attempts=attempts,
@@ -14799,7 +14829,7 @@ def test_harvest_failed_reviewer_retains_custody_when_archive_fails(
     wt_root = tmp_path / "worktrees"
     wt_dir = wt_root / "pr-5"
     wt_dir.mkdir(parents=True)
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "d-5"}))
+    write_stale_review_marker(wt_dir, pr=5, dispatch_id="d-5")
     with mock.patch("tick._archive_harvest_evidence", return_value=""):
         with mock.patch("tick._relabel_with_context") as relabel_mock:
             assert _harvest_failed_reviewer(5, str(wt_root)) is False
@@ -14821,12 +14851,15 @@ def test_harvest_failed_reviewer_clears_attempts_before_archive_move(
     wt_root = tmp_path / "worktrees"
     wt_dir = wt_root / "pr-5"
     wt_dir.mkdir(parents=True)
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "d-5"}))
+    write_stale_review_marker(wt_dir, pr=5, dispatch_id="d-5")
     (wt_dir / "completion.json").write_text("failure")
     attempts = Attempts(str(wt_root))
     attempts.incr(5)
 
-    with mock.patch("tick._converge_pipeline_labels", return_value=True):
+    with (
+        mock.patch("tick.gh_json", side_effect=reviewer_live_identity("main", "a" * 40)),
+        mock.patch("tick._converge_pipeline_labels", return_value=True),
+    ):
         with mock.patch("tick._finalize_harvest_archive", return_value=False):
             assert _harvest_failed_reviewer(
                 5, str(wt_root), attempts=attempts,
@@ -14847,10 +14880,13 @@ def test_harvest_failed_reviewer_retains_marker_when_relabel_fails(
     wt_dir = wt_root / "pr-5"
     wt_dir.mkdir(parents=True)
     marker = wt_dir / "dispatch.json"
-    marker.write_text(json.dumps({"dispatch_id": "d-5"}))
+    write_stale_review_marker(wt_dir, pr=5, dispatch_id="d-5")
     (wt_dir / "completion.json").write_text("failure")
     tick_log = TickLog.open(str(tmp_path / "tick-log"))
-    with mock.patch("tick._converge_pipeline_labels", return_value=False):
+    with (
+        mock.patch("tick.gh_json", side_effect=reviewer_live_identity("main", "a" * 40)),
+        mock.patch("tick._converge_pipeline_labels", return_value=False),
+    ):
         assert _harvest_failed_reviewer(
             5, str(wt_root), tick_log=tick_log,
         ) is False
@@ -15488,7 +15524,7 @@ def test_cap_finalize_failure_resumes_the_cap_next_tick_not_held_replay(
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
     (wt_dir / "dispatch.json").write_text(json.dumps({
         "dispatch_id": "rev-7-1", "stage": "review", "pr_number": 7,
-        "engine": "claude",
+        "engine": "codex", "head_sha": "a" * 40, "base_ref": "main", "pre_label": "ai:implemented",
     }))
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
@@ -15498,7 +15534,7 @@ def test_cap_finalize_failure_resumes_the_cap_next_tick_not_held_replay(
 
     # Tick 1: the cap fires, its comment posts, its relabel lands — and the
     # final archive move fails.
-    with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
+    with mock.patch("tick.gh", side_effect=terminal_gh_mock(["ai:reviewing"], bodies)[0]):
         with mock.patch("tick._converge_pipeline_labels", return_value=True):
             with mock.patch("tick._finalize_terminal_archive", return_value=False):
                 _bound_failed_harvest(
@@ -15518,7 +15554,7 @@ def test_cap_finalize_failure_resumes_the_cap_next_tick_not_held_replay(
         pre_label="ai:implemented", strict_dual_label=True,
         tick_abort_on_enum_failure=True,
     )
-    with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
+    with mock.patch("tick.gh", side_effect=terminal_gh_mock(["ai:reviewing"], bodies)[0]):
         with mock.patch("tick._finalize_terminal_archive", return_value=True):
                 decision = _reconcile_one(
                     7, str(wt_dir), config, tick_log, attempts=attempts,
@@ -15655,7 +15691,10 @@ def test_terminal_resume_without_a_phase_never_converges_over_a_human_transition
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    (wt_dir / "dispatch.json").write_text(json.dumps({
+        "dispatch_id": "rev-7-1", "stage": "review", "pr_number": 7,
+        "head_sha": "a" * 40, "base_ref": "main", "pre_label": "ai:implemented",
+    }))
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -15789,7 +15828,7 @@ def test_terminal_resume_under_a_hold_releases_instead_of_pinning_the_slot(
     finalize.assert_called_once()
     assert not intent_path.exists(), "the resumed transition retires its intent"
     assert attempts.read(7) == 0
-    assert len(bodies) == 1, "the cap explanation is published exactly once"
+    assert bodies == [], "a pending cap cannot publish under a new hold"
     assert [
         entry for entry in read_tick_log_entries(tmp_path / "logs")
         if entry.get("action") == "terminal_relabel_held"
@@ -15965,7 +16004,7 @@ def test_held_release_survives_a_failed_archive_move_without_repeating(
     assert [call for call in calls if call[:2] == ("pr", "edit")] == [
         ("pr", "edit", "7", "--remove-label", "ai:reviewing"),
     ], "the retry re-attempts no mutation at all"
-    assert len(bodies) == 1, "the receipt suppresses the second publication"
+    assert bodies == [], "neither release nor its retry publishes under a hold"
 
 
 def test_held_terminal_release_is_restored_when_the_hold_departs_after_it_lands(
@@ -16032,7 +16071,7 @@ def test_held_terminal_release_is_restored_when_the_hold_departs_after_it_lands(
     ) -> object:
         nonlocal views
         result = gh_mock(*args, **kwargs)
-        if args[:2] == ("pr", "view") and "labels" in args:
+        if args[:2] == ("pr", "view") and "labels" in args[-1].split(","):
             views += 1
             # Reads so far: the resume's classification, the release's
             # pre-check, and the release's own confirmation. The operator lifts
@@ -16299,7 +16338,10 @@ def test_terminal_resume_completes_a_pre_upgrade_cap_intent(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    (wt_dir / "dispatch.json").write_text(json.dumps({
+        "dispatch_id": "rev-7-1", "stage": "review", "pr_number": 7,
+        "head_sha": "a" * 40, "base_ref": "main", "pre_label": "ai:implemented",
+    }))
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -16376,7 +16418,10 @@ def test_pre_upgrade_cap_intent_survives_its_own_phase_write(
     wt_dir = wt_root / "pr-7"
     wt_dir.mkdir()
     (wt_dir / "review.json").write_text(json.dumps({"verdict": "APPROVE"}))
-    (wt_dir / "dispatch.json").write_text(json.dumps({"dispatch_id": "rev-7-1"}))
+    (wt_dir / "dispatch.json").write_text(json.dumps({
+        "dispatch_id": "rev-7-1", "stage": "review", "pr_number": 7,
+        "head_sha": "a" * 40, "base_ref": "main", "pre_label": "ai:implemented",
+    }))
     attempts = Attempts(str(wt_root))
     for _ in range(MAX_DISPATCH_ATTEMPTS):
         attempts.incr(7)
@@ -17104,7 +17149,7 @@ def test_pending_fixer_intent_needs_a_verified_successor(tmp_path, successor):
     )
     intent = Path(tick._terminal_intent_path(str(root), "pr", 7))
     with mock.patch("tick.gh_json", side_effect=AssertionError("unexpected GitHub read")):
-        retained = tick._resume_terminal_escalation(7, "pr", str(work), tick.Attempts(str(root)), None)
+        retained = tick._resume_terminal_escalation(7, "pr", str(work), tick.Attempts(str(root)), None, "fix")
     assert retained == intent.exists() == (successor not in {"fix", "review"})
 
 
@@ -18294,7 +18339,7 @@ def test_harvest_one_reviewer_escalates_after_max_harvest_failures(
     (wt_dir / "dispatch.json").write_text(json.dumps({
         "engine": "codex", "stage": "review", "pr_number": 42,
         "deadline": 9999999999.0, "base_ref": "main", "base_sha": "abc",
-        "head_sha": "def", "pre_label": "ai:implemented",
+        "head_sha": "a" * 40, "pre_label": "ai:implemented",
         "dispatch_id": "d-42", "pid": 12345,
         "start_time": 9999999999.0, "pgid": 12345,
     }))
@@ -18313,7 +18358,7 @@ def test_harvest_one_reviewer_escalates_after_max_harvest_failures(
             git_mock.return_value = "abc"
             with mock.patch("tick.gh", side_effect=capture_comment_bodies(bodies)):
                 with mock.patch("tick.gh_json") as gh_json_mock:
-                    gh_json_mock.side_effect = reviewer_live_identity("main", "def")
+                    gh_json_mock.side_effect = reviewer_live_identity("main", "a" * 40)
                     with mock.patch(
                         "tick._converge_pipeline_labels", return_value=True,
                     ) as converge_mock:
@@ -18342,6 +18387,7 @@ def test_harvest_one_reviewer_escalates_after_max_harvest_failures(
     converge_mock.assert_called_once_with(
         "pr", 42, "ai:needs-human-decision",
         tick_log=None, phase="harvest", stage="review", verify_fixer=None,
+        review_labels=["ai:reviewing"],
     )
     assert len(bodies) == 1, "the capped escalation must explain itself"
     assert "ai:needs-human-decision" in bodies[0]
@@ -23309,17 +23355,13 @@ def run_git(repo: Path, *args: str) -> str:
     return result.stdout
 
 
-def reviewer_live_identity(base_ref: str, head: str) -> Callable[..., object]:
-    """gh_json mock for reviewer harvest: identity point-read, then comments.
-
-    The live-identity call (``--json baseRefName,headRefOid``) returns a
-    dict; every other gh_json call in the harvest is the comments read and
-    returns a complete empty GraphQL connection.
-    """
+def reviewer_live_identity(base_ref: str, head: str, published: list | None = None) -> Callable[..., object]:
+    """Supply the PR snapshot at harvest and at each publication boundary."""
     def side_effect(*args: str) -> object:
-        if "baseRefName,headRefOid" in args:
-            return {"baseRefName": base_ref, "headRefOid": head}
-        return comment_pages([])
+        if args[:2] == ("pr", "view"):
+            return {"baseRefName": base_ref, "headRefOid": head, "number": int(args[2]),
+                    "state": "OPEN", "labels": [{"name": "ai:reviewing"}], "isCrossRepository": False}
+        return comment_pages(published or [])
     return side_effect
 
 
@@ -23413,9 +23455,10 @@ def label_state_gh_mock(
                 elif flag == "--remove-label" and value in state:
                     state.remove(value)
             return mock.Mock()
-        if args[:2] == (entity, "view") and "labels" in args:
+        if args[:2] == (entity, "view") and "labels" in args[-1].split(","):
             payload = json.dumps(
-                {"labels": [{"name": name} for name in state]},
+                {"labels": [{"name": name} for name in state], "number": int(args[2]),
+                 "state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main", "isCrossRepository": False},
             )
             return mock.Mock(stdout=payload)
         return mock.Mock()
@@ -23448,9 +23491,10 @@ def terminal_gh_mock(
         if args[:2] == (entity, "edit"):
             state[:] = ["ai:needs-human-decision"]
             return mock.Mock()
-        if args[:2] == (entity, "view") and "labels" in args:
+        if args[:2] == (entity, "view") and "labels" in args[-1].split(","):
             payload = json.dumps(
-                {"labels": [{"name": name} for name in state]},
+                {"labels": [{"name": name} for name in state], "number": int(args[2]),
+                 "state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main", "isCrossRepository": False},
             )
             return mock.Mock(stdout=payload)
         return mock.Mock()
@@ -23549,6 +23593,11 @@ def iso_utc(epoch: float) -> str:
     )
 
 
+def review_pr(labels):
+    return dict(labels, number=42, state="OPEN", isCrossRepository=False,
+                baseRefName="main", headRefOid="a" * 40)
+
+
 def write_stale_review_marker(wt_dir: Path, *, pr: int, dispatch_id: str) -> None:
     """Write a *valid* review marker whose engine is dead and past deadline.
 
@@ -23564,7 +23613,7 @@ def write_stale_review_marker(wt_dir: Path, *, pr: int, dispatch_id: str) -> Non
         "deadline": 1.0,
         "base_ref": "main",
         "base_sha": "b1",
-        "head_sha": "h1",
+        "head_sha": "a" * 40,
         "pre_label": "ai:implemented",
         "dispatch_id": dispatch_id,
         "pid": 2147483646,

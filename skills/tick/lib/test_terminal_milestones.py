@@ -48,7 +48,7 @@ def test_unconfirmed_escalation_notifies_before_a_landed_hold(terminal_watch, co
         "engine": "codex" if config.stage == "review" else "claude",
         "stage": config.stage, "pr_number": 42,
         "deadline": 1000.0, "base_ref": "main", "base_sha": "b1",
-        "head_sha": "h1", "pre_label": config.pre_label,
+        "head_sha": "a" * 40, "pre_label": config.pre_label,
         "dispatch_id": f"{config.stage}-42", "pid": 99999,
         "start_time": 500.0, "pgid": 99999,
     }))
@@ -63,7 +63,8 @@ def test_unconfirmed_escalation_notifies_before_a_landed_hold(terminal_watch, co
             if failure == "command":
                 raise subprocess.CalledProcessError(1, ["gh", *args])
             return {"labels": None}
-        return {"labels": [{"name": label} for label in labels]}
+        return dict(number=42, state="OPEN", baseRefName="main", headRefOid="a" * 40,
+                    isCrossRepository=False, labels=[{"name": label} for label in labels])
 
     def edit(*args):
         nonlocal confirmation_pending

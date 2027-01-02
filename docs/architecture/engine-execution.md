@@ -187,24 +187,29 @@ scratch or releasing marker custody; wrapper exit alone is insufficient.
 
 ## Base and head refresh
 
-Reviewing
-against a stale base is worse in an unattended loop than manually: a PR can be
-reviewed against yesterday's base, declared clean, and promoted to
-`ai:ready-for-human` while the real base has moved. So dispatch must, for each PR:
-read the PR's actual `baseRefName` (`gh pr view <N> --json baseRefName`), `git fetch
-<remote> <baseRefName>`, and pin **two** base SHAs in `dispatch.json` — they serve
-different invariants. `base_tip_sha` is the fetched base tip (the freshness
-snapshot): harvest re-reads the current base tip, and if it advanced past the
-pinned tip the review is discarded and the PR re-dispatched rather than promoted.
-`base_sha` is the merge-base of that tip and the pinned head (the diff anchor):
-it is what the reviewer's diff actually runs from — diffing from the tip itself
-would flag commits that landed on the base after the branch was cut. The posted
-review comment and its hidden idempotency token record the full
-(diff base, base tip, head, base ref, optional fixer round) identity
-so the audit trail states honestly
-which range was reviewed and against which base. If the `baseRefName` read fails, the
-PR is retained for the next tick — the base is never guessed as `<remote>/main`,
-because a stacked PR's base is another branch.
+Review and fixer dispatch, review harvest and ready refresh check the PR's
+`baseRefName` as a literal Git branch name. A target such as
+`release/v1+patch` is valid. The stricter push policy applies to the PR head.
+
+Each target fetch specifies both ends of the refspec,
+`+refs/heads/<name>:refs/remotes/<remote>/<name>`. Git updates the exact
+remote-tracking ref that the controller reads, even when the checkout
+normally tracks only the PR branch. Conflict rechecks use the same fetch
+before a setup notice, a label change or a fixer launch.
+
+Reviewer dispatch reads the PR's `baseRefName`, fetches that branch and pins **two**
+base SHAs in `dispatch.json`. The fetched tip, `base_tip_sha`, identifies
+the original review for audit and replay. The reviewer's diff starts at
+`base_sha`, the merge base of that dispatch tip and the pinned head.
+Diffing from the tip itself would flag commits that landed on the base
+after the branch was cut. The posted comment and its hidden replay token
+record the diff base, dispatch tip, head, base ref and optional fixer round.
+If the `baseRefName` read fails, the tick retries later. Guessing
+`<remote>/main` could select the wrong base for a stacked PR.
+
+Harvest checks mergeability against the current tip. A clean advance on
+the same branch preserves the verdict for an unchanged head. A conflict
+changes the [handoff](control-plane.md#transitions).
 
 The base branch *name* is re-checked at harvest, not only at dispatch: harvest
 point-reads the live `baseRefName` together with `headRefOid` in one snapshot, and

@@ -405,6 +405,8 @@ def test_first_review_only_across_harvest_and_restart(opted_in, host, tmp_path):
     prompt = first[first.index("-o") - 1]
     assert "lead reviewer" in prompt and 'fork_turns="none"' in prompt
     assert "--ephemeral" in first and "agents.max_depth=1" in first
+    # Harvest must see its published verdict before it can restore approval.
+    env["LOOP_TEST_ECHO_REVIEW"] = "1"
     run_launch(repo, env)
     assert (repo / "label").read_text() == "ai:ready-for-human"
     assert not control.exists() and not control.with_name("pr-7-scrub").exists()

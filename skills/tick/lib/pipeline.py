@@ -474,12 +474,9 @@ REVIEW_MARKER = "<!-- pr-pipeline:review -->"
 # it was posted for — (diff base, base tip, head) SHAs plus the pinned base branch
 # *name* — so a tick interrupted between posting the comment and flipping the label
 # can recognise its own already-posted comment and re-apply only the label instead
-# of posting a duplicate (which would inflate the iteration count). Every identity
-# component matters, not the head alone: a base that advances under an unchanged
-# head triggers a legitimate re-review, and a retarget to a base branch whose tip
-# is the *same commit* changes none of the SHAs while still invalidating the old
-# round. Keying on less would mistake such a fresh round for a replay and silently
-# drop its findings, leaving the next fixer with a stale review as its handoff.
+# of posting a duplicate (which would inflate the iteration count). A retry
+# keeps the dispatch tip even if the target has advanced. A retarget can leave
+# all three SHAs unchanged and still require a new review.
 _ROUND_MARKER_PREFIX = "<!-- pr-pipeline:round:"
 
 # Fixed header the fixer harvest stamps on every posted fixer comment. It is
@@ -829,6 +826,7 @@ def resolve_pickup_eligibility(
        stage label that its type cannot carry: a PR stage label on an issue,
        or ``ai:available`` on a PR.
     4. Exactly one pickup label for the entity makes the item a candidate.
+       A conflict request beside an approval must first settle in ready refresh.
 
     Labels outside the vocabulary are ignored (rule 5). Two checks that the
     design also lists belong to callers, because each needs a GitHub read: a
@@ -888,6 +886,12 @@ def resolve_pickup_eligibility(
             blocking=tuple(sorted(wrong_type)),
         )
 
+    conflict_pair = {LABEL_CHANGES_REQUESTED, LABEL_READY_FOR_HUMAN}
+    if conflict_pair <= label_set:
+        return PickupEligibility(
+            label="", reason="conflict handoff is incomplete",
+            blocking=tuple(sorted(conflict_pair)),
+        )
     pickup = ENTITY_PICKUP_LABELS.get(entity, frozenset()) & label_set
     if len(pickup) != 1:
         return PickupEligibility(
@@ -1610,8 +1614,8 @@ def _round_token(
 ) -> str:
     """Return the hidden idempotency token for one reviewed round.
 
-    The token covers the full review identity — the (diff anchor, freshness
-    snapshot, head) SHA triple plus the pinned base branch name — so a
+    The token covers the full review identity — the (diff anchor, dispatch
+    tip, head) SHA triple plus the pinned base branch name — so a
     re-dispatch that changes any component counts as a new round. The ref is
     included because it is part of review identity without being visible in
     the SHAs: two branch names can point at the same commit, and a review
@@ -2102,21 +2106,7 @@ def at_max_iterations(rounds: int, threshold: int = MAX_ITERATIONS) -> bool:
 
 
 def base_advanced(pinned_sha: str, current_tip_sha: str) -> bool:
-    """Return whether the PR's base moved since the review was dispatched.
-
-    Reviewing against a stale base is the unattended-loop failure mode: a PR can
-    be declared clean and promoted while its real base has moved underneath it.
-    The dispatch pins ``base_sha``; the harvest resolves the current base tip and
-    calls this. The caller resolves SHAs with git, so this stays a pure equality
-    check — an unresolved (empty) tip is treated as drift, never as safe.
-
-    Args:
-        pinned_sha: The base SHA recorded in ``dispatch.json`` at review dispatch.
-        current_tip_sha: The base ref tip resolved now, at harvest.
-
-    Returns:
-        ``True`` if the review must be discarded and the PR re-dispatched.
-    """
+    """Report a changed or unknown target tip separately from a PR retarget."""
     if not current_tip_sha:
         return True
     return pinned_sha != current_tip_sha
@@ -2125,10 +2115,8 @@ def base_advanced(pinned_sha: str, current_tip_sha: str) -> bool:
 def head_advanced(pinned_sha: str, current_sha: str) -> bool:
     """Return whether the PR head moved since the review was dispatched.
 
-    The base-drift guard (:func:`base_advanced`) is not enough on its own: a PR can
-    be force-pushed or revised externally *while the review runs*, so a clean verdict
-    would otherwise promote a head the reviewer never saw. The dispatch checks out
-    and pins the exact head SHA; the harvest resolves the live head and calls this.
+    A push while the review runs can replace the reviewed commit. Dispatch
+    pins the exact head SHA and harvest compares it with the live head.
 
     Args:
         pinned_sha: The head SHA recorded in ``dispatch.json`` at review dispatch.
@@ -2188,10 +2176,9 @@ def review_already_posted(
     inflate the comment-derived iteration count and could trip the cap early. The
     posted comment embeds a hidden per-round token over the *(diff base, base tip,
     head, base ref)* identity (see :func:`render_review_comment`), so this is an exact
-    match, not a fuzzy substring scan. Keying on the bases too means a base that
-    advanced under an unchanged head is recognised as a new round rather than
-    suppressed as a replay; keying on the base *name* means a retarget to a branch
-    whose tip is the same commit is recognised as a new round as well.
+    match. A retry supplies the original dispatch tip even if the target has
+    advanced. A separate dispatch with a different tip or branch name has
+    its own token, even when the head is unchanged.
 
     Args:
         comments: Complete normalized history with author, body, and edit provenance.
@@ -2321,8 +2308,8 @@ def render_review_comment(
     The body is stamped with ``marker`` as its first line so
     :func:`count_review_rounds` can tally this round from the PR's comment
     history, and embeds the pinned ``base_sha`` (the merge-base the diff was
-    actually anchored to), ``base_tip_sha`` (the base tip snapshot the freshness
-    guard compared), ``head_sha``, and ``base_ref`` (the base branch the review
+    actually anchored to), ``base_tip_sha`` (the tip at review dispatch),
+    ``head_sha``, and ``base_ref`` (the base branch the review
     targeted) so the record is self-describing about exactly which commit range
     was reviewed and against which base. The same identity doubles as a hidden
     idempotency token (see :func:`review_already_posted`) so a re-run never
@@ -2399,16 +2386,15 @@ def decide_review_harvest(
 
     Composes the review-stage primitives into the single decision the tick acts
     on, so the skill never re-derives this branching in bash. Order matters:
-    a PR retargeted to a different base, or a base *or* head that drifted
-    under the review, invalidates the verdict entirely, so retarget and drift
-    are checked first and short-circuit to a discard-and-re-dispatch.
+    a retarget or a changed head invalidates the verdict. For the same head
+    and branch, a new target tip changes the merge check owned by the tick.
 
     The promote gate is the conjunction of the reviewer's verdict *and* the
     findings: it promotes only when the verdict is ``ready_for_human`` **and** no
     blocker/major finding is present, so a contradictory ``ready_for_human``+
     blocker payload is routed to changes rather than shipped to a human as clean.
 
-    The decision is idempotent: if the comment for this exact head was already
+    The decision is idempotent: if the comment for this exact round was already
     posted by an interrupted earlier attempt, ``post_comment`` is ``False`` and the
     already-counted round is not double-counted against the iteration cap, so a
     replay only re-applies the label.
@@ -2499,7 +2485,11 @@ def decide_review_harvest(
 
     base_drift = base_advanced(pinned_base, current_base)
     head_drift = head_advanced(pinned_head, current_head)
-    if base_drift or head_drift:
+    # Older callers may omit the head or branch. Only a fully identified
+    # review can survive a tip change. The tick retries unresolved reads.
+    complete_identity = all((pinned_head, current_head, pinned_base_ref, current_base_ref,
+                             pinned_base, current_base))
+    if head_drift or (base_drift and not complete_identity):
         return {
             **observations,
             "action": "discard",
@@ -2553,7 +2543,7 @@ def decide_review_harvest(
             "sentinel": SENTINEL_BLOCKERS,
             "verdict": verdict,
             "base_retarget": False,
-            "base_drift": False,
+            "base_drift": base_drift,
             "head_drift": False,
             "rounds": rounds,
             "post_comment": False,
@@ -2568,11 +2558,7 @@ def decide_review_harvest(
     # blocking — never on the stated verdict alone (finding: contradictory output).
     promote = verdict == VERDICT_READY and not blocking
     render_verdict: Verdict = VERDICT_READY if promote else VERDICT_CHANGES
-    # Audit truth: the comment/token carry the diff anchor the review actually
-    # ran from (merge-base) plus the pinned freshness snapshot — not the
-    # harvest-time tip masquerading as "the reviewed range". The no-drift check
-    # above guarantees pinned_base == current_base here, so pinning is not a
-    # semantic change for the drift guard, only for the record's honesty.
+    # The audit and replay token always describe the dispatched range.
     diff_base = diff_base_sha or pinned_base
     comment_body = rendered_report or render_review_comment(
         verdict=render_verdict,
@@ -2591,7 +2577,7 @@ def decide_review_harvest(
             **observations,
             "action": "escalate", "label": LABEL_NEEDS_HUMAN,
             "sentinel": SENTINEL_BLOCKERS, "verdict": verdict,
-            "base_retarget": False, "base_drift": False, "head_drift": False,
+            "base_retarget": False, "base_drift": base_drift, "head_drift": False,
             "rounds": rounds, "post_comment": False,
             "comment_body": ESCALATION_MARKER + "\n\nReview report requires a human decision.\n\n" + reason,
             "rendered_report": comment_body, "validation_reason": reason,
@@ -2631,7 +2617,7 @@ def decide_review_harvest(
         "sentinel": sentinel,
         "verdict": verdict,
         "base_retarget": False,
-        "base_drift": False,
+        "base_drift": base_drift,
         "head_drift": False,
         "rounds": rounds,
         "post_comment": not already_posted,
@@ -5692,9 +5678,8 @@ def valid_marker(
     - ``base_ref``/``base_sha``/``head_sha`` are non-empty strings (the drift guards
       compare them; an empty/typed-wrong value would make a guard meaningless);
     - ``base_tip_sha``, when present, is a canonical full commit OID on a *review*
-      marker only (it is the freshness anchor the base-drift guard compares; only
-      reviewer dispatch writes it, and a malformed value would silently degrade the
-      guard to the merge-base fallback);
+      marker only. A malformed dispatch tip must not change the replay token
+      by falling back to the merge base;
     - ``fix_round`` preserves a fixer's round identity on a *review* marker
       only. Changed revisions prefix the SHA-256 token with ``changed:``;
     - only writers carry ``publication``, required for both stages. Fixers also require
@@ -5802,12 +5787,8 @@ def valid_marker_observation(
     ):
         return False
 
-    # base_tip_sha is optional (markers written before the two-SHA split omit it), but
-    # when present it is the freshness anchor the base-drift guard compares, so it is
-    # validated as provenance, not merely allowlisted: review markers only (only
-    # reviewer dispatch writes it), and a canonical full commit OID. A mistyped value
-    # would make harvest silently fall back to base_sha (the merge-base), gutting the
-    # stale-base guard precisely at the field added to strengthen it.
+    # Older markers omit base_tip_sha. A malformed tip must never silently
+    # fall back to the merge base and change the audit and replay identity.
     if "base_tip_sha" in obj:
         if stage != "review":
             return False
@@ -6212,8 +6193,7 @@ def harvest_review(
     Args:
         review: JSON string of ``review.json`` contents.
         comments: JSON string of the PR's comments array (or wrapped object).
-        pinned_base: The base tip snapshot recorded at dispatch (freshness
-            anchor for the drift guard).
+        pinned_base: The target tip at dispatch, used for audit and replay.
         current_base: The base ref tip resolved now.
         pinned_head: The head SHA recorded at dispatch (reviewed commit).
         current_head: The PR head resolved now.
@@ -7317,7 +7297,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_harvest.add_argument(
         "--pinned-base", required=True,
-        help="base tip snapshot from dispatch.json (base_tip_sha; freshness anchor)",
+        help="target tip at dispatch (base_tip_sha) for review audit and replay",
     )
     p_harvest.add_argument("--current-base", required=True, help="base ref tip resolved now")
     p_harvest.add_argument(

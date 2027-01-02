@@ -504,7 +504,9 @@ cadence share it, so they always agree:
    planning label. Nor does `tick` pick up an item with a stage label that its
    type cannot carry: a PR stage label on an issue (for example
    `ai:available` with `ai:ready-for-human`), or `ai:available` on a PR.
-4. Exactly one pickup label makes the item a dispatch candidate.
+4. Exactly one pickup label makes the item a dispatch candidate. A PR
+   with both `ai:ready-for-human` and `ai:changes-requested` must first
+   resolve the [interrupted handoff](../architecture/control-plane.md#transitions).
 5. Any other `ai:` label is unknown. Status lists an item that carries only
    unknown `ai:` labels as parked.
 

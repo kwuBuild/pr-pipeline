@@ -215,7 +215,7 @@ separately. An incomplete approval that leaves both `ai:planned` and
 |---|---|---|
 | `ai:implemented` | PR raised, awaiting review | Dispatch reviewer |
 | `ai:reviewing` | Reviewer dispatched | Wait for result |
-| `ai:changes-requested` | Review found blockers or Git confirmed a conflict | Dispatch fixer |
+| `ai:changes-requested` | Review found blockers or Git confirmed a conflict | Check whether a conflict still requires a fixer |
 | `ai:fixing` | Fixer dispatched | Wait for result |
 | `ai:revised` | Revision reported, awaiting re-review | Dispatch reviewer |
 | `ai:ready-for-human` | Passed AI review | Check mergeability before settlement |
@@ -242,7 +242,7 @@ pr:ai:reviewing
     ──[confirmed merge conflict below round limit]──▶ pr:ai:changes-requested
     ──[harvest: BLOCKERS_FOUND]──▶ pr:ai:changes-requested
     ──[protocol 2 human decision, invalid or oversized report]──▶ pr:ai:needs-human-decision   (archive + explanation; no completed review round)
-    ──[harvest: base or head drifted]──▶ pr:ai:implemented|ai:revised   (discard + re-dispatch)
+    ──[harvest: retarget or changed PR head]──▶ pr:ai:implemented|ai:revised   (discard + re-dispatch)
     ──[dead reviewer + dispatch-bound failure envelope]──▶ pr:ai:needs-human-decision   (archive + terminal route; no redispatch)
     ──[dead PID, no result]──▶ pr:ai:implemented|ai:revised   (revert to pre_label + re-dispatch)
     ──[ai:reviewing with missing/corrupt marker]──▶ pr:ai:reviewing   (retained; no proof of custody)
@@ -251,6 +251,7 @@ pr:ai:ready-for-human
     ──[in-scope tick confirms a conflict]──▶ pr:ai:changes-requested
 
 pr:ai:changes-requested
+    ──[conflict alone prompted pickup and the merge is now clean]──▶ pr:ai:ready-for-human
     ──[tick dispatches fixer]──▶ pr:ai:fixing   (input: latest operator review, or a newer approved comment/submitted review)
 
 pr:ai:needs-human-decision   (no other ai: label except ai:changes-requested, no local marker)
@@ -266,6 +267,86 @@ pr:ai:fixing
 pr:ai:revised
     ──[tick dispatches reviewer]──▶ pr:ai:reviewing (loops back)
 ```
+
+The verdict follows the reviewed head and target branch. A new tip on that
+branch changes the [merge check](../../skills/tick/README.md#merge-conflicts).
+A clean merge preserves either verdict. A conflict uses the same fixer and
+round limit as a conflict detected after approval. The resolution commit
+gets a fresh review. Required CI checks remain independent.
+
+Before the label edit for an approval, harvest checks the current
+discussion. It checks after a successful post and when recovering from
+a lost reply. A newer request from an approved author sends the PR to
+the fixer even if the merge is clean.
+
+When a conflict or a newer request sends an approved PR to the fixer,
+the controller saves `.tick-state/conflict-handoffs/pr-N.json` under
+`WT_ROOT` before editing the labels. It binds the repository, PR, head,
+target branch and exact review digest to the list of prior
+`ai:changes-requested` event IDs. The next addition of that label must
+belong to the operator. Reapplying it invalidates the handoff.
+
+For a newer approved request, `approved_request` also binds the source
+ID and body digest, even if the merge conflicts too. The same request
+must still be current to complete an interrupted edit. If the controller
+first sees the request on retry, it adds the two fingerprints to the
+original handoff before editing labels. It preserves the direction and
+the preceding label events. The check applies even if the earlier edit
+added no label or if pickup runs on a later tick. Removing or
+replacing that request cannot turn it into a conflict-only handoff that
+the controller can reverse. A conflict found on retry does not replace
+this proof, including when the round limit applies. The controller then
+retains the labels and any review dispatch for the operator.
+
+The controller saves the selected request before posting a limit notice.
+At pickup it compares that selection with the live request before checking
+the budget, even when the target is clean. If setup asks for a decision,
+the controller checks the saved question against the trusted history
+before accepting an approved answer. It saves the answer before releasing
+the hold. The fixer receipt then takes over the selection.
+
+Before spending a fix round on a ready report, the controller checks the
+merge again. Restoring approval requires a clean merge, the original
+handoff, the same open PR head and target branch, and confirmation of
+the checked tip. The controller checks authenticated conversation comments
+and submitted reviews again. A newer approved request goes to the fixer.
+An inconclusive read or missing handoff leaves the request in place.
+
+When switching between approval and a request, the controller
+saves the source label and the ordered addition events for both labels
+in the handoff's `edit` field. This includes a replacement edit that
+also removes `ai:reviewing`. If both labels remain after an interruption,
+ready refresh must confirm the same
+history followed by exactly one addition of the destination. The operator
+must own both labels. With no other workflow label or dispatch, refresh
+removes only the obsolete label. A conflict or a current request keeps
+`ai:changes-requested`. Otherwise the approval stands. Older records
+without `edit` can still prove a completed handoff with the request alone.
+
+An interrupted label edit can leave the review source label beside its
+destination. Before the edit, harvest records the attempted destination in
+`WT_ROOT/.tick-state/review-labels/pr-N.json`. On retry the current merge
+check can select a different label. Harvest can remove the earlier destination
+only when the record matches this repository, PR, dispatch, head, target
+branch, dispatch tip and pickup label. It still requires `ai:reviewing` or
+the recorded pickup label. A competing stage or human hold blocks the edit.
+The same custody check applies to wrapper failures, stale reverts, escalations
+and the attempt cap. With neither source, a review marker grants no
+authority over the labels, even if a later stage has two labels.
+
+Before replaying a posted approval, harvest checks for newer requests even
+if it lost the post reply. To finish or reverse a partial handoff of an
+approval to the fixer, it must also verify the conflict handoff and
+operator event described above.
+If the source remains beside a review destination and the controller cannot
+verify that edit, it retains the marker and terminal intent for retry.
+If GitHub rejects an attempt to restore approval, harvest checks the
+discussion, target and label ownership again. A confirmed failure uses
+the existing attempt counter. At the limit the controller records one
+terminal decision and retries that hold. An unconfirmed result leaves
+the counter unchanged.
+After a successful handoff or terminal archive move, the controller removes
+the edit record. A leftover record cannot authorize a different dispatch.
 
 Harvest is **label-driven**, reconciling each PR from both its label and its
 marker rather than iterating worktree markers alone. The in-flight labels
@@ -290,7 +371,9 @@ dispatch marker}` and folds the current label into a single tested decision
 - A completed result is harvested whenever the PR is still in pipeline custody —
   `ai:reviewing`, **or** the recorded pre-dispatch label if the post-dispatch
   label edit failed. Without this, a result-gated dedup would let dispatch launch
-  a *second* reviewer over the finished result. If a partial GitHub transition
+  a *second* reviewer over the finished result. Dispatch leaves a completed
+  reviewer marker to harvest until publication or deliberate discard finishes
+  cleanup. If a partial GitHub transition
   leaves multiple `ai:` labels, reconciliation derives custody from the marker's
   in-flight/pre-label pair rather than GitHub's label ordering — for all three
   stages (implement, review, fix), since every stage's harvest converges labels
@@ -329,7 +412,8 @@ dispatch marker}` and folds the current label into a single tested decision
   it with one pure predicate, `pipeline.resolve_pickup_eligibility`: no hold,
   no in-flight label, no planning label, no stage label for the wrong type
   of item, and **exactly one pickup label counted across every
-  stage** for that entity, which must be the calling stage's. Counting within
+  stage** for that entity, which must be the calling stage's. A PR with
+  both ready and changes requested waits for ready refresh. Counting within
   one stage is not enough: a PR at `ai:implemented` + `ai:changes-requested`
   shows review exactly one of its labels and fix exactly one of its own, so
   both would claim it. An in-flight label is a claim by *some* machine whose
@@ -444,9 +528,13 @@ closed. Exactly three functions in `tick.py` run `gh <entity> comment`:
   reviewer harvest and fixer admission check trusted PR history for the same
   notice before posting. A separate notice keeps the verdict and its finding
   references intact. A retry can post a missing notice without repeating
-  the verdict.
+  the verdict. Before each verdict post, limit notice and label edit, reviewer
+  harvest confirms the checked target tip and reads the open PR's head, base
+  branch and workflow labels together. The edit uses that label set. A changed
+  or uncertain snapshot leaves the marker for reconciliation. A retry checks
+  trusted history using the original dispatch tip even if the target moved.
 - `_post_harvest_comment` posts engine outcomes and escalations under four receipted
-  kinds: `fix-comment` (implementer `escalate`, fixer `recheck` and `escalate`),
+  kinds: `fix-comment` (reviewer and implementer `escalate`, fixer `recheck` and `escalate`),
   `cap-escalation` (new decisions at the attempt cap), `transient-escalation`
   (exhaustion and the counter-write failure), and `dispatch-escalation`
   (setup, policy and ambiguous-marker escalations). A saved fixer escalation
@@ -583,17 +671,19 @@ before each pending escalation post or relabel. A successful comment does
 not authorize a new label change. A later workflow owner, hold or completed
 handoff suppresses further fixer posts.
 
-The reviewer's own escalation records one even though it publishes nothing.
-`decide_review_harvest` escalates an unvalidatable verdict, and a
-changes-requested verdict carrying no blocking finding, with `post_comment`
-false — so the comment history that makes the reviewer's other outcomes
-idempotent is empty here, and there is nothing for a retry to recognise. Its
-target is also a hold, so a converge that lands without its scratch cleanup
-following it leaves a completed marker sitting under a hold *the pipeline
-applied itself*. Ordinary harvest would then route that marker through the
-held-completion publication, whose text says a workflow hold was observed while
-the engine was running — false on both halves. Silence is why this transition
-needs the record, not a reason it can go without one.
+Reviewer escalation uses this intent for both protocol 2 notices and silent
+legacy results. Only reviewer reconciliation resumes a pending review.
+If a protocol 2 notice has no receipt, harvest checks authenticated history
+for the exact report or validation notice before posting. Unreadable history
+retains the intent. The intent also prevents a failed archive move from
+turning the pipeline's own terminal label into a second held-result report.
+
+Before each escalation post and terminal label edit, harvest checks the open
+PR's head, target branch and review custody together. This includes the
+reviewer's attempt cap. The target tip cannot change the need for a human
+decision. A retry that confirms a push or retarget while review still owns
+the PR restores the pickup label for a fresh review. Closure or transfer
+leaves only local cleanup. A hold permits only the release described below.
 
 The record is controller state that drives a remote mutation, so it is read
 back through a closed, kind-specific validator rather than field by field: one
@@ -609,6 +699,8 @@ A recorded relabel or an exact match to the target ends relabeling.
 Otherwise the live labels decide whether to retry. The stage can retain
 custody under its in-flight label. A fixer can also own its pickup label
 when dispatch recorded the marker before changing the labels.
+Reviewers also check the recorded pickup label and any
+[partial review edit](#transitions) before retrying.
 Harvest owns the [missing-report decision](../../skills/tick/README.md#delayed-fixer-confirmation)
 even when the dead fixer classifies as `stale`. Dispatch preserves
 [unresolved fixer evidence](../../skills/tick/README.md#retained-scratch-and-harvest-evidence)
@@ -670,7 +762,11 @@ another round.
 
 When a review still requests changes at the limit or a new fixer input
 would exceed it, the controller posts a [limit notice](../../skills/tick/README.md#comment-trust-and-incomplete-history)
-before relabeling the PR. Retry and failure behavior follows the
+before relabeling the PR. Before each write, fixer admission confirms the
+same authenticated input, open PR identity and workflow owner. Direct
+admission verifies the pickup actor and fetched target tip again. An
+answered hold requires the same hold and an unused approved answer.
+Retry and failure behavior follows the
 [publication rules](../../skills/tick/README.md#escalation-publication-coverage).
 
 ### Publication before review

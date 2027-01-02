@@ -2124,6 +2124,7 @@ def _converge_pipeline_labels(
     verify_fixer: Callable[[], set[str] | None] | None = None,
     rounds: int | None = None,
     max_iterations: int | None = None,
+    review_labels: list[str] | None = None,
 ) -> bool:
     """Converge all remote pipeline labels to one target, or none.
 
@@ -2160,13 +2161,17 @@ def _converge_pipeline_labels(
     The admission slot is freed by the custody move that destroys the marker,
     not by that release; the cap counts markers, never labels.
     """
-    try:
-        labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
-    except (subprocess.CalledProcessError, ValueError):
-        # ValueError covers malformed/truncated JSON from a zero-exit gh.
-        labels = None
+    # Review harvest checks identity and labels together immediately before
+    # this call. A separate label read could authorize removing a new owner.
+    labels = review_labels
+    if labels is None:
+        try:
+            labels = _pipeline_labels(
+                gh_json(entity, "view", str(number), "--json", "labels"),
+            )
+        except (subprocess.CalledProcessError, ValueError):
+            # ValueError covers malformed/truncated JSON from a zero-exit gh.
+            labels = None
 
     def terminal_failed(failure: str) -> bool:
         if target_label in _TERMINAL_LABELS:
@@ -3202,7 +3207,7 @@ def _finalize_terminal_archive(
     reason: str,
     tick_log: "TickLog | None",
 ) -> bool:
-    """Move full scratch into archive custody before a terminal relabel."""
+    """Retire terminal recovery evidence only after the scratch move succeeds."""
     if _finalize_harvest_archive(
         wt_dir,
         archive_dir,
@@ -3212,6 +3217,8 @@ def _finalize_terminal_archive(
         dispatch_id=dispatch_id,
         tick_log=tick_log,
     ):
+        if stage == "review":
+            _clear_review_edit(os.path.dirname(wt_dir), number)
         return True
     if tick_log:
         tick_log.log(
@@ -4829,12 +4836,12 @@ def _reconcile_one(
     """
     entity = _gh_entity(config)
     # A pending terminal intent means this dispatch's terminal transition was
-    # already decided. Complete it (archive, comment, relabel,
+    # decided and may already have been published. Complete it (archive, comment, relabel,
     # final move) before any fresh decision — the generic hold branch would
     # otherwise republish this item's completed outcome under a second,
     # contradictory comment attributing the pipeline's own terminal label to a
     # workflow hold.
-    if _resume_terminal_escalation(n, entity, wt_dir, attempts, tick_log):
+    if _resume_terminal_escalation(n, entity, wt_dir, attempts, tick_log, config.stage):
         return {
             "action": "noop", "label": "", "kill": False,
             "identity": "unknown", "pr_number": n,
@@ -5309,7 +5316,7 @@ def _reconcile_one(
     # Every held item returned above, so only hold-free dual labels reach here.
     recoverable_dual_label = (
         bool(marker_owned_label)
-        and classify_state in ("live", "hung", "complete")
+        and classify_state in ("live", "hung", "complete", "failed")
     )
     # Convergence is a destructive mutation, so it needs the same proof of
     # custody every other destructive path needs: a valid marker for this
@@ -5328,6 +5335,9 @@ def _reconcile_one(
         and not missing_fixer_report
         and len(ai_labels) > 1
         and not recoverable_dual_label
+        # A partial pickup by the next stage can itself have two labels.
+        # Without a review source, reconcile only the local process and files.
+        and (config.stage != "review" or bool(marker_owned_label))
     )
     if _dual_label_needs_escalation:
         if config.strict_dual_label:
@@ -5336,8 +5346,17 @@ def _reconcile_one(
             # proved the item was hold-free; if a human sets one in the race
             # between the two reads, convergence returns False and the scratch
             # and marker stay durable for the next tick to retry.
+            checked = {}
+            target_label = pipeline.LABEL_NEEDS_HUMAN
+            if config.stage == "review":
+                review = _review_recovery_state(wt_dir, n, marker["dispatch_id"], identity)
+                if review.review_labels is None:
+                    return {"action": "leave", "label": "", "kill": False,
+                            "identity": identity, "pr_number": n}
+                target_label = review.discard_to or target_label
+                checked["review_labels"] = review.review_labels
             if _converge_pipeline_labels(
-                entity, n, "ai:needs-human-decision",
+                entity, n, target_label, **checked,
                 tick_log=tick_log, phase="harvest", stage=config.stage,
             ):
                 # Terminal label landed: clear the counter before the archive
@@ -5448,6 +5467,8 @@ def _reconcile_one(
     result: dict[str, object] = dict(decision)
     result["identity"] = identity
     result["pr_number"] = n
+    if config.stage == "review" and result["action"] in ("escalate", "kill_escalate", "fail"):
+        result["dispatch_id"] = _marker_dispatch_id
     if (marker_valid and config.stage in ("implement", "fix")
             and result["action"] in ("harvest", "report_missing")):
         # The completion and liveness checks apply only to this dispatch.
@@ -5958,12 +5979,24 @@ def _execute_reconcile_actions(
         # Label transitions (escalate, revert)
         if action in ("escalate", "revert", "kill_escalate"):
             if label and isinstance(n, int):
-                if label == pipeline.LABEL_NEEDS_HUMAN:
+                checked = {}
+                if config.stage == "review":
+                    review = _review_recovery_state(
+                        os.path.join(wt_root, f"pr-{n}"), n, str(decision.get("dispatch_id", "")),
+                        str(decision.get("identity", "")),
+                    )
+                    if review.review_labels is None:
+                        if review.state == _RELABEL_UNREADABLE:
+                            reconcile_ok = False
+                        continue
+                    label = review.discard_to or label
+                    checked["review_labels"] = review.review_labels
+                if action != "revert":
                     # Escalations converge the full remote set in one mutation.
                     # The helper refuses any pre-existing human hold, so this
                     # can never replace operator custody.
                     if not _converge_pipeline_labels(
-                        entity, n, label,
+                        entity, n, label, **checked,
                         tick_log=tick_log, phase="harvest", stage=config.stage,
                     ):
                         reconcile_ok = False
@@ -6070,6 +6103,7 @@ def harvest_reviewers(
     *,
     wt_root: str | None = None,
     max_iterations: int = pipeline.MAX_ITERATIONS,
+    approved_reviewers: Sequence[str] = (),
 ) -> bool:
     """Harvest finished reviewer engines.
 
@@ -6084,6 +6118,7 @@ def harvest_reviewers(
             :data:`WT_ROOT` at call time.
         max_iterations: Review/fix rounds before ``ai:max-iterations``. The
             tick passes its validated value; the default serves direct callers.
+        approved_reviewers: Additional logins whose requests can supersede an approval.
 
     Returns:
         ``True`` if reconciliation succeeded (reconcile_ok), ``False`` if
@@ -6112,13 +6147,14 @@ def harvest_reviewers(
         if action == "harvest":
             _harvest_one_reviewer(
                 decision, wt_root, tick_log, attempts,
-                max_iterations=max_iterations,
+                max_iterations=max_iterations, approved_reviewers=approved_reviewers,
             )
         elif action == "fail":
             n = decision.get("pr_number")
             if isinstance(n, int):
                 failed_ok = _harvest_failed_reviewer(
                     n, wt_root, tick_log=tick_log, attempts=attempts,
+                    expected_dispatch_id=str(decision.get("dispatch_id", "")),
                 ) and failed_ok
 
     return enum_ok and transition_ok and failed_ok
@@ -6130,10 +6166,13 @@ def _harvest_failed_reviewer(
     *,
     tick_log: TickLog | None = None,
     attempts: Attempts | None = None,
+    expected_dispatch_id: str | None = None,
 ) -> bool:
     """Archive a wrapper-confirmed reviewer failure and escalate terminally."""
     wt_dir = os.path.join(wt_root, f"pr-{number}")
     dispatch_id = _read_dispatch_id(wt_dir)
+    if expected_dispatch_id is not None and dispatch_id != expected_dispatch_id:
+        return False
     archive_dir = _archive_harvest_evidence(
         wt_root=wt_root,
         wt_dir=wt_dir,
@@ -6154,8 +6193,15 @@ def _harvest_failed_reviewer(
             )
         return False
 
+    review = _review_terminal_state(wt_dir, number, dispatch_id)
+    if review.review_labels is None:
+        # A transfer or a hold needs no edit. Keep the marker so ordinary
+        # reconciliation can release custody on its next observation.
+        _discard_prepared_archive(archive_dir)
+        return review.state != _RELABEL_UNREADABLE
+    target_label = review.discard_to or pipeline.LABEL_NEEDS_HUMAN
     if not _converge_pipeline_labels(
-        "pr", number, pipeline.LABEL_NEEDS_HUMAN,
+        "pr", number, target_label, review_labels=review.review_labels,
         tick_log=tick_log, phase="harvest", stage=_REVIEWER_CONFIG.stage,
     ):
         _discard_prepared_archive(archive_dir)
@@ -6199,13 +6245,13 @@ def _harvest_failed_reviewer(
     if tick_log:
         tick_log.log(
             pr=number, phase="harvest", stage=_REVIEWER_CONFIG.stage,
-            action="escalate",
-            reason="wrapper-confirmed reviewer failure",
+            action="discard" if review.discard_to else "escalate",
+            reason="review inputs changed" if review.discard_to else "wrapper-confirmed reviewer failure",
             dispatch_id=dispatch_id,
             details={
                 "archive_dir": archive_dir,
                 "from_label": _REVIEWER_CONFIG.in_flight_label,
-                "to_label": pipeline.LABEL_NEEDS_HUMAN,
+                "to_label": target_label,
                 "failure_kind": "wrapper_failure_envelope",
             },
         )
@@ -6634,15 +6680,98 @@ def _mark_terminal_intent_relabeled(
         )
 
 
+class _ReviewSnapshot(NamedTuple):
+    head: str
+    base_ref: str
+    labels: list[str]
+    open_here: bool
+
+
+def _review_snapshot(number: int) -> _ReviewSnapshot:
+    item = gh_json("pr", "view", str(number), "--json",
+                   "number,state,labels,baseRefName,headRefOid,isCrossRepository")
+    labels = _pipeline_labels(item)
+    if (labels is None or type(item.get("number")) is not int or item["number"] != number
+            or item.get("state") not in ("OPEN", "CLOSED", "MERGED")
+            or type(item.get("isCrossRepository")) is not bool
+            or not isinstance(item.get("baseRefName"), str) or not item["baseRefName"]
+            or not isinstance(item.get("headRefOid"), str)
+            or not re.fullmatch("[a-f0-9]{40}", item["headRefOid"])):
+        raise ValueError("unconfirmed review identity or labels")
+    return _ReviewSnapshot(item["headRefOid"], item["baseRefName"], labels,
+                           item["state"] == "OPEN" and not item["isCrossRepository"])
+
+
+_REVIEW_DESTINATIONS = {
+    pipeline.LABEL_READY_FOR_HUMAN, pipeline.LABEL_CHANGES_REQUESTED, pipeline.LABEL_MAX_ITERATIONS,
+}
+
+
+def _review_dispatch_tip(marker: dict) -> str | None:
+    """Legacy dispatches used the diff base for both anchors."""
+    tip = marker.get("base_tip_sha", marker.get("base_sha"))
+    return tip if isinstance(tip, str) else None
+
+
+def _review_edit_path(wt_root: str, number: int) -> Path:
+    return Path(wt_root, ".tick-state", "review-labels", f"pr-{number}.json")
+
+
+def _clear_review_edit(wt_root: str, number: int) -> None:
+    try:
+        _review_edit_path(wt_root, number).unlink(missing_ok=True)
+    except OSError:
+        pass  # The next dispatch has a different binding.
+
+
+def _check_review_custody(
+    live: _ReviewSnapshot, wt_root: str, number: int, marker: dict, pre_label: str,
+    *, destination: str = "", editing: bool = False,
+) -> bool:
+    """Reject transfers and require proof of any other partial review edit.
+
+    A source beside an unconfirmed destination is inconclusive. Keep the
+    dispatch for retry even when a terminal intent has replaced the verdict.
+    """
+    # A failed pickup can leave the pre-label. A destination by itself
+    # never gives a completed dispatch authority to take back the PR.
+    source = {pipeline.LABEL_REVIEWING, pre_label}
+    if (not live.open_here or pre_label not in pipeline.STAGE_PICKUP_LABELS["review"]
+            or not source.intersection(live.labels) or pipeline.HOLD_LABELS.intersection(live.labels)):
+        return False
+    extras = set(live.labels) - source - {destination}
+    if not extras <= _REVIEW_DESTINATIONS:
+        return False
+    path = _review_edit_path(wt_root, number)
+    dispatch_id = marker.get("dispatch_id")
+    tip = _review_dispatch_tip(marker)
+    binding = dict(repo=TRUSTED_HEAD_REPO, pr=number, dispatch_id=dispatch_id,
+                   head=marker.get("head_sha"), base_ref=marker.get("base_ref"),
+                   base_tip=tip, pre_label=pre_label)
+    if extras:
+        record = publication.read(path)
+        previous = record.get("destinations") if isinstance(record, dict) else None
+        if (not isinstance(dispatch_id, str) or not dispatch_id or dispatch_id == "unknown"
+                or not tip or not isinstance(previous, list)
+                or not all(isinstance(s, str) for s in previous)
+                or not extras <= set(previous) <= _REVIEW_DESTINATIONS
+                or record != dict(binding, destinations=sorted(set(previous)))):
+            raise ValueError("cannot confirm the previous review label edit")
+    if editing and destination in _REVIEW_DESTINATIONS:
+        # An interrupted replacement can leave both destinations visible.
+        publication.write(path, dict(binding, destinations=sorted(extras | {destination})))
+    return True
+
+
 # How the remote label set relates to a terminal transition whose intent
-# carries no phase record. The four decided states are mutually exclusive and
-# each permits exactly one remote mutation — a converge, a pure release, or
-# none at all.
+# carries no phase record. Each decided state permits one action — converge,
+# discard a stale review, release an in-flight label, or finish locally.
 _RELABEL_PENDING = "pending"  # source still present, no hold: the relabel never ran
 _RELABEL_LANDED = "landed"  # remote is exactly the decided target
 _RELABEL_HELD = "held"  # source still present, but a hold owns the label
 _RELABEL_AMBIGUOUS = "ambiguous"  # neither: a later actor owns the label
 _RELABEL_UNREADABLE = "unreadable"  # label state could not be read at all
+_RELABEL_DISCARD = "discard"  # the reviewer still owns a different PR revision
 
 
 class TerminalRelabelState(NamedTuple):
@@ -6654,10 +6783,56 @@ class TerminalRelabelState(NamedTuple):
             for :data:`_RELABEL_HELD`. It comes from that read rather than a
             later one because it is what the release revalidates against, and a
             second read could name a different hold than the one classified.
+        review_labels: Labels checked together with the PR identity for a review edit.
+        discard_to: Original pickup label for a review of superseded inputs.
     """
 
     state: str
     hold_label: str = ""
+    review_labels: list[str] | None = None
+    discard_to: str = ""
+
+
+def _review_terminal_state(wt_dir: str, number: int, dispatch_id: str) -> TerminalRelabelState:
+    """Re-establish review authority from the dispatch even on intent recovery."""
+    try:
+        marker = publication.read(Path(wt_dir, "dispatch.json"))
+        live = _review_snapshot(number)
+        if not live.open_here:
+            return TerminalRelabelState(_RELABEL_AMBIGUOUS)
+        if set(live.labels) == {pipeline.LABEL_NEEDS_HUMAN}:
+            return TerminalRelabelState(_RELABEL_LANDED)
+        hold = _observed_hold_label(live.labels)
+        if hold and pipeline.LABEL_REVIEWING in live.labels:
+            return TerminalRelabelState(_RELABEL_HELD, hold)
+        if (not isinstance(marker, dict) or marker.get("dispatch_id") != dispatch_id
+                or marker.get("stage") != "review" or marker.get("pr_number") != number
+                or marker.get("pre_label") not in pipeline.STAGE_PICKUP_LABELS["review"]
+                or not isinstance(marker.get("head_sha"), str)
+                or not re.fullmatch("[a-f0-9]{40}", marker["head_sha"])
+                or not _valid_pr_base(marker.get("base_ref"))):
+            return TerminalRelabelState(_RELABEL_UNREADABLE)
+        pre = marker["pre_label"]
+        if not _check_review_custody(live, os.path.dirname(wt_dir), number, marker, pre):
+            return TerminalRelabelState(_RELABEL_AMBIGUOUS)
+        if live.head != marker["head_sha"] or live.base_ref != marker["base_ref"]:
+            if not _valid_pr_base(live.base_ref):
+                return TerminalRelabelState(_RELABEL_UNREADABLE)
+            return TerminalRelabelState(_RELABEL_DISCARD, review_labels=live.labels, discard_to=pre)
+        return TerminalRelabelState(_RELABEL_PENDING, review_labels=live.labels)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return TerminalRelabelState(_RELABEL_UNREADABLE)
+
+
+def _review_recovery_state(
+    wt_dir: str, number: int, dispatch_id: str, identity: str,
+) -> TerminalRelabelState:
+    """Recheck reviewer custody before a resultless escalation or revert."""
+    review = _review_terminal_state(wt_dir, number, dispatch_id)
+    if review.discard_to and identity != "dead":
+        # A push does not release a possibly running process or launch lease.
+        return TerminalRelabelState(_RELABEL_AMBIGUOUS)
+    return review
 
 
 def _terminal_relabel_state(
@@ -6793,9 +6968,16 @@ def _land_terminal_transition(
             released_label=release_label,
             dispatch_id=dispatch_id, tick_log=tick_log, stage=stage,
         )
+    checked = {}
+    if stage == "review":
+        review = _review_terminal_state(os.path.join(wt_root, f"pr-{number}"), number, dispatch_id)
+        if review.state != _RELABEL_PENDING or review.review_labels is None:
+            return False
+        checked["review_labels"] = review.review_labels
     if not _converge_pipeline_labels(
         entity, number, target_label,
         tick_log=tick_log, phase="harvest", stage=stage, verify_fixer=verify_fixer,
+        **checked,
     ):
         return False
     # The relabel landed: record it in the intent before the archive move, so
@@ -6815,6 +6997,7 @@ def _resume_terminal_escalation(
     wt_dir: str,
     attempts: Attempts | None,
     tick_log: TickLog | None,
+    caller_stage: str,
 ) -> bool:
     """Complete a terminal transition this dispatch already decided.
 
@@ -6831,6 +7014,7 @@ def _resume_terminal_escalation(
         wt_dir: The item's worktree directory.
         attempts: Durable attempt counter, or ``None``.
         tick_log: Optional tick log.
+        caller_stage: Stage currently reconciling this worktree.
 
     Returns:
         ``True`` when a pending intent was found and this tick belongs to it,
@@ -6894,6 +7078,10 @@ def _resume_terminal_escalation(
                 details={"kind": intent.kind},
             )
         return True
+    # Both PR stages enumerate the same worktrees. Leave a pending review
+    # for reviewer reconciliation instead of retrying it in this tick's fixer pass.
+    if caller_stage == "fix" and intent.stage == "review":
+        return True
     if intent.kind == "cap" and intent.failures is None:
         # First sight of a pre-upgrade record: rewrite it in the current
         # schema before anything else runs. The count has to be pinned here
@@ -6924,6 +7112,19 @@ def _resume_terminal_escalation(
     # source nor the target belongs to a later actor.
     if intent.relabeled:
         relabel = TerminalRelabelState(_RELABEL_LANDED)
+    elif stage == "review":
+        relabel = _review_terminal_state(wt_dir, n, dispatch_id)
+        if relabel.state == _RELABEL_DISCARD:
+            # Only the pickup label may be restored for the new inputs.
+            if not _converge_pipeline_labels(
+                entity, n, relabel.discard_to, tick_log=tick_log, phase="harvest",
+                stage=stage, review_labels=relabel.review_labels,
+            ):
+                return True
+            _mark_terminal_intent_relabeled(
+                wt_root, entity, n, tick_log=tick_log, stage=stage, dispatch_id=dispatch_id,
+            )
+            relabel = TerminalRelabelState(_RELABEL_LANDED)
     else:
         relabel = _terminal_relabel_state(
             entity, n,
@@ -6939,7 +7140,7 @@ def _resume_terminal_escalation(
             tick_log.log(
                 pr=n, phase="harvest", stage=stage,
                 action="terminal_intent_unresolved",
-                reason="label state unreadable; retaining the terminal intent",
+                reason="cannot confirm terminal transition inputs; retaining the terminal intent",
                 dispatch_id=dispatch_id,
                 details={
                     "kind": intent.kind, "target_label": intent.target_label,
@@ -7122,13 +7323,12 @@ def _publish_terminal_response(
             return _post_harvest_comment(kind=_CAP_COMMENT_KIND, **args)
         return _post_harvest_comment(kind=_FIX_COMMENT_KIND, **args)
 
-    if stage == "fix":
-        if skip_relabel or release_label:
-            # A completed handoff or a hold permits only local cleanup
-            # or the separately guarded release of the in-flight label.
-            comment_body = ""
-        elif verify_fixer() is None:
-            return False
+    if stage in ("review", "fix") and (skip_relabel or release_label):
+        # A completed handoff or a hold permits only local cleanup
+        # or the separately guarded release of the in-flight label.
+        comment_body = ""
+    elif stage == "fix" and verify_fixer() is None:
+        return False
 
     # The last attempt is best effort. A failed post alone must not
     # prevent the human-decision label when authority remains current.
@@ -7221,6 +7421,10 @@ def _complete_terminal_escalation(
         # The counter is read before it is incremented, so the harvest that
         # trips the cap is itself an uncounted failure.
         failures = attempts.read(n) + 1
+    local_only = stage == "review" and (skip_relabel or bool(release_label))
+    if (stage == "review" and not local_only
+            and _review_terminal_state(wt_dir, n, dispatch_id).state != _RELABEL_PENDING):
+        return
     if not _publish_terminal_response(
         n=n, entity=entity, wt_dir=wt_dir, wt_root=wt_root, archive_dir=archive_dir,
         dispatch_id=dispatch_id, stage=stage, attempts=attempts, tick_log=tick_log,
@@ -7409,6 +7613,7 @@ def _complete_escalate_transition(
     skip_relabel: bool = False,
     release_label: str = "",
     hold_label: str = "",
+    review_history: list[object] | None = None,
 ) -> bool:
     """Complete a result-driven stage escalation for one dispatch.
 
@@ -7435,6 +7640,7 @@ def _complete_escalate_transition(
         release_label: The stage's in-flight label to release in place of the
             converge, set by the resume when a hold owns the item's label.
         hold_label: The hold justifying that release.
+        review_history: Authenticated history from review harvest. Recovery reads it again.
 
     Returns:
         ``True`` once the archive, (optional) comment, relabel, and final move
@@ -7448,11 +7654,33 @@ def _complete_escalate_transition(
     )
     if not archive_dir:
         return False
+    publish = bool(comment_body)
+    if stage == "review" and publish:
+        # A landed transition or a later owner leaves only local cleanup
+        # (or release of our in-flight label beside a hold).
+        receipt = _comment_receipt_path(wt_root, entity, n, _FIX_COMMENT_KIND)
+        publish = not (skip_relabel or release_label or _comment_already_posted(
+            receipt, dispatch_id, _decision_key(harvest_label, comment_body),
+        ))
+        if publish:
+            # A lost reply leaves no receipt. The report identity or archive
+            # path in the exact notice binds this proof to the dispatch.
+            if review_history is None:
+                review_history = _read_comment_history(n, phase="harvest", stage=stage, tick_log=tick_log)
+            if review_history is None:
+                return False
+            history = pipeline.trusted_marker_comments(
+                review_history, pipeline.ESCALATION_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR,
+            )
+            expected = comment_body.replace("\r\n", "\n").strip()
+            publish = not any(c["body"].replace("\r\n", "\n").strip() == expected for c in history)
+            if publish and _review_terminal_state(wt_dir, n, dispatch_id).state != _RELABEL_PENDING:
+                return False
     if not _publish_terminal_response(
         n=n, entity=entity, wt_dir=wt_dir, wt_root=wt_root, archive_dir=archive_dir,
         dispatch_id=dispatch_id, stage=stage, attempts=attempts, tick_log=tick_log,
         cap=False, skip_relabel=skip_relabel, release_label=release_label, hold_label=hold_label,
-        comment_body=comment_body, target_label=harvest_label,
+        comment_body=comment_body if publish else "", target_label=harvest_label,
     ):
         # A published report can point at this archive. Keep that path readable
         # while retrying the relabel or hold release. Silent escalations
@@ -7655,14 +7883,14 @@ def _check_merge(wt_root: str, cwd: str, number: int, base_ref: str, base: str, 
     return paths
 
 
-def _merge_pr(number: int, expected_label: str) -> tuple[str, str, str] | None:
+def _merge_pr(number: int, expected_label: str, *additional: str) -> tuple[str, str, str] | None:
     item = gh_json("pr", "view", str(number), "--json",
                    "number,state,labels,baseRefName,headRefName,headRefOid,isCrossRepository")
     labels = _pipeline_labels(item)
     if (labels is None or item.get("number") != number
             or item.get("state") not in ("OPEN", "CLOSED", "MERGED")):
         raise ValueError("cannot confirm PR state")
-    if item["state"] != "OPEN" or labels != [expected_label]:
+    if item["state"] != "OPEN" or sorted(labels) != sorted((expected_label, *additional)):
         return None
     base, branch, head = (item.get(k) for k in ("baseRefName", "headRefName", "headRefOid"))
     if (not all(isinstance(s, str) and s for s in (base, branch, head))
@@ -7705,19 +7933,21 @@ def _current_review(pair: _ConflictRefusal, approved_reviewers: Sequence[str]) -
     return review
 
 
-def _save_fix_inputs(number: int, history: list, request: dict | None, *, conflict: bool = False) -> bool:
+def _save_fix_inputs(number: int, history: list, request: dict | None, *,
+                     conflict: bool = False, root: str | None = None) -> bool:
     """Save the inputs selected for a fix before any step can consume or drop them.
 
     Return whether a conflict already binds them. ``conflict`` records that Git
     has just confirmed one. Otherwise the record remains an ordinary selection
     for the merge check to compare.
     """
-    _check_selection(WT_ROOT, number)
+    root = WT_ROOT if root is None else root
+    _check_selection(root, number)
     reviews = pipeline.pipeline_reviews(history, trusted_author=TRUSTED_REVIEW_AUTHOR)
-    owed = publication.owes_conflict_inputs(WT_ROOT, number, reviews) or conflict
+    owed = publication.owes_conflict_inputs(root, number, reviews) or conflict
     if pipeline.outstanding_review(history, trusted_author=TRUSTED_REVIEW_AUTHOR):
         earlier = history[:history.index(request)] if request else []
-        publication.record_conflict(WT_ROOT, number, reviews, request, confirmed=owed, notices=[
+        publication.record_conflict(root, number, reviews, request, confirmed=owed, notices=[
             entry["body"] for entry in pipeline.trusted_marker_comments(
                 earlier, pipeline.ESCALATION_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR)
         ])
@@ -7758,6 +7988,24 @@ def _confirm_conflict_inputs(marker: dict, *, phase: str, tick_log: TickLog | No
         or pipeline.review_reports.digest(request["body"]) != marker["review_sha256"]
     )):
         raise publication.Refused("The approved conflict request is missing, changed or ineligible.")
+
+
+def _request_pin(selected: dict | None) -> dict | None:
+    if not selected or selected["kind"] != "approved":
+        return None
+    comment = selected["comment"]
+    return {"source": pipeline.approved_input_identity(comment),
+            "body": pipeline.review_reports.digest(comment["body"])}
+
+
+def _retain_conflict_answer(root: str, number: int, history: list, selected: dict | None) -> None:
+    """Check the selected request before continuing a partial label edit."""
+    reviews = pipeline.pipeline_reviews(history, trusted_author=TRUSTED_REVIEW_AUTHOR)
+    request = selected["comment"] if selected and selected["kind"] == "approved" else None
+    if request or publication.owes_conflict_inputs(root, number, reviews):
+        if not reviews:
+            raise publication.Refused("The review that accompanied the merge conflict is missing.")
+        _save_fix_inputs(number, history, request, root=root)
 
 
 def _conflict_receipt(number: int) -> Path:
@@ -7881,19 +8129,209 @@ class _ReadyPair(NamedTuple):
     base: str
 
 
+def _confirm_target_tip(base_ref: str, base: str) -> None:
+    """GitHub's PR baseRefOid can retain an earlier commit after a clean advance."""
+    ref = f"refs/heads/{base_ref}"
+    # Git can also return refs whose names end in the requested pattern.
+    rows = _remote_git("ls-remote", "--refs", TARGET_REMOTE, ref).splitlines()
+    exact = [row for row in rows if row.endswith(f"\t{ref}")]
+    if exact != [f"{base}\t{ref}"]:
+        raise ValueError("cannot confirm the checked target tip")
+
+
+def _conflict_handoff_path(root: str, number: int) -> Path:
+    return Path(root, ".tick-state", "conflict-handoffs", f"pr-{number}.json")
+
+
+def _handoff_review(number: int, head: str, base_ref: str, review: str) -> dict:
+    return dict(repo=TRUSTED_HEAD_REPO, pr=number, head=head, base_ref=base_ref,
+                review_sha256=pipeline.review_reports.digest(review))
+
+
+def _conflict_handoff(
+    number: int, head: str, base_ref: str, review: str, events: list[dict], *, restoring: bool = False,
+) -> dict:
+    """Bind the next changes-requested label addition to this exact report.
+
+    Record the preceding event IDs before the edit so a lost response does
+    not lose the handoff. A removal and re-addition creates another event,
+    even when the operator applies the same label to the same head.
+    """
+    requests = [event["id"] for event in events
+                if event["label"]["name"] == pipeline.LABEL_CHANGES_REQUESTED]
+    if not all(isinstance(item, str) and item for item in requests) or (restoring and not requests):
+        raise ValueError("cannot identify the conflict pickup event")
+    return {**_handoff_review(number, head, base_ref, review),
+            "previous_requests": requests[:-1] if restoring else requests}
+
+
+_CONFLICT_LABELS = (pipeline.LABEL_READY_FOR_HUMAN, pipeline.LABEL_CHANGES_REQUESTED)
+
+
+def _conflict_edit(events: list[dict], source: str) -> dict:
+    """Identify the exact label history before a ready/request transition."""
+    prior = [[event["label"]["name"], event["id"]] for event in events
+             if event["label"]["name"] in _CONFLICT_LABELS]
+    if (not prior or not any(name == source for name, _ in prior)
+            or not all(isinstance(key, str) and key for _, key in prior)):
+        raise ValueError("cannot identify the conflict label edit")
+    return {"source": source, "prior": prior}
+
+
+def _record_conflict_handoff(
+    root: str, number: int, head: str, base_ref: str, review: str, events: list[dict], *, source: str,
+    request: dict | None = None,
+) -> None:
+    """Bind the label edit to a conflict or to the exact superseding request."""
+    handoff = _conflict_handoff(
+        number, head, base_ref, review, events, restoring=source == pipeline.LABEL_CHANGES_REQUESTED,
+    )
+    if source in _CONFLICT_LABELS:
+        handoff["edit"] = _conflict_edit(events, source)
+    if request is not None:
+        handoff["approved_request"] = request
+    publication.write(_conflict_handoff_path(root, number), handoff)
+
+
+def _confirm_conflict_request(
+    root: str, number: int, head: str, base_ref: str, review: str, labels: list[str],
+    *, request: dict | None = None,
+) -> list[dict]:
+    """A request-driven edit can finish, but cannot reverse as a clean conflict."""
+    state, current, events = _read_pr_pickup(number)
+    actor = pipeline.resolve_pickup_label_actor(
+        events, label=pipeline.LABEL_CHANGES_REQUESTED, operator_login=TRUSTED_REVIEW_AUTHOR,
+    )
+    if state != "OPEN" or set(current) != set(labels) or not actor.allowed:
+        raise ValueError("cannot confirm conflict pickup ownership")
+    expected = _conflict_handoff(number, head, base_ref, review, events, restoring=True)
+    path = _conflict_handoff_path(root, number)
+    original = saved = publication.read(path)
+    if isinstance(saved, dict) and "approved_request" in saved:
+        if request is None:
+            raise ValueError("cannot confirm the superseding request")
+        expected["approved_request"] = request
+    if pipeline.LABEL_READY_FOR_HUMAN in labels:
+        # A partial edit must have added exactly its destination since we
+        # recorded the source. Never infer the direction from label order.
+        timeline = [event for event in events if event["label"]["name"] in _CONFLICT_LABELS]
+        ready = pipeline.LABEL_READY_FOR_HUMAN
+        if not pipeline.resolve_pickup_label_actor(
+            events, label=ready, operator_login=TRUSTED_REVIEW_AUTHOR,
+        ).allowed:
+            raise ValueError("cannot confirm the ready label owner")
+        if not isinstance(timeline[-1]["id"], str) or not timeline[-1]["id"]:
+            raise ValueError("cannot identify the destination label event")
+        destination = timeline[-1]["label"]["name"]
+        source = pipeline.LABEL_CHANGES_REQUESTED if destination == ready else ready
+        expected["edit"] = _conflict_edit(timeline[:-1], source)
+    elif isinstance(saved, dict):
+        # A completed handoff needs only the request proof. Earlier controllers
+        # wrote that same proof without the additional partial-edit record.
+        saved = {k: v for k, v in saved.items() if k != "edit"}
+    canonical = pipeline.review_reports.canonical
+    if canonical(saved) != canonical(expected):
+        raise ValueError("cannot confirm the original conflict handoff")
+    if request is not None and "approved_request" not in original:
+        # A request can arrive after the destination landed. Preserve the
+        # original event IDs and direction before retrying the removal.
+        publication.write(path, {**original, "approved_request": request})
+    return events
+
+
+def _check_pending_request(root: str, number: int, head: str, base_ref: str,
+                           review: str, request: dict | None, *, answering: Sequence[str] = ()) -> None:
+    """Keep the request until a proven answer or a fixer receipt replaces it."""
+    saved = publication.read(_conflict_handoff_path(root, number), missing={})
+    if not isinstance(saved, dict):
+        raise ValueError("cannot read the previous conflict handoff")
+    if "approved_request" not in saved:
+        return
+    expected = _handoff_review(number, head, base_ref, review)
+    if (all(saved.get(key) == value for key, value in expected.items())
+            and (request is None or request != saved["approved_request"])):
+        if request and answering and publication.answers_setup(root, number, review, answering):
+            publication.write(_conflict_handoff_path(root, number), {**saved, "approved_request": request})
+            return
+        raise ValueError("The approved request selected at handoff is missing or changed.")
+
+
+def _live_fixer_input(
+    number: int, approved_reviewers: Sequence[str], tick_log: TickLog | None, *, phase: str,
+) -> tuple[list, dict]:
+    history = _read_comment_history(
+        number, phase=phase, stage="review" if phase == "harvest" else "fix", tick_log=tick_log,
+        include_reviews=True, approved_reviewers=approved_reviewers,
+    )
+    selected = history and pipeline.fixer_input_comment(
+        history, trusted_author=TRUSTED_REVIEW_AUTHOR, approved_reviewers=approved_reviewers,
+    )
+    if not selected:
+        raise ValueError("cannot confirm the current fixer input")
+    return history, selected
+
+
+def _restore_ready(
+    pair: _ConflictRefusal, selected: dict, approved_reviewers: Sequence[str], tick_log: TickLog | None,
+) -> None:
+    """A clean merge may undo only the controller's own conflict request."""
+    number = pair.number
+    history, current = _live_fixer_input(number, approved_reviewers, tick_log, phase="dispatch")
+    if current != selected:
+        raise ValueError("cannot confirm the same review is still the latest fixer input")
+    review = _current_review(pair._replace(history=history), approved_reviewers)
+    events = _confirm_conflict_request(WT_ROOT, number, pair.head, pair.base_ref, review, [pair.label])
+    if not pair.current():
+        raise ValueError("cannot confirm current merge inputs")
+    _record_conflict_handoff(WT_ROOT, number, pair.head, pair.base_ref, review, events, source=pair.label)
+    publication.clear_conflict(WT_ROOT, number)
+    relabel("pr", number, pair.label, pipeline.LABEL_READY_FOR_HUMAN)
+
+
+def _ensure_merge_head(cwd: str, number: int, head: str) -> None:
+    if not re.fullmatch("[a-f0-9]{40}", head):
+        raise ValueError("invalid PR head")
+    # A new controller checkout may have neither the PR branch nor the reviewed object.
+    if subprocess.run(["git", "-C", cwd, "cat-file", "-e", head + "^{commit}"], capture_output=True).returncode:
+        _fetch(cwd, f"pull/{number}/head")
+
+
 def _refresh_ready(
     number: int, tick_log: TickLog | None, approved_reviewers: Sequence[str],
 ) -> _ReadyPair | None:
     ready = pipeline.LABEL_READY_FOR_HUMAN
     identity = _merge_pr(number, ready)
-    if identity is None:
-        return
+    partial = identity is None
+    if partial:
+        if not _conflict_handoff_path(WT_ROOT, number).exists():
+            return
+        identity = _merge_pr(number, *_CONFLICT_LABELS)
+        if identity is None:
+            return
     base_ref, branch, head = identity
     cwd = os.getcwd()
     base = _fetch_base(cwd, base_ref)
-    # A new controller checkout may have neither the PR branch nor the reviewed object.
-    if subprocess.run(["git", "cat-file", "-e", head + "^{commit}"], capture_output=True).returncode:
-        _fetch(cwd, f"pull/{number}/head")
+    _ensure_merge_head(cwd, number, head)
+    if partial:
+        conflicts = _check_merge(WT_ROOT, cwd, number, base_ref, base, head, tick_log, phase="dispatch")
+        history, selected = _live_fixer_input(number, approved_reviewers, tick_log, phase="dispatch")
+        pair = _ConflictRefusal(number, ready, base_ref, base, branch, head, history)
+        review = _current_review(pair, approved_reviewers)
+        request = _request_pin(selected)
+        _confirm_conflict_request(WT_ROOT, number, head, base_ref, review, list(_CONFLICT_LABELS),
+                                  request=request)
+        _retain_conflict_answer(WT_ROOT, number, history, selected)
+        keep_request = (bool(conflicts) or selected["kind"] == "approved"
+                        or not pipeline.review_reports.ready_outcome(review))
+        _confirm_target_tip(base_ref, base)
+        if _merge_pr(number, *_CONFLICT_LABELS) != identity:
+            raise ValueError("conflict handoff inputs changed")
+        # Both destinations are already present. Remove only the obsolete one.
+        if not keep_request:
+            publication.clear_conflict(WT_ROOT, number)
+        gh("pr", "edit", str(number), "--remove-label",
+           ready if keep_request else pipeline.LABEL_CHANGES_REQUESTED)
+        return None if keep_request else _ReadyPair(head, base_ref, base)
     recovering = (entry_present(_conflict_receipt(number)) is not False
                   or publication.needs_conflict_history(WT_ROOT, number))
     if not recovering and (base == head or _cached_clean(*_clean_pair(WT_ROOT, number, base_ref, base, head))):
@@ -7928,7 +8366,10 @@ def _refresh_ready(
     conflicts = False
     try:
         outstanding = pipeline.outstanding_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR)
-        request = _approved_request(comments, approved_reviewers)
+        selected = pipeline.fixer_input_comment(
+            comments, trusted_author=TRUSTED_REVIEW_AUTHOR, approved_reviewers=approved_reviewers,
+        )
+        request = selected["comment"] if selected and selected["kind"] == "approved" else None
         selection = (outstanding, request)
         confirmed = _check_selection(WT_ROOT, number, ready=selection)
         if outstanding and not confirmed:
@@ -7950,9 +8391,9 @@ def _refresh_ready(
         # ones without proof.
         _save_fix_inputs(number, comments, request, conflict=True)
         review = _current_review(pair, approved_reviewers)
-        if not conflicts and request is None and not pipeline.review_reports.handoff(
-            review, allow_empty=True,
-        )["finding_refs"]:
+        # A minor observation belongs with any requested fix, but a ready
+        # verdict alone needs no label edit once the conflict has cleared.
+        if not conflicts and request is None and pipeline.review_reports.ready_outcome(review):
             publication.clear_conflict(WT_ROOT, number)
             return _ReadyPair(head, base_ref, base)
         _check_fixer_target(number, branch, base_ref, head)
@@ -7968,6 +8409,8 @@ def _refresh_ready(
     if (_fetch_base(cwd, base_ref) != base
             or _merge_pr(number, ready) != identity):
         raise ValueError("merge inputs changed")
+    _record_conflict_handoff(WT_ROOT, number, head, base_ref, review, events, source=ready,
+                             request=_request_pin(selected))
     relabel("pr", number, ready, pipeline.LABEL_CHANGES_REQUESTED)
 
 
@@ -8013,6 +8456,7 @@ def _harvest_one_reviewer(
     attempts: Attempts | None = None,
     *,
     max_iterations: int = pipeline.MAX_ITERATIONS,
+    approved_reviewers: Sequence[str] = (),
 ) -> None:
     """Process a completed reviewer harvest: read review, detect drift, post
     comment, flip label.
@@ -8034,7 +8478,7 @@ def _harvest_one_reviewer(
 
     wt_dir = os.path.join(wt_root, f"pr-{n}")
     # See _harvest_one_fixer: a published cap escalation owns the outcome.
-    if _resume_terminal_escalation(n, "pr", wt_dir, attempts, tick_log):
+    if _resume_terminal_escalation(n, "pr", wt_dir, attempts, tick_log, "review"):
         return
 
     # Read dispatch marker for provenance fields
@@ -8048,19 +8492,10 @@ def _harvest_one_reviewer(
     base_ref = marker.get("base_ref")
     pinned_head = marker.get("head_sha")
     mp_pre_label = marker.get("pre_label")
-    # Two-SHA model: base_tip_sha is the base-branch tip at dispatch time —
-    # the freshness anchor drift detection compares (did the base advance
-    # during the review?). base_sha is the merge-base the reviewer's diff was
-    # anchored to — the audit/idempotency truth for what was actually
-    # reviewed. Markers written before the split carry only base_sha, whose
-    # value was the tip and the diff anchor at once, so both roles fall back
-    # to it.
-    _base_tip = marker.get("base_tip_sha")
+    # Keep both the dispatch tip and diff base for audit and replay. Legacy
+    # markers used base_sha for both. Mergeability uses the fetched tip.
     _marker_base_sha = marker.get("base_sha")
-    pinned_base = (
-        _base_tip if isinstance(_base_tip, str)
-        else _marker_base_sha
-    )
+    pinned_base = _review_dispatch_tip(marker)
     if not isinstance(base_ref, str) or not isinstance(pinned_base, str):
         return
     diff_base_sha: str = (
@@ -8094,15 +8529,15 @@ def _harvest_one_reviewer(
     try:
         live_identity = gh_json("pr", "view", str(n),
                                 "--json", "baseRefName,headRefOid")
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         return
     if not isinstance(live_identity, dict):
         return
     _live_base_ref = live_identity.get("baseRefName")
     _live_head = live_identity.get("headRefOid")
-    if not isinstance(_live_base_ref, str) or not _live_base_ref:
+    if not isinstance(_live_base_ref, str) or not _valid_pr_base(_live_base_ref):
         return
-    if not isinstance(_live_head, str) or not _live_head:
+    if not isinstance(_live_head, str) or not re.fullmatch("[a-f0-9]{40}", _live_head):
         return
     current_base_ref: str = _live_base_ref
     current_head: str = _live_head
@@ -8127,7 +8562,7 @@ def _harvest_one_reviewer(
             return
         try:
             current_base = _fetch_base(wt_dir, base_ref)
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
             return
         if not current_base:
             return
@@ -8183,7 +8618,8 @@ def _harvest_one_reviewer(
 
     harvest_label = str(harvest_result.get("label", ""))
     paths: list[str] = []
-    if harvest_label == pipeline.LABEL_READY_FOR_HUMAN:
+    conflicted_approval = capped = False
+    if harvest_label in _REVIEW_DESTINATIONS:
         try:
             paths = _check_merge(wt_root, wt_dir, n, base_ref, current_base, current_head,
                                  tick_log, phase="harvest")
@@ -8192,8 +8628,9 @@ def _harvest_one_reviewer(
                 tick_log.log(pr=n, phase="harvest", stage="review", action="merge_check_retry",
                              reason=f"Cannot confirm review mergeability: {exc}")
             return
-        if paths:
+        if paths and harvest_label == pipeline.LABEL_READY_FOR_HUMAN:
             capped = pipeline.at_max_iterations(harvest_result["rounds_after"], max_iterations)
+            conflicted_approval = True
             harvest_label = pipeline.LABEL_MAX_ITERATIONS if capped else pipeline.LABEL_CHANGES_REQUESTED
             harvest_result.update(label=harvest_label, sentinel=pipeline.SENTINEL_BLOCKERS,
                                   action="max_iterations" if capped else "request_changes")
@@ -8285,8 +8722,91 @@ def _harvest_one_reviewer(
             comment_body=escalation_body,
             attempts=attempts,
             tick_log=tick_log,
+            review_history=comments,
         )
         return
+
+    def publication_labels(*, editing: bool = False, confirming_restore: bool = False) -> list[str] | None:
+        """Check the decision's inputs and review custody together before each write."""
+        nonlocal harvest_label
+        try:
+            review = harvest_result["comment_body"]
+            check_discussion = confirming_restore or (editing and (
+                harvest_label == pipeline.LABEL_READY_FOR_HUMAN or conflicted_approval
+            ))
+            if check_discussion:
+                # Another reviewer can speak after a successful post or a lost reply.
+                history, selected = _live_fixer_input(n, approved_reviewers, tick_log, phase="harvest")
+                # Older posts can predate the legacy note. Compare with GitHub
+                # line endings normalized, but pin the exact authenticated post.
+                expected = review.replace("\r\n", "\n")
+                accepted = {expected}
+                if "report_protocol_version" not in marker:
+                    accepted.add(expected.removesuffix("\n\n" + pipeline.review_reports.LEGACY_NOTE))
+                review = pipeline.latest_pipeline_review(history, trusted_author=TRUSTED_REVIEW_AUTHOR)
+                token, _ = pipeline.latest_fixer_context(history, trusted_author=TRUSTED_REVIEW_AUTHOR)
+                if (review.replace("\r\n", "\n") not in accepted
+                        or not pipeline.reviewed_head(review, current_head, base_ref, token)):
+                    return None
+            request = _request_pin(selected) if check_discussion else None
+            if confirming_restore and request is not None:
+                # The attempted approval is no longer the current decision.
+                return None
+            # A limit notice can land before any label changes. Bind its
+            # selected request on the same terms as an uncapped edit.
+            recording = editing and check_discussion and (request is not None or (conflicted_approval and not capped))
+            if recording:
+                state, labels, events = _read_pr_pickup(n)
+            if current_base:
+                _confirm_target_tip(base_ref, current_base)
+            live = _review_snapshot(n)
+            if live.head != current_head or live.base_ref != current_base_ref:
+                return None
+            if check_discussion and pipeline.LABEL_CHANGES_REQUESTED not in live.labels:
+                _check_pending_request(wt_root, n, current_head, base_ref, review, request)
+            if ((harvest_label == pipeline.LABEL_READY_FOR_HUMAN or check_discussion)
+                    and pipeline.LABEL_CHANGES_REQUESTED in live.labels):
+                # The dispatch record proves an attempted edit. Only the authenticated
+                # review, current input and operator event can authorize finishing or
+                # reversing it. A new conflict does not replace a withdrawn request.
+                if not check_discussion or not _check_review_custody(
+                    live, wt_root, n, marker, pre_label, destination=harvest_label,
+                ):
+                    return None
+                events = _confirm_conflict_request(wt_root, n, current_head, base_ref, review, live.labels,
+                                                   request=request)
+                _confirm_target_tip(base_ref, current_base)
+                if _review_snapshot(n) != live:
+                    return None
+                if (editing and harvest_label == pipeline.LABEL_READY_FOR_HUMAN
+                        and selected["kind"] == "review" and harvest_label not in live.labels):
+                    # The replacement can remove reviewing before it removes
+                    # the request. Ready refresh then owns the remaining pair.
+                    _record_conflict_handoff(wt_root, n, current_head, base_ref, review, events,
+                                             source=pipeline.LABEL_CHANGES_REQUESTED)
+            if request is not None and not capped:
+                harvest_label = pipeline.LABEL_CHANGES_REQUESTED
+                harvest_result.update(label=harvest_label, action="request_changes",
+                                      sentinel=pipeline.SENTINEL_BLOCKERS)
+            if not _check_review_custody(live, wt_root, n, marker, pre_label,
+                                         destination=harvest_label, editing=editing):
+                return None
+            if recording:
+                if state != "OPEN" or set(labels) != set(live.labels):
+                    return None
+                if harvest_label not in labels and pipeline.LABEL_CHANGES_REQUESTED not in labels:
+                    ready = pipeline.LABEL_READY_FOR_HUMAN
+                    _record_conflict_handoff(wt_root, n, current_head, base_ref, review, events,
+                                             source=ready if ready in labels else pipeline.LABEL_REVIEWING,
+                                             request=request)
+                if request is not None:
+                    _retain_conflict_answer(wt_root, n, history, selected)
+            return live.labels
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            if tick_log:
+                tick_log.log(pr=n, phase="harvest", stage="review", action="merge_check_retry",
+                             reason=f"Cannot confirm review publication inputs: {exc}")
+            return None
 
     skip_cleanup = False
 
@@ -8294,6 +8814,8 @@ def _harvest_one_reviewer(
     # landed verdict can still be missing its budget notice after a crash.
     try:
         if post_comment:
+            if publication_labels() is None:
+                return
             _post_review_comment(n, str(harvest_result["comment_body"]))
         # A new review replaces what an earlier conflict owed, even if that
         # record is damaged, but only once GitHub has the review. A fixer can
@@ -8306,6 +8828,9 @@ def _harvest_one_reviewer(
                 else pipeline.latest_pipeline_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR),
             ], confirmed=True)
         if harvest_label == pipeline.LABEL_MAX_ITERATIONS:
+            # The notice announces this edit, so it needs the same authority.
+            if publication_labels(editing=True) is None:
+                return
             _publish_iteration_limit(
                 n, comments, stage="review", source=dispatch_id,
                 rounds=harvest_result["rounds_after"], limit=harvest_result["max_iterations"],
@@ -8314,19 +8839,35 @@ def _harvest_one_reviewer(
         skip_cleanup = True
 
     # Flip the label only when comment posted (or not needed) and edit succeeds.
+    failed_restore = False
     if not skip_cleanup:
+        labels = publication_labels(editing=True)
+        if labels is None:
+            return
+        if harvest_label == pipeline.LABEL_READY_FOR_HUMAN:
+            try:
+                publication.clear_conflict(wt_root, n)
+            except OSError:
+                return
         if not _converge_pipeline_labels(
             "pr", n, harvest_label,
             tick_log=tick_log, phase="harvest", stage=_REVIEWER_CONFIG.stage,
+            review_labels=labels,
             rounds=harvest_result.get("rounds_after"),
             max_iterations=harvest_result.get("max_iterations"),
         ):
             skip_cleanup = True
+            failed_restore = (harvest_label == pipeline.LABEL_READY_FOR_HUMAN
+                              and pipeline.LABEL_CHANGES_REQUESTED in labels)
         else:
             if attempts is not None:
                 attempts.clear(n)
 
     if skip_cleanup:
+        # A partial edit still needs proof of the original request, current
+        # discussion and operator events before it can consume an attempt.
+        if publication_labels(confirming_restore=failed_restore) is None:
+            return
         _bound_failed_harvest(
             n, "pr", _REVIEWER_CONFIG.in_flight_label, wt_dir, attempts,
             tick_log, _REVIEWER_CONFIG.stage,
@@ -8355,6 +8896,7 @@ def _harvest_one_reviewer(
     ):
         return
     cleanup_scratch(wt_dir)
+    _clear_review_edit(wt_root, n)
 
 
 def _fallback_implementation_pr_metadata(issue_number: int) -> tuple[str, str]:
@@ -9424,7 +9966,7 @@ def _harvest_one_implementer(
 
     wt_dir = os.path.join(wt_root, f"issue-{n}")
     # See _harvest_one_fixer: a published cap escalation owns the outcome.
-    if _resume_terminal_escalation(n, "issue", wt_dir, attempts, tick_log):
+    if _resume_terminal_escalation(n, "issue", wt_dir, attempts, tick_log, "implement"):
         return
 
     result_path = os.path.join(wt_dir, "result.json")
@@ -10544,7 +11086,7 @@ def _harvest_one_fixer(
     # A saved escalation owns the outcome even before the first post. Its
     # comment says the terminal label supersedes whatever the run concluded, so
     # recomputing a decision here could only land a contradicting label.
-    if _resume_terminal_escalation(n, "pr", wt_dir, attempts, tick_log):
+    if _resume_terminal_escalation(n, "pr", wt_dir, attempts, tick_log, "fix"):
         return
 
     result_path = os.path.join(wt_dir, "result.json")
@@ -11373,7 +11915,9 @@ def _existing_marker_blocks_dispatch(
       the report is unavailable or the pickup label never changed.
     - Otherwise, no marker → dispatch proceeds.
     - Unparseable marker → fail closed, retain custody (block).
-    - Provably dead marker (``stale``/``complete`` with identity not
+    - A completed reviewer belongs to harvest until it settles or discards
+      the result, even if the PR still carries the original pickup label.
+    - Other provably dead markers (``stale``/``complete`` with identity not
       ``mismatched``) → clear the dead scratch and proceed. This is the
       normal re-dispatch path for stale-reverted items, whose marker
       survives the revert.
@@ -11544,6 +12088,8 @@ def _existing_marker_blocks_dispatch(
     if marker["stage"] == "fix" and classify_state in ("stale", "complete"):
         # Valid fixer markers always require a versioned report. Only
         # harvest can settle a missing report or an interrupted push.
+        return True
+    if marker["stage"] == "review" and classify_state == "complete":
         return True
     if classify_state in ("stale", "complete") and identity != "mismatched":
         # Archive evidence before cleanup so redispatch doesn't
@@ -12429,7 +12975,7 @@ def _dispatch_one_reviewer(
         )
     except subprocess.CalledProcessError:
         base_ref = ""
-    if not base_ref:
+    if not _valid_pr_base(base_ref):
         if tick_log:
             tick_log.log(
                 pr=pr_number, phase="dispatch", stage="review",
@@ -12543,10 +13089,8 @@ def _dispatch_one_reviewer(
         )
         return
 
-    # Compute the merge-base so the reviewer diffs only the PR's actual changes.
-    # Using <remote>/{base_ref} tip would include commits that landed on main after
-    # this PR's branch was cut, producing findings about code this PR never touched.
-    # base_tip_sha (current main tip) is kept separately for drift detection.
+    # Compute the diff anchor from the pinned tip. A shorthand remote ref
+    # can move between fetches or resolve to a local tag of the same name.
     try:
         base_sha = git("-C", checkout_root, "merge-base", base_tip_sha, head_sha)
     except subprocess.CalledProcessError:
@@ -12654,7 +13198,7 @@ def _dispatch_one_reviewer(
         "deadline": deadline,
         "base_ref": base_ref,
         "base_sha": base_sha,        # merge-base: what Codex diffs against
-        "base_tip_sha": base_tip_sha,  # main tip at dispatch: used for drift detection
+        "base_tip_sha": base_tip_sha,  # target tip for audit and replay
         "report_protocol_version": pipeline.review_reports.VERSION,
         **({"fix_round": fix_round} if fix_round else {}),
         "head_sha": head_sha,
@@ -14051,9 +14595,37 @@ def _record_approved_input(number: int, comment: dict) -> bool:
     return True
 
 
+def _confirm_fix_limit(
+    number: int, selected: dict, pre_label: str, authority: _ConflictRefusal | _ReviewSnapshot | None,
+    approved_reviewers: Sequence[str], tick_log: TickLog | None,
+) -> list:
+    """Revalidate the pending request and its owner before each limit write."""
+    history, current = _live_fixer_input(number, approved_reviewers, tick_log, phase="dispatch")
+    if current != selected:
+        raise ValueError("the pending fixer input changed")
+    if pre_label == pipeline.LABEL_NEEDS_HUMAN:
+        consumed = _consumed_approved_inputs(number)
+        if (not isinstance(authority, _ReviewSnapshot) or not authority.open_here
+                or selected["kind"] != "approved" or consumed is None
+                or _approved_input_key(selected["comment"]) in consumed
+                or _hold_release_refusal(number) or _review_snapshot(number) != authority):
+            raise ValueError("cannot confirm the answered hold")
+    else:
+        if (not isinstance(authority, _ConflictRefusal)
+                or authority.number != number or authority.label != pre_label):
+            raise ValueError("missing fixer admission inputs")
+        if (selected["kind"] == "review"
+                and pipeline.review_reports.ready_outcome(selected["comment"]["body"])):
+            _current_review(authority._replace(history=history), approved_reviewers)
+        if not _pr_pickup(number, stage="fix", pre_label=pre_label).admitted or not authority.current():
+            raise ValueError("fixer ownership or merge inputs changed")
+    return history
+
+
 def _fix_within_budget(
     number: int, comments: list, selected: dict, *, pre_label: str,
     max_iterations: int, tick_log: TickLog | None,
+    authority: _ConflictRefusal | _ReviewSnapshot | None = None, approved_reviewers: Sequence[str] = (),
 ) -> bool:
     """Bound all fixer spend at both hold release and direct dispatch.
 
@@ -14077,14 +14649,16 @@ def _fix_within_budget(
         )
         if not pipeline.at_max_iterations(rounds, max_iterations):
             return True
+        history = _confirm_fix_limit(number, selected, pre_label, authority, approved_reviewers, tick_log)
         try:
             _publish_iteration_limit(
-                number, comments, stage="fix", source=selected["comment"]["id"],
+                number, history, stage="fix", source=selected["comment"]["id"],
                 rounds=rounds, limit=max_iterations,
             )
         except (OSError, subprocess.CalledProcessError):
             if not _allow_unpublished_escalation(number, "fix", tick_log):
                 return False
+        _confirm_fix_limit(number, selected, pre_label, authority, approved_reviewers, tick_log)
         relabel("pr", number, pre_label, pipeline.LABEL_MAX_ITERATIONS)
         _dispatch_attempts("fix").clear(number)
         _notify_terminal_label(
@@ -14197,16 +14771,13 @@ def _resume_answered_holds(
                for ref in authoritative_in_flight):
             continue
         try:
-            payload = gh_json("pr", "view", str(number), "--json", "number,state,labels")
-        except (subprocess.CalledProcessError, ValueError):
-            payload = None
-        labels = _pipeline_labels(payload)
-        if (labels is None or not isinstance(payload, dict)
-                or payload.get("number") != number or payload.get("state") != "OPEN"):
+            held = _review_snapshot(number)
+        except (OSError, subprocess.CalledProcessError, ValueError):
             if only is None:
                 log(number, "hold_retained", "held PR labels unreadable — retried next tick")
             continue
-        if pipeline.LABEL_NEEDS_HUMAN not in labels:
+        labels = held.labels
+        if not held.open_here or pipeline.LABEL_NEEDS_HUMAN not in labels:
             continue
         others = set(labels) - {pipeline.LABEL_NEEDS_HUMAN, pipeline.LABEL_CHANGES_REQUESTED}
         if others:
@@ -14246,9 +14817,23 @@ def _resume_answered_holds(
         if refusal:
             log(number, "hold_retained", f"hold retained: {refusal}")
             continue
+        # A lost hold reply must not change which question an approved
+        # comment answers. Bind that answer before a limit notice or relabel.
+        try:
+            earlier = comments[:comments.index(selected["comment"])]
+            _check_pending_request(
+                WT_ROOT, number, held.head, held.base_ref,
+                pipeline.latest_pipeline_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR),
+                _request_pin(selected), answering=[entry["body"] for entry in pipeline.trusted_marker_comments(
+                    earlier, pipeline.ESCALATION_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR,
+                )],
+            )
+        except (OSError, ValueError) as exc:
+            log(number, "hold_retained", f"Cannot confirm the answer to the setup notice: {exc}")
+            continue
         if not _fix_within_budget(
             number, comments, selected, pre_label=pipeline.LABEL_NEEDS_HUMAN,
-            max_iterations=max_iterations, tick_log=tick_log,
+            max_iterations=max_iterations, tick_log=tick_log, authority=held, approved_reviewers=approved_reviewers,
         ):
             continue
         # The label edit consumes this answer. Save it first, because the
@@ -14658,7 +15243,7 @@ def _dispatch_one_fixer(
         )
     except subprocess.CalledProcessError:
         base_ref = ""
-    if not base_ref:
+    if not _valid_pr_base(base_ref):
         if tick_log:
             tick_log.log(
                 pr=pr_number, phase="dispatch", stage="fix",
@@ -14743,12 +15328,20 @@ def _dispatch_one_fixer(
             tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
                          reason=f"Cannot verify the fixer setup notice: {exc}")
         return
+    ready_review = bool(selected and selected["kind"] == "review"
+                        and pipeline.review_reports.ready_outcome(review_body))
+
     # An earlier conflict governs recovery even if the new target merges
     # cleanly. Each refusal below can consume the selected request, so check
     # and save both inputs before the first one. Git has not compared this
     # target yet, so an ordinary fix saves its selection too.
     request = selected["comment"] if selected and selected["kind"] == "approved" else None
     try:
+        # Approval can hand off a request even on a clean target. Check the
+        # handoff before a new selection, a budget notice or a paid launch.
+        if request is not None:
+            review = pipeline.latest_pipeline_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR)
+            _check_pending_request(WT_ROOT, pr_number, head_sha, base_ref, review, _request_pin(selected))
         owed = _save_fix_inputs(pr_number, comments, request)
     except ValueError as exc:
         _escalate_dispatch_setup_failure(
@@ -14806,9 +15399,32 @@ def _dispatch_one_fixer(
         )
         return
 
+    # A ready report has no actionable review findings. Check whether the
+    # conflict still exists before applying any paid-fixer gates or holds.
+    if ready_review:
+        try:
+            # A request selected during the handoff can disappear between
+            # review harvest and pickup. A fresh conflict cannot replace it.
+            _check_pending_request(WT_ROOT, pr_number, head_sha, base_ref, review_body, None)
+            _ensure_merge_head(checkout_root, pr_number, head_sha)
+            if not _merge_paths(checkout_root, base_sha, head_sha):
+                _restore_ready(pair, selected, approved_reviewers, tick_log)
+                return
+        except publication.Refused as exc:
+            _escalate_dispatch_setup_failure(
+                entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+                stage="fix", reason=str(exc), engine=impl_engine, tick_log=tick_log, conflict=pair,
+            )
+            return
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            if tick_log:
+                tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
+                             reason=f"Cannot confirm conflict handoff: {exc}")
+            return
+
     if not _fix_within_budget(
         pr_number, comments, selected, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
-        max_iterations=max_iterations, tick_log=tick_log,
+        max_iterations=max_iterations, tick_log=tick_log, authority=pair, approved_reviewers=approved_reviewers,
     ):
         return
 
@@ -14843,6 +15459,10 @@ def _dispatch_one_fixer(
                 raise ValueError(f"Cannot save the merge conflict inputs: {exc}") from exc
         git("-C", checkout_root, "worktree", "add", "--detach", wt_dir, base_sha)
         staged, conflict = _stage_fixer(wt_dir, base_ref, base_sha, head_sha)
+        # A saved review can still be owed after a clean squash. Only
+        # unresolved paths can justify a fixer for an approved review.
+        if ready_review and not conflict:
+            raise ValueError("clean squash disagrees with the conflict check")
     except publication.Refused as exc:
         _escalate_dispatch_setup_failure(
             entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
@@ -15128,6 +15748,7 @@ def _dispatch_one_fixer(
     try:
         publication.pin(WT_ROOT, lease_marker)
         publication.clear_conflict(WT_ROOT, pr_number)  # The receipt now carries the inputs.
+        _conflict_handoff_path(WT_ROOT, pr_number).unlink(missing_ok=True)
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
             json.dumps(lease_marker),
@@ -17948,13 +18569,7 @@ def _cadence_item(entity: str, number: int, checked: Mapping[int, _ReadyPair] | 
         if (type(item.get("number")) is not int or item["number"] != number or pair is None
                 or item.get("headRefOid") != pair.head or item.get("baseRefName") != pair.base_ref):
             raise ValueError("ready PR has no matching merge check this tick")
-        # GitHub's PR baseRefOid can retain an earlier commit after a clean advance.
-        ref = f"refs/heads/{pair.base_ref}"
-        # Git can also return refs whose names end in the requested pattern.
-        rows = _remote_git("ls-remote", "--refs", TARGET_REMOTE, ref).splitlines()
-        exact = [row for row in rows if row.endswith(f"\t{ref}")]
-        if exact != [f"{pair.base}\t{ref}"]:
-            raise ValueError("cannot confirm the checked target tip")
+        _confirm_target_tip(pair.base_ref, pair.base)
     return item
 
 
@@ -18455,7 +19070,7 @@ def _run_tick_body(
     # Phase 1: HARVEST — reap finished engines.
     reviewers_ok = harvest_reviewers(
         tick_log, stage_targets["reviewer"],
-        max_iterations=tuning.max_iterations,
+        max_iterations=tuning.max_iterations, approved_reviewers=tuning.approved_reviewers,
     )
     implementers_ok = harvest_implementers(
         tick_log, stage_targets["implementer"],

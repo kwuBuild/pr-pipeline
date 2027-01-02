@@ -21,7 +21,7 @@ import tick
     (False, 2),
 ])
 def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
-    tmp_path: Path, lose_receipt: bool, max_iterations: int | None, published_fix,
+    tmp_path: Path, lose_receipt: bool, max_iterations: int | None, published_fix, clean_review_merge,
 ) -> None:
     wt_root = tmp_path / "worktrees"
     wt_dir = wt_root / "pr-42"
@@ -33,7 +33,9 @@ def test_unchanged_head_cycle_caps_and_replayed_harvest_counts_once(
     def read(*args: str) -> object:
         if args[:2] == ("api", "graphql"):
             return comment_pages(comments)
-        return {"headRefOid": "a" * 40, "baseRefName": "main", "body": ""}
+        return {"headRefOid": "a" * 40, "baseRefName": "main", "body": "",
+                "number": 42, "state": "OPEN", "isCrossRepository": False,
+                "labels": [{"name": "ai:reviewing"}]}
 
     def post(*args: str) -> subprocess.CompletedProcess[str]:
         assert args[:3] == ("pr", "comment", "42")

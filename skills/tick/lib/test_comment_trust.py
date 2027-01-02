@@ -271,6 +271,7 @@ def test_cli_reviewer_harvest_authenticates_replay_and_preserves_unknown_history
     comment_cli, history_state,
 ):
     root, state, env = comment_cli
+    reflect_review_posts(env)
     data = json.loads(state.read_text())
     head = data["head"]
     review_body = pipeline.render_review_comment(
@@ -1076,6 +1077,7 @@ def test_cli_rereview_preserves_approved_source_and_single_finding(comment_cli, 
 
 def test_approved_budget_counts_silent_receipts_and_retains_failed_relabel(tmp_path, monkeypatch):
     monkeypatch.setattr(tick, "gh", lambda *args: None)
+    monkeypatch.setattr(tick, "_confirm_fix_limit", lambda *args: [])
     monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
     source = {**comment("Continue", "alice"), "id": "new-input"}
     selected = {"kind": "approved", "comment": source}
@@ -1126,9 +1128,7 @@ def test_cli_harvest_replay_preserves_approved_source_identity(tmp_path):
 def test_cli_reviewer_harvest_counts_local_approved_reservations(comment_cli, silent_count, mode):
     root, state, env = comment_cli
     approve(env, ["alice"])
-    peer = Path(env["PATH"].split(":")[0]) / "gh"
-    post_line = 's.setdefault("posted", []).append(pathlib.Path(args[args.index("--body-file") + 1]).read_text())'
-    peer.write_text(peer.read_text().replace(post_line, post_line + '\n    s["history"].append({"id": "posted-" + str(len(s["posted"])), "body": s["posted"][-1], "author": {"login": "operator"}})'))
+    reflect_review_posts(env)
     cfg = Path(env["PR_PIPELINE_CONFIG"])
     cfg.write_text(cfg.read_text().replace("[defaults]\n", "[defaults]\nmax_iterations=3\n"))
     data = json.loads(state.read_text())
@@ -1252,6 +1252,7 @@ def test_cli_approved_input_can_use_last_available_round(comment_cli, source, pr
 @pytest.mark.parametrize("published", [False, True])
 def test_marked_approved_candidate_retries_only_unpublished_reservation(tmp_path, monkeypatch, published):
     monkeypatch.setattr(tick, "gh", lambda *args: None)
+    monkeypatch.setattr(tick, "_confirm_fix_limit", lambda *args: [])
     monkeypatch.setattr(tick, "WT_ROOT", str(tmp_path))
     source = {**comment(pipeline.REVIEW_MARKER + "\nContinue"), "id": "current-input"}
     history = [source]
@@ -1297,6 +1298,12 @@ def test_cli_review_harvest_replay_includes_local_reservations(tmp_path):
 
 
 # --- Helpers ---
+
+
+def reflect_review_posts(env):
+    peer = Path(env["PATH"].split(":")[0]) / "gh"
+    post_line = 's.setdefault("posted", []).append(pathlib.Path(args[args.index("--body-file") + 1]).read_text())'
+    peer.write_text(peer.read_text().replace(post_line, post_line + '\n    s["history"].append({"id": "posted-" + str(len(s["posted"])), "body": s["posted"][-1], "author": {"login": "operator"}})'))
 
 
 def comment(body, login="test-owner"):
