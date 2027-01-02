@@ -52,8 +52,9 @@ for what the shims replace.
    identity verification returns `"matched"`.
 5. **can_dispatch_now fails CLOSED** — one corrupt marker blocks the entire
    dispatch phase.
-6. **Scratch deletion gated on label edit** — the dispatch marker survives a
-   failed remote label transition.
+6. **Scratch deletion gated on label edit** — keep the dispatch marker through
+   an uncertain label response. [Rejected pickup](#unconfirmed-pickup) permits
+   local rollback only after the tick verifies ownership and group exit.
 7. **Admission counts this machine's engines** — the spend ceiling counts local
    dispatch markers only. A shared `ai:` in-flight label never occupies a slot,
    so a manual pickup or another host's dispatch cannot starve this one.
@@ -269,6 +270,118 @@ Debugging notes:
   escalates. Keep threshold plus startup grace under the deadline too, or the
   pre-first-output fallback can never fire.
 
+## Unconfirmed pickup
+
+If a worker started but the label edit failed or the tick stopped during the
+request, check the dispatching checkout before requeueing. From its root, run
+
+```bash
+grep -hE '"action": "pickup_(confirmed|pending|timeout|rejected|exhausted)"' .claude/worktrees/.tick-log/*.jsonl
+```
+
+Under `.claude/worktrees/`, compare `pr-N/dispatch.json` or
+`issue-N/dispatch.json` with the dispatch ID in the log. The matching
+`.tick-state/pickup-pr-N.json` or `.tick-state/pickup-issue-N.json` protects
+the item across restarts. Keep both files and the worktree together.
+
+A `reserved` entry contains a dispatch ID, a digest of the launch contract
+(`lease`) and the attempt number this start will cost (`charge`). The
+controller creates it before spawning a worker and replaces it before asking
+GitHub for a label. An unreadable attempt counter prevents the launch.
+
+If the tick cannot record a started worker, it stops the group, adds
+`stopped: true` and counts the attempt before it archives the worktree and
+releases the entry. `launch_rolled_back` reports a finished rollback. If the
+count cannot be saved, `pickup_pending` gives the reason and the entry and
+worktree stay in place. Repair access to the counter and rerun the same
+target. The tick counts that start once and finishes the rollback when the
+original label and work are unchanged.
+
+If a stop fails, the controller keeps the original process identity and
+deadline. It retries the PID write only if the original reservation and
+launching lease still match. If it cannot read the marker, it leaves the
+file in place. Restore access and rerun the same target to resume deadline
+supervision for a verified worker.
+
+If both PID writes failed, `dispatch.json` can still show `launching`.
+The tick accepts a saved stop only for the matching dispatch ID and
+launch contract. After the last attempt it retains the files for the
+operator and frees the slot once the stop and charge are both proven.
+The lease alone cannot prove that the worker stopped.
+
+An entry without `stopped` or a matching count means the tick was interrupted.
+The entry alone identifies no process and cannot claim a busy label. If
+`dispatch.json` matches its dispatch and contract, and the recorded process is
+still the same one, the tick stops the group at its deadline, even under a
+hold. It keeps the hold, both files and the attempt count. Check the
+original process group, dispatch ID and archive with the operator. Keep the
+reservation until the group has exited and the owner has accounted for any
+retained work. An unrelated busy label still belongs to its current owner.
+
+- `pickup_confirmed` means the controller recorded the editor start
+  (`edit_started: true`, or an older `edit_exit`) and GitHub
+  shows the expected operator's in-flight label on the same work. Normal
+  harvest resumes. Pickup ignores labels outside the workflow vocabulary,
+  such as `ai:blocked`. [Harvest and publication](../../docs/reference/pr-pipeline-internals.md#8-label-vocabulary-and-setup)
+  have separate label checks.
+- `pickup_pending` gives the reason the tick cannot confirm or roll back.
+  Restore read access and retry the same target. Check for a changed head,
+  issue body, owner, stage or hold. The tick compares issue text using the
+  same line endings as the launch read. Resolve conflicting ownership
+  with the operator before touching anything.
+  - `cannot confirm the live review wrapper's start time` means the
+    controller could read neither the OS start time nor a matching
+    wrapper marker. It kept the reservation without requesting a label
+    change. Restore read access and retry the same target so the tick can
+    supervise the matching worker's deadline. Verify the original launch
+    with the operator before releasing the reservation.
+  - `label edit outcome unknown` means the original label is still present
+    and the tick cannot prove that the request failed before transmission.
+    The editor can outlive the tick. GitHub can also finish the request
+    after the editor exits with an error. Repeated reads and an older
+    record's `edit_exit` cannot prove rejection. Keep the files in place
+    and rerun the same target to detect a late success. If the original
+    label persists, ask the operator to verify the outstanding edit and
+    worker before any manual recovery. Never add rejection evidence by hand.
+  - `in-flight label cannot belong to this dispatch` means the controller
+    has no proof the edit started, or rollback already began (a positive
+    `attempt`). If the start record is missing, the controller can prove
+    neither transmission nor rejection. Check for a competing pickup under
+    the same login. Leave its label in place and keep the local files for
+    the operator.
+  - If the edit could have run but the in-flight label history is unavailable, the
+    full queue and `--only` keep polling even after the worker finishes.
+    Restore access to the label history. The tick can then confirm the
+    request and harvest the saved result. A human hold or closed item
+    still permits a quiet stop after the worker exits.
+- `pickup_timeout` means the tick stopped an overdue group while pickup
+  remained unresolved. It verified the local dispatch, leader start time
+  and group before signalling. The labels, evidence and attempt count stay
+  in place. A failed closing-PR lookup for `#N` still allows this local check
+  for issue `N` only. If a harvest label query fails to start or exits with
+  an error, the tick still checks local deadlines in scope. It skips new
+  launches and reports a failed tick with `stop=false`.
+- `pickup_rejected` means the tick recorded that the OS could not execute
+  `gh` for the label edit (`edit_not_started: true`), verified
+  the operator's original label on the same work, confirmed that the whole
+  process group exited and archived the worktree under
+  `.harvest-evidence/`. The next dispatch can retry. If the tick stopped
+  after moving the worktree, keep the archive and pickup file in place.
+  Rerun the same target. The tick can finish retirement from a matching
+  prepared archive with the original `scratch/dispatch.json`, a matching
+  counter, unchanged ownership and a dead group. It charges no second
+  attempt for that dispatch.
+- `pickup_exhausted` stops automatic launches at the existing dispatch
+  attempt limit. The last stopped dispatch stays in place. A verified
+  exhaustion permits the full queue and `--only` to count quiet heartbeats.
+  Unfinished positional targets keep waiting. Fix the label
+  edit failure first. Stop the loop, confirm the recorded PID and process
+  group are gone, and check the live item and other hosts for a new owner.
+  For an authorized fresh attempt, move the retained worktree, pickup file
+  and counter (`N-attempts` for PRs, `issue-N-attempts` for issues) to a
+  recovery directory outside the worktree root. Preserve the publication
+  records. Rerun the same target and verify a single new dispatch.
+
 ## Retained scratch recovery
 
 `retained_scratch` identifies a worktree directory with no live engine.
@@ -294,8 +407,8 @@ or the push outcome is uncertain.
 Corrupt or unclassifiable markers retain custody because process identity is
 unknown. On a pickup item, dispatch normally moves the item to
 `ai:needs-human-decision` and keeps the scratch. Unresolved fixer evidence,
-a pending fixer decision or an unreadable PR intent blocks this second
-escalation. Inspect the marker and process state. Resolve custody before
+a pending pickup, a pending fixer decision or an unreadable PR intent
+blocks this second escalation. Inspect the marker and process state. Resolve custody before
 relabeling for redispatch.
 
 A dispatch file with invalid UTF-8, an integer beyond the JSON reader's
@@ -401,7 +514,10 @@ all evidence and the pending choice survive. An overdue engine whose identity is
 *unprovable* is still left alone under the escalate-and-leave contract,
 because its PID may have been reused.
 
-Proven group death is the only release. For resultless scratch, the tick emits a
+An [unconfirmed pickup](#unconfirmed-pickup) keeps its labels and scratch even
+after group death. The tick logs a successful deadline stop in this case
+as `pickup_timeout`. For ordinary held work, release requires proven group
+death. For resultless scratch, the tick emits a
 pure `--remove-label` for the pipeline's own in-flight label
 (`in_flight_label_released`) before it archives and removes the scratch. For a
 completed result, it first prepares evidence and publishes the validated engine
@@ -755,7 +871,7 @@ Use these tick-log entries to find which branch a PR took:
 | `fixer_input` | The fixer selected an input; admission and launch can still fail. `details.kind` is `review` or `approved`, and `details.author` names the comment author. | None. |
 | `escalate`, reason `no trusted pipeline review comment or approved reviewer comment found — nothing to fix` | No operator review exists, and no approved comment is newer than the last pipeline comment. | Post a PR conversation comment or submit a change-request/comment review from the operator login or `approved_reviewers`. Only one leading review marker is allowed; inline-only threads do not start fixes. |
 | `resume` | A newer approved comment moved the PR from `ai:needs-human-decision` to `ai:changes-requested`. | None; the fixer runs when admission allows. |
-| `hold_retained` | The held PR kept its hold: another `ai:` label (known or unknown) other than `ai:changes-requested`, an `ai:changes-requested` that the operator did not add, a local `dispatch.json`, unreadable labels or label events, a PR that closed or lost its hold while `tick` read its comments, a failed relabel, an unreadable `.receipts/pr-<N>-approved-inputs.json`, a newest approved input that already started a fix, or the configured round cap (`ai:max-iterations`). | Remove the named label or resolve the marker; for an already-used comment, post a new comment. A failed read retries next tick. |
+| `hold_retained` | The held PR kept its hold: another `ai:` label (known or unknown) other than `ai:changes-requested`, an `ai:changes-requested` that the operator did not add, a local `dispatch.json` or pending pickup, unreadable labels or label events, a PR that closed or lost its hold while `tick` read its comments, a failed relabel, an unreadable `.receipts/pr-<N>-approved-inputs.json`, a newest approved input that already started a fix, or the configured round cap (`ai:max-iterations`). | Remove the named label or resolve the marker; for an already-used comment, post a new comment. A failed read retries next tick. |
 | `comment_history_refused` | History was incomplete, changed between reads, or an approved comment had unknown edit provenance. | Retry; no label changed and no engine started. |
 
 An unreadable approved-input receipt also emits `hold_retained` at `stage: review`

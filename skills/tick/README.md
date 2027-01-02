@@ -744,8 +744,15 @@ target and `--only` skip the entire step, even for an explicitly listed Goal.
 `pr:N` stays direct PR scope for reviewer and fixer work; it does not switch to
 same-number issue scope. For `#N`, implementation stays scoped to issue `N`, while
 zero or one open closing PR scopes the reviewer and fixer. With no open closing PR,
-only the issue implementation scope is active. An ambiguous or malformed
-closing-PR response, or GitHub read failure, stops before scratch/worktree or GitHub workflow mutation; the audit log, tick lock, and target quiet counter are excepted. Invalid target syntax has the same workflow-mutation boundary and exits `1`.
+only the issue implementation scope is active. During initial resolution,
+an ambiguous or malformed closing-PR response, or GitHub read failure,
+stops the tick before scratch/worktree or GitHub workflow mutation.
+The audit log, tick lock,
+and target quiet counter are excepted. The tick can still stop a verified
+overdue implementer with a [pending pickup](DEBUG.md#unconfirmed-pickup)
+on issue `N`. It checks only local evidence, leaves labels and attempts
+intact and reports a failed tick with `stop=false`.
+Invalid target syntax exits `1` before any work.
 Only one positional target is accepted: a second one (for example
 `tick --loop '#101' pr:66`) exits `1` before any work instead of silently
 replacing the first. Use [`--only`](#dispatch-list---only) for several items.
@@ -786,8 +793,9 @@ A positional issue target with an open blocker reports `not terminal` and
 keeps polling. The tick checks the blocker without launching it. A planning
 label, unknown or conflicting workflow labels, or an unlabelled issue with no
 closing PR also leaves the target unfinished. Quiet heartbeats do not stop it.
-Unreadable scope, item, or control-plane state stays on the short poll and
-cannot prove completion. No target check bypasses startup or reconciliation
+If the tick cannot start or complete a target read after dispatch, it
+reports unknown state and polls again. Unreadable scope, item, or control-plane
+state cannot prove completion. No target check bypasses startup or reconciliation
 failures.
 
 The actionable-queue probe reads only resolved stage scopes, using
@@ -867,18 +875,19 @@ first position. The CLI exits `1` before the tick lock or any GitHub call for
 an empty list or element, a malformed token, a repeated `--only`, or `--only`
 combined with a positional target.
 
-**Expansion read failure.** When a GitHub read for the expansion fails, or a
-closing-PR response is malformed or ambiguous, the tick has already completed
-HARVEST and stale reconciliation (step 1). It then starts no new engine, logs
+**Expansion read failure.** The tick expands the list after HARVEST and
+stale reconciliation (step 1). If a read cannot start or fails, or a
+closing-PR response is malformed or ambiguous, it starts no new engine, logs
 `only_scope_unreadable` with the reason and the requested list, prints
 `PARTIAL (dispatch skipped: --only scope unreadable)`, exits `2`, and reports
 `state unknown` on the short poll. The next tick reads the list again. This
-differs from the positional target, which fails closed before HARVEST; that
-path is unchanged.
+differs from [initial positional resolution](#targeted-single-issuepr),
+which fails before HARVEST.
 
 **Completion and quiet counter.** A list has two stops. Both require a quiet
-tick. No listed item is dispatchable and this machine has no engine or
-[pending fixer confirmation](#delayed-fixer-confirmation).
+tick. No listed item is dispatchable and this machine has no engine,
+[pickup awaiting confirmation](DEBUG.md#unconfirmed-pickup) that the tick
+can retry or [pending fixer confirmation](#delayed-fixer-confirmation).
 
 1. **Settled stop.** On a quiet tick where every listed and expanded item is
    settled, the cadence reports `next_wake=0 stop=true` at once. It does not
@@ -900,12 +909,16 @@ tick. No listed item is dispatchable and this machine has no engine or
    PR is not dispatchable and not settled, so it ends through this stop.
    An issue waiting for a blocker also uses this streak. The stop reason
    names each waiting issue and says `waiting for open blocker`.
+   A [verified exhausted pickup](DEBUG.md#unconfirmed-pickup) counts as
+   non-dispatchable for both the list and the full queue. If the tick
+   cannot verify exhaustion, the loop stays warm.
 
 Both stops share these rules:
 
 - The list's queue value is tri-state. It is `true` for a dispatchable listed
-  or expanded item or a pending local fixer confirmation. It is `false` when
-  neither applies and `unknown` when any read or payload cannot be trusted. Unknown
+  or expanded item or a pending local confirmation, including an unlisted
+  pickup that still needs a harvest. It is `false` when neither applies
+  and `unknown` when any read or payload cannot be trusted. Unknown
   stays on the short poll, resets the list's streak, and cannot prove a
   settled list.
 - Occupancy stays global. While this machine owns any engine, listed or not,
@@ -1290,11 +1303,15 @@ separate gate that reads the authoritative label set at the point of decision,
 so an item another machine or a person already holds *at that moment* is still
 skipped. It is not an exclusive lock and never was: dispatch runs lease →
 launch → relabel, so two ticks that both select an item before either relabel
-lands will both spawn a paid engine, and the loser terminates its own when its
-relabel fails. That bounded acquisition race is unchanged by this section — see
-the [reviewer dispatch lifecycle](../../docs/architecture/data-flow.md#reviewer-dispatch-marker-lifecycle)
-for why closing it needs
-compare-and-swap acquisition.
+lands can both spawn a paid engine. A failed edit triggers
+[pickup recovery](DEBUG.md#unconfirmed-pickup) in the dispatching checkout.
+The controller requires evidence that the label command started before
+it can accept a busy label on retry. If it cannot prove the command
+started or failed to start, it keeps the worker's files and the current
+labels for the operator.
+Two hosts using the same login can see the same successful transition.
+Closing that race requires cross-host acquisition, as described in the
+[reviewer dispatch lifecycle](../../docs/architecture/data-flow.md#reviewer-dispatch-marker-lifecycle).
 
 What is deliberately given up here is the sum across machines: another host's
 engine no longer consumes this host's budget.
@@ -1309,7 +1326,14 @@ discarded. It is not what keeps a failed queue read out of a quiescence claim;
 each queue probe already fails warm on its own. Stranded in-flight labels
 surface on the status dashboard; they no longer cost dispatch.
 
-Consequences for the loop:
+An [unconfirmed pickup](DEBUG.md#unconfirmed-pickup) defers ordinary
+cleanup and label release even after process-group death. The tick still
+enforces the deadline of a matched local engine. A pending request on an
+open, unheld item with an in-flight label keeps both the full queue and
+`--only` polling until the tick can verify ownership. A finished worker
+occupies no slot while its result waits for this check.
+
+The following rules apply to ordinary held work.
 
 - With nothing actionable and every occupied slot held, an untargeted loop
   reaches quiescence and stops after the usual heartbeat count on both paths.
@@ -1321,8 +1345,8 @@ Consequences for the loop:
   that case too, not only on a stop.
 - A human hold coexisting with an in-flight label keeps workflow custody with
   the human while the engine may live. The controller leaves the labels and the
-  scratch untouched; admission counts the occupied dispatch identity while
-  cadence discounts the held item.
+  scratch untouched. Admission counts the occupied dispatch identity.
+  Cadence stays warm while the tick can still supervise that engine.
 - Once the process group dies, the marker classifies `stale` like any other,
   ordinary cleanup reclaims scratch and worktree metadata, the in-flight label
   is released, and the slot returns to the cap. The human hold is untouched.
@@ -3013,7 +3037,6 @@ renderer does not cover them.
 | `_harvest_one_reviewer` → `_complete_escalate_transition` | Legacy dispatch with invalid verdict, or legacy changes requested with no blocking finding | Archived review result; the PR has no explanation for the validation failure. Protocol 2 reports use the published escalation path above. |
 | `_harvest_failed_reviewer` | Wrapper-confirmed reviewer failure | `.harvest-evidence/` bundle; the PR has no explanation for the engine failure. |
 | `_reconcile_one` → `_execute_reconcile_actions` | Launch timeout, hung engine, unknown live process identity, conflicting pipeline labels, or resultless dispatch attempt cap | Tick log and retained scratch when custody requires it; no published reason. Reconcile does not require a readable result and cannot use the implementer report. |
-| `_dispatch_one_implementer`, `_dispatch_one_fixer`, `_dispatch_one_reviewer` | In-flight label write fails and engine termination also fails | Tick log and retained marker/scratch; the terminal label prevents duplicate dispatch while an engine may still run. |
 
 A hold found beside a completed result is covered by the gated held-completion
 row above. It publishes the validated outcome before releasing the in-flight
@@ -3028,7 +3051,7 @@ for it — but not always, so check the cheapest disqualifier first:
    An `escalation_comment_failed` entry means the comment is missing because it
    could not be posted, not because the path is silent — the reason is in that
    entry, and no engine need ever have run. The tick log also records the
-   silent reconcile and post-launch failures in the table above.
+   silent reconciliation failures in the table above.
 2. Its scratch under `.claude/worktrees/`. A retained scratch with a marker means
    possible live custody — read `dispatch.json` for the engine's identity and check
    whether that process is still alive before touching anything.
@@ -3875,7 +3898,7 @@ a reviewer (Codex).
 | Labels are the source of truth; every tick re-reads them | Level-triggered reconciliation (a missed tick loses nothing) |
 | Advisory nudges end the loop's sleep early; the tick still re-reads everything | Edge-triggered wake-up, level-triggered processing (the informer pattern: events affect *when* you reconcile, never *what* you conclude) |
 | HARVEST then DISPATCH, unconditionally | Observe-then-act reconcile ordering |
-| Lease-before-label; marker survives a failed label edit | Write-ahead intent: record intent before acting so a crash mid-operation is recoverable |
+| Lease-before-label and marker retention through an uncertain label edit | Write-ahead intent: record intent before acting so a crash mid-operation is recoverable |
 | Fail closed on every external read and malformed response; one corrupt marker blocks all dispatch | Crash-only design: prefer doing nothing over acting on garbage state |
 | `max_in_flight` counts this machine's dispatch markers | Admission control bounding local spend, not shared workflow state |
 | Structured per-decision tick log | Reconcile audit trail |

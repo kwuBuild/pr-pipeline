@@ -283,6 +283,18 @@ def test_change_during_the_comment_read_does_not_release_the_hold(comment_cli, c
     assert not (root / ".claude/worktrees/pr-12").exists()
 
 
+def test_pending_pickup_without_marker_blocks_hold_release(comment_cli):
+    root, state, env = answered_hold(comment_cli, {}, "operator")
+    request = root / ".claude/worktrees/.tick-state/pickup-pr-12.json"
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_text("{")
+    result = run_tick(root, env, "pr:12")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(state.read_text())["pr_labels"] == ["ai:needs-human-decision"]
+    assert request.read_text() == "{"
+    assert any(e["action"] == "hold_retained" for e in log_entries(root))
+
+
 def test_operator_label_during_the_comment_read_still_resumes(comment_cli):
     labels = ["ai:needs-human-decision", "ai:changes-requested"]
     root, state, env = answered_hold(comment_cli, {"pr_labels": labels}, "operator")

@@ -38,6 +38,32 @@ def write(path: Path, data: dict) -> None:
     pipeline.atomic_write(str(path), json.dumps(data, sort_keys=True))
 
 
+def reviewer_start(path: Path, marker: dict) -> float | None:
+    """Use the peer's timestamp only for the exact wrapper and launch contract."""
+    try:
+        saved = read(path)
+    except OSError:
+        return None
+    if not isinstance(saved, dict) or "start_time" not in saved or not pipeline.valid_marker_process_fields(saved):
+        return None
+    canonical = pipeline.review_reports.canonical
+    if canonical(saved) != canonical({**marker, "start_time": saved["start_time"]}):
+        return None
+    return saved["start_time"]
+
+
+def wait_reviewer_start(path: Path, marker: dict, *, exited: Callable[[], bool] | None = None) -> float | None:
+    """Wait for the peer's exact process identity when the OS read failed."""
+    deadline = time.monotonic() + 5
+    while True:
+        stamp = reviewer_start(path, marker)
+        if stamp is not None or (exited and exited()):
+            return stamp
+        if time.monotonic() >= deadline:
+            raise TimeoutError("cannot confirm the live review wrapper's start time")
+        time.sleep(0.02)
+
+
 def dispatch_path(root: str, marker: dict) -> Path:
     # One admitted writer per stage and item. A replacement dispatch ID
     # in scratch must not hide the controller's record of that launch.

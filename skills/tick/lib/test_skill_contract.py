@@ -226,12 +226,8 @@ _RELABEL_HELPERS = frozenset({
 #
 # The dispatch phase is the half this pins hardest. Every *pre-launch* escalation
 # is funnelled through `_escalate_dispatch_setup_failure` or `escalate_ambiguous`,
-# both of which publish first; the one *provable* site left in each
-# `_dispatch_one_*` is the post-launch guard, which fires when the in-flight
-# relabel failed and the engine could not be killed. That one stays silent by
-# design — a live engine still owns the marker, and its harvest owns the
-# explanation — so a second provable site there means a new silent pre-launch
-# path.
+# both of which publish first. An uncertain pickup retains local custody.
+# A hold from a dispatcher would add a new silent path.
 _NEEDS_HUMAN_TRANSITIONS = {
     # --- Provably the hold label ---
     # Reconcile — no engine result the tick can read. Both silent, and both
@@ -246,10 +242,6 @@ _NEEDS_HUMAN_TRANSITIONS = {
     # Dispatch, pre-launch — no engine ran; both publish before the label moves.
     "_escalate_dispatch_setup_failure": 1,
     "escalate_ambiguous": 1,
-    # Dispatch, post-launch — the in-flight relabel failed *and* the kill failed.
-    "_dispatch_one_reviewer": 1,
-    "_dispatch_one_implementer": 1,
-    "_dispatch_one_fixer": 1,
     # --- Computed label: counted because the walk cannot rule the hold out ---
     # The helper every other site relabels through; its `to_label` is its
     # caller's.
@@ -264,9 +256,6 @@ _NEEDS_HUMAN_TRANSITIONS = {
     # passes `""`, which the walk can prove is not the hold label.
     "_harvest_one_reviewer": 1,
     "_harvest_one_fixer": 1,
-    # A revert to the pre-dispatch label after a confirmed-dead engine — the
-    # opposite of an escalation.
-    "_publish_marker_or_revert": 1,
 }
 
 # The rule each ordering surface must state, and the shape it must state it in.

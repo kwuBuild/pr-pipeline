@@ -741,7 +741,6 @@ def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, m
 
     monkeypatch.setattr(tick, "git", local_git)
     monkeypatch.setattr(tick, "_launch_claude_engine", launch)
-    monkeypatch.setattr(tick, "_publish_marker_or_revert", lambda **kwargs: True)
     monkeypatch.setattr(tick, "relabel", lambda *args, **kwargs: None)
     tick._dispatch_one_implementer(issue_number=11, issue_title="Target", tick_log=None)
     assert len(launches) == 1
@@ -774,6 +773,7 @@ def test_non_origin_implement_and_fix_pushes_through_real_dispatch(repository, m
             tick._dispatch_one_fixer(pr_number=44, tick_log=None)
         work = wt_root / ("pr-44" if iteration else "issue-11")
         marker = json.loads((work / "dispatch.json").read_text())
+        assert not tick._pickup_path(str(work)).exists()
         assert marker["base_sha"] == git(bare, "rev-parse", "main")
         if iteration == advance_during:
             (repository / "base").write_text("new upstream")
