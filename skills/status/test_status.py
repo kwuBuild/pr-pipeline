@@ -1140,6 +1140,7 @@ def install_status_script(tmp_path: Path, *, target_repo="test-owner/test-repo")
     shutil.copy(TICK_LIB.parent / "resolve-target.sh", tick_dst / "resolve-target.sh")
     lib_dst = tick_dst / "lib"
     lib_dst.mkdir(parents=True)
+    shutil.copy(TICK_LIB / "label_store.sh", lib_dst)
     for name in os.listdir(TICK_LIB):
         if name.endswith(".py") and not name.startswith("test_"):
             shutil.copy(TICK_LIB / name, lib_dst / name)

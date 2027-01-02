@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import label_store
 import pipeline
 import publication
 import tick
@@ -20,10 +21,8 @@ def adopt(number: int) -> None:
     if config.errors or not config.repo_configured or not config.login:
         raise ValueError(f"Check the operator configuration for {target.repo} before adoption.")
     pipeline.validate_target_context(target, cwd=Path.cwd())
-    pr = tick.gh_json("pr", "view", str(number), "--json",
-                      "number,state,labels,author,headRepository,isCrossRepository,headRefName,headRefOid,baseRefName",
-                      repo=target.repo)
-    labels = tick._pipeline_labels(pr)
+    pr = label_store.adoption_snapshot(tick.gh_json, target.repo, number)
+    labels = label_store.pipeline_labels(pr)
     if (labels is None or pr.get("state") != "OPEN" or type(pr.get("number")) is not int
             or pr["number"] != number or not pipeline.trusted_review_candidate(
                 pr, trusted_author=config.login, trusted_repo=target.repo)):

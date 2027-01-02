@@ -63,6 +63,7 @@ import tomllib
 import traceback
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypedDict, cast, overload
 from urllib.parse import urlsplit
@@ -73,6 +74,11 @@ import codex_version
 import discussion_context
 import engine_usage
 import labels
+import label_store
+from label_store import (
+    _AVAILABLE_QUERY, _GOAL_QUEUE_QUERY, _ISSUE_PICKUP_QUERY, _PR_PICKUP_QUERY,
+    pipeline_labels as _pipeline_labels,
+)
 import native_skills
 import codex_write_wrapper
 import pipeline
@@ -1788,14 +1794,7 @@ def relabel(
     if from_label == to_label:
         return
     try:
-        if from_label:
-            gh(
-                entity, "edit", str(number),
-                "--add-label", to_label,
-                "--remove-label", from_label,
-            )
-        else:
-            gh(entity, "edit", str(number), "--add-label", to_label)
+        label_store.edit(gh, entity, number, add=to_label, remove=[from_label] if from_label else [])
     except subprocess.CalledProcessError:
         if to_label in _TERMINAL_LABELS:
             _log_terminal_label_failure(
@@ -1927,10 +1926,8 @@ def _restore_released_in_flight_label(
     if observed:
         return None
     try:
-        gh(entity, "edit", str(number), "--add-label", label)
-        labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        label_store.edit(gh, entity, number, add=label)
+        labels = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         return False
     return labels is not None and label in labels
@@ -2013,9 +2010,7 @@ def _release_in_flight_label(
             )
         return False
     try:
-        before = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        before = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         before = None
     if before is None or required_hold_label not in before:
@@ -2031,10 +2026,8 @@ def _release_in_flight_label(
             )
         return False
     try:
-        gh(entity, "edit", str(number), "--remove-label", label)
-        confirmed = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        label_store.edit(gh, entity, number, remove=[label])
+        confirmed = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         # ValueError covers malformed/truncated JSON on a zero-exit gh. The
         # removal has already landed here, so raising would escape to the
@@ -2076,23 +2069,6 @@ def _release_in_flight_label(
             details={"release_label": label},
         )
     return True
-
-
-def _pipeline_labels(payload: object) -> list[str] | None:
-    """Extract the complete ai:* label set from a gh labels payload."""
-    if not isinstance(payload, dict):
-        return None
-    raw_labels = payload.get("labels")
-    if not isinstance(raw_labels, list):
-        return None
-    labels: list[str] = []
-    for label in raw_labels:
-        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
-            return None
-        name = label["name"]
-        if name.startswith("ai:"):
-            labels.append(name)
-    return labels
 
 
 def _converge_pipeline_labels(
@@ -2143,9 +2119,7 @@ def _converge_pipeline_labels(
     not by that release; the cap counts markers, never labels.
     """
     try:
-        labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        labels = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         # ValueError covers malformed/truncated JSON from a zero-exit gh.
         labels = None
@@ -2210,21 +2184,16 @@ def _converge_pipeline_labels(
             return False
         labels = sorted(verified)
 
-    mutation_args: list[str] = []
-    if target_label and target_label not in labels:
-        mutation_args += ["--add-label", target_label]
-    for label in dict.fromkeys(labels):
-        if label != target_label:
-            mutation_args += ["--remove-label", label]
     try:
-        gh(entity, "edit", str(number), *mutation_args)
+        label_store.edit(
+            gh, entity, number, add=target_label if target_label not in labels else "",
+            remove=[label for label in dict.fromkeys(labels) if label != target_label],
+        )
     except subprocess.CalledProcessError:
         return terminal_failed("label edit failed")
 
     try:
-        final_labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        final_labels = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         final_labels = None
     if final_labels is None:
@@ -2330,10 +2299,7 @@ def _resolve_dispatchable_pickup_label(
         return pipeline.LABEL_AVAILABLE if _issue_pickup_admitted(number, tick_log) else None
 
     try:
-        lines = gh_text(
-            entity, "view", str(number),
-            "--json", "labels", "-q", ".labels[].name",
-        )
+        lines = label_store.names(gh_text, entity, number)
     except subprocess.CalledProcessError:
         skip("label read failed; cannot prove dispatch eligibility")
         return None
@@ -2346,30 +2312,6 @@ def _resolve_dispatchable_pickup_label(
         return None
 
     return verdict.label
-
-
-# GitHub's ``totalCount`` ignores ``itemTypes``. ``filteredCount`` counts the
-# label events after the cursor, so it is the count that proves completeness.
-_PR_PICKUP_QUERY = """query(
-    $owner: String!, $name: String!, $number: Int!, $endCursor: String
-) {
-    repository(owner: $owner, name: $name) {
-        pullRequest(number: $number) {
-            number state
-            labels(first: 100) { totalCount nodes { name } }
-            timelineItems(first: 100, after: $endCursor, itemTypes: [LABELED_EVENT]) {
-                filteredCount
-                nodes {
-                    __typename
-                    ... on LabeledEvent {
-                        id createdAt actor { __typename login } label { name }
-                    }
-                }
-                pageInfo { hasNextPage endCursor }
-            }
-        }
-    }
-}"""
 
 
 class Pickup(NamedTuple):
@@ -2386,112 +2328,8 @@ class Pickup(NamedTuple):
     details: dict[str, object] | None = None
 
 
-_ISSUE_PICKUP_QUERY = """query IssuePickup(
-    $owner: String!, $name: String!, $number: Int!, $blockers: String, $events: String
-) {
-    repository(owner: $owner, name: $name) {
-        issue(number: $number) {
-            number state repository { nameWithOwner } author { login }
-            labels(first: 100) { totalCount nodes { name } }
-            subIssuesSummary { total }
-            closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {
-                totalCount nodes { number state repository { nameWithOwner } }
-            }
-            issueDependenciesSummary { totalBlockedBy }
-            blockedBy(first: 100, after: $blockers) {
-                totalCount pageInfo { hasNextPage endCursor }
-                nodes { number state stateReason repository { nameWithOwner } }
-            }
-            timelineItems(first: 100, after: $events, itemTypes: [LABELED_EVENT]) {
-                filteredCount pageInfo { hasNextPage endCursor }
-                nodes {
-                    __typename
-                    ... on LabeledEvent {
-                        id createdAt actor { __typename login } label { name }
-                    }
-                }
-            }
-        }
-    }
-}"""
-
-
 def _read_issue_pickup(number: int) -> tuple[dict, list[dict], str]:
-    """Fetch both connections together, advancing their cursors independently.
-
-    A finished connection repeats its final page while the other advances.
-    Refuse a changed page, a repeated cursor or an incomplete event history.
-    The dependency classifier checks the blocker totals after the last page.
-    """
-    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
-    args = ("api", "graphql", "--hostname", "github.com", "-f", f"query={_ISSUE_PICKUP_QUERY}",
-            "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}")
-    cursors: dict[str, str] = {}
-    seen: set[tuple[str, str]] = set()
-    finished: dict[str, dict] = {}
-    pages: list[dict] = []
-    events: list[dict] = []
-    remaining: int | None = None
-    total_blockers = None
-    while True:
-        after = [arg for key, cursor in cursors.items() for arg in ("-f", f"{key}={cursor}")]
-        try:
-            page = gh_json(*args, *after)
-        except subprocess.CalledProcessError as exc:
-            # gh exits nonzero even for GraphQL field errors with partial data.
-            page = json.loads(exc.stdout or "null")
-            if not isinstance(page, dict) or not page.get("errors"):
-                raise
-        issue = page["data"]["repository"]["issue"]
-        if pipeline.github_item_identity(issue) != (TRUSTED_HEAD_REPO.casefold(), number):
-            raise ValueError("issue identity changed")
-        if page.get("errors"):
-            pages.append(page)
-            break
-        summary = issue["issueDependenciesSummary"]["totalBlockedBy"]
-        if "blockers" in finished:
-            if summary != total_blockers:
-                raise ValueError("dependency summary changed during pagination")
-        else:
-            total_blockers = summary
-            pages.append(page)
-        for key, field in (("blockers", "blockedBy"), ("events", "timelineItems")):
-            connection = issue[field]
-            if key in finished:
-                if connection != finished[key]:
-                    raise ValueError("issue changed during pagination")
-                continue
-            nodes, info = connection["nodes"], connection["pageInfo"]
-            if not isinstance(nodes, list) or type(info["hasNextPage"]) is not bool:
-                raise ValueError("invalid issue page")
-            if key == "events":
-                count = connection["filteredCount"]
-                if (type(count) is not int or count < len(nodes)
-                        or (remaining is not None and count != remaining)):
-                    raise ValueError("label event count changed")
-                remaining = count - len(nodes)
-                events.extend(nodes)
-            if not info["hasNextPage"]:
-                finished[key] = connection
-                continue
-            cursor = info["endCursor"]
-            if not nodes or not isinstance(cursor, str) or not cursor or (key, cursor) in seen:
-                raise ValueError("invalid issue cursor")
-            seen.add((key, cursor))
-            cursors[key] = cursor
-        if len(finished) == 2:
-            break
-
-    verdict = pipeline.dependency_verdict(pages)
-    if verdict == "unknown":
-        raise ValueError("incomplete dependency read")
-    if not page.get("errors") and (
-        remaining != 0 or len({event["id"] for event in events}) != len(events)
-        or any(event["__typename"] != "LabeledEvent" or not isinstance(event["id"], str)
-               or not event["id"] for event in events)
-    ):
-        raise ValueError("incomplete label events")
-    return issue, events, verdict
+    return label_store.issue_pickup(gh_json, TRUSTED_HEAD_REPO, number)
 
 
 def _issue_pickup(number: int) -> Pickup:
@@ -2558,58 +2396,7 @@ def _issue_pickup_admitted(
 
 
 def _read_pr_pickup(number: int) -> tuple[str, list[str], list[dict]]:
-    """Read one PR's state, labels, and every label event.
-
-    Returns:
-        ``(state, labels, events)``. State and labels come from the last page,
-        so they are not older than the events.
-
-    Raises:
-        subprocess.CalledProcessError: When ``gh`` exits with an error.
-        ValueError: When the query cannot run or the pages cannot prove
-            the complete current state.
-    """
-    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
-    try:
-        pages = gh_json(
-            "api", "graphql", "--hostname", "github.com", "--paginate", "--slurp",
-            "-f", f"query={_PR_PICKUP_QUERY}", "-f", f"owner={owner}",
-            "-f", f"name={name}", "-F", f"number={number}",
-        )
-    except OSError as exc:
-        raise ValueError("could not run gh to read PR label events") from exc
-    if not isinstance(pages, list) or not pages:
-        raise ValueError("label event read returned no pages")
-    events: list[dict] = []
-    remaining: int | None = None
-    try:
-        for index, page in enumerate(pages):
-            pr = page["data"]["repository"]["pullRequest"]
-            state, labels, timeline = pr["state"], pr["labels"], pr["timelineItems"]
-            nodes, count = timeline["nodes"], timeline["filteredCount"]
-            if (
-                page.get("errors") or pr["number"] != number
-                or state not in ("OPEN", "CLOSED", "MERGED")
-                or labels["totalCount"] != len(labels["nodes"])
-                or type(count) is not int
-                or (remaining is not None and count != remaining)
-                or timeline["pageInfo"]["hasNextPage"] is not (index < len(pages) - 1)
-            ):
-                raise ValueError("label event read is incomplete or changed")
-            if any(
-                node["__typename"] != "LabeledEvent" or not node["label"]["name"]
-                for node in nodes
-            ):
-                raise ValueError("label event read returned a malformed event")
-            events.extend(nodes)
-            remaining = count - len(nodes)
-        names = _pipeline_labels({"labels": labels["nodes"]})
-        unique = len({node["id"] for node in events}) == len(events)
-    except (AttributeError, KeyError, TypeError) as exc:
-        raise ValueError("label event read returned a malformed page") from exc
-    if remaining != 0 or not unique or names is None:
-        raise ValueError("label event read is incomplete")
-    return state, names, events
+    return label_store.pr_pickup(gh_json, TRUSTED_HEAD_REPO, number)
 
 
 def _pr_pickup(number: int, *, stage: str = "", pre_label: str = "") -> Pickup:
@@ -3934,33 +3721,14 @@ def read_authoritative_in_flight_labels() -> list[pipeline.InFlightRef]:
     """
     refs: list[pipeline.InFlightRef] = []
 
-    implementing = gh_json(
-        "issue", "list", "--label", "ai:implementing", "--state", "open",
-        "--json", "number",
-    )
-    for n in _authoritative_in_flight_numbers(implementing):
-        refs.append(pipeline.InFlightRef(
-            kind="issue", number=n, label="ai:implementing",
-        ))
-
-    reviewing = gh_json(
-        "pr", "list", "--label", "ai:reviewing", "--state", "open",
-        "--json", "number",
-    )
-    for n in _authoritative_in_flight_numbers(reviewing):
-        refs.append(pipeline.InFlightRef(
-            kind="pr", number=n, label="ai:reviewing",
-        ))
-
-    fixing = gh_json(
-        "pr", "list", "--label", "ai:fixing", "--state", "open",
-        "--json", "number",
-    )
-    for n in _authoritative_in_flight_numbers(fixing):
-        refs.append(pipeline.InFlightRef(
-            kind="pr", number=n, label="ai:fixing",
-        ))
-
+    for entity, label in (
+        ("issue", pipeline.LABEL_IMPLEMENTING),
+        ("pr", pipeline.LABEL_REVIEWING),
+        ("pr", pipeline.LABEL_FIXING),
+    ):
+        items = label_store.list_numbers(gh_json, entity, label)
+        for number in _authoritative_in_flight_numbers(items):
+            refs.append(pipeline.InFlightRef(kind=entity, number=number, label=label))
     return refs
 
 
@@ -4005,9 +3773,7 @@ def read_authoritative_human_holds(
     for kind, number in sorted({(k, n) for k, n, _label in occupied}):
         if kind not in {"issue", "pr"}:
             raise ValueError(f"unknown item kind: {kind}")
-        labels = _pipeline_labels(
-            gh_json(kind, "view", str(number), "--json", "labels"),
-        )
+        labels = _pipeline_labels(label_store.view(gh_json, kind, number))
         if labels is None:
             raise ValueError("malformed human-hold label payload")
         held = pipeline.HOLD_LABELS & set(labels)
@@ -4860,9 +4626,7 @@ def _reconcile_one(
         # item does not implicitly hand a possibly live engine back to the
         # controller. A missing/corrupt marker under a hold also fails closed.
         try:
-            terminal_labels = _pipeline_labels(
-                gh_json(entity, "view", str(n), "--json", "labels"),
-            )
+            terminal_labels = _pipeline_labels(label_store.view(gh_json, entity, n))
         except (subprocess.CalledProcessError, ValueError):
             terminal_labels = None
         if terminal_labels is None:
@@ -5125,7 +4889,7 @@ def _reconcile_one(
 
     # Resolve pipeline labels
     try:
-        labels_raw = gh_json(entity, "view", str(n), "--json", "labels")
+        labels_raw = label_store.view(gh_json, entity, n)
     except (subprocess.CalledProcessError, ValueError):
         if tick_log:
             tick_log.log(
@@ -5476,13 +5240,7 @@ def reconcile_engine(
 
     # Build reconcile set: authoritative label query
     try:
-        label_items = gh_text(
-            entity, "list",
-            "--label", config.in_flight_label,
-            "--state", "open",
-            "--json", "number",
-            "-q", ".[].number",
-        )
+        label_items = label_store.list_numbers(gh_text, entity, config.in_flight_label, lines=True)
     except subprocess.CalledProcessError:
         if config.tick_abort_on_enum_failure:
             raise
@@ -5646,9 +5404,7 @@ def _hold_still_observed(
         is gone or unreadable.
     """
     try:
-        labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        labels = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         labels = None
     if labels is None or hold_label not in labels:
@@ -5700,9 +5456,7 @@ def _hold_survived_custody_move(
         — with the released label restored where that was needed.
     """
     try:
-        labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        labels = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         labels = None
     if labels is not None and hold_label in labels:
@@ -5884,7 +5638,7 @@ def _log_confirmed_revert(
         return
     entity = _gh_entity(config)
     try:
-        labels = _pipeline_labels(gh_json(entity, "view", str(number), "--json", "labels"))
+        labels = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (OSError, subprocess.CalledProcessError, ValueError):
         return
     if labels is None or label not in labels or from_label in labels:
@@ -6681,9 +6435,7 @@ def _terminal_relabel_state(
         The classification and, for :data:`_RELABEL_HELD`, the observed hold.
     """
     try:
-        labels = _pipeline_labels(
-            gh_json(entity, "view", str(number), "--json", "labels"),
-        )
+        labels = _pipeline_labels(label_store.view(gh_json, entity, number))
     except (subprocess.CalledProcessError, ValueError):
         return TerminalRelabelState(_RELABEL_UNREADABLE)
     if labels is None:
@@ -8869,7 +8621,7 @@ def _handle_transient_engine_result(
 def _implementation_issue_clear(number: int, tick_log: TickLog | None) -> bool:
     """Check the originating issue immediately before each handoff write."""
     try:
-        issue = gh_json("issue", "view", str(number), "--json", "state,labels")
+        issue = label_store.publication_snapshot(gh_json, "issue", number)
     except (subprocess.CalledProcessError, OSError, ValueError):
         issue = None
     labels = _pipeline_labels(issue)
@@ -9112,37 +8864,22 @@ def _harvest_one_implementer(
             skip_cleanup = True
 
         if not skip_cleanup:
-            # Preserve the workflow of a PR that has already progressed.
-            if not handoff_labels:
-                if not _implementation_issue_clear(n, tick_log):
-                    return
-                try:
-                    relabel("pr", pr_number, "", pipeline.LABEL_IMPLEMENTED)
-                except subprocess.CalledProcessError:
-                    skip_cleanup = True
-            if not skip_cleanup:
-                # Converge the issue to NO pipeline label. Removing only
-                # ai:implementing would leave a dual-label ai:available
-                # behind (partial dispatch transition) and let the next
-                # tick launch a second implementer over the created PR.
-                # A failed convergence must retain the marker and attempt
-                # state: with the issue possibly still ai:available, only
-                # the marker's dispatch dedup blocks a duplicate engine,
-                # so the bounded-harvest path retries the whole handoff.
-                if not _converge_pipeline_labels(
-                    "issue", n, "",
-                    tick_log=tick_log, phase="harvest",
-                    stage=_IMPLEMENTER_CONFIG.stage,
-                ):
+            if not handoff_labels and not _implementation_issue_clear(n, tick_log):
+                return
+            try:
+                cleared = label_store.handoff(
+                    n, pr_number, progressed=bool(handoff_labels), relabel=relabel,
+                    converge=partial(_converge_pipeline_labels, tick_log=tick_log,
+                                     phase="harvest", stage=_IMPLEMENTER_CONFIG.stage),
+                )
+            except subprocess.CalledProcessError:
+                skip_cleanup = True
+            else:
+                if not cleared:
                     if tick_log:
                         tick_log.log(
-                            pr=n,
-                            phase="harvest",
-                            stage=_IMPLEMENTER_CONFIG.stage,
-                            action="side_effect_failed",
-                            reason=(
-                                "converge issue labels after PR creation"
-                            ),
+                            pr=n, phase="harvest", stage=_IMPLEMENTER_CONFIG.stage,
+                            action="side_effect_failed", reason="converge issue labels after PR creation",
                             dispatch_id=dispatch_id,
                         )
                     skip_cleanup = True
@@ -9974,7 +9711,7 @@ def _fixer_publication_authority(
             return "unreadable"
         return "clear"
     try:
-        snapshot = gh_json("pr", "view", str(number), "--json", "headRefOid,labels,state")
+        snapshot = label_store.fixer_snapshot(gh_json, number)
     except (subprocess.CalledProcessError, ValueError):
         return "unreadable"
     labels = _pipeline_labels(snapshot)
@@ -10696,9 +10433,7 @@ def _reconcile_stale_in_flight_labels(
         }
         stage = label_stage_map.get(label, "review")
         try:
-            item_labels_raw = gh_json(
-                entity, "view", str(number), "--json", "labels",
-            )
+            item_labels_raw = label_store.view(gh_json, entity, number)
         except (subprocess.CalledProcessError, ValueError):
             item_labels = None
         else:
@@ -11528,16 +11263,8 @@ def dispatch_reviewers(
         candidate_nums: set[int] = set()
         for pre_label in (pipeline.LABEL_IMPLEMENTED, pipeline.LABEL_REVISED):
             try:
-                lines = gh_text(
-                    "pr", "list",
-                    "--label", pre_label,
-                    "--state", "open",
-                    # Match the actionable-queue scan limit: held candidates
-                    # now stay on their pre-dispatch label, so a default-size
-                    # page they fill would starve eligible work beyond it.
-                    "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
-                    "--json", "number",
-                    "-q", ".[].number",
+                lines = label_store.list_numbers(
+                    gh_text, "pr", pre_label, limit=_ACTIONABLE_QUEUE_SCAN_LIMIT, lines=True,
                 )
             except subprocess.CalledProcessError:
                 continue
@@ -12308,6 +12035,7 @@ def _dispatch_one_reviewer(
     ):
         return
 
+    label_store.reserve("pr", pr_number, pre_label)
     stderr_fh = None
     try:
         stderr_fh = open(os.path.join(wt_dir, "stderr.log"), "wb")
@@ -12419,40 +12147,6 @@ def _dispatch_one_reviewer(
 # --- Full-queue Goal closure ---
 
 
-_GOAL_FIELDS = """
-    id number state author { login }
-    labels(first: 100) { totalCount pageInfo { hasNextPage } nodes { name } }
-    subIssuesSummary { total }
-    subIssues(first: 100) {
-        totalCount pageInfo { hasNextPage }
-        nodes { number state repository { nameWithOwner } }
-    }
-"""
-_GOAL_QUEUE_QUERY = """query(
-    $owner: String!, $name: String!, $login: String!, $cursor: String
-) {
-    repository(owner: $owner, name: $name) {
-        issues(first: 100, after: $cursor, filterBy: {createdBy: $login, states: [OPEN]}) {
-            totalCount pageInfo { hasNextPage endCursor }
-            nodes { %s }
-        }
-    }
-}""" % _GOAL_FIELDS
-_GOAL_RECHECK = """
-    repository(owner: $owner, name: $name) {
-        issue(number: $number) {
-            %s
-            comments(last: 1) { totalCount nodes { id body viewerDidAuthor } }
-        }
-    }
-""" % _GOAL_FIELDS
-_GOAL_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
-    %s
-}""" % _GOAL_RECHECK
-_GOAL_RECEIPT_QUERY = """query($owner: String!, $name: String!, $number: Int!, $receipt: ID!) {
-    %s
-    node(id: $receipt) { ... on IssueComment { id body viewerDidAuthor } }
-}""" % _GOAL_RECHECK
 _UPDATE_GOAL_COMMENT = """mutation($id: ID!, $body: String!) {
     updateIssueComment(input: {id: $id, body: $body}) {
         issueComment { id body viewerDidAuthor }
@@ -12462,62 +12156,16 @@ _GOAL_COMMENT_MARKER = "<!-- pr-pipeline:goal-close -->"
 _GOAL_COMMENT_HEADER = _GOAL_COMMENT_MARKER + "\nAll sub-issues are closed.\n\n"
 
 
-_AVAILABLE_QUERY = """query AvailableIssues(
-    $owner: String!, $name: String!, $login: String!, $label: String!, $cursor: String
-) {
-    repository(owner: $owner, name: $name) {
-        issues(first: 100, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC},
-               filterBy: {createdBy: $login, states: [OPEN], labels: [$label]}) {
-            totalCount pageInfo { hasNextPage endCursor }
-            nodes { number title author { login } }
-        }
-    }
-}"""
-
-
 def _goal_queue() -> list[dict]:
-    return _operator_issue_queue(_GOAL_QUEUE_QUERY)
+    return label_store.goal_queue(gh_json, TRUSTED_HEAD_REPO, TRUSTED_REVIEW_AUTHOR)
 
 
 def _available_issues() -> list[dict]:
     """Collect all pages before a launch can remove a candidate from the queue."""
     try:
-        return _operator_issue_queue(_AVAILABLE_QUERY, label=pipeline.LABEL_AVAILABLE)
+        return label_store.available_issues(gh_json, TRUSTED_HEAD_REPO, TRUSTED_REVIEW_AUTHOR)
     except (KeyError, TypeError) as exc:
         raise ValueError("invalid available issue queue") from exc
-
-
-def _operator_issue_queue(query: str, *, label: str = "") -> list[dict]:
-    """Finish the scan before closing or relabeling anything that could move a page."""
-    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
-    variables: dict[str, object] = dict(owner=owner, name=name, login=TRUSTED_REVIEW_AUTHOR)
-    if label:
-        variables["label"] = label
-    issues: dict[int, dict] = {}
-    total = None
-    while True:
-        data = discussion_context.request(gh_json, query, variables, "issue queue")
-        page = data["repository"]["issues"]
-        nodes, info, count = page["nodes"], page["pageInfo"], page["totalCount"]
-        if (type(count) is not int or count < 0 or (total is not None and count != total)
-                or not isinstance(nodes, list) or len(nodes) > 100):
-            raise ValueError("invalid or changing issue queue")
-        total = count
-        for issue in nodes:
-            number = issue["number"]
-            if not _is_positive_int(number) or number in issues:
-                raise ValueError("invalid or duplicate issue number")
-            issues[number] = issue
-        if len(issues) == total and info["hasNextPage"] is False:
-            return list(issues.values())
-        cursor = info["endCursor"]
-        # Keep the Goal scan's full-page requirement. For pickup the
-        # cursor and the final distinct count establish completeness.
-        if (len(issues) >= total or not nodes or (not label and len(nodes) != 100)
-                or info["hasNextPage"] is not True or not isinstance(cursor, str)
-                or not cursor or cursor == variables.get("cursor")):
-            raise ValueError("incomplete issue queue")
-        variables["cursor"] = cursor
 
 
 def _goal_nodes(connection: dict) -> list[dict]:
@@ -12602,16 +12250,10 @@ def _close_goal(issue: dict, children: list[str]) -> None:
     receipt = _goal_receipt(comments)
     body = _GOAL_COMMENT_HEADER + "\n".join(f"- {ref}" for ref in children)
 
-    owner, name = TRUSTED_HEAD_REPO.split("/", 1)
-    variables: dict[str, object] = dict(owner=owner, name=name, number=number)
     receipt_id = receipt["id"] if receipt is not None else None
-    query = _GOAL_QUERY
-    if receipt_id is not None:
-        variables["receipt"] = receipt_id
-        query = _GOAL_RECEIPT_QUERY
 
     def recheck(expected_comments: int, expected_body: str | None) -> None:
-        data = discussion_context.request(gh_json, query, variables, "Goal")
+        data = label_store.goal_snapshot(gh_json, TRUSTED_HEAD_REPO, number, receipt_id)
         current = data["repository"]["issue"]
         count = current["comments"]["totalCount"]
         if (current["id"] != identity or not _is_positive_int(current["number"])
@@ -12676,10 +12318,8 @@ def _log_filtered_issue_count(available: list[object], tick_log: TickLog) -> Non
     Failed, malformed, or detectably inconsistent reads produce no count.
     """
     try:
-        total = gh_json(
-            "issue", "list", "--label", pipeline.LABEL_AVAILABLE,
-            "--state", "open", "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
-            "--json", "number",
+        total = label_store.list_numbers(
+            gh_json, "issue", pipeline.LABEL_AVAILABLE, limit=_ACTIONABLE_QUEUE_SCAN_LIMIT,
         )
     except (subprocess.CalledProcessError, ValueError, OSError):
         return
@@ -13007,9 +12647,7 @@ def _read_listed_prs(
         if kind != "pr" or number in candidates:
             continue
         try:
-            payload = gh_json(
-                "pr", "view", str(number), "--json", "number,state,labels",
-            )
+            payload = label_store.listed_pr(gh_json, number)
         except (subprocess.CalledProcessError, ValueError) as exc:
             payload = None
             reason = f"listed PR unreadable: {type(exc).__name__}"
@@ -13321,6 +12959,7 @@ def _dispatch_one_implementer(
         _remove_unstarted_issue(wt_dir, lease_marker, tick_log, phase="dispatch")
         return False
 
+    label_store.reserve("issue", issue_number, pipeline.LABEL_AVAILABLE)
     proc = _launch_write_engine(
         engine_bin=engine_bin,
         effort=effort,
@@ -13626,13 +13265,8 @@ def _resume_answered_holds(
         numbers = list(dict.fromkeys(n for kind, n in only if kind == "pr"))
     else:
         try:
-            lines = gh_text(
-                "pr", "list",
-                "--label", pipeline.LABEL_NEEDS_HUMAN,
-                "--state", "open",
-                "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
-                "--json", "number",
-                "-q", ".[].number",
+            lines = label_store.list_numbers(
+                gh_text, "pr", pipeline.LABEL_NEEDS_HUMAN, limit=_ACTIONABLE_QUEUE_SCAN_LIMIT, lines=True,
             )
         except subprocess.CalledProcessError:
             return []
@@ -13646,7 +13280,7 @@ def _resume_answered_holds(
                for ref in authoritative_in_flight):
             continue
         try:
-            payload = gh_json("pr", "view", str(number), "--json", "number,state,labels")
+            payload = label_store.listed_pr(gh_json, number)
         except (subprocess.CalledProcessError, ValueError):
             payload = None
         labels = _pipeline_labels(payload)
@@ -13809,16 +13443,8 @@ def dispatch_fixers(
         candidates = _read_listed_prs(only, stage="fix", tick_log=tick_log)
     else:
         try:
-            lines = gh_text(
-                "pr", "list",
-                "--label", pipeline.LABEL_CHANGES_REQUESTED,
-                "--state", "open",
-                # Match the actionable-queue scan limit: held candidates now
-                # stay on their pre-dispatch label, so a default-size page
-                # they fill would starve eligible work beyond it.
-                "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT),
-                "--json", "number",
-                "-q", ".[].number",
+            lines = label_store.list_numbers(
+                gh_text, "pr", pipeline.LABEL_CHANGES_REQUESTED, limit=_ACTIONABLE_QUEUE_SCAN_LIMIT, lines=True,
             )
         except subprocess.CalledProcessError:
             return
@@ -14409,6 +14035,7 @@ def _dispatch_one_fixer(
         return
 
     result_path = os.path.join(wt_dir, "result.json")
+    label_store.reserve("pr", pr_number, pipeline.LABEL_CHANGES_REQUESTED)
     proc = _launch_write_engine(
         engine_bin=engine_bin,
         effort=effort,
@@ -14674,10 +14301,7 @@ def _resolve_stage_targets(
         return targets
 
     issue_number = target[1]
-    payload = gh_json(
-        "issue", "view", str(issue_number),
-        "--json", "closedByPullRequestsReferences",
-    )
+    payload = label_store.closing_prs(gh_json, issue_number)
     if not isinstance(payload, dict):
         raise ValueError("issue closing PR response must be an object")
     references = payload.get("closedByPullRequestsReferences")
@@ -17146,10 +16770,7 @@ def _queue_page_has_dispatchable(entity: str, label: str) -> bool:
     if entity == "issue":
         items = _available_issues()
     else:
-        items = gh_json(
-            entity, "list", "--state", "open", "--label", label,
-            "--limit", str(_ACTIONABLE_QUEUE_SCAN_LIMIT), "--json", "number,labels",
-        )
+        items = label_store.queue_page(gh_json, entity, label, _ACTIONABLE_QUEUE_SCAN_LIMIT)
     return _any_dispatchable_item(items, entity)
 
 
@@ -17216,10 +16837,7 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
         # Observe the selected PR before deciding whether an open issue may
         # hand off to it. Resolution's earlier OPEN read is not sufficient.
         for entity, number in sorted(scope, key=lambda scoped: scoped[0] == "issue"):
-            payload = gh_json(
-                entity, "view", str(number),
-                "--json", "labels,state,author" if entity == "issue" else "labels,state",
-            )
+            payload = label_store.target_snapshot(gh_json, entity, number)
             if not isinstance(payload, dict):
                 raise ValueError("invalid target payload")
             state = payload.get("state")
@@ -17311,10 +16929,7 @@ def _observe_only_state(
         # Read every item first: an issue's handoff needs its PR's state.
         payloads: list[dict] = []
         for entity, number in scope.items:
-            payload = gh_json(
-                entity, "view", str(number),
-                "--json", "labels,state,author" if entity == "issue" else "labels,state",
-            )
+            payload = label_store.target_snapshot(gh_json, entity, number)
             if not isinstance(payload, dict):
                 raise ValueError("invalid scope item payload")
             state = payload.get("state")

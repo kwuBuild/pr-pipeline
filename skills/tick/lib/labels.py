@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import label_store
 import pipeline
 
 
@@ -24,18 +25,7 @@ def _gh(*args: str) -> str:
 
 def read_labels(repo: str) -> frozenset[str]:
     """Read every repository label, including labels beyond GitHub's first page."""
-    pages = json.loads(_gh(
-        "api", f"repos/{repo}/labels?per_page=100", "--hostname", "github.com",
-        "--paginate", "--slurp",
-    ))
-    if not isinstance(pages, list) or not all(
-        isinstance(page, list) and all(
-            isinstance(label, dict) and isinstance(label.get("name"), str)
-            and label["name"] for label in page
-        ) for page in pages
-    ):
-        raise ValueError(f"invalid label response for {repo}")
-    return frozenset(label["name"] for page in pages for label in page)
+    return label_store.repository_labels(_gh, repo)
 
 
 def provision(repo: str) -> frozenset[str]:
@@ -43,7 +33,7 @@ def provision(repo: str) -> frozenset[str]:
     existing = read_labels(repo)
     for name in sorted(pipeline.WORKFLOW_LABELS - existing):
         try:
-            _gh("label", "create", name, "--repo", f"github.com/{repo}")
+            label_store.create(_gh, repo, name)
         except ValueError as exc:
             # Another setup may have created it after our initial read. Do
             # not infer success from error text or overwrite its metadata.
