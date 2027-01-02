@@ -8,19 +8,34 @@ Structural validity does not prove review quality or sufficient business judgmen
 
 ## Review scope
 
-Every review round assesses the complete current PR against its pinned diff base
-and head, including the original implementation and all accumulated revisions.
-Inspect the affected callers and contracts as needed to judge the task. Previous
-findings and the fixer report guide follow-up but do not restrict the review to
-those findings, the latest commit, or the fixer's changed files. Report newly
-discovered blocker or major findings within the task contract as well as any
-unresolved original findings.
+The first review assesses the complete PR against its pinned diff base and head.
+After a fix, the [`later_reviews`](../../skills/tick/README.md#later-reviews) setting
+decides what the next review covers:
 
-A revision-only diff helps explain what the fixer changed. It does not replace
-the full PR diff. Reuse applicable evidence after checking its source, tested
-revision and limits. Run targeted probes for material gaps when permitted.
-The controller supplies the full diff range and discussion context. Its
-structural checks do not enforce review depth or prose rules.
+| Setting | The review covers | An older problem elsewhere in the PR |
+|---|---|---|
+| `"changes"` (default) | Every finding of the review that the fixer answered, and what changed since that review | A [follow-up](#follow-up-nominations). It is a finding only if merging it would lose data, expose a secret or defeat the main purpose of the PR. |
+| `"full"` | The complete PR again, including every original finding | A finding |
+
+An older problem is one that no original finding named, in code that the fix did
+not change. A further case of an original finding's rule counts as one too. The
+fixer is still expected to repair [the whole rule](../../skills/review-response-hygiene/SKILL.md#investigate-the-rule-behind-a-finding).
+
+The controller limits a review to changes only when it knows the exact commit
+that the earlier review covered and can fetch it. Otherwise the review covers
+the complete PR. This applies when:
+
+- The fix answers a person's comment.
+- The earlier review was posted by hand.
+- The PR targets another branch now.
+
+A review posted by hand also covers the complete PR.
+
+Inspect the affected callers and contracts as needed to judge the work in scope.
+Reuse applicable evidence after checking its source, tested revision and limits.
+Run targeted probes for material gaps when permitted. The controller supplies
+the full diff range and discussion context. Its structural checks do not
+enforce the scope, review depth or prose rules.
 
 On re-review, the [reviewer prompt](../../skills/tick/lib/prompts/reviewer.txt)
 requires a disposition for every earlier finding by its exact reference, even
@@ -73,6 +88,11 @@ in `risks` so that the operator can decide whether it deserves an issue. It must
 have real impact, behave the same on the diff base and the head, and fall outside
 the task. A nomination has no effect on the verdict. It is not a finding, so
 the fixer receives no reference for it.
+
+A later review that is limited to changes also nominates an older problem that
+it leaves out. If that problem belongs to the PR, the report says so. The owner
+decides before the merge whether to have it fixed there. Triage it as an issue
+only after the merge, because the default branch does not have it until then.
 
 Each nomination starts with `### Follow-up N1: <title>`. The number is unique in
 the report. The comment link and the number together identify the nomination.

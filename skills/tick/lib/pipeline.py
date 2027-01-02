@@ -1639,6 +1639,20 @@ def _round_token(
         identity = f"{identity}:{suffix}"
     return f"{_ROUND_MARKER_PREFIX}{identity} -->"
 
+
+def reviewed_range(review: str, base_ref: str) -> tuple[str, str] | None:
+    """Return the diff base and head that an authenticated pipeline review covered.
+
+    A person's comment or a review posted by hand records no commits. A review
+    against another base branch does not cover everything this PR would merge.
+    """
+    token = re.match(
+        re.escape(f"{REVIEW_MARKER}\n{_ROUND_MARKER_PREFIX}")
+        + r"([a-f0-9]{40}):[a-f0-9]{40}:([a-f0-9]{40}):" + re.escape(base_ref) + "[: ]",
+        review.replace("\r\n", "\n"),
+    )
+    return (token[1], token[2]) if token else None
+
 # Default runaway-spend safety valve: crossing this many completed review rounds
 # routes the PR to ai:max-iterations instead of looping further.
 MAX_ITERATIONS = 5
@@ -2632,6 +2646,7 @@ _CONFIG_KEYS = (
     "review_model",
     "review_effort",
     "first_review",
+    "later_reviews",
     "effort",
     "fix_effort",
 )
@@ -2803,6 +2818,7 @@ class ResolvedConfig:
         review_model: The reviewer model; ``""`` resolves the operator's
             codex config, then the pinned fallback.
         first_review: Optional first AI review policy, independent of review effort.
+        later_reviews: What a review after a fix covers: ``changes`` or ``full``.
         review_effort: The reviewer reasoning effort, resolved like
             ``review_model``.
         effort: Resolved ``impl_effort`` (legacy internal field name),
@@ -2870,6 +2886,7 @@ class ResolvedConfig:
     review_model: str = ""
     review_effort: str = ""
     first_review: str = "standard"
+    later_reviews: str = "changes"
     effort: str = ""
     fix_effort: str = ""
     requested_routes: tuple[tuple[str, str], ...] = ()
@@ -3580,6 +3597,13 @@ def resolve_config(
     if problem:
         errors.append(problem)
 
+    later_reviews, problem = _resolve_string(
+        _pick(layers, "later_reviews"), "later_reviews", "changes",
+        lambda value: value in ("changes", "full"),
+    )
+    if problem:
+        errors.append(problem)
+
     tuning_errors: list[str] = []
     max_in_flight, problem = _resolve_max_in_flight(_pick(layers, "max_in_flight"))
     if problem:
@@ -3650,6 +3674,7 @@ def resolve_config(
         review_model=routes["review_model"],
         review_effort=routes["review_effort"],
         first_review=first_review,
+        later_reviews=later_reviews,
         effort=routes["effort"],
         fix_effort=routes["fix_effort"],
         requested_routes=tuple(requested_routes.items()),

@@ -12,10 +12,11 @@ import sys
 import tempfile
 
 
-def copy_project(source: Path, scrub: Path, base: str, head: str) -> Path:
-    """Copy the two pinned histories without a remote, hard links or borrowed objects."""
-    if not all(re.fullmatch(r"[a-f0-9]{40}", oid) for oid in (base, head)):
-        raise ValueError("A review needs two pinned commits")
+def copy_project(source: Path, scrub: Path, base: str, head: str, *earlier: str) -> Path:
+    """Copy the pinned histories without a remote, hard links or borrowed objects."""
+    pins = (head, base, *earlier)
+    if not all(re.fullmatch(r"[a-f0-9]{40}", oid) for oid in pins):
+        raise ValueError("A review needs pinned commits")
     project = Path(tempfile.mkdtemp(prefix="project-", dir=scrub))
     env = {
         "HOME": str(scrub), "PATH": os.environ.get("PATH", os.defpath),
@@ -25,7 +26,7 @@ def copy_project(source: Path, scrub: Path, base: str, head: str) -> Path:
     for args in (
         ["init", "--quiet", "--template="],
         ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--update-shallow",
-         source.resolve().as_uri(), head, base],
+         source.resolve().as_uri(), *pins],
         ["checkout", "--quiet", "--detach", head],
     ):
         subprocess.run(["git", *args], cwd=project, env=env, stdin=subprocess.DEVNULL,

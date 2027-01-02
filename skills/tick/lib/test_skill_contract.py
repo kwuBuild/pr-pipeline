@@ -137,6 +137,7 @@ _PROMPT_RENDER_VARIABLES: dict[str, dict[str, object]] = {
     "reviewer": {
         "pr_number": 2,
         "base_ref": "main", "base_sha": "b" * 40, "head_sha": "a" * 40,
+        "review_scope": "Review the full PR on every round.",
         "trusted_head_repo": "example/repo",
         "trusted_review_author": "operator",
         "discussion_file": "/fixture/discussion.json",

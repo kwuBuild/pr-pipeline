@@ -74,8 +74,9 @@ resolves a finding.
 
 ### Origin of a new finding on re-review
 
-Inspect the full PR on every round. When a re-review raises a new blocker or
-major, compare the earlier reviewed head and state one origin:
+The [review scope](../../docs/reference/reviewer-report-contract.md#review-scope)
+sets what the round covers. When a re-review raises a new blocker or major,
+compare the earlier reviewed head and state one origin:
 
 | Origin | Evidence |
 |---|---|
@@ -84,8 +85,8 @@ major, compare the earlier reviewed head and state one origin:
 | Incomplete fix | The repair of an earlier finding misses a case of the same rule. Cite that finding's reference. |
 | Not attributable | The earlier head or the evidence is unavailable. Say what is missing. |
 
-The origin explains the history. It does not change the severity, and a late
-valid finding still needs a repair.
+The origin explains the history. It does not change the severity. A late valid
+finding inside the review scope still needs a repair.
 
 ## Revision Rules
 

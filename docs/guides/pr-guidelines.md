@@ -40,10 +40,9 @@ Dispatched writers commit locally and identify the verified commit in their
 completion. The [controller](../../skills/tick/README.md#revision-commits-and-review-scope)
 checks and pushes it. A no-change fix leaves the original head in place.
 The owner can [adopt an existing PR](../../skills/tick/README.md#rewrite-authority-and-recovery)
-before the first pipeline fix. A message-only fix also requires a full review.
-Each review round assesses
-the complete current PR under the [review scope](../reference/reviewer-report-contract.md#review-scope),
-with the previous findings and fixer report as supporting context.
+before the first pipeline fix. A message-only fix also requires a review.
+The [review scope](../reference/reviewer-report-contract.md#review-scope) sets what
+each round covers.
 
 ## PR body template
 

@@ -389,6 +389,55 @@ def test_review_archive_retry_requires_bound_completion(context_repo, case):
             assert result["details"]["input_tokens"] == (9 if case == "legacy" else None)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux workspace")
+@pytest.mark.parametrize("case", ["default", "full", "first_review", "person", "retargeted", "commit_gone"])
+def test_later_review_scope(candidate, case):
+    import pipeline
+
+    repo, env, base = candidate
+    reviewed = env["LOOP_TEST_SHA"]
+    # The fix replaces the reviewed commit, so no branch of the PR leads to it.
+    git(repo, env, "reset", "-q", "--hard", base)
+    (repo / "answer").write_text("two\n")
+    git(repo, env, "add", "answer")
+    git(repo, env, "commit", "-qm", "Return two results")
+    head = env["LOOP_TEST_SHA"] = git(repo, env, "rev-parse", "HEAD")
+    request = pipeline.render_review_comment(
+        verdict="changes_requested", base_sha=base, head_sha=reviewed,
+        base_ref="release" if case == "retargeted" else "main",
+        findings=[{"severity": "major", "file": "answer:1", "summary": "Return two results."}],
+    )
+    source = {}
+    if case == "person":
+        request = "Please return two results."
+        source = {"approved_input_sha256": pipeline.approved_input_identity({"id": "0"})}
+    fix = pipeline.render_fix_comment(
+        action="recheck", label="ai:revised", sentinel=None, changed_round="a" * 64,
+        review_sha256=pipeline.review_reports.digest(request), **source,
+    )
+    (repo / "reports.json").write_text(json.dumps([request, fix]))
+    (repo / "label").write_text("ai:implemented" if case == "first_review" else "ai:revised")
+    if case == "full":
+        with Path(env["PR_PIPELINE_CONFIG"]).open("a") as out:
+            out.write('later_reviews="full"\n')
+    offline = Path(env["PATH"].split(os.pathsep)[0]) / "git-offline"
+    offline.write_text(offline.read_text().replace(
+        'if "fetch" in args:\n    # Remote refs',
+        f'if "fetch" in args and args[-1] == {reviewed!r}:\n'
+        f'    sys.exit({128 if case == "commit_gone" else 0})\nif "fetch" in args:\n    # Remote refs',
+    ))
+
+    run_launch(repo, env)
+    proof = await_result(repo / ".claude/worktrees/pr-7")
+    prompt = " ".join(next(a for a in proof["argv"] if "Review PR #7" in a).split())
+    limited = case == "default"
+    assert ("Review the full PR on every round" in prompt) is not limited
+    assert (f"git diff {reviewed} {head}" in prompt) is limited
+    assert (f"git range-diff {base}..{reviewed} {base}..{head}" in prompt) is limited
+    if limited:
+        assert git(Path(proof["cwd"]), env, "diff", "--name-only", reviewed, head) == "answer"
+
+
 @NATIVE
 @pytest.mark.parametrize("host", HOSTS)
 def test_first_review_only_across_harvest_and_restart(opted_in, host, tmp_path):

@@ -936,7 +936,7 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
   `git remote get-url --push --all <remote>` in that worktree, including its
   `includeIf`, worktree settings and engine `GIT_CONFIG_*` environment. Correct
   the configuration and rerun the tick; do not discard retained review evidence.
-- Configuration errors: a malformed `first_review`, `base_ref`, `permission_mode`,
+- Configuration errors: a malformed `first_review`, `later_reviews`, `base_ref`, `permission_mode`,
   `[operator] login`, `approved_reviewers`, `verify_tools`, `checklist_paths`, `[scan] repos`, engine
   route (`impl_engine`, `impl_model`, `fix_engine`, `fix_model`, `impl_effort`,
   `fix_effort`, `review_model`, `review_effort`, or the matching flag), or any deadline, stall, round,

@@ -163,11 +163,12 @@ class Workspace:
 
 def prepare(
     source: Path, base: str, head: str, context: Path, skills: dict[str, str], env: dict[str, str],
+    *earlier: str,
 ) -> Workspace:
     # The macOS sandbox matches physical paths. /var and /tmp are links there.
     scrub = Path(env["HOME"]).resolve()
     env["HOME"] = str(scrub)
-    project = review_compare.copy_project(source, scrub, base, head)
+    project = review_compare.copy_project(source, scrub, base, head, *earlier)
     tools = python_tools(scrub)
     reads = macos_git(scrub, tools, env) if platform.system() == "Darwin" else set()
     env["PATH"] = str(tools / "bin") + os.pathsep + env["PATH"]

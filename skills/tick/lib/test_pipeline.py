@@ -7328,6 +7328,18 @@ def test_first_review_layers_independently_of_normal_effort(monkeypatch, tmp_pat
     assert any("first_review" in error for error in pipeline.resolve_config("owner/name").errors)
 
 
+def test_later_reviews_check_changes_unless_the_operator_chooses_full(monkeypatch, tmp_path):
+    operator_config(monkeypatch, tmp_path, "")
+    assert pipeline.resolve_config("owner/name").later_reviews == "changes"
+    operator_config(monkeypatch, tmp_path, (
+        '[defaults]\nlater_reviews = "full"\n[repos."owner/name"]\nlater_reviews = "changes"\n'
+    ))
+    assert [pipeline.resolve_config(repo).later_reviews
+            for repo in ("owner/other", "owner/name")] == ["full", "changes"]
+    operator_config(monkeypatch, tmp_path, '[defaults]\nlater_reviews = "diff"\n')
+    assert any("later_reviews" in error for error in pipeline.resolve_config("owner/name").errors)
+
+
 def test_resolve_config_resolves_the_engine_routes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
