@@ -503,8 +503,9 @@ would copy.
 The remaining silent escalation paths and their evidence locations are listed
 in the [coverage map](../../skills/tick/README.md#silent-transitions). Tick
 maintainers own those follow-on gaps. They include unreadable legacy reviewer verdicts,
-wrapper-confirmed reviewer failures, reconciliation without a usable result,
-and post-launch label failures where the engine could not be terminated.
+wrapper-confirmed reviewer failures and reconciliation without a usable result.
+[Pickup recovery](../../skills/tick/DEBUG.md#unconfirmed-pickup) reports
+uncertain ownership and exhausted attempts locally without changing labels.
 
 Comment-history authority: `tick._comment_history_snapshot` reads the GraphQL
 comment connection with `gh api graphql --paginate --slurp` and validates page
@@ -1039,7 +1040,13 @@ an in-flight label, a planning label, and a stage label that the item's type
 cannot carry (`ENTITY_STAGE_LABELS`). Then it requires exactly one pickup
 label for the entity. The first refusal names the `reason` and the
 `blocking` labels that the dispatch `skip` log records. The rule ignores
-labels outside the vocabulary. Harvest does not use this rule:
+labels outside the vocabulary. During pickup recovery, `tick._pickup_readback`
+compares both reads using `pipeline.WORKFLOW_LABELS`. Both must show only
+the recorded original label or both must show only the expected in-flight
+label. The tick checks the actor for that label and the
+[edit evidence](../../skills/tick/DEBUG.md#unconfirmed-pickup) for that outcome.
+
+Ordinary harvest has a separate rule.
 `tick._converge_pipeline_labels` sets the target label on marker-owned work
 and removes every other `ai:` label, planning labels included. Publication
 can stop earlier if the fixer no longer owns the PR. See
@@ -1066,8 +1073,14 @@ the actor for the refusal log. It sets `unreadable` when it refuses because an
 event could not be read; only the other refusals prove that an item is not work.
 
 `tick._pr_pickup` applies both rules to one PR. Reviewer and fixer admission,
-the final check before launch, and every cadence probe call it, so they agree on
-which PR is work. It makes one paginated GraphQL read (`tick._read_pr_pickup`)
+the final check before launch and normal cadence probes call it.
+For a pending request at the attempt limit, `tick._pickup_exhausted` verifies
+[exhaustion](../../skills/tick/DEBUG.md#unconfirmed-pickup) with the same label
+and actor evidence as pickup recovery. Before declaring a quiet queue or
+list, `tick._with_pending_pickups` checks the same local request files as
+harvest. An open, unheld in-flight item can still need confirmation after
+the process group exits.
+`tick._pr_pickup` makes one paginated GraphQL read (`tick._read_pr_pickup`)
 of the PR's state, labels, and `LABELED_EVENT` timeline items. The read proves
 completeness from `filteredCount`, which counts the label events after the
 cursor. GitHub's `totalCount` ignores the event-type filter. If `gh` cannot

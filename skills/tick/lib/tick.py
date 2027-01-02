@@ -1693,6 +1693,7 @@ def _gh_repo_args(args: tuple[str, ...], repo: str | None) -> tuple[str, ...]:
 
 def gh(
     *args: str, check: bool = True, repo: str | None = None,
+    on_start: Callable[[bool], None] | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a ``gh`` command and return the completed process.
 
@@ -1706,6 +1707,7 @@ def gh(
         repo: Explicit ``owner/name`` for qualified reads, such as a linked issue
             in another repository. Defaults to the canonical target. Use this
             keyword instead of embedding ``--repo`` in ``args``.
+        on_start: Record the pickup editor's start before waiting for its reply.
 
     Returns:
         The completed process with captured stdout/stderr.
@@ -1713,8 +1715,25 @@ def gh(
     Raises:
         subprocess.CalledProcessError: If ``check`` is True and exit != 0.
     """
+    command = ["gh", *_gh_repo_args(args, repo)]
+    if on_start is not None:
+        # A wait error can follow a transmitted edit. Only process creation
+        # can prove that the editor never ran, even without a filename.
+        try:
+            editor = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      encoding="utf-8", errors="replace")
+        except OSError:
+            on_start(False)
+            raise
+        with editor:
+            on_start(True)
+            stdout, stderr = editor.communicate()
+        result = subprocess.CompletedProcess(command, editor.returncode, stdout, stderr)
+        if check:
+            result.check_returncode()
+        return result
     return subprocess.run(
-        ["gh", *_gh_repo_args(args, repo)],
+        command,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -1768,6 +1787,7 @@ def relabel(
     tick_log: "TickLog | None" = None,
     phase: str = "",
     stage: str = "",
+    on_edit_start: Callable[[bool], None] | None = None,
 ) -> None:
     """Transition a PR/issue's pipeline label on GitHub.
 
@@ -1784,18 +1804,18 @@ def relabel(
         tick_log: Optional structured tick log for notification entries.
         phase: Tick phase for the notification entry.
         stage: Pipeline stage for the notification entry.
+        on_edit_start: Record the start outcome for a worker's initial pickup.
     """
     if from_label == to_label:
         return
     try:
+        args = (entity, "edit", str(number), "--add-label", to_label)
         if from_label:
-            gh(
-                entity, "edit", str(number),
-                "--add-label", to_label,
-                "--remove-label", from_label,
-            )
+            args += ("--remove-label", from_label)
+        if on_edit_start is not None:
+            gh(*args, on_start=on_edit_start)
         else:
-            gh(entity, "edit", str(number), "--add-label", to_label)
+            gh(*args)
     except subprocess.CalledProcessError:
         if to_label in _TERMINAL_LABELS:
             _log_terminal_label_failure(
@@ -2334,7 +2354,7 @@ def _resolve_dispatchable_pickup_label(
             entity, "view", str(number),
             "--json", "labels", "-q", ".labels[].name",
         )
-    except subprocess.CalledProcessError:
+    except (OSError, subprocess.CalledProcessError):
         skip("label read failed; cannot prove dispatch eligibility")
         return None
 
@@ -2494,12 +2514,8 @@ def _read_issue_pickup(number: int) -> tuple[dict, list[dict], str]:
     return issue, events, verdict
 
 
-def _issue_pickup(number: int) -> Pickup:
-    """One live issue decision for dispatch, launch and all cadence probes.
-
-    Raise ValueError for unknown reads. Dispatch then refuses without writing
-    and cadence cannot count this observation toward a quiet streak.
-    """
+def _issue_pickup_evidence(number: int) -> tuple[str, bool, list[str], list[dict], str, int, list]:
+    """Validate issue identity and complete connections for launch and recovery."""
     try:
         issue, events, verdict = _read_issue_pickup(number)
         state = issue["state"]
@@ -2520,6 +2536,16 @@ def _issue_pickup(number: int) -> Pickup:
         refs = [pipeline.github_item_identity(pr) for pr in prs]
     except (AttributeError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         raise ValueError("issue pickup read failed") from exc
+    return state, trusted, labels, events, verdict, children, refs
+
+
+def _issue_pickup(number: int) -> Pickup:
+    """One live issue decision for dispatch, launch and all cadence probes.
+
+    Raise ValueError for unknown reads. Dispatch then refuses without writing
+    and cadence cannot count this observation toward a quiet streak.
+    """
+    state, trusted, labels, events, verdict, children, refs = _issue_pickup_evidence(number)
     if state != "OPEN" or not trusted:
         return Pickup(False, "issue closed or author not trusted")
     pickup = pipeline.resolve_pickup_eligibility(labels, entity="issue", stage="implement")
@@ -3762,17 +3788,26 @@ class Attempts:
     def _path(self, n: int) -> str:
         return os.path.join(self._root, f"{self._key_prefix}{n}-attempts")
 
-    def read(self, n: int) -> int:
-        """Return the attempt count for PR/issue ``n``, or 0."""
+    def read(self, n: int, *, strict: bool = False) -> int:
+        """Return the attempt count. Strict reads distinguish damage from absence."""
         try:
             with open(self._path(n), opener=publication.regular_opener) as fh:
                 return int(fh.read().strip())
+        except FileNotFoundError:
+            return 0
         except (OSError, ValueError):
+            if strict:
+                raise
             return 0
 
-    def incr(self, n: int) -> None:
-        """Increment the attempt count for PR/issue ``n``."""
-        current = self.read(n)
+    def incr(self, n: int, *, attempt: int | None = None) -> None:
+        """Charge a pinned attempt once, even if its archive needs a retry."""
+        current = self.read(n, strict=attempt is not None)
+        if attempt is not None:
+            if current == attempt:
+                return
+            if current + 1 != attempt:
+                raise ValueError("pickup attempt counter changed")
         os.makedirs(self._root, exist_ok=True)
         pipeline.atomic_write(self._path(n), str(current + 1))
 
@@ -3996,6 +4031,7 @@ def read_authoritative_human_holds(
     Raises:
         ValueError: If an identity has an unknown kind, or GitHub returns a
             label payload that cannot be validated.
+        OSError: If the GitHub command cannot start.
         subprocess.CalledProcessError: If a ``gh`` read fails. Propagating
             keeps an unavailable control plane from being mistaken for
             "nothing is held", which would let cadence claim quiescence over
@@ -4085,7 +4121,7 @@ def _nonempty_file(path: str, health: dict[str, str] | None = None) -> bool:
     return info is not None and info.st_size > 0
 
 
-def _engine_start_time(pid: int) -> float:
+def _engine_start_time(pid: int, *, fallback: Callable[[], float | None] | None = None) -> float:
     """Return the start time to record in a published engine marker.
 
     Identity verification compares the recorded value with
@@ -4097,13 +4133,26 @@ def _engine_start_time(pid: int) -> float:
 
     Args:
         pid: The spawned engine's process identifier.
+        fallback: Read the same review wrapper's published identity on an OS lookup failure.
 
     Returns:
-        The OS-reported start time, or the current wall-clock time when the
-        OS value is unreadable.
+        The OS start time, the wrapper's timestamp or, for a writer or
+        already exited wrapper without a timestamp, the wall clock.
+
+    Raises:
+        TimeoutError: A live review wrapper could not be identified.
     """
     start = process_control.get_process_start_time(pid)
+    if start is None and fallback is not None:
+        start = fallback()
     return time.time() if start is None else start
+
+
+def _reviewer_start(proc: subprocess.Popen, wt_dir: str, marker: dict) -> float | None:
+    """On a failed OS read, let the wrapper publish its timestamp before binding pickup."""
+    return publication.wait_reviewer_start(
+        Path(wt_dir, "dispatch.json"), marker, exited=lambda: proc.poll() is not None,
+    )
 
 
 def _is_positive_marker_pid(marker: Mapping[str, object]) -> bool:
@@ -4473,6 +4522,8 @@ def _scan_marker_identities() -> list[tuple[str, int, str, str, str, bool]]:
         in_flight_label = _STAGE_IN_FLIGHT_LABELS.get(str(stage))
         if in_flight_label is None:
             raise RuntimeError(f"corrupt marker: {marker_path}")
+        if marker.get("state") == "launching" and _exhausted_launch_lease(wt_dir, kind, marker):
+            continue  # The controller already proved and charged this group's exit.
 
         state, identity, pid_alive = _classify_marker(
             wt_dir, marker, result_file=None,
@@ -4810,6 +4861,14 @@ def _reconcile_one(
     executor does not double-apply the transition.
     """
     entity = _gh_entity(config)
+    # Both PR stages see the same directory. Neither can apply normal result,
+    # transfer or stale cleanup while the original request is unresolved.
+    if entry_present(_pickup_path(wt_dir)) is not False and not _resolve_pickup(
+        wt_dir, config, n, tick_log,
+    ):
+        return {"action": "noop", "label": "", "kill": False,
+                "identity": "unknown", "pr_number": n}
+
     # A pending terminal intent means this dispatch's terminal transition was
     # already decided. Complete it (archive, comment, relabel,
     # final move) before any fresh decision — the generic hold branch would
@@ -4831,7 +4890,7 @@ def _reconcile_one(
     # Lifecycle check
     try:
         item_state = gh_text(entity, "view", str(n), "--json", "state", "-q", ".state")
-    except subprocess.CalledProcessError:
+    except (OSError, subprocess.CalledProcessError):
         if tick_log:
             tick_log.log(
                 pr=n, phase="harvest", stage=config.stage,
@@ -4863,7 +4922,7 @@ def _reconcile_one(
             terminal_labels = _pipeline_labels(
                 gh_json(entity, "view", str(n), "--json", "labels"),
             )
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             terminal_labels = None
         if terminal_labels is None:
             return {
@@ -5126,7 +5185,7 @@ def _reconcile_one(
     # Resolve pipeline labels
     try:
         labels_raw = gh_json(entity, "view", str(n), "--json", "labels")
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         if tick_log:
             tick_log.log(
                 pr=n, phase="harvest", stage=config.stage,
@@ -5451,8 +5510,8 @@ def reconcile_engine(
 ) -> tuple[list[dict[str, object]], bool]:
     """Run the HARVEST reconciliation loop for one pipeline stage.
 
-    Builds the reconcile set from the union of authoritative label queries
-    and local worktree markers, then iterates each item through the
+    Builds the reconcile set from authoritative label queries, local worktree
+    markers and pending pickups, then iterates each item through the
     per-item reconciliation logic.
 
     Args:
@@ -5466,8 +5525,8 @@ def reconcile_engine(
 
     Returns:
         A tuple of ``(decisions, reconcile_ok)``. ``reconcile_ok`` is False
-        when the authoritative label enumeration failed and
-        ``tick_abort_on_enum_failure`` is False (caller should gate DISPATCH).
+        when authoritative enumeration fails. Stages that abort on failure
+        check only local pickup deadlines and return no workflow decisions.
     """
     if wt_root is None:
         wt_root = WT_ROOT
@@ -5475,6 +5534,7 @@ def reconcile_engine(
     entity = _gh_entity(config)
 
     # Build reconcile set: authoritative label query
+    deadlines_only = False
     try:
         label_items = gh_text(
             entity, "list",
@@ -5483,11 +5543,10 @@ def reconcile_engine(
             "--json", "number",
             "-q", ".[].number",
         )
-    except subprocess.CalledProcessError:
-        if config.tick_abort_on_enum_failure:
-            raise
-        # Enumeration failed but we continue with local markers only.
-        # The caller must gate DISPATCH on this failure.
+    except (OSError, subprocess.CalledProcessError):
+        # A failed exec and a failed query leave the same incomplete set.
+        # Report failure after local supervision so later stages still run.
+        deadlines_only = config.tick_abort_on_enum_failure
         label_items = ""
         reconcile_ok = False
 
@@ -5515,6 +5574,15 @@ def reconcile_engine(
                 except ValueError:
                     pass
 
+    # A rejected pickup can outlive the worktree rename. Its original label
+    # won't appear in the in-flight query, so enumerate its record as well.
+    try:
+        requests = _pickup_items(wt_root)
+    except OSError:
+        reconcile_ok = False
+    else:
+        recon_nums.update(n for kind, n in requests if kind == entity)
+
     # Targeted mode filtering
     if target is not None:
         target_type, target_num = target
@@ -5530,6 +5598,12 @@ def reconcile_engine(
     results: list[dict[str, object]] = []
     for n in sorted(recon_nums):
         wt_dir = os.path.join(wt_root, f"{config.worktree_prefix}-{n}")
+        if deadlines_only:
+            if entry_present(_pickup_path(wt_dir)) is True:
+                _resolve_pickup(
+                    wt_dir, config, n, tick_log, abort_reason="in-flight label enumeration failed",
+                )
+            continue
         try:
             decision = _reconcile_one(n, wt_dir, config, tick_log, attempts=attempts)
         except _UnreadableCompletion as exc:
@@ -10699,7 +10773,7 @@ def _reconcile_stale_in_flight_labels(
             item_labels_raw = gh_json(
                 entity, "view", str(number), "--json", "labels",
             )
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             item_labels = None
         else:
             item_labels = _pipeline_labels(item_labels_raw)
@@ -10893,6 +10967,12 @@ def _existing_marker_blocks_dispatch(
                 reason="retaining scratch and label custody",
                 dispatch_id=archive_dispatch_id,
             )
+
+    if entry_present(_pickup_path(wt_dir)) is not False:
+        if tick_log:
+            tick_log.log(pr=number, phase="dispatch", stage=stage, action="skip",
+                         reason=f"unresolved pickup at {_pickup_path(wt_dir)}")
+        return True
 
     if entity == "pr" and number is not None and _fixer_intent_blocks_dispatch(wt_dir, number):
         return True
@@ -11268,19 +11348,18 @@ def _publish_marker_or_revert(
     wt_dir: str,
     entity: str,
     pr_number: int,
-    in_flight_label: str,
-    pre_label: str,
     tick_log: TickLog | None = None,
     engine: str = "claude",
     stage: str = "implement",
 ) -> bool:
-    """Publish the post-spawn marker; revert on failure.
+    """Publish the post-spawn marker or roll back the local launch.
 
     Writes the full dispatch marker with process identity via
     ``pipeline.atomic_write``. If the write fails (disk full,
-    permissions), attempts to terminate the engine and revert the label.
-    If termination also fails, writes a fallback marker so the next tick
-    can reconcile the orphaned engine.
+    permissions), attempt to terminate the engine. Pickup has not started,
+    so any in-flight label belongs to another actor.
+    If termination also fails, retry publication only over this launch's
+    original lease. Keep the existing identity and deadline otherwise.
 
     Args:
         proc: The spawned engine subprocess.
@@ -11289,8 +11368,6 @@ def _publish_marker_or_revert(
         wt_dir: Path to the worktree directory.
         entity: ``"pr"`` or ``"issue"`` — the GitHub entity type.
         pr_number: The PR or issue number.
-        in_flight_label: The label set on dispatch (e.g. ``ai:implementing``).
-        pre_label: The label to revert to on failure (e.g. ``ai:available``).
         tick_log: Tick log handle, or ``None``.
         engine: Engine name for logging (``"claude"``, ``"codex"``).
         stage: Pipeline stage for logging (``"implement"``, ``"review"``,
@@ -11298,8 +11375,7 @@ def _publish_marker_or_revert(
 
     Returns:
         ``True`` if the marker was published successfully, ``False`` if
-        the fallback was triggered (engine terminated or fallback marker
-        written).
+        initial write failed and rollback was attempted.
     """
     try:
         pipeline.atomic_write(
@@ -11308,82 +11384,571 @@ def _publish_marker_or_revert(
         )
         return True
     except (OSError, ValueError):
-        # Marker publish failed — the engine is running but untracked.
-        # Try to terminate the engine and revert.
-        if tick_log:
-            tick_log.log(
-                pr=pr_number, phase="dispatch", stage=stage,
-                action="marker_publish_failed",
-                reason="attempting engine termination + revert",
-                engine=engine,
-            )
+        _rollback_before_pickup(proc, published_marker, wt_dir, entity, pr_number, tick_log, engine, stage)
+        return False
 
-        terminated = _terminate_engine(
-            proc,
-            pr_number,
-            stage,
-            engine,
-            tick_log,
+
+def _rollback_before_pickup(
+    proc: subprocess.Popen, published_marker: dict, wt_dir: str, entity: str, pr_number: int,
+    tick_log: TickLog | None, engine: str, stage: str,
+) -> None:
+    """Stop the local child and keep custody until its scratch is safely archived."""
+    # No label request has started. Never release the reservation on an uncertain stop.
+    if tick_log:
+        tick_log.log(
+            pr=pr_number, phase="dispatch", stage=stage,
+            action="marker_publish_failed",
+            reason="attempting local engine termination before pickup",
+            engine=engine,
         )
 
-        if terminated:
-            # Engine dead — safe to revert label and clean up.
-            try:
-                _relabel_with_context(
-                    entity, pr_number, in_flight_label, pre_label,
-                    tick_log=tick_log, phase="dispatch", stage=stage,
-                )
-            except subprocess.CalledProcessError:
-                pass
-            marker_dispatch_id = published_marker.get("dispatch_id")
-            dispatch_id = (
-                marker_dispatch_id
-                if isinstance(marker_dispatch_id, str) and marker_dispatch_id
-                else "unknown"
+    terminated = _terminate_engine(
+        proc,
+        pr_number,
+        stage,
+        engine,
+        tick_log,
+    )
+
+    if terminated:
+        if not _charge_stopped_launch(wt_dir, published_marker, tick_log):
+            return
+        marker_dispatch_id = published_marker.get("dispatch_id")
+        dispatch_id = (
+            marker_dispatch_id
+            if isinstance(marker_dispatch_id, str) and marker_dispatch_id
+            else "unknown"
+        )
+        archived = _archive_and_cleanup_scratch(
+            wt_root=os.path.dirname(wt_dir),
+            wt_dir=wt_dir,
+            kind="issue" if entity == "issue" else "pr",
+            number=pr_number,
+            dispatch_id=dispatch_id,
+            tick_log=tick_log,
+            stage=stage,
+            phase="dispatch",
+            failure_reason="retaining scratch after unrecorded launch",
+        )
+        if archived:
+            _release_reservation(wt_dir, published_marker)
+        if tick_log and archived:
+            tick_log.log(
+                pr=pr_number, phase="dispatch", stage=stage,
+                action="launch_rolled_back",
+                reason="launch record failed, engine stopped, attempt counted and scratch archived",
+                engine=engine,
             )
-            archived = _archive_and_cleanup_scratch(
-                wt_root=os.path.dirname(wt_dir),
-                wt_dir=wt_dir,
-                kind="issue" if entity == "issue" else "pr",
-                number=pr_number,
-                dispatch_id=dispatch_id,
-                tick_log=tick_log,
-                stage=stage,
-                phase="dispatch",
-                failure_reason="retaining scratch after marker publish failure",
-            )
-            if tick_log and archived:
-                tick_log.log(
-                    pr=pr_number, phase="dispatch", stage=stage,
-                    action="reverted",
-                    reason="marker publish failed, engine terminated",
-                    engine=engine,
-                )
-        else:
-            # Engine survived termination — write a pure lease fallback
-            # marker for the next tick's HARVEST to reconcile. A pure
-            # lease carries only state + provenance, never pid/start_time/
-            # pgid, so it passes valid_marker's mutual-exclusion check.
-            fallback: dict[str, object] = {
-                k: v for k, v in published_marker.items()
-                if k not in ("pid", "start_time", "pgid")
-            }
-            fallback["state"] = "launching"
-            fallback["deadline"] = time.time() + 600  # 10 min grace
-            try:
-                pipeline.atomic_write(
-                    os.path.join(wt_dir, "dispatch.json"),
-                    json.dumps(fallback),
-                )
-            except (OSError, ValueError):
-                pass
+    else:
+        # The worker may still be running. Never demote a PID to a lease,
+        # change its deadline or replace another launch's marker.
+        path = Path(wt_dir, "dispatch.json")
+        try:
+            _own_reservation(_pickup_path(wt_dir), published_marker)
+            expected = {**publication.binding(published_marker), "state": "launching"}
+            canonical = pipeline.review_reports.canonical
+            if canonical(publication.read(path)) == canonical(expected):
+                publication.write(path, published_marker)
+        except (OSError, ValueError) as exc:
             if tick_log:
-                tick_log.log(
-                    pr=pr_number, phase="dispatch", stage=stage,
-                    action="fallback_marker_written",
-                    reason="marker publish + termination both failed",
-                    engine=engine,
+                tick_log.log(pr=pr_number, phase="dispatch", stage=stage, action="pickup_pending",
+                             reason=f"Cannot confirm the surviving worker's marker: {exc}", engine=engine)
+
+
+def _pickup_path(wt_dir: str) -> Path:
+    # Both PR stages share scratch, and the reviewer wrapper also writes
+    # dispatch.json. Bind the request outside scratch to that exact marker.
+    work = Path(wt_dir)
+    return work.parent / ".tick-state" / f"pickup-{work.name}.json"
+
+
+def _pickup_matches(pending: dict, marker: dict) -> bool:
+    """Match a request to its process, or a reservation to its launch contract."""
+    if "reserved" in pending:
+        return (pending["reserved"] == marker.get("dispatch_id")
+                and pending["lease"] == _pickup_binding(publication.binding(marker)))
+    return pending["binding"] == _pickup_binding(marker)
+
+
+def _own_reservation(path: Path, marker: dict) -> dict:
+    pending = _pickup_record(path, _STAGE_CONFIGS[marker["stage"]].worktree_prefix)
+    if "reserved" not in pending or not _pickup_matches(pending, marker):
+        raise ValueError("pickup reservation changed")
+    return pending
+
+
+def _reserve_pickup(
+    wt_dir: str, marker: dict, tick_log: TickLog | None, *, issue_body: str = "",
+) -> bool:
+    """Block ordinary harvest before either the wrapper or controller can publish a PID.
+
+    Pin the charge for this start as well. A later failure to replace this
+    record can then neither hide a started worker nor count it twice.
+    """
+    path = _pickup_path(wt_dir)
+    try:
+        if entry_present(path) is not False:
+            raise ValueError("unresolved pickup")
+        attempts = Attempts(os.path.dirname(wt_dir), _STAGE_CONFIGS[marker["stage"]].attempts_key_prefix)
+        current = attempts.read(marker["pr_number"], strict=True)
+        if current < 0:
+            raise ValueError("invalid pickup attempt counter")
+        publication.write(path, {
+            "stage": marker["stage"], "reserved": marker["dispatch_id"],
+            "lease": _pickup_binding(publication.binding(marker)),
+            "issue_digest": _pickup_issue_digest(issue_body), "charge": current + 1,
+        })
+        return True
+    except (OSError, ValueError) as exc:
+        # This dispatch has no child and no label request.
+        cleanup_scratch(wt_dir)
+        if tick_log:
+            tick_log.log(pr=marker["pr_number"], phase="dispatch", stage=marker["stage"],
+                         action="lease_write_failed", reason=f"cannot reserve pickup: {exc}")
+        return False
+
+
+def _release_reservation(wt_dir: str, marker: dict) -> None:
+    """Release an unstarted or counted launch, never a later request or an uncertain one."""
+    path = _pickup_path(wt_dir)
+    try:
+        if entry_present(path) is not False:
+            _own_reservation(path, marker)
+            path.unlink()
+    except _PICKUP_ERRORS as exc:
+        print(f"tick: retained pickup reservation at {path}: {exc}", file=sys.stderr)
+
+
+def _charge_stopped_launch(wt_dir: str, marker: dict, tick_log: TickLog | None) -> bool:
+    """Count a stopped worker. Return whether its scratch and reservation can go.
+
+    Call only after this controller proved that its own child's group exited.
+    """
+    stage, number = marker["stage"], marker["pr_number"]
+    config = _STAGE_CONFIGS[stage]
+    path = _pickup_path(wt_dir)
+    try:
+        pending = _own_reservation(path, marker)
+        # Save the proven exit and dead process identity so a later tick can
+        # finish. The count itself does not depend on either write.
+        for target, record in ((path, {**pending, "stopped": True}), (Path(wt_dir, "dispatch.json"), marker)):
+            try:
+                publication.write(target, record)
+            except (OSError, ValueError) as exc:
+                print(f"tick: {stage} #{number} cannot update {target}: {exc}", file=sys.stderr)
+        Attempts(os.path.dirname(wt_dir), config.attempts_key_prefix).incr(number, attempt=pending["charge"])
+        if pending["charge"] < pipeline.MAX_DISPATCH_ATTEMPTS:
+            return True
+        action, reason = "pickup_exhausted", "attempt limit reached, inspect retained dispatch before retry"
+    except _PICKUP_ERRORS as exc:
+        action, reason = "pickup_pending", f"cannot count stopped launch: {exc}"
+    print(f"tick: {config.worktree_prefix} #{number} {stage} {action}: {reason}", file=sys.stderr)
+    if tick_log:
+        tick_log.log(pr=number, phase="dispatch", stage=stage, action=action, reason=reason,
+                     dispatch_id=marker["dispatch_id"])
+    return False
+
+
+def _pickup_items(wt_root: str) -> set[tuple[str, int]]:
+    """Include requests that outlive their worker or original worktree."""
+    try:
+        names = os.listdir(os.path.join(wt_root, ".tick-state"))
+    except FileNotFoundError:
+        return set()
+    return {
+        (match[1], int(match[2])) for name in names
+        if (match := re.fullmatch(r"pickup-(pr|issue)-([1-9][0-9]*)\.json", name))
+    }
+
+
+def _pickup_binding(marker: dict) -> str:
+    return pipeline.review_reports.digest(pipeline.review_reports.canonical(
+        [TRUSTED_HEAD_REPO, TARGET_REMOTE, TRUSTED_REVIEW_AUTHOR, marker],
+    ))
+
+
+def _pickup_issue_digest(body: str) -> str:
+    """Match the universal newlines and trimming of gh_text on JSON readback."""
+    return pipeline.review_reports.digest(body.replace("\r\n", "\n").replace("\r", "\n").strip())
+
+
+def _pickup_readback(marker: dict, pending: dict) -> str:
+    """Match both live workflow states to a possible outcome of this edit."""
+    n, stage = marker["pr_number"], marker["stage"]
+    busy = _STAGE_CONFIGS[stage].in_flight_label
+    if stage == "implement":
+        state, trusted, labels, events, verdict, children, refs = _issue_pickup_evidence(n)
+        if state != "OPEN" or not trusted or children or refs or verdict != "ready":
+            raise ValueError("issue ownership or eligibility changed")
+        snapshot = gh_json("issue", "view", str(n), "--json", "number,state,labels,body")
+        if _pickup_issue_digest(snapshot["body"]) != pending["issue_digest"]:
+            raise ValueError("issue body changed")
+    else:
+        state, labels, events = _read_pr_pickup(n)
+        snapshot = gh_json("pr", "view", str(n), "--json",
+                           "number,state,labels,baseRefName,headRefName,headRefOid,"
+                           "author,headRepository,isCrossRepository")
+        if (state != "OPEN" or snapshot["baseRefName"] != marker["base_ref"]
+                or snapshot["headRefOid"] != marker["head_sha"]
+                or snapshot["isCrossRepository"] is not False
+                or not pipeline.same_repository(snapshot["headRepository"]["nameWithOwner"], TRUSTED_HEAD_REPO)):
+            raise ValueError("PR target or head changed")
+        if stage == "review" and not pipeline.trusted_review_candidate(
+            snapshot, trusted_author=TRUSTED_REVIEW_AUTHOR, trusted_repo=TRUSTED_HEAD_REPO,
+        ):
+            raise ValueError("PR author changed")
+        if stage == "fix":
+            if snapshot["headRefName"] != marker["publication"]["branch"]:
+                raise ValueError("fixer branch changed")
+            _check_fixer_target(n, snapshot["headRefName"], marker["base_ref"], marker["head_sha"])
+    # Admission ignores labels outside the workflow vocabulary. Compare the
+    # same set on both reads, including any hold, planning or competing stage.
+    current = _pipeline_labels(snapshot)
+    workflow = pipeline.WORKFLOW_LABELS.intersection(labels)
+    if (type(snapshot["number"]) is not int or snapshot["number"] != n
+            or snapshot["state"] != "OPEN" or current is None
+            or workflow != pipeline.WORKFLOW_LABELS.intersection(current)
+            or workflow not in ({busy}, {marker["pre_label"]})):
+        raise ValueError("item, stage or labels changed")
+    label, = workflow
+    actor = pipeline.resolve_pickup_label_actor(
+        events, label=label, operator_login=TRUSTED_REVIEW_AUTHOR,
+    )
+    if not actor.allowed:
+        raise ValueError(actor.reason)
+    unstarted = "reserved" in pending or pending.get("edit_not_started") is True
+    if label == busy:
+        # Another dispatch can use the operator login even before we pin
+        # the first rollback attempt. An unstarted edit cannot own its label.
+        # A reservation still in place means the edit never started either.
+        if (unstarted or pending["attempt"]
+                or not (pending.get("edit_started") is True or "edit_exit" in pending)):
+            raise ValueError("in-flight label cannot belong to this dispatch")
+    elif not unstarted:
+        # A request can outlive gh itself. Even a recorded legacy edit_exit
+        # and repeated original-label reads cannot rule out late application.
+        raise ValueError("label edit outcome unknown")
+    return label
+
+
+def _stop_pickup_engine(
+    marker: dict, proc: subprocess.Popen | None, require_owner: Callable[[], None],
+) -> None:
+    """Revalidate the leader at each signal and require the whole group gone."""
+    pid = marker["pid"]
+    if proc is None:
+        with _ENGINE_CHILDREN_LOCK:
+            proc = next((p for p in _ENGINE_CHILDREN if p.pid == pid), None)
+
+    def signal_owned(group: int, sig: int) -> None:
+        require_owner()
+        identity = pipeline.verify_identity(
+            recorded_start=marker["start_time"],
+            live_start=process_control.get_process_start_time(pid),
+        )
+        if identity != "matched" or os.getpgid(pid) != group:
+            raise ValueError("cannot prove ownership of the engine group")
+        os.killpg(group, sig)
+
+    stopped = process_control.terminate_process_group(
+        pid, child=proc, grace_seconds=5, kill_grace_seconds=2, poll_interval=0.5,
+        send_group_signal=signal_owned,
+    )
+    if (not stopped or process_control.pid_is_alive(pid)
+            or process_control.pgid_is_alive(pid)):
+        raise ValueError("engine group may still be running")
+
+
+_PICKUP_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError,
+                  RecursionError, OverflowError, subprocess.SubprocessError)
+
+
+def _pickup_attempt(pending: dict) -> int:
+    """Return the counter value this dispatch owes if it is rolled back."""
+    return pending["charge"] if "reserved" in pending else pending["attempt"]
+
+
+def _pickup_record(path: Path, entity: str) -> dict:
+    pending = publication.read(path)
+    reserved = isinstance(pending, dict) and "reserved" in pending
+    optional, required = (
+        ({"stopped"}, {"stage", "reserved", "lease", "issue_digest", "charge"}) if reserved
+        else ({"edit_exit", "edit_started", "edit_not_started"}, {"stage", "binding", "issue_digest", "attempt"})
+    )
+    if (not isinstance(pending, dict)
+            or set(pending) - optional != required
+            or pending["stage"] not in _STAGE_CONFIGS
+            or _STAGE_CONFIGS[pending["stage"]].worktree_prefix != entity
+            or not re.fullmatch(r"[a-f0-9]{64}", pending["issue_digest"])
+            or type(_pickup_attempt(pending)) is not int or _pickup_attempt(pending) < int(reserved)
+            or pending.get("stopped", True) is not True):
+        raise ValueError("invalid pickup record")
+    outcomes = pending.keys() & {"edit_started", "edit_not_started", "edit_exit"}
+    if len(outcomes) > 1 or any(pending[key] is not True for key in outcomes - {"edit_exit"}):
+        raise ValueError("invalid label edit start evidence")
+    if "edit_exit" in pending:
+        code = pending["edit_exit"]
+        if type(code) is not int or not 1 <= code <= 255:
+            raise ValueError("invalid label edit exit status")
+    return pending
+
+
+class _PickupEvidence(NamedTuple):
+    """Local authority shared by rollback, deadline supervision and cadence."""
+
+    path: Path
+    pending: dict
+    marker_path: Path
+    marker: dict
+
+    def require_owner(self) -> None:
+        canonical = pipeline.review_reports.canonical
+        if (canonical(publication.read(self.path)) != canonical(self.pending)
+                or canonical(publication.read(self.marker_path)) != canonical(self.marker)):
+            raise ValueError("pickup ownership changed")
+        if self.marker["stage"] != "review":
+            root = str(self.path.parent.parent)
+            pin = publication.read(publication.dispatch_path(root, self.marker))
+            expected = {"dispatch": publication.binding(self.marker), "status": "pending", "candidate": ""}
+            if canonical(pin) != canonical(expected):
+                raise ValueError("writer publication record changed")
+
+    def require_stopped_rejection(self) -> None:
+        """Verify an already charged rejection without signalling or charging again."""
+        marker = self.marker
+        if _pickup_readback(marker, self.pending) != marker["pre_label"]:
+            raise ValueError("label changed after rollback began")
+        self.require_owner()
+        config = _STAGE_CONFIGS[marker["stage"]]
+        attempts = Attempts(str(self.path.parent.parent), config.attempts_key_prefix)
+        if attempts.read(marker["pr_number"], strict=True) != _pickup_attempt(self.pending):
+            raise ValueError("pickup attempt counter changed")
+        if "pid" in marker and (process_control.pid_is_alive(marker["pid"])
+                                or process_control.pgid_is_alive(marker["pgid"])):
+            raise ValueError("engine group may still be running")
+
+
+def _bind_pickup(path: Path, pending: dict, marker_path: Path, number: int) -> _PickupEvidence:
+    marker = publication.read(marker_path)
+    if (not isinstance(marker, dict)
+            or not pipeline.valid_marker(marker, expected_pr=number, expected_stage=pending["stage"])
+            or not _pickup_matches(pending, marker)):
+        raise ValueError("dispatch marker changed or unreadable")
+    # Both PID writes can fail. The launching controller records a stop
+    # only after it has reaped the child and proved the whole group gone.
+    # Only the exact original lease may use that proof without a PID.
+    if marker.get("state") == "launching" and pending.get("stopped") is True:
+        return _PickupEvidence(path, pending, marker_path, marker)
+    if not _is_positive_marker_pid(marker) or marker["pid"] != marker["pgid"]:
+        raise ValueError("dispatch marker changed or unreadable")
+    return _PickupEvidence(path, pending, marker_path, marker)
+
+
+def _exhausted_launch_lease(wt_dir: str, entity: str, marker: dict) -> bool:
+    """Keep exhausted evidence without charging a dead group an admission slot."""
+    path = _pickup_path(wt_dir)
+    try:
+        pending = _pickup_record(path, entity)
+        if pending.get("stopped") is not True or pending["charge"] < pipeline.MAX_DISPATCH_ATTEMPTS:
+            return False
+        evidence = _bind_pickup(path, pending, Path(wt_dir, "dispatch.json"), marker["pr_number"])
+        if evidence.marker != marker:
+            return False
+        evidence.require_owner()
+        config = _STAGE_CONFIGS[pending["stage"]]
+        attempts = Attempts(os.path.dirname(wt_dir), config.attempts_key_prefix)
+        return attempts.read(marker["pr_number"], strict=True) == pending["charge"]
+    except _PICKUP_ERRORS:
+        return False
+
+
+def _archived_pickup(path: Path, pending: dict, number: int) -> _PickupEvidence:
+    """Find the moved worktree by the original binding, including suffixed archives."""
+    root = path.parent.parent
+    entity = _STAGE_CONFIGS[pending["stage"]].worktree_prefix
+    archives = root / ".harvest-evidence"
+    if not stat.S_ISDIR(archives.lstat().st_mode):
+        raise ValueError("invalid pickup archive root")
+    found = None
+    for archive in archives.iterdir():
+        if (not archive.name.startswith(f"{entity}-{number}-")
+                or not stat.S_ISDIR(archive.lstat().st_mode)):
+            continue
+        scratch = archive / "scratch"
+        if entry_present(scratch) is False or not stat.S_ISDIR(scratch.lstat().st_mode):
+            continue
+        marker_path = scratch / "dispatch.json"
+        if entry_present(marker_path) is False or not stat.S_ISREG(marker_path.lstat().st_mode):
+            continue
+        marker = publication.read(marker_path)
+        if not isinstance(marker, dict) or not _pickup_matches(pending, marker):
+            continue
+        evidence = _bind_pickup(path, pending, marker_path, number)
+        base = _harvest_evidence_path(str(root), entity, number, evidence.marker["dispatch_id"])
+        copy = archive / "dispatch.json"
+        if (found is not None
+                or not re.fullmatch(re.escape(Path(base).name) + r"(?:-\d+)?", archive.name)
+                or not stat.S_ISREG((archive / _ARCHIVE_PREPARED_MARKER).lstat().st_mode)
+                or not stat.S_ISREG(copy.lstat().st_mode)
+                or pipeline.review_reports.canonical(publication.read(copy))
+                != pipeline.review_reports.canonical(evidence.marker)):
+            raise ValueError("ambiguous or incomplete pickup archive")
+        found = evidence
+    if found is None:
+        raise ValueError("no completed archive matches the rejected pickup")
+    return found
+
+
+def _resolve_pickup(
+    wt_dir: str, config: pipeline.StageConfig, number: int, tick_log: TickLog | None,
+    *, proc: subprocess.Popen | None = None, abort_reason: str | None = None,
+) -> bool:
+    """Resolve the original request, or only supervise its deadline on a stage abort."""
+    path = _pickup_path(wt_dir)
+    entity, stage = config.worktree_prefix, config.stage
+    phase = "dispatch" if proc is not None else "harvest"
+    dispatch_id = ""
+    supervise: _PickupEvidence | None = None
+
+    def report(action: str, reason: str) -> None:
+        if action in ("pickup_pending", "pickup_exhausted"):
+            print(f"tick: {entity} #{number} {stage} {action}: {reason}", file=sys.stderr)
+        if tick_log:
+            tick_log.log(pr=number, phase=phase, stage=stage, action=action,
+                         reason=reason, dispatch_id=dispatch_id)
+
+    def defer(reason: str) -> bool:
+        # A workflow conflict cannot extend the local engine's deadline.
+        # Keep the request and all scratch even when termination succeeds.
+        if supervise is not None:
+            try:
+                state, identity, _ = _classify_marker(
+                    wt_dir, supervise.marker, result_file=config.result_file,
                 )
+                if state == "hung" and identity == "matched":
+                    _stop_pickup_engine(supervise.marker, proc, supervise.require_owner)
+                    report("pickup_timeout", "stopped overdue engine during unresolved pickup")
+            except (*_PICKUP_ERRORS, _UnreadableCompletion) as stop_error:
+                reason += f" (deadline supervision failed: {stop_error})"
+        report("pickup_pending", reason)
+        return False
+
+    try:
+        pending = _pickup_record(path, entity)
+        if pending["stage"] != stage:
+            return False  # The sibling PR stage cannot resolve this request.
+        attempt = _pickup_attempt(pending)
+        rolled_back = "launch_rolled_back" if "reserved" in pending else "pickup_rejected"
+        if (abort_reason is None and proc is None and 0 < attempt < pipeline.MAX_DISPATCH_ATTEMPTS
+                and entry_present(wt_dir) is False):
+            archived = _archived_pickup(path, pending, number)
+            dispatch_id = archived.marker["dispatch_id"]
+            archived.require_stopped_rejection()
+            if entry_present(wt_dir) is not False:
+                raise ValueError("pickup worktree reappeared")
+            path.unlink()
+            report(rolled_back, f"recovered archived pickup (attempt {attempt})")
+            return False
+        evidence = _bind_pickup(path, pending, Path(wt_dir, "dispatch.json"), number)
+        marker = evidence.marker
+        if proc is not None and proc.pid != marker["pid"]:
+            raise ValueError("dispatch process changed")
+        dispatch_id = marker["dispatch_id"]
+        root = os.path.dirname(wt_dir)
+        if "pid" in marker:
+            supervise = evidence
+        if abort_reason is not None:
+            return defer(abort_reason)
+        attempts = Attempts(root, config.attempts_key_prefix)
+        if "reserved" in pending:
+            # The matching marker permits deadline supervision. Only a stop
+            # recorded by the launching tick, or its charge, permits rollback.
+            if "stopped" not in pending and attempts.read(number, strict=True) != attempt:
+                raise ValueError("pickup interrupted before process binding; verify local launch and scratch")
+        else:
+            label = _pickup_readback(marker, pending)
+            evidence.require_owner()
+            if label == config.in_flight_label:
+                path.unlink()
+                report("pickup_confirmed", "GitHub confirmed the in-flight label")
+                return True
+
+            # Pin the rollback before signalling. A later busy label cannot
+            # confirm this dispatch, and a failed archive cannot spend twice.
+            if not attempt:
+                current = attempts.read(number, strict=True)
+                if current < 0:
+                    raise ValueError("invalid pickup attempt counter")
+                attempt = current + 1
+                publication.write(path, {**pending, "attempt": attempt})
+                pending["attempt"] = attempt
+            supervise = None  # Rollback owns this stop, including a failed signal.
+            _stop_pickup_engine(marker, proc, evidence.require_owner)
+        evidence.require_owner()
+        attempts.incr(number, attempt=attempt)
+        if attempt >= pipeline.MAX_DISPATCH_ATTEMPTS:
+            report("pickup_exhausted", "attempt limit reached, inspect retained dispatch before retry")
+            return False
+        evidence.require_stopped_rejection()
+        if not _archive_and_cleanup_scratch(
+            wt_root=root, wt_dir=wt_dir, kind=entity, number=number, dispatch_id=dispatch_id,
+            tick_log=tick_log, stage=stage, phase=phase,
+            failure_reason="retaining rejected pickup",
+        ):
+            raise ValueError("could not archive rejected pickup")
+        path.unlink()
+        report(rolled_back, f"stopped engine and archived scratch (attempt {attempt})")
+    except _PICKUP_ERRORS as exc:
+        reason = "GitHub pickup read failed" if isinstance(exc, subprocess.SubprocessError) else str(exc)
+        return defer(reason or type(exc).__name__)
+    return False
+
+
+def _claim_pickup(
+    wt_dir: str, marker: dict, proc: subprocess.Popen, tick_log: TickLog | None,
+) -> bool:
+    """Persist the request before GitHub can accept it and lose the reply."""
+    stage, number = marker["stage"], marker["pr_number"]
+    config = _STAGE_CONFIGS[stage]
+    path = _pickup_path(wt_dir)
+    try:
+        pending = {
+            "stage": stage, "binding": _pickup_binding(marker),
+            "issue_digest": _own_reservation(path, marker)["issue_digest"],
+            "attempt": 0,
+        }
+        publication.write(path, pending)
+    except _PICKUP_ERRORS as exc:
+        print(f"tick: {stage} #{number} cannot bind pickup: {exc}", file=sys.stderr)
+        _rollback_before_pickup(proc, marker, wt_dir, config.worktree_prefix, number,
+                                tick_log, marker["engine"], stage)
+        return False
+
+    evidence = _PickupEvidence(path, pending, Path(wt_dir, "dispatch.json"), marker)
+
+    def record_start(started: bool) -> None:
+        # A crash or failure to save either observation leaves both adoption
+        # and rollback unproved. Never infer transmission from a missing refusal.
+        evidence.require_owner()
+        field = "edit_started" if started else "edit_not_started"
+        pending[field] = True
+        publication.write(path, pending)
+
+    try:
+        try:
+            relabel(config.worktree_prefix, number, marker["pre_label"], config.in_flight_label,
+                    on_edit_start=record_start)
+        except (OSError, subprocess.SubprocessError):
+            return _resolve_pickup(wt_dir, config, number, tick_log, proc=proc)
+        # Ownership can change while the editor waits for GitHub.
+        evidence.require_owner()
+        path.unlink()
+        return True
+    except (OSError, ValueError) as exc:
+        print(f"tick: {stage} #{number} cannot record pickup: {exc}", file=sys.stderr)
+        if tick_log:
+            tick_log.log(pr=number, phase="dispatch", stage=stage, action="pickup_pending",
+                         reason=str(exc), dispatch_id=marker["dispatch_id"])
         return False
 
 
@@ -11396,7 +11961,7 @@ def _terminate_engine(
 ) -> bool:
     """Terminate a spawned engine after a post-spawn failure.
 
-    Called when relabel fails after the engine is already running.
+    Called if the full marker cannot be published after launch.
     Terminates and verifies the entire process group created by
     ``start_new_session=True``. Never raises — the engine group may already
     have exited.
@@ -11417,7 +11982,7 @@ def _terminate_engine(
     """
     try:
         stopped = process_control.terminate_process_group(
-            proc.pid,
+            proc.pid, child=proc,
             grace_seconds=5,
             kill_grace_seconds=2,
             poll_interval=0.5,
@@ -11428,7 +11993,7 @@ def _terminate_engine(
         tick_log.log(
             pr=pr_number, phase="dispatch", stage=stage,
             action="kill_failed",
-            reason="engine group survived SIGKILL after relabel failure",
+            reason="engine group death unconfirmed after marker publication failed",
             engine=engine,
         )
     return stopped
@@ -11516,7 +12081,7 @@ def dispatch_reviewers(
     if authoritative_in_flight is None:
         try:
             authoritative_in_flight = read_authoritative_in_flight_labels()
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             return
 
     # An --only list reads its PRs directly, in list order, so a listed PR
@@ -11539,7 +12104,7 @@ def dispatch_reviewers(
                     "--json", "number",
                     "-q", ".[].number",
                 )
-            except subprocess.CalledProcessError:
+            except (OSError, subprocess.CalledProcessError):
                 continue
             for line in lines.splitlines():
                 line = line.strip()
@@ -11609,7 +12174,7 @@ def dispatch_reviewers(
                 "pr", "view", str(pr_number),
                 "--json", "author,headRepository,isCrossRepository",
             )
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             continue
 
         if not pipeline.trusted_review_candidate(
@@ -12308,6 +12873,9 @@ def _dispatch_one_reviewer(
     ):
         return
 
+    if not _reserve_pickup(wt_dir, lease_marker, tick_log):
+        return
+
     stderr_fh = None
     try:
         stderr_fh = open(os.path.join(wt_dir, "stderr.log"), "wb")
@@ -12322,6 +12890,7 @@ def _dispatch_one_reviewer(
         )
         _track_engine_child(proc)
     except OSError:
+        _release_reservation(wt_dir, lease_marker)
         cleanup_scratch(wt_dir)
         if tick_log:
             tick_log.log(
@@ -12349,8 +12918,19 @@ def _dispatch_one_reviewer(
     published_marker = dict(lease_marker)
     published_marker.pop("state", None)
     published_marker["pid"] = proc.pid
-    published_marker["start_time"] = _engine_start_time(proc.pid)
     published_marker["pgid"] = proc.pid
+    try:
+        published_marker["start_time"] = _engine_start_time(
+            proc.pid, fallback=lambda: _reviewer_start(proc, wt_dir, published_marker),
+        )
+    except TimeoutError as exc:
+        # A guessed timestamp could replace the wrapper's real identity.
+        # The reservation guards this launch and permits later supervision.
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="review",
+                         action="pickup_pending", reason=str(exc), engine="codex",
+                         dispatch_id=dispatch_id)
+        return
 
     marker_ok = _publish_marker_or_revert(
         proc=proc,
@@ -12358,8 +12938,6 @@ def _dispatch_one_reviewer(
         wt_dir=wt_dir,
         entity="pr",
         pr_number=pr_number,
-        in_flight_label=pipeline.LABEL_REVIEWING,
-        pre_label=pre_label,
         tick_log=tick_log,
         engine="codex",
         stage="review",
@@ -12367,41 +12945,7 @@ def _dispatch_one_reviewer(
     if not marker_ok:
         return
 
-    # Relabel the PR.
-    try:
-        relabel("pr", pr_number, pre_label, pipeline.LABEL_REVIEWING)
-    except subprocess.CalledProcessError:
-        # Engine is running but label is stale — the next tick would
-        # re-dispatch a duplicate. Terminate; only clean up when the
-        # engine is confirmed dead (Invariant 3: label flip failure →
-        # lease deleted, no spawn retained). When kill fails, retain
-        # the marker for the next tick's HARVEST to re-attempt on
-        # proven identity.
-        killed = _terminate_engine(proc, pr_number, "review", "codex", tick_log)
-        if killed:
-            _archive_and_cleanup_scratch(
-                wt_root=WT_ROOT,
-                wt_dir=wt_dir,
-                kind="pr",
-                number=pr_number,
-                dispatch_id=dispatch_id,
-                tick_log=tick_log,
-                stage="review",
-                phase="dispatch",
-                failure_reason="retaining reviewer scratch after relabel failure",
-            )
-        else:
-            # Kill failed: marker is retained but the pre-dispatch label
-            # is still visible.  Flip to ai:needs-human-decision so the
-            # next tick does not re-dispatch a duplicate reviewer.
-            try:
-                _relabel_with_context(
-                    "pr", pr_number, pre_label,
-                    pipeline.LABEL_NEEDS_HUMAN,
-                    tick_log=tick_log, phase="dispatch", stage="review",
-                )
-            except subprocess.CalledProcessError:
-                pass
+    if not _claim_pickup(wt_dir, published_marker, proc, tick_log):
         return
 
     if tick_log:
@@ -12783,7 +13327,7 @@ def dispatch_implementers(
     if authoritative_in_flight is None:
         try:
             authoritative_in_flight = read_authoritative_in_flight_labels()
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             return
 
     # Filter on the server. Target and --only read their issues directly in
@@ -12961,7 +13505,7 @@ def _read_listed_issues(
                 "issue", "view", str(number),
                 "--json", "number,title,author,state",
             )
-        except (subprocess.CalledProcessError, ValueError) as exc:
+        except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             payload = None
             reason = f"listed issue unreadable: {type(exc).__name__}"
         else:
@@ -13010,7 +13554,7 @@ def _read_listed_prs(
             payload = gh_json(
                 "pr", "view", str(number), "--json", "number,state,labels",
             )
-        except (subprocess.CalledProcessError, ValueError) as exc:
+        except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             payload = None
             reason = f"listed PR unreadable: {type(exc).__name__}"
         else:
@@ -13321,6 +13865,9 @@ def _dispatch_one_implementer(
         _remove_unstarted_issue(wt_dir, lease_marker, tick_log, phase="dispatch")
         return False
 
+    if not _reserve_pickup(wt_dir, lease_marker, tick_log, issue_body=issue_body):
+        return False
+
     proc = _launch_write_engine(
         engine_bin=engine_bin,
         effort=effort,
@@ -13335,6 +13882,7 @@ def _dispatch_one_implementer(
         skills=IMPLEMENTER_SKILLS,
     )
     if proc is None:
+        _release_reservation(wt_dir, lease_marker)
         # Launch failed — clean up and leave label unchanged.
         if impl_engine == "codex":
             _escalate_dispatch_setup_failure(
@@ -13372,8 +13920,6 @@ def _dispatch_one_implementer(
         wt_dir=wt_dir,
         entity="issue",
         pr_number=issue_number,
-        in_flight_label=pipeline.LABEL_IMPLEMENTING,
-        pre_label=pipeline.LABEL_AVAILABLE,
         tick_log=tick_log,
         engine=impl_engine,
         stage="implement",
@@ -13382,43 +13928,7 @@ def _dispatch_one_implementer(
         # Engine was terminated or fallback written; label not flipped.
         return False
 
-    # Relabel the issue.
-    try:
-        relabel("issue", issue_number, pipeline.LABEL_AVAILABLE,
-                pipeline.LABEL_IMPLEMENTING)
-    except subprocess.CalledProcessError:
-        # Engine is running but label is stale — terminate. Only clean
-        # up when confirmed dead; retain marker when kill fails.
-        killed = _terminate_engine(
-            proc, issue_number, "implement", impl_engine, tick_log,
-        )
-        if killed:
-            _archive_and_cleanup_scratch(
-                wt_root=WT_ROOT,
-                wt_dir=wt_dir,
-                kind="issue",
-                number=issue_number,
-                dispatch_id=dispatch_id,
-                tick_log=tick_log,
-                stage="implement",
-                phase="dispatch",
-                failure_reason=(
-                    "retaining implementer scratch after relabel failure"
-                ),
-            )
-        else:
-            # Kill failed: marker is retained but ai:available is still
-            # visible.  Without same-item exclusion the next tick would
-            # re-dispatch for this issue.  Flip to ai:needs-human-decision
-            # so dispatch skips it until a human investigates.
-            try:
-                _relabel_with_context(
-                    "issue", issue_number, pipeline.LABEL_AVAILABLE,
-                    pipeline.LABEL_NEEDS_HUMAN,
-                    tick_log=tick_log, phase="dispatch", stage="implement",
-                )
-            except subprocess.CalledProcessError:
-                pass
+    if not _claim_pickup(wt_dir, published_marker, proc, tick_log):
         return False
 
     if tick_log:
@@ -13597,7 +14107,7 @@ def _resume_answered_holds(
 
     - any other ``ai:`` label, known or unknown, except
       ``ai:changes-requested``, is present;
-    - the PR is in flight this tick, or a local dispatch marker exists;
+    - the PR is in flight this tick, or a local dispatch marker or pending pickup exists;
     - the approved comment already started a fix (see
       :func:`_record_approved_input`);
     - ``ai:changes-requested`` is already present and the operator's login did
@@ -13634,7 +14144,7 @@ def _resume_answered_holds(
                 "--json", "number",
                 "-q", ".[].number",
             )
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
             return []
         numbers = sorted({int(line) for line in lines.split() if line.isdigit()})
 
@@ -13647,7 +14157,7 @@ def _resume_answered_holds(
             continue
         try:
             payload = gh_json("pr", "view", str(number), "--json", "number,state,labels")
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             payload = None
         labels = _pipeline_labels(payload)
         if (labels is None or not isinstance(payload, dict)
@@ -13662,7 +14172,11 @@ def _resume_answered_holds(
             log(number, "hold_retained",
                 "hold retained: " + ", ".join(sorted(others)) + " present")
             continue
-        if os.path.exists(os.path.join(WT_ROOT, f"pr-{number}", "dispatch.json")):
+        work = os.path.join(WT_ROOT, f"pr-{number}")
+        if entry_present(_pickup_path(work)) is not False:
+            log(number, "hold_retained", "hold retained: unresolved pickup")
+            continue
+        if os.path.exists(os.path.join(work, "dispatch.json")):
             log(number, "hold_retained", "hold retained: a local dispatch marker exists")
             continue
         comments = _read_comment_history(
@@ -13790,7 +14304,7 @@ def dispatch_fixers(
     if authoritative_in_flight is None:
         try:
             authoritative_in_flight = read_authoritative_in_flight_labels()
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             return
 
     # A held PR that an approved reviewer answered returns to the fix queue
@@ -13820,7 +14334,7 @@ def dispatch_fixers(
                 "--json", "number",
                 "-q", ".[].number",
             )
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
             return
 
         candidate_nums: set[int] = set(resumed)
@@ -14377,11 +14891,17 @@ def _dispatch_one_fixer(
     ):
         return
 
+    # A refused pickup cannot start a fixer. Keep its input and any prior
+    # publication evidence available for the next tick.
+    if not _reserve_pickup(wt_dir, lease_marker, tick_log):
+        return
+
     # Record an approved input as consumed before anything can launch on it, so
     # a run that later ends without a comment cannot be resumed from it again.
     if selected and selected["kind"] == "approved" and not _record_approved_input(
         pr_number, selected["comment"],
     ):
+        _release_reservation(wt_dir, lease_marker)
         cleanup_scratch(wt_dir)
         if tick_log:
             tick_log.log(
@@ -14398,6 +14918,7 @@ def _dispatch_one_fixer(
             json.dumps(lease_marker),
         )
     except (OSError, ValueError):
+        _release_reservation(wt_dir, lease_marker)
         cleanup_scratch(wt_dir)
         if tick_log:
             tick_log.log(
@@ -14426,6 +14947,7 @@ def _dispatch_one_fixer(
            if impl_engine != "codex" else {}),
     )
     if proc is None:
+        _release_reservation(wt_dir, lease_marker)
         if impl_engine == "codex":
             _escalate_dispatch_setup_failure(
                 entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
@@ -14462,8 +14984,6 @@ def _dispatch_one_fixer(
         wt_dir=wt_dir,
         entity="pr",
         pr_number=pr_number,
-        in_flight_label=pipeline.LABEL_FIXING,
-        pre_label=pipeline.LABEL_CHANGES_REQUESTED,
         tick_log=tick_log,
         engine=impl_engine,
         stage="fix",
@@ -14471,41 +14991,7 @@ def _dispatch_one_fixer(
     if not marker_ok:
         return
 
-    # Relabel the PR.
-    try:
-        relabel(
-            "pr", pr_number,
-            pipeline.LABEL_CHANGES_REQUESTED,
-            pipeline.LABEL_FIXING,
-        )
-    except subprocess.CalledProcessError:
-        # Engine is running but label is stale — terminate. Only clean
-        # up when confirmed dead; retain marker when kill fails.
-        killed = _terminate_engine(proc, pr_number, "fix", impl_engine, tick_log)
-        if killed:
-            _archive_and_cleanup_scratch(
-                wt_root=WT_ROOT,
-                wt_dir=wt_dir,
-                kind="pr",
-                number=pr_number,
-                dispatch_id=dispatch_id,
-                tick_log=tick_log,
-                stage="fix",
-                phase="dispatch",
-                failure_reason="retaining fixer scratch after relabel failure",
-            )
-        else:
-            # Kill failed: marker is retained but ai:changes-requested is
-            # still visible.  Flip to ai:needs-human-decision so the next
-            # tick does not re-dispatch for this PR.
-            try:
-                _relabel_with_context(
-                    "pr", pr_number, pipeline.LABEL_CHANGES_REQUESTED,
-                    pipeline.LABEL_NEEDS_HUMAN,
-                    tick_log=tick_log, phase="dispatch", stage="fix",
-                )
-            except subprocess.CalledProcessError:
-                pass
+    if not _claim_pickup(wt_dir, published_marker, proc, tick_log):
         return
 
     if tick_log:
@@ -14645,6 +15131,11 @@ def _parse_target(raw: str | None) -> tuple[str, int] | None:
     return None
 
 
+# Initial resolution, --only expansion and the final observations all
+# depend on the same GitHub reads. None can infer scope from a failed read.
+_SCOPE_READ_ERRORS = (OSError, subprocess.SubprocessError, ValueError, RecursionError)
+
+
 def _resolve_stage_targets(
     target: tuple[str, int] | None,
 ) -> StageTargets:
@@ -14662,6 +15153,7 @@ def _resolve_stage_targets(
         A target for each pipeline stage.
 
     Raises:
+        OSError: If the GitHub command cannot start.
         subprocess.CalledProcessError: If the GitHub read fails.
         ValueError: If the GitHub response is malformed or ambiguous.
     """
@@ -15659,9 +16151,8 @@ def _compute_post_dispatch_state(
             allowed to dispatch.
         target_state: Reuse the tick's target observation for both the queue
             and terminal decision. Direct callers can omit it.
-        only_state: The tick's ``--only`` observation. When set, its tri-state
-            ``actionable`` is the queue value; occupancy stays global, so a
-            list run cannot report quiet while this machine owns an engine.
+        only_state: The tick's ``--only`` observation. It limits new work.
+            Occupancy and pending harvests stay global.
 
     Returns:
         ``(supervisable_in_flight, has_actionable_queue, held_items)`` —
@@ -15674,12 +16165,12 @@ def _compute_post_dispatch_state(
             occupied, read_authoritative_human_holds(occupied),
             frozenset(_pipeline_actionable(marker_states)),
         )
-    except (RuntimeError, ValueError, subprocess.CalledProcessError):
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
         in_flight_count = None
         held_items = ()
 
     if only_state is not None:
-        return in_flight_count, only_state.actionable, held_items
+        return in_flight_count, _with_pending_pickups(only_state.actionable), held_items
 
     if target is not None:
         state = target_state or _observe_target_state(target)
@@ -15692,14 +16183,14 @@ def _compute_post_dispatch_state(
             if _queue_page_has_dispatchable(entity, label):
                 has_queue = True
                 break
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, subprocess.CalledProcessError, ValueError):
             any_failed = True
             continue
 
     if any_failed and not has_queue:
         has_queue = None
 
-    return in_flight_count, has_queue, held_items
+    return in_flight_count, _with_pending_pickups(has_queue), held_items
 
 
 def _loop_record_path(wt_root: str | None = None) -> str:
@@ -17059,7 +17550,7 @@ def _observe_loop_state(
         # while *any* authoritative read is failing, not only the two that
         # feed the decision.
         read_authoritative_in_flight_labels()
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         actionable_queue = True
         reads_ok = False
     else:
@@ -17084,7 +17575,7 @@ def _observe_loop_state(
             occupied, read_authoritative_human_holds(occupied),
             frozenset(_pipeline_actionable(marker_states)),
         )
-    except (RuntimeError, ValueError, subprocess.CalledProcessError):
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
         # Unknown marker or hold state is not proof that nothing is held: stay
         # warm, and never claim quiescence or free a slot from it.
         in_flight_count = max_in_flight
@@ -17140,6 +17631,7 @@ def _queue_page_has_dispatchable(entity: str, label: str) -> bool:
         a page at the scan limit that may hide items beyond it).
 
     Raises:
+        OSError: If the GitHub command cannot start.
         subprocess.CalledProcessError: When the ``gh`` read fails.
         ValueError: When ``gh`` returns malformed JSON.
     """
@@ -17167,11 +17659,11 @@ def _has_actionable_queue() -> bool:
         for entity, label in _DISPATCH_ELIGIBLE_QUEUES:
             if _queue_page_has_dispatchable(entity, label):
                 return True
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         # ValueError covers malformed/truncated JSON from a zero-exit gh;
         # either way the queue state is unknown and must stay warm.
         return True
-    return False
+    return _with_pending_pickups(False) is not False
 
 
 def _target_has_actionable_queue(target: tuple[str, int]) -> bool:
@@ -17260,13 +17752,67 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
                 if pickup.reason:
                     detail += f" ({pickup.reason})"
             observations.append((actionable, terminal, detail))
-    except (subprocess.CalledProcessError, ValueError):
+    except _SCOPE_READ_ERRORS:
         return pipeline.TargetCadenceState(None, False, f"{name}: state unknown")
     return pipeline.TargetCadenceState(
         any(row[0] for row in observations),
         all(row[1] for row in observations),
         f"{name}: " + "; ".join(row[2] for row in observations),
     )
+
+
+def _with_pending_pickups(actionable: bool | None) -> bool | None:
+    """Only a quiet dispatch queue needs the separate global harvest check.
+
+    A worker can finish before the first readback or between harvest and
+    cadence. Its durable request still needs a tick even with no occupied
+    slot and no pre-dispatch label. Never infer work from a busy label alone.
+    """
+    if actionable is not False:
+        return actionable
+    try:
+        for entity, number in sorted(_pickup_items(WT_ROOT)):
+            item = gh_json(entity, "view", str(number), "--json", "number,state,labels")
+            labels = _pipeline_labels(item)
+            if (labels is None or type(item.get("number")) is not int or item["number"] != number
+                    or item.get("state") not in ("OPEN", "CLOSED", "MERGED")):
+                raise ValueError("invalid pending pickup state")
+            if item["state"] != "OPEN" or _only_item_settled(labels, handed_off=False):
+                continue
+            if pipeline.IN_FLIGHT_LABELS.intersection(labels):
+                return True
+            if pipeline.resolve_pickup_eligibility(labels, entity=entity).label:
+                if not _pickup_exhausted(entity, number):
+                    return True
+    except _PICKUP_ERRORS:
+        return None
+    return False
+
+
+def _pickup_exhausted(entity: str, number: int) -> bool:
+    """Exclude a proven stopped, exhausted pickup from queue and list work.
+
+    The counter alone says nothing about a live group, changed work or a
+    rollback still in progress. Unknown evidence keeps cadence warm.
+    """
+    work = Path(WT_ROOT, f"{entity}-{number}")
+    path = _pickup_path(str(work))
+    if entry_present(path) is not False:
+        try:
+            pending = _pickup_record(path, entity)
+            if _pickup_attempt(pending) >= pipeline.MAX_DISPATCH_ATTEMPTS:
+                evidence = _bind_pickup(path, pending, work / "dispatch.json", number)
+                evidence.require_stopped_rejection()
+                return True
+        except _PICKUP_ERRORS as exc:
+            raise ValueError("cannot confirm pickup exhaustion") from exc
+    return False
+
+
+def _cadence_pickup(entity: str, number: int) -> Pickup:
+    if _pickup_exhausted(entity, number):
+        return Pickup(False, "pickup exhausted")
+    return _issue_pickup(number) if entity == "issue" else _pr_pickup(number)
 
 
 def _observe_only_state(
@@ -17356,12 +17902,12 @@ def _observe_only_state(
                     raise ValueError("unknown issue author")
                 dispatchable = trusted
             if dispatchable:
-                pickup = _issue_pickup(number) if entity == "issue" else _pr_pickup(number)
+                pickup = _cadence_pickup(entity, number)
                 dispatchable = pickup.admitted
                 if pickup.reason:
                     details[-1] += f" ({pickup.reason})"
             actionable = actionable or dispatchable
-    except (subprocess.CalledProcessError, ValueError):
+    except _SCOPE_READ_ERRORS:
         return pipeline.TargetCadenceState(None, False, f"{name}: state unknown")
     return pipeline.TargetCadenceState(
         actionable, settled, f"{name}: " + "; ".join(details),
@@ -17427,7 +17973,7 @@ def _any_dispatchable_item(items: object, entity: str) -> bool:
             trusted = _issue_author_trust(item)
             if trusted is None:
                 raise ValueError("unknown issue author")
-            if trusted and _issue_pickup(item["number"]).admitted:
+            if trusted and _cadence_pickup(entity, item["number"]).admitted:
                 return True
             continue
         labels = _pipeline_labels(item)
@@ -17436,7 +17982,7 @@ def _any_dispatchable_item(items: object, entity: str) -> bool:
         if not pipeline.resolve_pickup_eligibility(labels, entity=entity).label:
             continue
         number = item.get("number")
-        if type(number) is not int or _pr_pickup(number).admitted:
+        if type(number) is not int or _cadence_pickup(entity, number).admitted:
             return True
     return False
 
@@ -17652,7 +18198,17 @@ def _run_tick_body(
     unobserved_scope = f"--only {_only_text(only)}: not observed" if only else None
     try:
         stage_targets = _resolve_stage_targets(parsed_target)
-    except (subprocess.CalledProcessError, ValueError) as exc:
+    except _SCOPE_READ_ERRORS as exc:
+        # A failed closing-PR lookup leaves only the named issue in scope.
+        # Enforce its local deadline without entering harvest or dispatch.
+        if parsed_target is not None and parsed_target[0] == "issue":
+            number = parsed_target[1]
+            work = os.path.join(WT_ROOT, f"issue-{number}")
+            if entry_present(_pickup_path(work)) is True:
+                _resolve_pickup(
+                    work, _IMPLEMENTER_CONFIG, number, tick_log,
+                    abort_reason="issue target resolution failed",
+                )
         if tick_log:
             tick_log.log(
                 pr=parsed_target[1] if parsed_target else None,
@@ -17729,7 +18285,7 @@ def _run_tick_body(
     # the problem that causes over-counting.
     try:
         auth_labels = read_authoritative_in_flight_labels()
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         auth_labels = []
     if auth_labels:
         # Build set of local marker (kind, number) pairs.
@@ -17832,9 +18388,9 @@ def _run_tick_body(
     if only is not None:
         try:
             only_scope = _resolve_only_scope(only)
-        except (subprocess.CalledProcessError, ValueError) as exc:
+        except _SCOPE_READ_ERRORS as exc:
             reason = str(exc) or type(exc).__name__
-            if isinstance(exc, subprocess.CalledProcessError):
+            if isinstance(exc, (OSError, subprocess.SubprocessError)):
                 reason = f"GitHub read failed: {reason}"
             if tick_log:
                 tick_log.log(
@@ -17879,7 +18435,7 @@ def _run_tick_body(
     authoritative_in_flight: list[pipeline.InFlightRef] | None = None
     try:
         authoritative_in_flight = read_authoritative_in_flight_labels()
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         # Fail-closed: if we cannot read in-flight state, refuse to launch
         # new engines rather than risk over-admission.
         authoritative_in_flight = None

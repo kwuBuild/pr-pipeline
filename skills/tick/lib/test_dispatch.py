@@ -496,7 +496,7 @@ def test_dispatch_one_implementer_creates_worktree_and_launches(
 
     # Must have relabeled the issue
     relabel_mock.assert_called_once_with(
-        "issue", 461, "ai:available", "ai:implementing",
+        "issue", 461, "ai:available", "ai:implementing", on_edit_start=mock.ANY,
     )
 
 
@@ -1057,214 +1057,6 @@ def test_dispatch_reviewers_calls_verify_codex_bin() -> None:
     vcb.assert_called_once()
 
 
-# --- M3: relabel failure triggers cleanup in dispatch paths ---
-
-
-def test_dispatch_one_reviewer_terminates_on_relabel_failure(
-    tmp_path: Path,
-) -> None:
-    """_dispatch_one_reviewer must terminate engine + cleanup on relabel failure.
-
-    If relabel raises CalledProcessError, the engine is running but the PR
-    still shows the pre-dispatch label — the next tick would re-dispatch a
-    duplicate. The fix terminates the engine and deletes the marker so the
-    next tick sees a clean slate (Invariant 3: label flip failure → lease
-    deleted).
-    """
-    from tick import _dispatch_one_reviewer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-
-    proc_mock = mock.MagicMock()
-    proc_mock.pid = 12345
-
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch("tick.git") as git_mock:
-            git_mock.side_effect = reviewer_git(repo_root)
-            with mock.patch("tick.gh_text") as gh_text_mock, mock.patch(
-                "tick.gh_json", side_effect=reviewer_gh_json(REVIEWER_PR_METADATA),
-            ):
-                gh_text_mock.side_effect = ["main", "abc123"]
-                with mock.patch("tick.pipeline.atomic_write"):
-                    with mock.patch("tick._publish_marker_or_revert") as pmr:
-                        pmr.return_value = True
-                        with mock.patch("tick.relabel") as relabel_mock:
-                            relabel_mock.side_effect = (
-                                subprocess.CalledProcessError(1, ["gh"])
-                            )
-                            with mock.patch("tick.cleanup_scratch") as cleanup:
-                                with mock.patch("subprocess.Popen") as popen:
-                                    def launch_with_evidence(
-                                        *args: object, **kwargs: object,
-                                    ) -> mock.MagicMock:
-                                        cwd = Path(str(kwargs["cwd"]))
-                                        cwd.mkdir(parents=True, exist_ok=True)
-                                        (cwd / "recovery.txt").write_text(
-                                            "reviewer label-flip evidence",
-                                        )
-                                        return proc_mock
-
-                                    popen.side_effect = launch_with_evidence
-                                    with mock.patch(
-                                        "tick._terminate_engine", return_value=True,
-                                    ) as terminate_engine:
-                                        _dispatch_one_reviewer(
-                                            pr_number=42,
-                                            pre_label="ai:implemented",
-                                            tick_log=None,
-                                        )
-
-        # Must have attempted to terminate the engine
-    terminate_engine.assert_called_once()
-    # Must clean up scratch so next tick sees clean slate
-    cleanup.assert_called_once()
-    archives = list(
-        (wt_root / ".harvest-evidence").glob("pr-42-review-42-*"),
-    )
-    assert len(archives) == 1
-    assert (
-        archives[0] / "scratch" / "recovery.txt"
-    ).read_text() == "reviewer label-flip evidence"
-
-
-@pytest.mark.usefixtures("ready_issue")
-def test_dispatch_one_implementer_terminates_on_relabel_failure(
-    tmp_path: Path,
-) -> None:
-    """_dispatch_one_implementer must terminate engine + cleanup on relabel failure."""
-    from tick import _dispatch_one_implementer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-
-    proc_mock = mock.MagicMock()
-    proc_mock.pid = 12345
-
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch("tick.git") as git_mock:
-            git_mock.return_value = str(repo_root)
-            with mock.patch("tick.pipeline.atomic_write") as aw_mock:
-                aw_mock.side_effect = lambda path, data: (
-                    Path(path).parent.mkdir(parents=True, exist_ok=True)
-                    or Path(path).write_text(data)
-                )
-                with mock.patch("tick._publish_marker_or_revert") as pmr:
-                    pmr.return_value = True
-                    with mock.patch("tick.relabel") as relabel_mock:
-                        relabel_mock.side_effect = (
-                            subprocess.CalledProcessError(1, ["gh"])
-                        )
-                        with mock.patch("tick.cleanup_scratch") as cleanup:
-                            with mock.patch("subprocess.Popen") as popen:
-                                def launch_with_evidence(
-                                    *args: object, **kwargs: object,
-                                ) -> mock.MagicMock:
-                                    cwd = Path(str(kwargs["cwd"]))
-                                    cwd.mkdir(parents=True, exist_ok=True)
-                                    (cwd / "recovery.txt").write_text(
-                                        "implementer label-flip evidence",
-                                    )
-                                    return proc_mock
-
-                                popen.side_effect = launch_with_evidence
-                                with mock.patch(
-                                    "tick._terminate_engine", return_value=True,
-                                ) as terminate_engine:
-                                    _dispatch_one_implementer(
-                                        issue_number=7,
-                                        issue_title="Test",
-                                        tick_log=None,
-                                    )
-
-    terminate_engine.assert_called_once()
-    cleanup.assert_called_once()
-    archives = list(
-        (wt_root / ".harvest-evidence").glob("issue-7-impl-7-*"),
-    )
-    assert len(archives) == 1
-    assert (
-        archives[0] / "scratch" / "recovery.txt"
-    ).read_text() == "implementer label-flip evidence"
-
-
-def test_dispatch_one_fixer_terminates_on_relabel_failure(
-    tmp_path: Path,
-) -> None:
-    """_dispatch_one_fixer must terminate engine + cleanup on relabel failure."""
-    from tick import _dispatch_one_fixer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-
-    proc_mock = mock.MagicMock()
-    proc_mock.pid = 12345
-
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch(
-            "tick.git", side_effect=fixer_git(repo_root),
-        ):
-            with mock.patch("tick.gh_text") as gh_text_mock:
-                # base_ref, head_sha, head_ref (3 values now)
-                gh_text_mock.side_effect = ["main", "abc123", "fix-branch"]
-                with mock.patch("tick.gh_json") as gh_json_mock:
-                    # Return a review comment so the fixer proceeds past
-                    # the review-extraction gate to engine launch + relabel.
-                    gh_json_mock.side_effect = fixer_gh_json(
-                        comments=[
-                            {"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": legacy_review('findings here')},
-                        ],
-                    )
-                    with mock.patch("tick.pipeline.atomic_write") as aw_mock:
-                        aw_mock.side_effect = lambda path, data: (
-                            Path(path).parent.mkdir(parents=True, exist_ok=True)
-                            or Path(path).write_text(data)
-                        )
-                        with mock.patch("tick._publish_marker_or_revert") as pmr:
-                            pmr.return_value = True
-                            with mock.patch("tick.relabel") as relabel_mock:
-                                relabel_mock.side_effect = (
-                                    subprocess.CalledProcessError(1, ["gh"])
-                                )
-                                with mock.patch("tick.cleanup_scratch") as cleanup:
-                                    with mock.patch("subprocess.Popen") as popen:
-                                        def launch_with_evidence(
-                                            *args: object, **kwargs: object,
-                                        ) -> mock.MagicMock:
-                                            cwd = Path(str(kwargs["cwd"]))
-                                            cwd.mkdir(parents=True, exist_ok=True)
-                                            (cwd / "recovery.txt").write_text(
-                                                "fixer label-flip evidence",
-                                            )
-                                            return proc_mock
-
-                                        popen.side_effect = launch_with_evidence
-                                        with mock.patch(
-                                            "tick._terminate_engine",
-                                            return_value=True,
-                                        ) as terminate_engine:
-                                            _dispatch_one_fixer(
-                                                pr_number=42,
-                                                tick_log=None,
-                                            )
-
-    terminate_engine.assert_called_once()
-    cleanup.assert_called_once()
-    archives = list(
-        (wt_root / ".harvest-evidence").glob("pr-42-fix-42-*"),
-    )
-    assert len(archives) == 1
-    assert (
-        archives[0] / "scratch" / "recovery.txt"
-    ).read_text() == "fixer label-flip evidence"
-
-
 @pytest.mark.parametrize("engine, effort, logged", [
     ("claude", "low", "low"),
     ("claude", "", None),
@@ -1295,7 +1087,6 @@ def test_dispatch_one_fixer_sends_and_logs_the_effort(
             mock.patch("tick.pipeline.atomic_write", side_effect=lambda path, data: (
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
                 or Path(path).write_text(data))), \
-            mock.patch("tick._publish_marker_or_revert", return_value=True), \
             mock.patch("tick.relabel"), \
             mock.patch("subprocess.Popen") as popen, \
             mock.patch.dict("os.environ", env, clear=True):
@@ -1861,7 +1652,7 @@ def test_dispatch_one_reviewer_passes_scrubbed_env_to_popen(
                 "tick.gh_json", side_effect=reviewer_gh_json(REVIEWER_PR_METADATA),
             ):
                 gh_text_mock.side_effect = ["main", "abc123"]
-                with mock.patch("tick.pipeline.atomic_write"):
+                with mock.patch("tick.pipeline.atomic_write", wraps=pipeline.atomic_write):
                     with mock.patch("tick._publish_marker_or_revert") as pmr:
                         pmr.return_value = True
                         with mock.patch("tick.relabel"):
@@ -2765,6 +2556,7 @@ def test_terminate_engine_returns_true_on_success() -> None:
     assert result is True
     terminate_group.assert_called_once_with(
         12345,
+        child=proc_mock,
         grace_seconds=5,
         kill_grace_seconds=2,
         poll_interval=0.5,
@@ -2787,6 +2579,7 @@ def test_terminate_engine_returns_false_when_kill_fails() -> None:
     assert result is False
     terminate_group.assert_called_once_with(
         12345,
+        child=proc_mock,
         grace_seconds=5,
         kill_grace_seconds=2,
         poll_interval=0.5,
@@ -2799,6 +2592,7 @@ def test_publish_marker_failure_cleans_only_after_group_death(
     tmp_path: Path,
 ) -> None:
     """Marker failure archives scratch only after the whole group is dead."""
+    import tick
     from tick import _publish_marker_or_revert  # type: ignore[import-untyped]
 
     wt_root = tmp_path / "worktrees"
@@ -2814,8 +2608,16 @@ def test_publish_marker_failure_cleans_only_after_group_death(
         "dispatch_id": "review-42-marker-failure", "pid": 12345,
         "start_time": 1000.0, "pgid": 12345,
     }
+    # Production always reserves the start before it can have a child to stop.
+    assert tick._reserve_pickup(str(wt_dir), marker, None)
+    write = tick.pipeline.atomic_write
 
-    with mock.patch("tick.pipeline.atomic_write", side_effect=OSError("disk full")):
+    def fail_marker(path: str, data: str) -> None:
+        if Path(path) == wt_dir / "dispatch.json":
+            raise OSError("disk full")
+        write(path, data)
+
+    with mock.patch("tick.pipeline.atomic_write", side_effect=fail_marker):
         with mock.patch(
             "tick.process_control.terminate_process_group", return_value=True,
         ) as terminate_group:
@@ -2826,19 +2628,18 @@ def test_publish_marker_failure_cleans_only_after_group_death(
                     wt_dir=str(wt_dir),
                     entity="pr",
                     pr_number=42,
-                    in_flight_label="ai:reviewing",
-                    pre_label="ai:implemented",
                     stage="review",
                 )
 
     assert result is False
     terminate_group.assert_called_once_with(
         12345,
+        child=proc_mock,
         grace_seconds=5,
         kill_grace_seconds=2,
         poll_interval=0.5,
     )
-    relabel_mock.assert_called_once()
+    relabel_mock.assert_not_called()
     assert not wt_dir.exists()
     archives = list(
         (wt_root / ".harvest-evidence").glob("pr-42-review-42-marker-failure*"),
@@ -2847,12 +2648,14 @@ def test_publish_marker_failure_cleans_only_after_group_death(
     assert (
         archives[0] / "scratch" / "recovery.txt"
     ).read_text() == "marker failure evidence"
+    assert (wt_root / "42-attempts").read_text() == "1"
+    assert not tick._pickup_path(str(wt_dir)).exists()
 
 
 def test_publish_marker_failure_retains_custody_while_group_survives(
     tmp_path: Path,
 ) -> None:
-    """An unconfirmed child keeps scratch and a fallback custody marker."""
+    """Without a matching reservation, keep scratch and the original lease."""
     from tick import _publish_marker_or_revert  # type: ignore[import-untyped]
 
     wt_dir = tmp_path / "worktrees" / "issue-7"
@@ -2890,8 +2693,6 @@ def test_publish_marker_failure_retains_custody_while_group_survives(
                     wt_dir=str(wt_dir),
                     entity="issue",
                     pr_number=7,
-                    in_flight_label="ai:implementing",
-                    pre_label="ai:available",
                     stage="implement",
                 )
 
@@ -2900,237 +2701,9 @@ def test_publish_marker_failure_retains_custody_while_group_survives(
     relabel_mock.assert_not_called()
     assert wt_dir.is_dir()
     fallback = json.loads((wt_dir / "dispatch.json").read_text())
-    assert fallback["state"] == "launching"
-    assert "pid" not in fallback
+    assert writes == 1
+    assert fallback == {"state": "launching"}
     assert not (wt_dir.parent / ".harvest-evidence").exists()
-
-
-def test_dispatch_one_reviewer_skips_cleanup_when_kill_fails(
-    tmp_path: Path,
-) -> None:
-    """_dispatch_one_reviewer must NOT delete marker when _terminate_engine
-    returns False (kill failed). Deleting dispatch.json orphanes the engine
-    — the next tick re-dispatches a duplicate. The marker must survive so
-    HARVEST can re-attempt the kill on proven identity.
-    """
-    from tick import _dispatch_one_reviewer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-
-    proc_mock = mock.MagicMock()
-    proc_mock.pid = 12345
-
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch("tick.git") as git_mock:
-            git_mock.side_effect = reviewer_git(repo_root)
-            with mock.patch("tick.gh_text") as gh_text_mock, mock.patch(
-                "tick.gh_json", side_effect=reviewer_gh_json(REVIEWER_PR_METADATA),
-            ):
-                gh_text_mock.side_effect = ["main", "abc123"]
-                with mock.patch("tick.pipeline.atomic_write"):
-                    with mock.patch("tick._publish_marker_or_revert") as pmr:
-                        pmr.return_value = True
-                        with mock.patch("tick.relabel") as relabel_mock:
-                            relabel_mock.side_effect = (
-                                subprocess.CalledProcessError(1, ["gh"])
-                            )
-                            with mock.patch(
-                                "tick._terminate_engine"
-                            ) as term_mock:
-                                term_mock.return_value = False
-                                with mock.patch(
-                                    "tick.cleanup_scratch"
-                                ) as cleanup:
-                                    with mock.patch(
-                                        "subprocess.Popen"
-                                    ) as popen:
-                                        popen.return_value = proc_mock
-                                        _dispatch_one_reviewer(
-                                            pr_number=42,
-                                            pre_label="ai:implemented",
-                                            tick_log=None,
-                                        )
-
-    # Must have attempted to terminate
-    term_mock.assert_called_once()
-    # Must NOT clean up — marker survives for HARVEST to re-kill
-    cleanup.assert_not_called()
-
-
-def test_dispatch_one_reviewer_escalates_to_needs_human_when_kill_fails(
-    tmp_path: Path,
-) -> None:
-    """When the label flip fails AND _terminate_engine cannot kill the
-    reviewer, _dispatch_one_reviewer must escalate the PR to
-    ai:needs-human-decision — the same terminal fallback used by
-    implementer and fixer. Without this, the pre-dispatch label stays
-    visible, the next tick re-dispatches a duplicate reviewer, and the
-    two engines contend over the same marker.
-    """
-    from tick import _dispatch_one_reviewer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-
-    proc_mock = mock.MagicMock()
-    proc_mock.pid = 12345
-
-    relabel_calls: list[tuple[str, ...]] = []
-
-    def relabel_side_effect(*args: str) -> None:
-        relabel_calls.append(args)
-        if len(relabel_calls) == 1:
-            raise subprocess.CalledProcessError(1, ["gh"])
-
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch("tick.git") as git_mock:
-            git_mock.side_effect = reviewer_git(repo_root)
-            with mock.patch("tick.gh_text") as gh_text_mock, mock.patch(
-                "tick.gh_json", side_effect=reviewer_gh_json(REVIEWER_PR_METADATA),
-            ):
-                gh_text_mock.side_effect = ["main", "abc123"]
-                with mock.patch("tick.pipeline.atomic_write"):
-                    with mock.patch("tick._publish_marker_or_revert") as pmr:
-                        pmr.return_value = True
-                        with mock.patch("tick.relabel") as relabel_mock:
-                            relabel_mock.side_effect = relabel_side_effect
-                            with mock.patch(
-                                "tick._terminate_engine"
-                            ) as term_mock:
-                                term_mock.return_value = False
-                                with mock.patch(
-                                    "tick.cleanup_scratch"
-                                ) as cleanup:
-                                    with mock.patch(
-                                        "subprocess.Popen"
-                                    ) as popen:
-                                        popen.return_value = proc_mock
-                                        _dispatch_one_reviewer(
-                                            pr_number=42,
-                                            pre_label="ai:implemented",
-                                            tick_log=None,
-                                        )
-
-    term_mock.assert_called_once()
-    cleanup.assert_not_called()
-    assert len(relabel_calls) == 2, (
-        f"Expected 2 relabel calls (initial + escalation), got {len(relabel_calls)}"
-    )
-    assert relabel_calls[1] == (
-        "pr", 42, "ai:implemented", "ai:needs-human-decision",
-    )
-
-
-@pytest.mark.usefixtures("ready_issue")
-def test_dispatch_one_implementer_skips_cleanup_when_kill_fails(
-    tmp_path: Path,
-) -> None:
-    """_dispatch_one_implementer must NOT delete marker when kill fails."""
-    from tick import _dispatch_one_implementer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-
-    proc_mock = mock.MagicMock()
-    proc_mock.pid = 12345
-
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch("tick.git") as git_mock:
-            git_mock.return_value = str(repo_root)
-            with mock.patch("tick.pipeline.atomic_write") as aw_mock:
-                aw_mock.side_effect = lambda path, data: (
-                    Path(path).parent.mkdir(parents=True, exist_ok=True)
-                    or Path(path).write_text(data)
-                )
-                with mock.patch("tick._publish_marker_or_revert") as pmr:
-                    pmr.return_value = True
-                    with mock.patch("tick.relabel") as relabel_mock:
-                        relabel_mock.side_effect = (
-                            subprocess.CalledProcessError(1, ["gh"])
-                        )
-                        with mock.patch(
-                            "tick._terminate_engine"
-                        ) as term_mock:
-                            term_mock.return_value = False
-                            with mock.patch(
-                                "tick.cleanup_scratch"
-                            ) as cleanup:
-                                with mock.patch(
-                                    "subprocess.Popen"
-                                ) as popen:
-                                    popen.return_value = proc_mock
-                                    _dispatch_one_implementer(
-                                        issue_number=7,
-                                        issue_title="Test",
-                                        tick_log=None,
-                                    )
-
-    term_mock.assert_called_once()
-    cleanup.assert_not_called()
-
-
-def test_dispatch_one_fixer_skips_cleanup_when_kill_fails(
-    tmp_path: Path,
-) -> None:
-    """_dispatch_one_fixer must NOT delete marker when kill fails."""
-    from tick import _dispatch_one_fixer  # type: ignore[import-untyped]
-
-    wt_root = tmp_path / "worktrees"
-    wt_root.mkdir()
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-
-    proc_mock = mock.MagicMock()
-    proc_mock.pid = 12345
-
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch(
-            "tick.git", side_effect=fixer_git(repo_root),
-        ):
-            with mock.patch("tick.gh_text") as gh_text_mock:
-                gh_text_mock.side_effect = ["main", "abc123", "fix-branch"]
-                with mock.patch("tick.gh_json") as gh_json_mock:
-                    gh_json_mock.side_effect = fixer_gh_json(
-                        comments=[
-                            {"lastEditedAt": None, "editor": None, "includesCreatedEdit": False, "author": {"login": "test-owner"}, "body": legacy_review('findings')},
-                        ],
-                    )
-                    with mock.patch("tick.pipeline.atomic_write") as aw_mock:
-                        aw_mock.side_effect = lambda path, data: (
-                            Path(path).parent.mkdir(parents=True, exist_ok=True)
-                            or Path(path).write_text(data)
-                        )
-                        with mock.patch("tick._publish_marker_or_revert") as pmr:
-                            pmr.return_value = True
-                            with mock.patch("tick.relabel") as relabel_mock:
-                                relabel_mock.side_effect = (
-                                    subprocess.CalledProcessError(1, ["gh"])
-                                )
-                                with mock.patch(
-                                    "tick._terminate_engine"
-                                ) as term_mock:
-                                    term_mock.return_value = False
-                                    with mock.patch(
-                                        "tick.cleanup_scratch"
-                                    ) as cleanup:
-                                        with mock.patch(
-                                            "subprocess.Popen"
-                                        ) as popen:
-                                            popen.return_value = proc_mock
-                                            _dispatch_one_fixer(
-                                                pr_number=42,
-                                                tick_log=None,
-                                            )
-
-    term_mock.assert_called_once()
-    cleanup.assert_not_called()
 
 
 # --- M1: Implementer/fixer dispatch preserves parent env ---
@@ -5530,7 +5103,7 @@ def test_reviewer_auth_symlink_follows_codex_home(tmp_path: Path) -> None:
                     gh_text_mock.side_effect = ["main", "abc123"]
                     with mock.patch("tick.pipeline.touches_review_policy") as trp:
                         trp.return_value = False
-                        with mock.patch("tick.pipeline.atomic_write"):
+                        with mock.patch("tick.pipeline.atomic_write", wraps=pipeline.atomic_write):
                             with mock.patch(
                                 "tick._publish_marker_or_revert",
                                 return_value=True,
@@ -6496,7 +6069,7 @@ def test_reviewer_scrub_dir_is_outside_candidate_worktree(
                 gh_text_mock.side_effect = ["main", "abc123"]
                 with mock.patch("tick.pipeline.touches_review_policy") as trp:
                     trp.return_value = False
-                    with mock.patch("tick.pipeline.atomic_write"):
+                    with mock.patch("tick.pipeline.atomic_write", wraps=pipeline.atomic_write):
                         with mock.patch(
                             "tick._publish_marker_or_revert",
                             return_value=True,

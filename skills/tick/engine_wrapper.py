@@ -46,6 +46,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import pipeline  # noqa: E402
 import process_control  # noqa: E402
+import publication  # noqa: E402
 import reviewer_observability  # noqa: E402
 
 
@@ -97,10 +98,17 @@ def run_engine(
         marker = dict(marker_template)
         marker["dispatch_id"] = dispatch_id
         marker["pid"] = wrapper_pid
-        marker["start_time"] = wrapper_start_time
         marker["pgid"] = os.getpgrp()
         # Remove `state` from any lease template — this is the published marker now.
         marker.pop("state", None)
+        if os_start is None:
+            # A managed launch has a second marker writer. Wait for its
+            # exact stamp even if our first read still sees the lease.
+            read_start = publication.wait_reviewer_start if launch_record is not None else publication.reviewer_start
+            recorded = read_start(Path(marker_path), marker)
+            if recorded is not None:
+                wrapper_start_time = recorded
+        marker["start_time"] = wrapper_start_time
         pipeline.atomic_write(marker_path, json.dumps(marker))
 
         # 2. Run the engine with output to a temp file in the result's directory.

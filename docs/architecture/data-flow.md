@@ -173,9 +173,10 @@ action rather than driving an incorrect revert from a corrupt record. The one
 place a corrupt marker still escalates is *dispatch* — an item selected from a
 pickup label whose worktree holds an unreadable marker moves to
 `ai:needs-human-decision` and keeps the marker for inspection, because there the
-tick is about to spend money and cannot prove no engine is already running. That
-exception is about imminent spend, not about custody inference. It is reached
-only for a candidate that cleared the label eligibility gate: an item also
+tick is about to spend money and cannot prove no engine is already running.
+A pending pickup blocks that escalation while the tick resolves ownership.
+Dispatch checks the marker only after the candidate clears the label
+eligibility gate. An item also
 carrying an in-flight label is skipped before its marker is read, so a partial
 transition on another machine cannot be escalated on this one. It is also
 narrowed by stage: one item has one scratch directory, so a fix-stage dispatch
@@ -230,31 +231,60 @@ the PR. Neither a fixer dispatch nor another PR's archive counts.
    tick may have written the marker and launched the engine but failed to flip the
    label before returning, leaving the PR in the pickup set; without this guard the
    next tick would launch a duplicate engine into the same worktree and double-spend.
-   An unreadable or unclassifiable marker retains custody and moves a pickup item to
-   `ai:needs-human-decision`; it is never deleted or skipped indefinitely.
+   An unreadable or unclassifiable marker retains custody. Dispatch normally
+   escalates the item to `ai:needs-human-decision`. A pending pickup blocks
+   that mutation until the original request is resolved.
 1. Tick writes a `launching` lease (`dispatch.json` with `state: "launching"` and
    `dispatch_id` but no PID), spawns the engine, and *then* flips the label to
    `ai:reviewing`. The order is **lease → launch → relabel** in all three stages
-   (reviewer `tick.py:5942`→`5994`, implementer, fixer), not lease → relabel →
-   spawn. This is deliberate — a relabel that lands before a failed spawn strands
-   the item at an in-flight label with nothing running — but it means **the label
-   is not a pre-spend acquisition lock**. Two ticks that select the same item
-   before either relabel lands will both spawn a paid engine; the loser's relabel
-   then fails and it terminates its engine (see the failure branch below), so the
-   spend is real but bounded. Closing that window needs compare-and-swap
-   acquisition, which is out of scope here and deserves its own measurement.
+   to avoid stranding a busy label on spawn failure. Before spawning, the
+   controller reserves pickup outside scratch. The fixer reserves pickup before
+   it consumes an approved request or replaces the prior publication record.
+   A failed reservation leaves both intact and starts no worker. After launch
+   the controller replaces the reservation with a request
+   bound to the published process marker. If publication or binding fails,
+   the tick stops its local group. After proven group death it counts the
+   attempt pinned in the reservation, then archives and releases the guard.
+   A failed count keeps the guard and worktree. The third counted start keeps
+   them too, so the attempt limit also bounds launches the tick cannot record.
+   If both PID writes failed, the controller can finish counting from
+   `stopped: true` and the matching launch lease. An exhausted lease with
+   this proof and the matching charge no longer occupies a worker slot.
+   Until both steps succeed, the reservation blocks ordinary harvest.
+   No label request has started at this point.
+   After a successful edit the controller checks the marker and pickup
+   record again before clearing its own record. An error or interruption requires
+   [readback and recovery](../../skills/tick/DEBUG.md#unconfirmed-pickup)
+   before ordinary harvest, cleanup or another dispatch. A verified busy
+   label can confirm a request when the record proves that the editor
+   started. The controller saves that fact after process creation and
+   before it waits for the reply. A missing start record leaves both
+   adoption and rollback unconfirmed, even at attempt zero.
+   Rollback requires a recorded failure to execute `gh` and the original
+   operator-owned label on unchanged work. GitHub can still apply an edit
+   after a client error. Only proven group death permits archive and retry
+   after rejection.
+   Two hosts can still both launch before either edit lands. The label carries
+   no dispatch ID, so a shared login cannot establish cross-host exclusion.
 2. The engine wrapper (`engine_wrapper.py`) leads a dedicated process group
    (`start_new_session=True` at dispatch; `os.setpgrp` only when not already the
    leader), then replaces the lease with a full ownership marker carrying
    `pid` + `start_time` (OS-reported) + `pgid` (= wrapper PID, since it is the group
    leader) + `dispatch_id` before spawning codex. The child inherits the process group.
+   If either process cannot read the OS start time, it waits up to five
+   seconds for the other process to publish it. Both accept that timestamp
+   only if every other marker field matches the same launch. The managed
+   wrapper cannot start Codex without a verified timestamp. If the live
+   wrapper remains unverified, the controller retains the reservation
+   and leaves the marker and labels alone.
 3. The wrapper checks the exit status and the pinned report protocol. It
    atomically moves the output file before writing `completion.json`. On exit
    0, protocol 2 preserves even empty or malformed output in `review.json`.
    An empty file sets `result_captured=true` and `result_valid=false`.
    Rejected legacy output and output from a nonzero exit go to
    `review-rejected.json`.
-4. The next tick checks the dispatch identity and protocol in `completion.json`.
+4. After pickup is confirmed, harvest checks the dispatch identity and
+   protocol in `completion.json`.
    Legacy completion requires exit 0 and a nonempty, valid report. Protocol 2
    requires exit 0 and captured output. Harvest validates the captured bytes
    again. If the report is invalid, harvest preserves the bytes, publishes the

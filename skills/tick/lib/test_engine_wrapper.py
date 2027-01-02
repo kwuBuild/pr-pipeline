@@ -120,6 +120,36 @@ def test_wrapper_records_os_start_time_when_available(tmp_path: Path) -> None:
     assert abs(marker["start_time"] - os_start) < 0.1
 
 
+@pytest.mark.parametrize("changed", [None, "dispatch_id", "pid", "deadline"])
+def test_wrapper_start_read_failure_keeps_only_the_same_controller_identity(tmp_path, monkeypatch, changed):
+    marker = dict(marker_template(), dispatch_id="d-test-001", pid=os.getpid(), pgid=os.getpid(), start_time=1234.5)
+    if changed:
+        marker[changed] = "other" if changed == "dispatch_id" else marker[changed] + 1
+    path = tmp_path / "dispatch.json"
+    path.write_text(json.dumps(marker))
+    monkeypatch.setattr(engine_wrapper.process_control, "get_process_start_time", lambda _pid: None)
+    assert run_wrapper_with_echo(tmp_path, exit_code=0, valid_review=True) == 0
+    stamp = json.loads(path.read_text())["start_time"]
+    assert (stamp == marker["start_time"]) == (changed is None)
+    assert json.loads((tmp_path / "completion.json").read_text())["start_time"] == stamp
+
+
+def test_managed_wrapper_never_guesses_an_unverified_start(tmp_path, monkeypatch):
+    path = tmp_path / "dispatch.json"
+    lease = dict(marker_template(), dispatch_id="other-owner", state="launching")
+    path.write_text(json.dumps(lease))
+    monkeypatch.setattr(engine_wrapper.process_control, "get_process_start_time", lambda _pid: None)
+    started = tmp_path / "launched"
+    result = engine_wrapper.run_engine(
+        dispatch_id="d-unverified", marker_path=str(path), result_path=str(tmp_path / "review.json"),
+        envelope_path=str(tmp_path / "completion.json"), marker_template=marker_template(),
+        engine_cmd=[sys.executable, "-c", f"open({str(started)!r}, 'w').close()", "-o", "placeholder"],
+        launch_record=tmp_path / "start.json",
+    )
+    assert result and not started.exists()
+    assert json.loads(path.read_text()) == lease
+
+
 def test_wrapper_writes_valid_envelope_on_success(tmp_path: Path) -> None:
     run_wrapper_with_echo(tmp_path, exit_code=0, valid_review=True)
     envelope = json.loads((tmp_path / "completion.json").read_text())

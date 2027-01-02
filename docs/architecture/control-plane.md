@@ -91,8 +91,13 @@ unfinished target as done. See the [counter and completion rules](../../skills/t
 An `--only` list stops on the first quiet tick where every listed item is
 settled (terminal, held, closed, or handed off to its closing PR); otherwise it
 uses its own quiet streak. A quiet observation requires that no listed item is
-dispatchable and that this machine owns no engine, so a list loop never exits
-while it owes a harvest. Before emitting a stop, the native controller checks
+dispatchable and that this machine owns no engine or pending confirmation.
+Both the list and the full queue check pending pickups independently of
+occupancy. A worker can finish while the tick still needs to confirm its
+in-flight label before harvesting the result. If the tick cannot start a
+GitHub read for occupancy, queue eligibility or scope observation, it uses
+the same retry rules as for a failed command. Before emitting a stop, the
+native controller checks
 for [list additions](../../skills/tick/README.md#add-work-to-a-running-list).
 If the list grew, it emits an immediate wake for the new scope. This wake
 does not count as a quiet heartbeat. See the [dispatch list rules](../../skills/tick/README.md#dispatch-list---only).
@@ -261,10 +266,23 @@ marker rather than iterating worktree markers alone. The in-flight labels
 pickup set, so a process that dies after the label flips would otherwise strand
 the PR there permanently; the stale-dispatch recovery below reverts each
 in-flight label to its pre-dispatch label so the dispatch phase re-queues it on
-the next tick. Because the marker is disposable and the label authoritative,
-harvest reconciles every PR in `{labelled ai:reviewing} ∪ {worktree with a
-dispatch marker}` and folds the current label into a single tested decision
-(`reconcile_dispatch`):
+the next tick. For each stage, harvest checks items with an in-flight label,
+a local dispatch marker or a pending pickup record. It resolves
+[unconfirmed pickups](../../skills/tick/DEBUG.md#unconfirmed-pickup) first.
+Only the dispatching stage can resolve a process-bound request. A
+[pre-launch reservation](data-flow.md) alone gives no authority to adopt
+a label or signal a process on restart. With a marker that matches the reserved
+launch and a live process that matches the marker, the tick enforces the local
+deadline and keeps the reservation. The tick defers ordinary
+reconciliation until pickup is resolved. It supervises a verified
+worker's deadline even if a command cannot start while reading a different
+item's state or labels. If a harvest label query cannot start or exits with
+an error, the tick skips dispatch and schedules a retry. If the reviewer
+query fails, that stage checks only pending reviewers in scope for overdue
+engines. The implementer and fixer stages still reconcile local work in scope.
+If a positional issue's closing PRs cannot be resolved before harvest, the
+tick checks only the named issue's pending implementer. This local deadline
+check cannot select a PR, release custody or turn a failed tick into success.
 
 - An `ai:reviewing` PR whose marker is missing or corrupt is invisible to a
   marker-only sweep and is never re-selected by dispatch. It is **not** escalated
@@ -275,10 +293,9 @@ dispatch marker}` and folds the current label into a single tested decision
   every open PR and issue by `ai:` label, so a genuinely stranded item is
   visible there for the operator to clear by hand. See
   [Why custody is not inferred, and not yet proven](#why-custody-is-not-inferred-and-not-yet-proven).
-- A completed result is harvested whenever the PR is still in pipeline custody —
-  `ai:reviewing`, **or** the recorded pre-dispatch label if the post-dispatch
-  label edit failed. Without this, a result-gated dedup would let dispatch launch
-  a *second* reviewer over the finished result. If a partial GitHub transition
+- With no pending pickup, harvest accepts a completed result under
+  `ai:reviewing` or the recorded pre-dispatch label. This prevents dispatch
+  from launching a second reviewer over the finished result. If a partial GitHub transition
   leaves multiple `ai:` labels, reconciliation derives custody from the marker's
   in-flight/pre-label pair rather than GitHub's label ordering — for all three
   stages (implement, review, fix), since every stage's harvest converges labels
@@ -470,14 +487,13 @@ Only the *target* label position is read, though, or the classifier would fold
 in `from_label` and count every ordinary in-flight relabel. The entries divide
 accordingly: sites that provably name the hold label, and sites that pass a
 computed one and are counted because the walk cannot rule it out. The second
-group includes transitions that are the *opposite* of an escalation —
-`_publish_marker_or_revert` reverts to the pre-dispatch label after a confirmed
-engine death — so a count there is not evidence of a new silent path.
+group includes ordinary harvest transitions such as a return to the
+pre-dispatch label. A count there alone cannot establish a new silent path.
 
 It also pins the shape of the dispatch phase, where every pre-launch escalation
-is funnelled through the two publishing helpers. The one provable site left in
-each `_dispatch_one_*` is the post-launch guard, so a *second* provable site
-there means a new silent pre-launch path.
+is funnelled through the two publishing helpers. After launch,
+[unconfirmed pickup](../../skills/tick/DEBUG.md#unconfirmed-pickup) retains local
+custody. Any site in `_dispatch_one_*` that sets the hold would add a silent path.
 
 **On the third named silent path.** Three silent escalations were originally
 named: the dispatch-setup failure, the ambiguous marker, and the stale in-flight

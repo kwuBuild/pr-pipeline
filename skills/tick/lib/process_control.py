@@ -177,16 +177,15 @@ def pgid_is_alive(pgid: int) -> bool:
         pgid: Positive process group identifier.
 
     Returns:
-        ``True`` when any process in the group exists or permissions block the probe.
+        ``True`` when any process in the group exists or the probe is inconclusive.
     """
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
     except OSError:
-        return False
+        # Only ESRCH proves absence. A failed probe cannot release custody.
+        return True
     return True
 
 
@@ -266,6 +265,7 @@ GroupSignalSender = Callable[[int, int], None]
 def terminate_process_group(
     pgid: int,
     *,
+    child: subprocess.Popen | None = None,
     grace_seconds: float,
     kill_grace_seconds: float,
     poll_interval: float,
@@ -283,6 +283,7 @@ def terminate_process_group(
 
     Args:
         pgid: Process group ID to signal.
+        child: Direct child leading the group, when this controller started it.
         grace_seconds: Maximum seconds to wait after SIGTERM.
         kill_grace_seconds: Maximum seconds to wait after SIGKILL.
         poll_interval: Maximum delay between liveness probes.
@@ -302,36 +303,49 @@ def terminate_process_group(
         raise ValueError("pgid must be a positive integer")
     if grace_seconds < 0 or kill_grace_seconds < 0 or poll_interval <= 0:
         raise ValueError("termination intervals must be non-negative and polling positive")
-    if group_is_alive is None:
-        group_is_alive = pgid_is_alive
-    if not group_is_alive(pgid):
+    probe = group_is_alive or pgid_is_alive
+
+    def occupied(group: int) -> bool:
+        # A zombie leader still answers killpg(0) until its parent waits.
+        # poll() is safe alongside the watcher and only collects this child.
+        if child is not None:
+            child.poll()
+        return probe(group) or (child is not None and child.returncode is None)
+
+    if child is not None and child.pid != pgid:
+        raise ValueError("child must lead the process group")
+    if not occupied(pgid):
         return True
+    if child is not None and child.returncode is not None:
+        return False
     try:
         send_group_signal(pgid, signal.SIGTERM)
     except ProcessLookupError:
-        return True
+        return not occupied(pgid)
     except OSError:
         return False
     if _wait_until_stopped(
         pgid,
         timeout=grace_seconds,
         poll_interval=poll_interval,
-        is_alive=group_is_alive,
+        is_alive=occupied,
         monotonic=monotonic,
         sleep=sleep,
     ):
         return True
+    if child is not None and child.returncode is not None:
+        return False
     try:
         send_group_signal(pgid, signal.SIGKILL)
     except ProcessLookupError:
-        return True
+        return not occupied(pgid)
     except OSError:
         return False
     return _wait_until_stopped(
         pgid,
         timeout=kill_grace_seconds,
         poll_interval=poll_interval,
-        is_alive=group_is_alive,
+        is_alive=occupied,
         monotonic=monotonic,
         sleep=sleep,
     )

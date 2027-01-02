@@ -1205,6 +1205,36 @@ def test_cli_pipeline_review_dispatch_counts_local_approved_reservations(comment
     assert json.loads(receipt.read_text()) == receipts
 
 
+@pytest.mark.parametrize("refused", ["pickup-pr-12.json", "pr-12-approved-inputs.json"])
+def test_refused_pickup_preserves_approved_input_for_retry(comment_cli, refused):
+    root, state, env = comment_cli
+    data = json.loads(state.read_text())
+    data["history"] = [{**comment("Please fix the helper.", "operator"), "id": "request"}]
+    state.write_text(json.dumps(data))
+    worktrees = root / ".claude/worktrees"
+    (root.parent / "sitecustomize.py").write_text("""
+import os
+from pathlib import Path
+replace = os.replace
+def refuse_reservation(src, dst):
+    if Path(dst).name == os.environ["REFUSE_WRITE"]:
+        Path("refused").touch()
+        raise PermissionError("could not reserve pickup")
+    return replace(src, dst)
+os.replace = refuse_reservation
+""")
+    run_comment_tick(root, {**env, "PYTHONPATH": str(root.parent), "REFUSE_WRITE": refused})
+    assert (root / "refused").exists()
+    assert not (worktrees / ".tick-state/pickup-pr-12.json").exists()
+    assert not (worktrees / ".receipts/pr-12-approved-inputs.json").exists()
+    assert not (worktrees / ".tick-state/publication/fix-12.json").exists()
+    assert not (worktrees / "pr-12/dispatch.json").exists()
+    assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_CHANGES_REQUESTED]
+    run_comment_tick(root, env)
+    assert json.loads(state.read_text())["pr_labels"] == [pipeline.LABEL_FIXING]
+    assert (worktrees / "pr-12/dispatch.json").exists()
+
+
 def test_unmanaged_pr_preserves_the_approved_fix_budget_and_explains_retry(comment_cli):
     root, state, env = comment_cli
     data = json.loads(state.read_text())
