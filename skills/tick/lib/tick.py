@@ -11449,6 +11449,7 @@ def dispatch_reviewers(
     only: Sequence[tuple[str, int]] | None = None,
     approved_reviewers: Sequence[str] = (),
     first_review: str = "standard",
+    later_reviews: str = "changes",
 ) -> None:
     """Dispatch reviewer engines for PRs at ai:implemented / ai:revised.
 
@@ -11472,6 +11473,7 @@ def dispatch_reviewers(
         review_effort: Reasoning-effort override for the reviewer engine.
             Empty means "resolve from the operator's codex config".
         first_review: Operator policy, or explicit_effort for a run-level override.
+        later_reviews: What a review after a fix covers: ``changes`` or ``full``.
         approved_reviewers: Additional eligible discussion authors for this target.
         trusted_author: The operator login this tick resolved and validated.
             The tick always passes it, so admission uses the identity startup
@@ -11641,6 +11643,7 @@ def dispatch_reviewers(
             review_model=review_model,
             review_effort=review_effort,
             first_review=first_review,
+            later_reviews=later_reviews,
             trusted_author=trusted_author,
             approved_reviewers=approved_reviewers,
             timeout_seconds=timeout_seconds,
@@ -11819,6 +11822,7 @@ def _dispatch_one_reviewer(
     review_model: str = "",
     review_effort: str = "",
     first_review: str = "standard",
+    later_reviews: str = "changes",
     trusted_author: str = "",
     approved_reviewers: Sequence[str] = (),
     timeout_seconds: int = REVIEW_TIMEOUT,
@@ -11844,6 +11848,7 @@ def _dispatch_one_reviewer(
         review_effort: Resolved reviewer reasoning effort. Empty means
             "resolve from the operator config".
         first_review: Operator policy, or explicit_effort for a run-level override.
+        later_reviews: What a review after a fix covers: ``changes`` or ``full``.
         approved_reviewers: Additional eligible discussion authors for this target.
         trusted_author: The operator login this tick resolved. Empty falls
             back to the active tick's :data:`TRUSTED_REVIEW_AUTHOR`, for the
@@ -11989,6 +11994,20 @@ def _dispatch_one_reviewer(
             tick_log=tick_log,
         )
         return
+
+    # A later review can start from the commit that the originating review
+    # covered. Each fix replaces that commit, so request it by name. Without
+    # it, review the whole PR.
+    reviewed = pipeline.reviewed_range(original_review, base_ref) if later_reviews == "changes" else None
+    if reviewed:
+        try:
+            _fetch(checkout_root, reviewed[1])
+        except subprocess.CalledProcessError:
+            reviewed = None
+            if tick_log:
+                tick_log.log(pr=pr_number, phase="dispatch", stage="review",
+                             action="later_review_full", engine="codex",
+                             reason="The earlier reviewed commit is unavailable. Reviewing the whole PR.")
 
     # Compute the merge-base so the reviewer diffs only the PR's actual changes.
     # Using <remote>/{base_ref} tip would include commits that landed on main after
@@ -12177,11 +12196,17 @@ def _dispatch_one_reviewer(
         "..", "engine_wrapper.py",
     )
 
+    pins = {"base_sha": base_sha, "head_sha": head_sha}
+    review_scope = (
+        load_prompt_template("reviewer-scope-changes", {
+            **pins, "reviewed_base": reviewed[0], "reviewed_head": reviewed[1]})
+        if reviewed else load_prompt_template("reviewer-scope-full", pins)
+    )
     review_prompt = load_prompt_template("reviewer", {
+        **pins,
+        "review_scope": review_scope,
         "pr_number": pr_number,
         "base_ref": base_ref,
-        "base_sha": base_sha,
-        "head_sha": head_sha,
         "trusted_head_repo": TRUSTED_HEAD_REPO,
         "trusted_review_author": trusted_author,
         **context_values,
@@ -12200,7 +12225,7 @@ def _dispatch_one_reviewer(
             if version >= review_workspace.MIN_CODEX:
                 workspace = review_workspace.prepare(
                     Path(wt_dir), base_sha, head_sha, Path(context_values["discussion_file"]).parent,
-                    review_skills, reviewer_env,
+                    review_skills, reviewer_env, *([reviewed[1]] if reviewed else []),
                 )
                 workspace_mode = "disposable"
                 review_prompt = review_workspace.GUIDANCE + "\n\n" + review_prompt
@@ -17898,6 +17923,7 @@ def _run_tick_body(
                 review_effort=review_effort,
                 first_review=("explicit_effort" if dict(tuning.route_sources).get("review_effort") == "cli"
                               else tuning.first_review),
+                later_reviews=tuning.later_reviews,
                 trusted_author=trusted_author,
                 approved_reviewers=tuning.approved_reviewers,
                 max_in_flight=max_in_flight,

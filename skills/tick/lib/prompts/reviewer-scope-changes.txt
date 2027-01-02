@@ -1,0 +1,29 @@
+An earlier review covered this PR at head {reviewed_head}, with diff base
+{reviewed_base}. This later review covers three things:
+
+1. Every original finding above. It blocks again if a case or place that it named
+   still fails.
+2. What changed since that review. Check that the changed code is right for every
+   input that reaches it, including further cases of an original finding's rule.
+   Check that callers, contracts and behavior that worked before still work. Start
+   with `git diff {reviewed_head} {head_sha}`. An empty diff means that the fixer
+   changed nothing. If the diff base moved, that diff also contains the target
+   branch's own commits. Separate them with
+   `git range-diff {reviewed_base}..{reviewed_head} {base_sha}..{head_sha}`, and check that
+   the PR still works with the new target code.
+3. Serious older problems in the rest of the PR. Read all of
+   `git diff {base_sha} {head_sha}` against the governing request, and look for
+   problems that the earlier review missed.
+
+Apply the instructions below to each of them. An older problem is one that items 1
+and 2 do not cover. That includes a further case of an original finding's rule that
+fails in code the fix did not change. For an older problem, this rule replaces the
+blocking rule and the conditions for a follow-up below:
+
+- It is serious if merging the PR would lose data, expose a secret or defeat the
+  main purpose of the PR, or if it breaks normal use without another failure first.
+  Report it as a finding.
+- Otherwise make it a follow-up in risks. If it belongs to this PR, say so there,
+  because the owner decides whether to fix it before the merge.
+
+Begin `scope` with "Changes since {reviewed_head}, and serious older problems".

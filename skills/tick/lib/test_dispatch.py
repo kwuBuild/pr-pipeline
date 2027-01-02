@@ -144,6 +144,7 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
         "review_model": "",
         "review_effort": "",
         "first_review": "standard",
+        "later_reviews": "changes",
         "trusted_author": "",
         "approved_reviewers": (),
         "max_in_flight": 3,

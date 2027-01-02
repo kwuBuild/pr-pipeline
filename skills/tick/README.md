@@ -557,6 +557,7 @@ have been checked for a usable setting.
 | `review_model` | — | `""` | blank (codex config, then `gpt-5.5`), or a model id | reviewer `--model` |
 | `review_effort` | — | `""` | blank (codex config, then `high`), or a bare token | reviewer `model_reasoning_effort` |
 | `first_review` | — | `"standard"` | `"standard"` or `"ultra_with_subagents"` | [First AI review](#first-ai-review) per PR |
+| `later_reviews` | — | `"changes"` | `"changes"` or `"full"` | [Later reviews](#later-reviews) after a fix |
 | `loop_short_poll_seconds` | seconds | 270 | integer ≥ 60, not 300 | wake while work is queued, at capacity, or state is unknown |
 | `loop_max_poll_seconds` | seconds | 270 | integer ≥ 60, not 300 | longest wait while an engine is in flight |
 | `loop_heartbeat_seconds` | seconds | 1800 | integer ≥ 60, not 300 | wake while quiescent |
@@ -1518,6 +1519,30 @@ The launch shows the requested effort, the reason and permission to delegate.
 The result shows [observed starts and usage limits](#per-attempt-token-usage).
 Neither proves how the provider applied the effort or billed the work.
 
+### Later reviews
+
+After a fix, the next review checks three things by default:
+
+- whether each earlier finding is resolved
+- what changed since that review
+- whether the rest of the PR has a serious problem that the earlier review missed
+
+An older problem that is not serious does not block. It goes under **Remaining
+risks and follow-ups**, and the report says so if it belongs to the PR. Read that
+section before you merge.
+
+To block on every older problem too, set `later_reviews` to `full` in the
+[operator configuration](#configuration), for one repository or in `[defaults]`:
+
+```toml
+[repos."owner/notes-app"]
+later_reviews = "full"
+```
+
+The [review scope](../../docs/reference/reviewer-report-contract.md#review-scope)
+says what counts as serious, and when a review covers the whole PR anyway.
+The **Scope** section of each limited review names the commit it started from.
+
 ### Expressive reviewer reports
 
 New reviewer dispatches pin report protocol 2 through the wrapper and harvest.
@@ -1953,9 +1978,10 @@ for configuration checks, push authority and setup evidence.
 ### Revision commits and review scope
 
 The controller publishes one current commit for each implementation or changed
-fix. GitHub's default squash preview then uses its subject and body. Reviewers assess the
-entire current diff, including the complete PR after a base advance. The owner
-alone merges. There is no append-only setting.
+fix. GitHub's default squash preview then uses its subject and body. The first
+review covers the entire diff. [Later reviews](#later-reviews) check what changed
+and look for serious older problems, unless you choose the entire diff. The owner alone merges. There is no
+append-only setting.
 
 1. Dispatch fetches the target base. For a fix it checks
    [rewrite permission](#rewrite-authority-and-recovery) and stages the
@@ -1980,10 +2006,10 @@ alone merges. There is no append-only setting.
    publication. The controller verifies the GitHub target and performs the
    update. A no-change report requires the unchanged PR head and skips Git
    publication.
-4. The [reviewer](lib/prompts/reviewer.txt) reviews the full current PR diff
-   each round. It receives the pinned diff base and head, complete eligible
-   discussion, prior findings and revision report. It checks every finding and
-   looks for new ones. The [review counter](../../docs/architecture/control-plane.md#iteration-counter)
+4. The [reviewer](lib/prompts/reviewer.txt) receives the pinned diff base and
+   head, complete eligible discussion, prior findings and revision report. It
+   checks every finding and looks for new ones in the
+   [review scope](../../docs/reference/reviewer-report-contract.md#review-scope). The [review counter](../../docs/architecture/control-plane.md#iteration-counter)
    counts each new review after a fix, even if the PR stays at the same
    commit or returns to an earlier one. A retry counts once. Reviewers
    judge the message and the final change.

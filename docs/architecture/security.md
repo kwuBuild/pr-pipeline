@@ -113,7 +113,7 @@ that evidence.
 
 The [reviewer access policy](../../skills/tick/README.md#reviewer-access)
 selects the command sandbox. In disposable mode the launcher gives Codex
-a separate Git repository under the scrub directory. It fetches the two
+a separate Git repository under the scrub directory. It fetches the
 pinned histories locally without a shared object store, linked worktree
 or remote. The wrapper and its evidence stay in the original worktree.
 Commands can write in the disposable project and a separate temporary

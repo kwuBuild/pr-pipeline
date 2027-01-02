@@ -244,6 +244,10 @@ review_effort = ""
 # "ultra_with_subagents" can spend additional quota. --review-effort wins.
 first_review = "standard"
 
+# What a review covers after a fix. "changes" checks the earlier findings, what changed
+# since that review, and serious older problems. "full" reviews the whole PR again.
+later_reviews = "changes"
+
 # --- Loop cadence ---
 #
 # Seconds, except the stop count. Each wake is at least 60 and never exactly

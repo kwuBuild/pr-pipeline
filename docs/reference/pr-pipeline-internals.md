@@ -856,6 +856,7 @@ passes the validated startup configuration as a single
 | `transient_cooldown_seconds`, `transient_cooldown_reset_buffer_seconds` | implementer/fixer harvest → `transient_cooldown_until` |
 | `impl_engine`, `impl_model`, `fix_engine`, `fix_model`, `impl_effort`, `fix_effort`, `review_model`, `review_effort` | the implementer, fixer, and reviewer dispatchers |
 | `first_review` | Reviewer dispatch and preflight, subject to the disposable workspace and model checks |
+| `later_reviews` | Reviewer dispatch, which selects the scope text and adds the earlier reviewed commit to the disposable copy |
 | `mission_control` | `_run_single_tick_locked` on the first tick of a native loop, after the startup checks. `_start_mission_control` runs `monitor.py --background` and reports the address. A malformed value is a warning that leaves the page off. |
 | `loop_short_poll_seconds`, `loop_max_poll_seconds`, `loop_heartbeat_seconds`, `loop_quiescent_stop_after` | `pipeline.compute_next_wake` in the tick body, through `ResolvedConfig.cadence()`; `_run_loop_locked` consumes the returned `TickOutcome.cadence` unchanged |
 

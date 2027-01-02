@@ -71,19 +71,11 @@ Review exactly the checked-out PR head:
 - Diff base SHA (merge-base of base and head): {base_sha}
 - Head SHA: {head_sha}
 
-Review the full PR on every round, including re-review after a fixer run.
+{review_scope}
 For a single-commit PR, inspect `git log -1 --format=%B {head_sha}` and
 check whether the subject and body describe the complete current change and
 its rationale. Flag stale claims about work that the revision removed.
-Use `git diff {base_sha} {head_sha}` to inspect the complete current change
-against the pinned diff base. Assess the original implementation, all accumulated
-revisions, and affected callers and contracts. The originating findings and
-fixer report guide follow-up; do not limit the review to the latest fixer commit
-or the files and findings named in that report. Report new blocker or major
-findings anywhere within the PR's task contract, as well as unresolved original
-findings. A previous-head-to-current-head diff can explain the latest revision,
-but cannot replace the full PR diff. Return only JSON that conforms to the
-provided review output schema.
+Return only JSON that conforms to the provided review output schema.
 
 Use report_protocol_version 2 and follow the shared report contract above.
 The controller shows the verdict first, then the findings. Keep each reproduction
