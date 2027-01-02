@@ -100,6 +100,7 @@ button.plain:hover{text-decoration:underline;text-underline-offset:3px}
 .preview button{position:relative;height:28px;min-height:28px;max-width:100%;border-radius:10px;
  padding:0 8px;white-space:nowrap;font:12px var(--mono);gap:4px}
 .preview .more{background:transparent;font:500 12px system-ui;padding:0 5px;border-color:#ffffff40}
+.preview .planToken{height:auto;white-space:normal;overflow-wrap:anywhere}
 .preview button:hover{background:#ffffff24}
 .preview .turn{background:var(--white);color:#0a0b0d}
 .preview .turn .mark{background:#0a0b0d}
@@ -137,6 +138,41 @@ dialog h3{margin:20px 0 6px}
  td{border:0;padding:2px 0 10px}
  dialog{margin:auto 0 0;width:100%;max-width:100%;border-radius:24px 24px 0 0}
 }
+#goalScope{max-width:100%}
+#goals{max-width:min(65vw,480px)}
+#goals option{background:#1e1f23}
+.boardRow{display:grid;grid-template-columns:1.55fr repeat(5,minmax(0,1fr));align-items:start;
+ gap:14px;padding:14px 0;border-top:1px solid var(--line)}
+.boardRow>div{min-width:0}
+.boardHead{margin-top:16px}
+.unknownTotal{display:block;white-space:nowrap;margin-top:3px}
+.band{padding:8px 12px;border-radius:10px;background:var(--module)}
+.cell{display:flex;flex-wrap:wrap;gap:6px;align-items:start}
+.mobile{display:none}
+.planToken{max-width:100%;height:auto;padding:6px 10px;border-radius:12px;justify-content:start;
+ margin:2px 0;overflow-wrap:anywhere;white-space:normal}
+.planToken small,.vertex>small{display:block}
+#detail .planToken{margin:3px}
+#planningStrip{border-top:1px solid var(--line);padding-top:12px}
+#lanes{overflow:auto;margin-top:12px;padding:6px}
+#graph{position:relative;width:max-content;min-width:100%}
+.lane{display:grid;grid-template-columns:204px;grid-auto-columns:176px;grid-auto-flow:row dense;
+ gap:12px 64px;padding:18px 8px;align-items:center;border-top:1px solid var(--line)}
+.lane.highlight{background:var(--module);box-shadow:inset 3px 0 var(--white)}
+.laneTitle{align-self:start;grid-column:1}
+.vertex{background:#131417;position:relative;z-index:1;border-radius:12px}
+.vertex .planToken{width:100%;margin:0}
+#arcs{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;fill:none;stroke:#82848a;stroke-width:1.6}
+#arcs .hot{stroke:white;stroke-width:3}
+@media(max-width:850px){
+ .boardRow{display:block}
+ .boardHead{display:flex;gap:8px 16px;flex-wrap:wrap}
+ .boardHead>span:first-child{display:none}
+ .cell{display:grid;grid-template-columns:90px minmax(0,1fr);padding:6px 0;align-items:center;justify-items:start}
+ .cell>*:not(.mobile){grid-column:2}
+ .mobile{display:inline-block;width:90px}
+ .lane{grid-template-columns:112px;grid-auto-columns:134px;column-gap:36px}
+}
 </style>
 </head>
 <body>
@@ -156,14 +192,27 @@ dialog h3{margin:20px 0 6px}
 <section id="loading" role="status">Loading observations…</section>
 <div id="work" class="stack" hidden>
  <section id="alarms" tabindex="-1" aria-labelledby="alarmTitle" hidden></section>
+ <div class="between">
+  <nav class="line" aria-label="Work view">
+   <button id="boardView" data-view="Goals">Goals</button>
+   <button id="mapView" data-view="Plan map">Plan map</button>
+   <button id="pipeView" data-view="Pipeline">Pipeline</button>
+  </nav>
+  <label id="goalScope">Goal <select id="goals"></select></label>
+ </div>
+ <section id="planning" hidden aria-labelledby="drawingTitle">
+  <div class="between"><h2 id="drawingTitle"></h2><button class="small" id="backlog"></button></div>
+  <div id="drawing"></div>
+ </section>
  <section id="pipeline" tabindex="-1" aria-label="Pipeline map">
   <div class="between"><h2>Pipeline map</h2><button id="all">All tasks</button></div>
-  <p id="mapStatus" class="small"></p>
+  <p id="mapStatus" role="status" class="small"></p>
   <div id="scroll" tabindex="0" role="region" aria-label="Stage stations" aria-describedby="arrows">
    <ol id="map"></ol>
   </div>
   <p class="sr" id="arrows">Queued to Implementing to Awaiting review to Reviewing. Approval leads to Ready for you.
   Requested changes lead to Waiting for fixer, then Fixing, then back to Awaiting review.</p>
+  <div class="line pad small" id="planningStrip"></div>
   <div id="tasks" tabindex="-1" hidden></div>
  </section>
  <div class="fold">
@@ -279,7 +328,6 @@ function reportChange(id,text){
 }
 function toolbar(){
   const {loop,schedule:s,outcome:o,tick,counts:c}=data;
-  $("title").textContent="Pipeline · "+data.repo;
   $("host").textContent=data.host;
   fill("fresh",html`GitHub ${unavailable("GitHub")?explain("GitHub"):stamp(data.sources.GitHub.at,true)} · Source health`);
   const process=loop.reason==="record_missing"?"No loop record on this machine":
@@ -334,6 +382,7 @@ function tokens(stage,rows,limit) {
   const hidden=rows.length>limit?rows.slice(limit-1):[];
   const more=hidden.filter(t=>t.level==="alarm").length;
   return html`${rows.slice(0,rows.length-hidden.length).map(t=>{
+    if(t.remote)return planButton(t,"preview");
     const cond=t.engine?.condition;
     const minutes=cond?.text.match(/(\d+) min/)?.[1];
     const hint=t.attention?"attn":minutes?minutes+"m":
@@ -342,18 +391,232 @@ function tokens(stage,rows,limit) {
       title="${t.stage} · ${t.attention?"Attention":cond?.text||t.level}" aria-label="${name(t)}: ${t.title}, ${t.stage}, ${t.level}">
       ${glyph(t.level,t.attention?"attention":cond?.breathing?"breathing":cond?.dot?"dot":cond?.dim?"dim":"")}${label(t.key)}${hint?" · "+hint:""}</button>`;
   })}${hidden.length?html`<button class="more" id="more-${stage.replaceAll(" ","")}" data-station="${stage}"
-    aria-label="Show all ${rows.length} ${stage} tasks, ${count(more,"alarm")} not shown">+${hidden.length} more${more?" · "+count(more,"alarm"):""}</button>`:""}`;
+    aria-label="Show ${rows.length} observed ${stage} tasks, ${count(more,"alarm")} not shown">+${hidden.length} more${more?" · "+count(more,"alarm"):""}</button>`:""}`;
+}
+let workView="Pipeline", goalFilter="*", planSelection, backlog=false;
+const columns=["Proposals","Blocked","In pipeline","Needs you","Done"];
+const localItem=t=>t.repo.toLowerCase()===data.repo.toLowerCase();
+const planID=t=>(t.kind==="pr"?"PR ":"")+(localItem(t)?"":t.repo)+"#"+t.number;
+const planLink=t=>html`<a target="_blank" rel="noopener noreferrer"
+ href="https://github.com/${t.repo}/${t.kind==="pr"?"pull":"issues"}/${t.number}">GitHub ↗</a>`;
+const planName=t=>planID(t)+" · "+t.title;
+const planState=t=>t.status==="None"?"Goal":t.status;
+const missing=html`<span class="missing">${glyph("unknown")}Unavailable</span>`;
+function planMark(t){
+  if(t.status==="Done"||t.status==="Complete")return "✓ ";
+  return glyph(t.status.startsWith("Needs you")?"turn":t.status.startsWith("In pipeline")?"normal":
+    t.status==="Proposal"?"recorded":["Readiness unknown","Unavailable"].includes(t.status)?"unknown":"");
+}
+function planButton(t,where,full=false){
+  const text=planName(t)+" · "+planState(t);
+  return html`<button data-plan="${t.key}" id="${where}-${t.key}" class="planToken small" title="${text}" aria-label="${text}">
+    <span>${planMark(t)}<b>${planID(t)}</b>${full?" "+t.title:""}
+    <small>${t.status==="Readiness unknown"?"Unknown":planState(t)}</small></span></button>`;
+}
+function goalHeading(row,placed=[]){
+  if(!row.key)return html`<b>No goal</b> ${row.members===null?missing:""}`;
+  const g=data.plan.items[row.key];
+  return html`<button class="plain" id="heading-${g.key}" data-plan="${g.key}"><b>${planName(g)}</b></button>
+    ${g.proposal?html`<span class="chip">Proposal</span>`:""}
+    ${row.total===null?missing:html`<div class="line small">${row.done}/${row.total} done · ${g.status==="None"?"No attention":g.status}</div>
+    <div class="meter"><div style="width:${row.total?100*row.done/row.total:0}%"></div></div>`}
+    ${g.prs===null?html`<small>Closing PRs unavailable</small>`:g.prs.filter(k=>!placed.includes(k)).map(k=>planButton(data.plan.items[k],"closing-"+g.key))}`;
+}
+function board(rows){
+  const {items,incomplete}=data.plan;
+  const uncertain=incomplete||rows.some(r=>r.cells.Unavailable);
+  const total=c=>uncertain?"— unknown":new Set(rows.flatMap(r=>r.cells[c]||[])).size;
+  const heading=c=>html`${c} ${total(c)}${c==="Blocked"&&!uncertain?html`<span class="unknownTotal">Unknown ${total("Readiness unknown")}</span>`:""}`;
+  let previous;
+  return html`<div class="boardHead boardRow label"><span>Goal</span>${columns.map(c=>html`<span>${heading(c)}</span>`)}</div>
+    ${rows.map(row=>{
+      const section=previous!==row.section&&row.key;
+      previous=row.section;
+      return html`${section?html`<h3 class="band">${row.section}</h3>`:""}
+        <div class="boardRow">
+          <div>${goalHeading(row,row.members===null?[]:Object.values(row.cells).flat())}
+           ${backlog?(row.members||[]).filter(k=>items[k].status==="Backlog").map(k=>planButton(items[k],"backlog-"+row.key,true)):""}
+           ${(row.cells.Unavailable||[]).filter(k=>k!==row.key).map(k=>planButton(items[k],"unknown-"+row.key))}</div>
+          ${row.members===null?"":columns.map(c=>{
+            const keys=[...(row.cells[c]||[])];
+            if(c==="Blocked")keys.push(...row.cells["Readiness unknown"]||[]);
+            return html`<div class="cell" aria-label="${c}"><span class="label mobile">${c}</span>
+              ${keys.map(k=>planButton(items[k],"cell-"+row.key))}
+              ${keys.length?"":html`<span class="muted">—</span>`}</div>`;
+          })}
+        </div>`;
+    })}`;
+}
+function depths(items){
+  const result=new Map();
+  function visit(key){
+    if(!items[key])return 0;
+    if(result.has(key))return result.get(key);
+    result.set(key,null); // A cycle or incomplete predecessor cannot establish placement.
+    const item=items[key];
+    if(item.edges_complete){
+      const parents=item.edges.map(e=>visit(e.key));
+      if(!parents.includes(null))result.set(key,Math.max(-1,...parents)+1);
+    }
+    return result.get(key);
+  }
+  Object.keys(items).forEach(visit);
+  return result;
+}
+function planMap(rows){
+  const {items}=data.plan, shown={}, outside=new Map();
+  const lanes=rows.map(row=>{
+    const nodes=[...(row.key?[row.key]:[]),...(row.members||[])].map(k=>items[k])
+      .filter(t=>!shown[t.key]&&(backlog||t.status!=="Backlog"));
+    for(const node of nodes)shown[node.key]=node;
+    return {row,nodes};
+  });
+  const depth=depths(shown);
+  for(const node of Object.values(shown))for(const e of node.edges)if(!shown[e.key])outside.set(e.key,e);
+  function nodeCard(t){
+    const d=depth.get(t.key);
+    return html`<div class="vertex" data-vertex="${t.key}" style="grid-column:${d===null?1:d+2}">
+      ${planButton(t,"node",true)}
+      ${d===null?html`<small>${t.edges_complete?"Position unavailable":"Edges unavailable"}</small>`:""}
+      ${t.prs?.length?html`<small>${t.prs.map(k=>planID(items[k])).join(" · ")}</small>`:""}</div>`;
+  }
+  return html`<div id="lanes" tabindex="0" role="region" aria-label="Dependencies, blocker to dependent">
+   <div id="graph">
+    ${outside.size?html`<h3 class="label">Other blockers</h3><div class="lane">
+     ${[...outside.values()].map(e=>html`<div class="vertex module small" data-vertex="${e.key}" style="grid-column:2">
+      ${e.repo}#${e.number} · ${e.title} · ${e.state} ${planLink(e)}</div>`)}</div>`:""}
+    ${lanes.map(({row,nodes})=>html`<div class="lane ${row.key===goalFilter?"highlight":""}">
+      <div class="laneTitle">${goalHeading(row)}</div>${nodes.map(nodeCard)}
+    </div>`)}
+    <svg id="arcs" aria-hidden="true"></svg>
+   </div></div>`;
+}
+function drawArcs(){
+  const nodes=[...document.querySelectorAll("[data-vertex]")];
+  if(!nodes.length)return;
+  const rect=$("graph").getBoundingClientRect();
+  const points=new Map(nodes.map(el=>[el.dataset.vertex,el.getBoundingClientRect()]));
+  const paths=[];
+  for(const [key,end] of points){
+    for(const edge of data.plan.items[key]?.edges||[]){
+      const start=points.get(edge.key);
+      if(!start)continue;
+      const x=start.right-rect.left,y=start.top+start.height/2-rect.top;
+      const u=end.left-rect.left,v=end.top+end.height/2-rect.top;
+      const hot=[edge.key,key].includes(planSelection);
+      paths.push(html`<path class="${hot?"hot":""}" d="M${x},${y} C${x+48},${y} ${u-48},${v} ${u},${v} m-7,-5 l7,5 -7,5"/>`);
+    }
+  }
+  fill("arcs",html`${paths}`);
+}
+function workRegion(){
+  const plan=data.plan, pipe=workView==="Pipeline", map=workView==="Plan map";
+  $("title").textContent=workView+" · "+data.repo;
+  $("pipeline").hidden=!pipe;
+  $("planning").hidden=pipe;
+  for(const button of document.querySelectorAll("[data-view]"))button.setAttribute("aria-pressed",button.dataset.view===workView);
+  const choices=(plan?.rows||[]).map(r=>[r.key,r.key?planName(plan.items[r.key]):"No goal"]);
+  if(goalFilter!=="*"&&!choices.some(([key])=>key===goalFilter))choices.push([goalFilter,goalFilter+" · Unavailable"]);
+  $("goalScope").hidden=!map&&!pipe;
+  fill("goals",html`<option value="*">All goals</option>${choices.map(([key,title])=>html`<option value="${key}">${title}</option>`)}`);
+  $("goals").value=goalFilter;
+  if(pipe){pipeline();return}
+  $("drawingTitle").textContent=workView;
+  $("backlog").hidden=!plan;
+  if(!plan){fill("drawing",html`<p class="pad">Goals · ${missing} · Check GitHub and operator configuration.</p>`);return}
+  const hidden=new Set();
+  let uncertain=false;
+  for(const row of plan.rows){
+    if(!row.key||!plan.items[row.key].labels.includes("backlog")||!row.members)continue;
+    const states=row.members.map(k=>plan.items[k].status);
+    if(states.some(s=>/^(Blocked|In pipeline|Needs you)/.test(s)))continue;
+    if(states.includes("Unavailable"))uncertain=true;
+    else hidden.add(row.key);
+  }
+  const hiddenIssues=Object.values(plan.items).filter(t=>t.status==="Backlog").length;
+  $("backlog").textContent=(backlog?"Hide":"Show")+" backlog · "+(plan.incomplete?"— unknown":
+    count(uncertain?null:hidden.size,"goal")+" · "+count(hiddenIssues,"issue"));
+  const rows=plan.rows.filter(r=>(backlog||!hidden.has(r.key)||map&&goalFilter===r.key)&&
+    (r.key||plan.incomplete||r.members.some(k=>backlog||plan.items[k].status!=="Backlog")));
+  fill("drawing",html`${plan.incomplete?html`<p class="pad">${missing} · Incomplete membership or closing PRs</p>`:""}
+    ${!rows.length?html`<p class="pad">No visible Goals or standalone work</p>`:map?planMap(rows):board(rows)}`);
+  if(map)drawArcs();
+}
+function scopedWork(){
+  const plan=data.plan, all=goalFilter==="*";
+  const row=plan?.rows.find(r=>r.key===goalFilter);
+  const keys=new Set(all?Object.keys(plan?.items||{}):row?.members);
+  if(row?.key){
+    keys.add(row.key);
+    for(const k of plan.items[row.key].partial_children||[])if(plan.items[k])keys.add(k);
+  }
+  for(const key of keys){
+    const item=plan.items[key];
+    for(const pr of item.prs||item.partial_prs||[])keys.add(pr);
+  }
+  const rows=[...tasks.values()].filter(t=>t.present&&t.stage!=="No workflow stage"&&t.stage!=="Planning"&&
+    (all||keys.has(data.repo.toLowerCase()+"#"+t.number)));
+  const nodes=[...keys].map(k=>plan.items[k]);
+  // Only All goals and No goal need relationships outside the selection.
+  const failed=all||goalFilter==="" ? !plan||plan.incomplete||(!all&&!row)
+    : !row?.members||nodes.some(t=>t.prs===null||t.disputed);
+  for(const item of nodes)if(!localItem(item)&&item.stage){
+    rows.push({...item,remote:true,level:data.your_turn.includes(item.stage)?"turn":"waiting"});
+  }
+  fill("planningStrip",failed||nodes.some(t=>t.status==="Unavailable")?html`Planning · ${missing}`:html`
+    ${[["Ready to start","Needs you: ready to start"],["Blocked","Blocked"],["Proposals","Proposal"],
+      ["Unknown","Readiness unknown"]].map(([title,status])=>{
+        const matches=nodes.filter(t=>t.status===status||status==="Proposal"&&t.proposal);
+        return html`<div><b>${title} ${matches.length}</b> ${matches.map(t=>planButton(t,"strip"))}</div>`;
+      })}`);
+  return {rows,failed,title:all?"":row?.key?planName(plan.items[row.key]):goalFilter||"No goal"};
+}
+function planDetail(){
+  const plan=data.plan, item=plan?.items[planSelection];
+  if(!item){
+    fill("detail",html`<h2 id="heading" tabindex="-1">${planSelection} · Unavailable</h2>`);
+    return;
+  }
+  const row=plan.rows.find(r=>r.key===item.key);
+  const related=Object.values(plan.items).filter(t=>t.edges.some(e=>e.key===item.key));
+  const childPRs=new Set((row?.members||[]).flatMap(k=>plan.items[k].prs||[]));
+  for(const key of item.prs||[])childPRs.delete(key);
+  const links=(keys,where)=>keys.filter(k=>plan.items[k]).map(k=>planButton(plan.items[k],where,true));
+  const partial=(keys,where,empty)=>keys?.length?html`<p>Unavailable · Partial list</p>${links(keys,where)}`:empty;
+  const waits=item.edges.map(e=>plan.items[e.key]?planButton(plan.items[e.key],"wait",true):
+    html`<div>${e.repo}#${e.number} · ${e.title} · ${e.state} ${planLink(e)}</div>`);
+  const task=localItem(item)&&tasks.get(item.kind+"-"+item.number);
+  fill("detail",html`<h2 id="heading" tabindex="-1" class="pad">${planName(item)}</h2>
+   <div class="line pad">${planLink(item)} ${item.state} · ${item.author} · ${item.goal?"Attention · "+item.status:planState(item)}</div>
+   <div class="item">${item.labels.map(l=>html`<span class="chip mono">${l}</span>`)}</div>
+   ${(item.unreadable||[]).map(id=>html`<p>${id} cannot be read</p>`)}
+   ${item.labels.includes(data.labels.available)?html`<p>${data.labels.available} added by ${item.actor||"Unavailable · label history"}</p>`:""}
+   ${item.goal?html`<div class="line pad">
+     <button id="toMap" data-jump="Plan map">Plan map</button><button id="toPipe" data-jump="Pipeline">Pipeline</button></div>
+     <h3>Sub-issues · ${row.total===null?"Unavailable":row.done+"/"+row.total+" done"}</h3>
+     ${row.members===null?partial(item.partial_children,"child","Sub-issues cannot be read"):links(row.members,"child")}
+     ${childPRs.size?html`<h3>PRs closing sub-issues</h3>${links([...childPRs],"child-pr")}`:""}`:""}
+   ${item.kind==="pr"?html`<h3>Closes</h3>${links(item.related,"related")}`:html`
+     <h3>Closing PRs</h3>${item.prs===null?partial(item.partial_prs,"pr","Unavailable · PR cannot be read"):item.prs.length?links(item.prs,"pr"):"None"}
+     <h3>Waits for</h3>
+     ${item.edges_complete?waits.length?"":"None":html`<p>Edges unavailable · ${item.verdict==="unresolvable"?"Blocker cannot be read":"dependency read failed"}</p>`}
+     ${waits}
+     <h3>Unblocks</h3>${related.map(t=>planButton(t,"unblocks",true))}
+     ${plan.incomplete||Object.values(plan.items).some(t=>!t.edges_complete)?missing:related.length?"":"None shown"}`}
+   ${task?html`<div class="pad"><button id="toTask" data-task="${task.key}">Task evidence</button></div>`:""}`);
 }
 function pipeline(){
-  const rows=[...tasks.values()].filter(t=>t.present&&t.stage!=="No workflow stage"&&t.stage!=="Planning");
-  const stale=unavailable("GitHub"), unknown=data.counts.tasks===null;
-  $("mapStatus").textContent=stale?"GitHub "+explain("GitHub")+(data.items?" · previous stages are stale":""):
+  const scope=scopedWork(), {rows,failed}=scope;
+  const stale=unavailable("GitHub"), unknown=rows.some(t=>t.stage==="Unknown");
+  const message=stale?"GitHub "+explain("GitHub")+(data.items?" · previous stages are stale":""):
+    failed?"Unavailable · Goal scope or closing PRs incomplete":
     unknown?"Some stages are unknown. Check Source health and the task labels.":"";
+  reportChange("mapStatus",[scope.title,message].filter(Boolean).join(" · "));
   const groups=Object.keys(data.stations).map(stage=>rows.filter(t=>t.stage===stage));
   fill("map",html`${Object.entries(data.stations).map(([stage,labels],i)=>{
     const group=groups[i], alarms=group.filter(t=>t.level==="alarm").length;
     const text=caption(stage,group);
-    const total=stale||(unknown&&stage==="Queued")?null:group.length;
+    const total=failed||stale||(unknown&&stage==="Queued")?null:group.length;
     return html`<li class="station ${alarms?"danger":""} ${stage===station?"selected":""}">
       <button class="stage" data-station="${stage}" aria-pressed="${stage===station}" id="stage${i}"
        aria-label="${stage}: ${count(total,"task")}, ${count(alarms,"observed alarm")}. ${labels.join(", ")}. ${text}">
@@ -380,18 +643,18 @@ function pipeline(){
     const more=preview.querySelector(".more");
     if(more&&more.scrollWidth>more.clientWidth)more.textContent=more.textContent.replace(" more","");
     if(more&&more.scrollWidth>more.clientWidth)more.style.fontSize="10px";
-    const shown=preview.querySelectorAll("[data-task]").length;
+    const shown=preview.querySelectorAll("[data-task],[data-plan]").length;
     control.setAttribute("aria-label",control.getAttribute("aria-label").split(" Preview")[0]+" Preview "+shown+" shown.");
   });
   $("tasks").hidden=!station;
   if(!station)return;
   const all=station==="All tasks";
   const chosen=rows.filter(t=>all||t.stage===station);
-  const total=all?data.counts.tasks:station==="Queued"?data.counts.queued:chosen.length;
+  const total=failed||unknown&&(all||station==="Queued")?null:chosen.length;
   fill("tasks",html`<div class="between pad"><h3>${station} · ${stale?"stale":count(total)}</h3>
     <button id="clear">Close list</button></div><p>${caption(station,chosen)}</p>
-    ${chosen.length?html`<table aria-label="${all?station:station+" tasks"}"><tbody>${chosen.map(t=>taskRow(t,"list"))}</tbody></table>`:
-      html`<p>${stale||unknown?"Task list unavailable":all?"No labeled open items":"No tasks here"}</p>`}`);
+    ${chosen.length?html`<table aria-label="${all?station:station+" tasks"}"><tbody>${chosen.map(t=>t.remote?html`<tr><th>${planButton(t,"list",true)}</th><td>${t.stage}</td><td>${planLink(t)}</td></tr>`:taskRow(t,"list"))}</tbody></table>`:
+      html`<p>${failed||stale||unknown?"Task list unavailable":all?"No labeled open items":"No tasks here"}</p>`}`);
 }
 function badge(t) {
   const row=t.engine;
@@ -570,6 +833,7 @@ function totals(events) {
     <p>Duration ${sum(d=>d.duration_ms)} ms · input ${sum(d=>d.input_tokens)} tokens (cached ${sum(d=>d.cached_input_tokens)}) · output ${sum(d=>d.output_tokens)} tokens</p>`;
 }
 function detail() {
+  if(planSelection)return planDetail();
   const t=tasks.get(selected);
   if(!t)return;
   const counter=data.records?.counters[t.key];
@@ -585,6 +849,7 @@ function detail() {
    <p class="small pad">Author eligibility unknown · provider cooldown applicability unknown. This view cannot verify an existing loop’s configuration.</p>
    ${t.kind==="issue"&&t.labels.includes(data.labels.available)?html`<p>Label actor ${t.actor} · standalone operator ${data.operator} · sub-issues ${t.children}</p>`:""}
    ${t.kind==="pr"?html`<p>PR pickup actor unknown</p>`:""}
+   ${data.plan?.items[data.repo.toLowerCase()+"#"+t.number]?planButton(data.plan.items[data.repo.toLowerCase()+"#"+t.number],"fromTask",true):""}
    <h3>Local evidence</h3>
    <div class="module">${progress(t)}${badge(t)}${deadline(t)}
     ${row?html`<p>${row.condition.note||""}</p>
@@ -632,7 +897,7 @@ function handoffs(){
 }
 function render(){
   if(!ageClock||data.now-ageClock>=30)ageClock=data.now;
-  indexTasks();toolbar();pipeline();lists();feed();health();detail();handoffs();
+  indexTasks();toolbar();workRegion();lists();feed();health();detail();handoffs();
 }
 function choose(next){
   station=next;
@@ -641,26 +906,43 @@ function choose(next){
   $("tasks").focus();
 }
 document.addEventListener("click",async event=>{
+  if(event.target.closest('a[href="#pipeline"]')){workView="Pipeline";goalFilter="*";workRegion()}
   const button=event.target.closest("button");
   if(!button)return;
   const {task,station:stage,copy:key}=button.dataset;
-  if(task){
-    selected=task;opener=button.id;
+  const {plan,view,jump}=button.dataset;
+  if(view||jump){
+    workView=view||jump;
+    if(jump){
+      goalFilter=planSelection;
+      opener="goals";
+      $("sheet").close();
+    }
+    workRegion();
+    return;
+  }
+  if(task||plan){
+    if(!$("sheet").open)opener=button.id;
+    selected=task;planSelection=plan;
+    if(workView==="Plan map")drawArcs();
     button.closest("tr")?.setAttribute("aria-selected","true");
-    detail();$("sheet").showModal();$("sheet").scrollTop=0;$("heading").focus();
+    detail();if(!$("sheet").open)$("sheet").showModal();$("sheet").scrollTop=0;$("heading").focus();
   }else if(stage)choose(stage);
   else if(key){
     try{await navigator.clipboard.writeText(data.root+"/"+key);button.textContent="Copied"}
     catch{button.textContent="Copy unavailable"}
   }
 });
+$("goals").onchange=()=>{goalFilter=$("goals").value;workRegion()};
+$("backlog").onclick=()=>{backlog=!backlog;workRegion()};
 $("all").onclick=()=>choose("All tasks");
 $("tasks").onclick=e=>{if(e.target.id==="clear")choose(null)};
 $("close").onclick=()=>$("sheet").close();
 $("sheet").onclose=()=>{
-  selected=null;
+  selected=planSelection=null;
+  if(workView==="Plan map")drawArcs();
   document.querySelectorAll("[aria-selected=true]").forEach(node=>node.setAttribute("aria-selected","false"));
-  ($(opener)||$("all")).focus({preventScroll:true});
+  ($(opener)||$("boardView")).focus({preventScroll:true});
 };
 $("motion").onclick=()=>{
   const paused=document.body.classList.toggle("paused");
@@ -676,6 +958,7 @@ $("pause").onclick=()=>{
   if(!frozen)feed();
 };
 $("filter").onchange=feed;
+globalThis.addEventListener?.("resize",()=>{if(workView==="Plan map")drawArcs()});
 async function refresh(){
   try{
     const response=await fetch("/api/state",{cache:"no-store",signal:AbortSignal.timeout(10000)});
