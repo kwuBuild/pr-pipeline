@@ -855,6 +855,78 @@ jq -c 'select(.action=="launch_cleanup_failed" or (.phase=="dispatch" and (.acti
   failure logs its cause as a dispatch `skip` and retains the pickup label for
   retry. See the [governing-context contract](README.md#governing-context-the-fixer-is-handed)
   for source selection, pagination, attribution and excerpt budgets
+- For [merge conflicts](README.md#merge-conflicts), look for `merge_conflict`
+  in the tick log and inspect `.tick-state/mergeability/pr-N.json` under the
+  worktree root. The record identifies the PR head, target branch and tip.
+  `merge_check_retry` means the controller could not confirm the inputs or
+  result. Check Git access, local objects and support for
+  `git merge-tree --write-tree`. A failed target fetch at fixer pickup
+  retains any pending decision for retry. A source fetch or worktree
+  failure after target confirmation follows the setup escalation path.
+- If an open ready target stays active, compare the PR number, head, base
+  branch and tip in the merge record with the current PR. A mismatch needs
+  another tick. For a confirmed conflict, look for `escalation_comment_retry`
+  or a failed label edit. The loop retries the transition before it can stop.
+- If a ready PR's conflict notice or any fixer setup notice landed but
+  the label did not, keep
+  `.receipts/pr-N-merge-setup.json` under the worktree root. The controller
+  uses its episode ID to find the accepted operator comment on retry.
+  Recovery also applies if there is no merge record or the squash was clean.
+  Adopting a ready PR grants rewrite permission but leaves the pending
+  hold in place. If the notice consumed the only approved request or left
+  a review selectable, the retry finishes the hold before a new launch.
+  The same check applies after skill, configuration, credential and Codex
+  launch failures. A failed label edit leaves no live lease for a child
+  that never started. If the edit succeeded but the reply was lost, an
+  answered hold retires the setup receipt before release.
+  A changed target tip or an explanation that no longer matches the
+  receipt invalidates the decision. For `merge_check_retry`, compare both
+  commits and the authenticated notice before requesting a fresh decision.
+- For a stopped re-review compare the published head and
+  `pr-pipeline:conflict-proof` with the original authenticated sources. Use
+  the publishing checkout to investigate missing evidence. If it cannot be
+  restored, the owner must review the full change manually.
+- If setup stopped before the fixer ran, inspect the
+  [publication record](README.md#rewrite-authority-and-recovery).
+  Only `unstarted` proves that setup failed before launch. Preserve a
+  `pending` record even when it has no candidate. For an approved conflict
+  request, check both the comment and submitted review history for the
+  pinned source. A failed history read retains the result for retry.
+  If Codex failed before launch, repair the setup and post a fresh
+  approved request after the controller's explanation. The
+  [recovery checks](README.md#rewrite-authority-and-recovery) require
+  that exact explanation, its failed dispatch and the original commits,
+  even when a later squash merges cleanly.
+- If a hold reports a missing review or an invalid merge conflict record,
+  inspect `.tick-state/publication/conflict-N.json` under the worktree root
+  and the PR's review comments. The record keeps
+  [conflict inputs](README.md#merge-conflicts) owed after the target clears.
+  Run a new review to replace a review that cannot be restored. The record
+  stays in place until the new review is posted.
+- `conflict_inputs_retry` during harvest means that the review or the approved
+  request disappeared after a no-change response was posted. The PR keeps
+  `ai:fixing`. The next tick posts the reason and applies the hold. If the
+  history was only unreadable, that tick completes the handoff.
+- If a hold reports that the approved request selected for a merge conflict
+  is missing or changed, compare `request` in the same record with the PR's
+  comments and submitted reviews. `source` is the SHA-256 of `id:` followed by
+  the GraphQL ID. `body_sha256` is the digest of the exact text. Post the
+  complete request again after the notice. Do not edit or delete the record.
+  `"confirmed": false` marks the selection of an ordinary fix. It adds no hold
+  unless Git reports a conflict before the launch.
+  If `comparison` is present, the controller still needs the result for
+  the two listed commits. Check that the local repository still contains
+  both objects. The next tick checks those commits before it uses the
+  current target. A clean merge of the current branches cannot replace
+  the missing result.
+  The saved `notice` digest identifies the explanation that the new request
+  must follow.
+- For a conflicted squash, compare `review_handoff.conflict.paths` in
+  `dispatch.json` with the numbered responses. Before resolution,
+  `git ls-files --stage -z | git hash-object --stdin` gives the
+  `publication.index` digest. This dispatch has no `publication.tree`
+  because the original index was unmerged. Preserve the marker and evidence on
+  failure. A manually rewritten head cannot reuse a stale revision report.
 - For fixer reports, inspect `report_protocol_version`, `report_transport`,
   `review_handoff`, and `review_sha256` in the marker, then `result.json`,
   `fix-rendered.md` and `fix-manifest.json` in scratch or `.harvest-evidence/`.

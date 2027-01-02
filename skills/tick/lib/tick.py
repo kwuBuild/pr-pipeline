@@ -219,6 +219,13 @@ def _fetch(cwd: str, ref: str) -> None:
     _remote_git("fetch", "--quiet", TARGET_REMOTE, ref, cwd=cwd)
 
 
+def _fetch_base(cwd: str, branch: str) -> str:
+    """Track only the requested branch, even if a remote tag shares its name."""
+    tracking = f"refs/remotes/{TARGET_REMOTE}/{branch}"
+    _fetch(cwd, f"+refs/heads/{branch}:{tracking}")
+    return git("-C", cwd, "show-ref", "--verify", "--hash", tracking)
+
+
 def repo_root() -> str:
     """Return the absolute path of the *main* checkout's working tree.
 
@@ -1172,7 +1179,18 @@ def _engine_verify_tools(repo: str = "") -> tuple[str, ...]:
     )
 
 
-# Restrict branch names used in prompts, fetches and controller refspecs.
+def _valid_pr_base(ref: object) -> bool:
+    """Check a literal target branch without expanding previous-checkout syntax."""
+    if not isinstance(ref, str) or not ref or "@{" in ref:
+        return False
+    try:
+        git("check-ref-format", "--branch", ref)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+# Keep the separate restrictions on branches the controller can push.
 _PUSH_HEAD_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}")
 
 
@@ -7572,6 +7590,422 @@ def _publish_iteration_limit(
     _post_review_comment(number, body)
 
 
+def _merge_paths(cwd: str, base: str, head: str, *, squash: bool = False) -> list[str]:
+    """Git returns 1 *and* a tree followed by paths for a conflicted merge."""
+    if not all(re.fullmatch("[a-f0-9]{40}", oid) for oid in (base, head)):
+        raise ValueError("invalid merge input")
+    if squash:
+        # Git uses the revision spelling in displaced file names. The
+        # squash used HEAD on the left. Prove it denotes the pinned commit
+        # before spelling it the same way in the independent check.
+        symbolic = subprocess.run(["git", "-C", cwd, "symbolic-ref", "-q", "HEAD"], capture_output=True)
+        if symbolic.returncode != 1 or git("-C", cwd, "rev-parse", "--verify", "HEAD") != base:
+            raise ValueError("squash checkout is not detached at the fetched target")
+    result = subprocess.run(
+        ["git", "-C", cwd, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+         "-z", "HEAD" if squash else base, head], capture_output=True,
+    )
+    fields = result.stdout.decode().split("\0")
+    paths = fields[1:-1]
+    if (not re.fullmatch("[a-f0-9]{40}", fields[0]) or fields[-1] or not all(paths)
+            or result.returncode != int(bool(paths))):
+        raise ValueError(f"unconfirmed git merge-tree result (exit {result.returncode})")
+    return sorted(set(paths))
+
+
+def _check_selection(root: str, number: int, pair: tuple[str, str] | None = None,
+                     *, ready: tuple[str, dict | None] | None = None) -> bool:
+    """Compare the exact fetched commits before accepting a new selection."""
+    def compare(base: str, head: str) -> bool:
+        try:
+            return bool(_merge_paths(os.getcwd(), base, head))
+        except ValueError as exc:
+            # Keep the pair and the current label for a retry.
+            raise OSError(f"Cannot confirm the saved merge comparison: {exc}") from exc
+
+    return publication.check_selection(root, number, compare, pair=pair, ready=ready)
+
+
+def _clean_pair(wt_root: str, number: int, base_ref: str, base: str, head: str) -> tuple[Path, dict]:
+    path = Path(wt_root, ".tick-state", "mergeability", f"pr-{number}.json")
+    return path, {"repo": TRUSTED_HEAD_REPO, "pr": number, "base_ref": base_ref,
+                  "base_sha": base, "head_sha": head, "result": "clean"}
+
+
+def _cached_clean(path: Path, clean: dict) -> bool:
+    canonical = pipeline.review_reports.canonical
+    return canonical(publication.read(path)) == canonical(clean)
+
+
+def _check_merge(wt_root: str, cwd: str, number: int, base_ref: str, base: str, head: str,
+                 tick_log: TickLog | None, *, phase: str) -> list[str]:
+    """Cache only a confirmed clean pair. A conflict always needs live admission."""
+    path, clean = _clean_pair(wt_root, number, base_ref, base, head)
+    if phase == "dispatch" and _cached_clean(path, clean):
+        return []
+    paths = _merge_paths(cwd, base, head)
+    if not paths:
+        publication.write(path, clean)
+        return []
+    evidence = {**clean, "result": "conflict", "paths": paths}
+    publication.write(path, evidence)
+    if tick_log:
+        tick_log.log(pr=number, phase=phase, stage="review", action="merge_conflict",
+                     reason="PR head conflicts with the fetched target branch", details=evidence)
+    return paths
+
+
+def _merge_pr(number: int, expected_label: str) -> tuple[str, str, str] | None:
+    item = gh_json("pr", "view", str(number), "--json",
+                   "number,state,labels,baseRefName,headRefName,headRefOid,isCrossRepository")
+    labels = _pipeline_labels(item)
+    if (labels is None or item.get("number") != number
+            or item.get("state") not in ("OPEN", "CLOSED", "MERGED")):
+        raise ValueError("cannot confirm PR state")
+    if item["state"] != "OPEN" or labels != [expected_label]:
+        return None
+    base, branch, head = (item.get(k) for k in ("baseRefName", "headRefName", "headRefOid"))
+    if (not all(isinstance(s, str) and s for s in (base, branch, head))
+            or not _valid_pr_base(base) or not re.fullmatch("[a-f0-9]{40}", head)
+            or type(item.get("isCrossRepository")) is not bool):
+        raise ValueError("cannot confirm merge inputs")
+    if item["isCrossRepository"]:
+        return None
+    return base, branch, head
+
+
+_CODEX_LAUNCH_FAILURE = "Codex launch setup failed; inspect target validation and installed skill catalog"
+
+
+def _approved_request(comments: list, approved_reviewers: Sequence[str]) -> dict | None:
+    """Return the approved request that the next fixer would receive, if any."""
+    selected = pipeline.fixer_input_comment(
+        comments, trusted_author=TRUSTED_REVIEW_AUTHOR, approved_reviewers=approved_reviewers,
+    )
+    return selected["comment"] if selected and selected["kind"] == "approved" else None
+
+
+def _current_review(pair: _ConflictRefusal, approved_reviewers: Sequence[str]) -> str:
+    """A later fix, changed head or retarget invalidates the conflict authority."""
+    number, comments, head, base_ref = pair.number, pair.history, pair.head, pair.base_ref
+    review = pipeline.latest_pipeline_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR)
+    token, summary = pipeline.latest_fixer_context(comments, trusted_author=TRUSTED_REVIEW_AUTHOR)
+    original = pipeline.fixer_original_review(
+        comments, summary, trusted_author=TRUSTED_REVIEW_AUTHOR, approved_reviewers=approved_reviewers,
+    )
+    if (token and not original) or not pipeline.reviewed_head(review, head, base_ref, token):
+        raise publication.Refused("No trusted review and revision history for this PR head and base. "
+                                  "Run a new review before another fix.")
+    fixes = pipeline.trusted_marker_comments(comments, pipeline.FIX_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR)
+    publication.fixer_handoff(
+        WT_ROOT, number, head, token, original, retry_review=review,
+        last_fix=fixes[-1]["body"] if fixes else "", retry_setup=pair.confirms_unstarted,
+        retry_approved=_approved_request(comments, approved_reviewers),
+    )
+    return review
+
+
+def _save_fix_inputs(number: int, history: list, request: dict | None, *, conflict: bool = False) -> bool:
+    """Save the inputs selected for a fix before any step can consume or drop them.
+
+    Return whether a conflict already binds them. ``conflict`` records that Git
+    has just confirmed one. Otherwise the record remains an ordinary selection
+    for the merge check to compare.
+    """
+    _check_selection(WT_ROOT, number)
+    reviews = pipeline.pipeline_reviews(history, trusted_author=TRUSTED_REVIEW_AUTHOR)
+    owed = publication.owes_conflict_inputs(WT_ROOT, number, reviews) or conflict
+    if pipeline.outstanding_review(history, trusted_author=TRUSTED_REVIEW_AUTHOR):
+        earlier = history[:history.index(request)] if request else []
+        publication.record_conflict(WT_ROOT, number, reviews, request, confirmed=owed, notices=[
+            entry["body"] for entry in pipeline.trusted_marker_comments(
+                earlier, pipeline.ESCALATION_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR)
+        ])
+    return owed
+
+
+def _confirm_conflict_inputs(marker: dict, *, phase: str, tick_log: TickLog | None,
+                             approved_reviewers: Sequence[str]) -> None:
+    """Check live history for the exact inputs a conflict fix answers.
+
+    Call this last before each step that cannot be undone. The paths can clear
+    while the review and the request remain due.
+    """
+    conflict = marker.get("review_handoff", {}).get("conflict")
+    if conflict is None:
+        return
+    approved = marker.get("approved_input_sha256")
+    history = _read_comment_history(
+        marker["pr_number"], phase=phase, stage="fix", tick_log=tick_log,
+        include_reviews=True, approved_reviewers=approved_reviewers,
+    )
+    if history is None:
+        raise publication.InputsUnavailable("Cannot read the inputs of the merge conflict fix.")
+    review = pipeline.latest_pipeline_review(history, trusted_author=TRUSTED_REVIEW_AUTHOR)
+    if not review or pipeline.review_reports.digest(review) != conflict["review_sha256"]:
+        raise publication.Refused("The review authorizing the conflict fix is missing or stale.")
+    # A no-change response consumes the request it answers. On readback,
+    # exclude only this dispatch's own response so an intervening request
+    # remains visible on either side of that post.
+    if phase == "harvest":
+        token = pipeline.review_reports.digest(marker["dispatch_id"])
+        history = [entry for entry in history if pipeline.latest_fixer_context(
+            [entry], trusted_author=TRUSTED_REVIEW_AUTHOR,
+        )[0] != token]
+    request = _approved_request(history, approved_reviewers)
+    if (request is None) != (approved is None) or (request and (
+        pipeline.approved_input_identity(request) != approved
+        or pipeline.review_reports.digest(request["body"]) != marker["review_sha256"]
+    )):
+        raise publication.Refused("The approved conflict request is missing, changed or ineligible.")
+
+
+def _conflict_receipt(number: int) -> Path:
+    return Path(_comment_receipt_path(WT_ROOT, "pr", number, "merge-setup"))
+
+
+class _ConflictRefusal(NamedTuple):
+    """Bind a ready or fixer setup decision to this exact PR and target."""
+
+    number: int
+    label: str
+    base_ref: str
+    base: str
+    branch: str
+    head: str
+    history: list
+    failed_dispatch: str = ""
+
+    def current(self) -> bool:
+        try:
+            return (_fetch_base(os.getcwd(), self.base_ref) == self.base
+                    and _merge_pr(self.number, self.label) == (self.base_ref, self.branch, self.head))
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return False
+
+    def decision(self, body: str) -> str:
+        # A retry may have only the published explanation, not the input that
+        # caused it. Bind the exact text to the independently observed pair.
+        identity = [self.number, self.branch, self.head, self.base_ref, self.base, body.strip()]
+        return _decision_key(self.label, json.dumps(identity))
+
+    def pending(self) -> dict | None:
+        missing = object()
+        saved = publication.read(_conflict_receipt(self.number), missing=missing)
+        if saved is missing:
+            return None
+        if (
+            not isinstance(saved, dict) or set(saved) != {"decision", "episode"}
+            or not isinstance(saved["episode"], str) or not re.fullmatch("[a-f0-9]{32}", saved["episode"])
+            or not isinstance(saved["decision"], str) or not re.fullmatch("[a-f0-9]{64}", saved["decision"])
+        ):
+            raise ValueError("Invalid pending conflict setup record.")
+        return saved
+
+    def posted(self, saved: dict | None = None) -> bool:
+        if saved is None:
+            saved = self.pending()
+        if saved is None:
+            return False
+        tag = f"<!-- pr-pipeline:conflict-setup {saved['episode']} -->"
+        for entry in pipeline.trusted_marker_comments(
+            self.history, pipeline.ESCALATION_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR,
+        ):
+            previous = entry["body"].replace("\r\n", "\n")
+            if tag in previous.partition("\n\n")[0].splitlines():
+                untagged = previous.replace("\n" + tag + "\n\n", "\n\n", 1)
+                if self.decision(untagged) != saved["decision"]:
+                    raise ValueError("Mismatched conflict setup explanation or PR inputs.")
+                return True
+        return False
+
+    def finish_hold(self, engine: str, tick_log: TickLog | None) -> bool:
+        """Finish a verified notice before re-evaluating the cause of the refusal."""
+        if not self.posted():
+            return False
+        if not _escalate_dispatch_setup_failure(
+            entity="pr", number=self.number, pre_label=self.label, stage="fix",
+            reason="Retrying the hold for a confirmed conflict setup notice.",
+            engine=engine, tick_log=tick_log, posted_conflict=self,
+        ):
+            raise ValueError("merge conflict escalation pending")
+        return True
+
+    @staticmethod
+    def notice(body: str, episode: str) -> str:
+        tag = f"<!-- pr-pipeline:conflict-setup {episode} -->"
+        return body.replace("\n\n", f"\n{tag}\n\n", 1)
+
+    @staticmethod
+    def launch_episode(dispatch_id: str) -> str:
+        # Keep the existing 32-character episode format. The exact unstarted
+        # receipt can reproduce it after the hold retires the retry file.
+        return pipeline.review_reports.digest(dispatch_id)[:32]
+
+    def confirms_unstarted(self, marker: dict) -> bool:
+        """Match a new answer to the trusted setup notice for this launch."""
+        target = marker["publication"]
+        if (marker["engine"] != "codex" or marker["base_ref"] != self.base_ref
+                or marker["base_sha"] != self.base or target["branch"] != self.branch
+                or target["repo"] != TRUSTED_HEAD_REPO or target["remote"] != TARGET_REMOTE):
+            return False
+        notices = pipeline.trusted_marker_comments(
+            self.history, pipeline.ESCALATION_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR,
+        )
+        body = pipeline.render_dispatch_escalation_comment(
+            stage="fix", outcome=pipeline.OUTCOME_DISPATCH_SETUP_FAILED,
+            reason=_CODEX_LAUNCH_FAILURE, engine="codex",
+        )
+        expected = self.notice(body, self.launch_episode(marker["dispatch_id"]))
+        # A later setup notice can hold a withdrawn answer. It cannot start a
+        # worker, so the receipt and its own notice still prove this launch.
+        return any(entry["body"].replace("\r\n", "\n").strip() == expected for entry in notices)
+
+    def prepare(self, body: str) -> tuple[str, bool]:
+        """Keep one episode across lost replies. A later owner reset starts a new one."""
+        key = self.decision(body)
+        saved = self.pending()
+        episode = self.launch_episode(self.failed_dispatch) if self.failed_dispatch else ""
+        if saved is None or saved["decision"] != key or (episode and saved["episode"] != episode):
+            saved = {"decision": key, "episode": episode or uuid.uuid4().hex}
+            publication.write(_conflict_receipt(self.number), saved)
+        notice = self.notice(body, saved["episode"])
+        # This notice consumes a selected request. Only its answer can replace one.
+        publication.record_conflict_notice(WT_ROOT, self.number, notice)
+        return notice, self.posted(saved)
+
+
+class _ReadyPair(NamedTuple):
+    head: str
+    base_ref: str
+    base: str
+
+
+def _refresh_ready(
+    number: int, tick_log: TickLog | None, approved_reviewers: Sequence[str],
+) -> _ReadyPair | None:
+    ready = pipeline.LABEL_READY_FOR_HUMAN
+    identity = _merge_pr(number, ready)
+    if identity is None:
+        return
+    base_ref, branch, head = identity
+    cwd = os.getcwd()
+    base = _fetch_base(cwd, base_ref)
+    # A new controller checkout may have neither the PR branch nor the reviewed object.
+    if subprocess.run(["git", "cat-file", "-e", head + "^{commit}"], capture_output=True).returncode:
+        _fetch(cwd, f"pull/{number}/head")
+    recovering = (entry_present(_conflict_receipt(number)) is not False
+                  or publication.needs_conflict_history(WT_ROOT, number))
+    if not recovering and (base == head or _cached_clean(*_clean_pair(WT_ROOT, number, base_ref, base, head))):
+        return _ReadyPair(head, base_ref, base)
+
+    def compare(target: str, tip: str) -> bool:
+        return bool(_check_merge(WT_ROOT, cwd, number, base_ref, target, tip, tick_log, phase="dispatch"))
+
+    try:
+        comments = _read_comment_history(number, phase="dispatch", stage="fix", tick_log=tick_log,
+                                         include_reviews=True, approved_reviewers=approved_reviewers)
+        if comments is None:
+            raise ValueError("review history unavailable")
+        state, labels, events = _read_pr_pickup(number)
+        if state != "OPEN" or labels != [ready]:
+            return
+        actor = pipeline.resolve_pickup_label_actor(events, label=ready, operator_login=TRUSTED_REVIEW_AUTHOR)
+        if actor.unreadable:
+            raise ValueError(actor.reason)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        # A plain clean result starts no worker. Recovery must still check
+        # the saved inputs, even if the current pair merges cleanly.
+        if not recovering and not compare(base, head):
+            return _ReadyPair(head, base_ref, base)
+        raise
+    if not actor.allowed:
+        return _ReadyPair(head, base_ref, base) if not recovering and not compare(base, head) else None
+    pair = _ConflictRefusal(number, ready, base_ref, base, branch, head, comments)
+    if pair.finish_hold("", tick_log):
+        return
+
+    conflicts = False
+    try:
+        outstanding = pipeline.outstanding_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR)
+        request = _approved_request(comments, approved_reviewers)
+        selection = (outstanding, request)
+        confirmed = _check_selection(WT_ROOT, number, ready=selection)
+        if outstanding and not confirmed:
+            conflicts = publication.check_selection(
+                WT_ROOT, number, compare, pair=(base, head), ready=selection,
+            )
+        else:
+            conflicts = compare(base, head)
+        if not conflicts:
+            if not recovering:
+                return _ReadyPair(head, base_ref, base)
+            reviews = pipeline.pipeline_reviews(comments, trusted_author=TRUSTED_REVIEW_AUTHOR)
+            if not publication.owes_conflict_inputs(WT_ROOT, number, reviews):
+                # Only a current review can supersede earlier work.
+                _current_review(pair, approved_reviewers)
+                return _ReadyPair(head, base_ref, base)
+        # Any refusal below leaves the ready label, and a failed label edit
+        # repeats this scan. Save the inputs first and never replace earlier
+        # ones without proof.
+        _save_fix_inputs(number, comments, request, conflict=True)
+        review = _current_review(pair, approved_reviewers)
+        if not conflicts and request is None and not pipeline.review_reports.handoff(
+            review, allow_empty=True,
+        )["finding_refs"]:
+            publication.clear_conflict(WT_ROOT, number)
+            return _ReadyPair(head, base_ref, base)
+        _check_fixer_target(number, branch, base_ref, head)
+    except publication.Refused as exc:
+        context = "Merge conflict" if conflicts else "Unfinished merge conflict recovery"
+        if not _escalate_dispatch_setup_failure(
+            entity="pr", number=number, pre_label=ready, stage="fix", engine="",
+            reason=f"{context} at {head} on {base_ref} ({base}). {exc}", tick_log=tick_log,
+            conflict=pair,
+        ):
+            raise ValueError("merge conflict escalation pending") from exc
+        return
+    if (_fetch_base(cwd, base_ref) != base
+            or _merge_pr(number, ready) != identity):
+        raise ValueError("merge inputs changed")
+    relabel("pr", number, ready, pipeline.LABEL_CHANGES_REQUESTED)
+
+
+def _refresh_ready_queue(
+    target: tuple[str, int] | None, only: Sequence[tuple[str, int]] | None,
+    in_flight: list[pipeline.InFlightRef], tick_log: TickLog | None,
+    approved_reviewers: Sequence[str],
+) -> dict[int, _ReadyPair] | None:
+    """Return this tick's clean pairs, or None if any check or transition failed."""
+    errors = (OSError, ValueError, subprocess.CalledProcessError)
+    if target is not None or only is not None:
+        numbers = [n for kind, n in (only if only is not None else [target]) if kind == "pr"]
+    else:
+        try:
+            rows = gh_text("pr", "list", "--label", pipeline.LABEL_READY_FOR_HUMAN,
+                           "--state", "open", "--limit", "1000000", "--json", "number",
+                           "-q", ".[].number")
+            numbers = [int(line) for line in rows.splitlines()]
+        except errors:
+            return None
+    complete = True
+    checked = {}
+    for number in dict.fromkeys(numbers):
+        if (any(ref.kind == "pr" and ref.number == number for ref in in_flight)
+                or os.path.lexists(Path(WT_ROOT, f"pr-{number}", "dispatch.json"))):
+            continue
+        try:
+            pair = _refresh_ready(number, tick_log, approved_reviewers)
+            if pair is not None:
+                checked[number] = pair
+        except errors as exc:
+            complete = False
+            if tick_log:
+                tick_log.log(pr=number, phase="dispatch", stage="fix", action="merge_check_retry",
+                             reason=f"Cannot confirm ready PR mergeability: {exc}")
+    return checked if complete else None
+
+
 def _harvest_one_reviewer(
     decision: dict[str, object],
     wt_root: str,
@@ -7692,8 +8126,7 @@ def _harvest_one_reviewer(
                 )
             return
         try:
-            _fetch(wt_dir, base_ref)
-            current_base = git("-C", wt_dir, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
+            current_base = _fetch_base(wt_dir, base_ref)
         except subprocess.CalledProcessError:
             return
         if not current_base:
@@ -7749,6 +8182,21 @@ def _harvest_one_reviewer(
         return
 
     harvest_label = str(harvest_result.get("label", ""))
+    paths: list[str] = []
+    if harvest_label == pipeline.LABEL_READY_FOR_HUMAN:
+        try:
+            paths = _check_merge(wt_root, wt_dir, n, base_ref, current_base, current_head,
+                                 tick_log, phase="harvest")
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            if tick_log:
+                tick_log.log(pr=n, phase="harvest", stage="review", action="merge_check_retry",
+                             reason=f"Cannot confirm review mergeability: {exc}")
+            return
+        if paths:
+            capped = pipeline.at_max_iterations(harvest_result["rounds_after"], max_iterations)
+            harvest_label = pipeline.LABEL_MAX_ITERATIONS if capped else pipeline.LABEL_CHANGES_REQUESTED
+            harvest_result.update(label=harvest_label, sentinel=pipeline.SENTINEL_BLOCKERS,
+                                  action="max_iterations" if capped else "request_changes")
     post_comment = harvest_result.get("post_comment") is True
     marker_dispatch_id = marker.get("dispatch_id")
     dispatch_id = (
@@ -7847,6 +8295,16 @@ def _harvest_one_reviewer(
     try:
         if post_comment:
             _post_review_comment(n, str(harvest_result["comment_body"]))
+        # A new review replaces what an earlier conflict owed, even if that
+        # record is damaged, but only once GitHub has the review. A fixer can
+        # start only after the label edit, so settle the record before it.
+        if paths or post_comment:
+            publication.clear_conflict(wt_root, n)
+        if paths:
+            publication.record_conflict(wt_root, n, [
+                str(harvest_result["comment_body"]) if post_comment
+                else pipeline.latest_pipeline_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR),
+            ], confirmed=True)
         if harvest_label == pipeline.LABEL_MAX_ITERATIONS:
             _publish_iteration_limit(
                 n, comments, stage="review", source=dispatch_id,
@@ -9685,10 +10143,8 @@ def _post_harvest_comment(
 ) -> bool:
     """Post a harvest comment on the PR or issue, normally once per outcome.
 
-    The guarantee is at-least-once, not exactly-once: if the post lands and the
-    process dies before the receipt is written, the next tick posts one
-    duplicate. Failing a landed post would be worse, so that crash window is
-    accepted rather than closed.
+    Most outcomes have at-least-once delivery. Conflict reports also use
+    authenticated history to recover a landed post without a local receipt.
 
     The body file is written under the controller-owned receipt directory
     rather than the item's scratch, so nothing is staged inside a
@@ -9715,6 +10171,25 @@ def _post_harvest_comment(
     decision_key = _decision_key(target_label, comment_body)
     if _comment_already_posted(receipt_path, dispatch_id, decision_key):
         return True
+
+    replay_marker = pipeline.fixer_reports.CONFLICT_MARKER.format(pipeline.review_reports.digest(dispatch_id))
+    if (entity == "pr" and kind == _FIX_COMMENT_KIND
+            and replay_marker in comment_body.partition("\n\n")[0].splitlines()):
+        history = _read_comment_history(number, phase="harvest", stage="fix", tick_log=None)
+        if history is None:
+            return False
+        for comment in reversed(pipeline.trusted_marker_comments(
+            history, pipeline.FIX_MARKER, trusted_author=TRUSTED_REVIEW_AUTHOR,
+        )):
+            body = comment["body"].replace("\r\n", "\n")
+            if replay_marker in body.partition("\n\n")[0].splitlines():
+                if body.strip() == comment_body.replace("\r\n", "\n").strip():
+                    return True
+                # An input can disappear after the no-change response. Only a
+                # hold can follow that response for the same run.
+                if target_label == pipeline.LABEL_NEEDS_HUMAN and pipeline.fixer_reports.unpublished_conflict(body):
+                    break
+                return False
 
     body_path = f"{receipt_path}.body.txt"
     try:
@@ -9815,6 +10290,7 @@ def _publish_dispatch_escalation(
     reason: str,
     engine: str = "",
     tick_log: TickLog | None = None,
+    conflict: _ConflictRefusal | None = None,
 ) -> bool:
     """Publish a dispatch escalation, or spend one of its bounded retries.
 
@@ -9851,14 +10327,27 @@ def _publish_dispatch_escalation(
         the retry budget for publishing it is spent. ``False`` when the item is
         held at its pre-dispatch label for the next tick to retry.
     """
+    body = pipeline.render_dispatch_escalation_comment(
+        stage=stage, outcome=outcome, reason=reason, engine=engine,
+    )
+    if conflict:
+        try:
+            body, posted = conflict.prepare(body)
+        except (OSError, ValueError) as exc:
+            if tick_log:
+                tick_log.log(pr=number, phase="dispatch", stage=stage, action="merge_check_retry",
+                             reason=f"Cannot verify the conflict setup notice: {exc}")
+            return False
+        if posted:
+            return True
+        if not conflict.current():
+            return False
     if _post_harvest_comment(
         entity=entity,
         number=number,
         wt_root=WT_ROOT,
         dispatch_id=_DISPATCH_RECEIPT_ID,
-        comment_body=pipeline.render_dispatch_escalation_comment(
-            stage=stage, outcome=outcome, reason=reason, engine=engine,
-        ),
+        comment_body=body,
         kind=_DISPATCH_COMMENT_KIND,
         target_label=pipeline.LABEL_NEEDS_HUMAN,
     ):
@@ -10032,6 +10521,7 @@ def _harvest_one_fixer(
     tick_log: TickLog | None = None,
     attempts: Attempts | None = None,
     *,
+    approved_reviewers: Sequence[str] = (),
     transient_cooldown_seconds: int = DEFAULT_TRANSIENT_COOLDOWN_SECONDS,
     transient_cooldown_reset_buffer_seconds: int = (
         TRANSIENT_COOLDOWN_RESET_BUFFER_SECONDS
@@ -10158,6 +10648,9 @@ def _harvest_one_fixer(
                               attempts, tick_log, _FIXER_CONFIG.stage,
                               fixer_cap=fixer_cap if withheld else None)
 
+    def confirm_inputs() -> None:
+        _confirm_conflict_inputs(marker, phase="harvest", tick_log=tick_log, approved_reviewers=approved_reviewers)
+
     authority_digest = ""
 
     def archive_report(result: pipeline.HarvestResult) -> str:
@@ -10244,10 +10737,13 @@ def _harvest_one_fixer(
                     raise publication.CandidateMismatch("The PR description and verified commit have different heads.")
                 if harvest_result["sentinel"] == pipeline.SENTINEL_NO_CHANGES:
                     publisher.unchanged()
+                    confirm_inputs()
                 else:
                     if publisher.published(candidate) and current_head not in (pinned_head, candidate):
                         raise publication.Refused("PR head changed outside the published fix.")
-                    publisher.publish(candidate)
+                    # Only the first push needs the inputs. A rewrite that may
+                    # have landed needs confirmation and a review either way.
+                    publisher.publish(candidate, confirm_inputs)
                     publisher.confirm_pr(n, candidate)
                 current_head = candidate
                 if harvest_result["action"] == "recheck":
@@ -10486,6 +10982,16 @@ def _harvest_one_fixer(
     if harvest_action == "recheck":
         if "report_protocol_version" in marker and authority() != "clear":
             return
+        if publisher and publisher.state["status"] == "pending":
+            # Without a push, the unchanged head still depends on both inputs.
+            # Keep the finished run. The next harvest reports a withdrawal.
+            try:
+                confirm_inputs()
+            except publication.Refused as exc:
+                if tick_log:
+                    tick_log.log(pr=n, phase="harvest", stage="fix", action="conflict_inputs_retry",
+                                 reason=str(exc), engine=engine, dispatch_id=dispatch_id)
+                return
         if not _converge_pipeline_labels(
             "pr", n, harvest_label,
             tick_log=tick_log, phase="harvest", stage=_FIXER_CONFIG.stage,
@@ -10579,6 +11085,7 @@ def harvest_fixers(
     *,
     wt_root: str | None = None,
     confirmations: _FixerConfirmations | None = None,
+    approved_reviewers: Sequence[str] = (),
     transient_cooldown_seconds: int = DEFAULT_TRANSIENT_COOLDOWN_SECONDS,
     transient_cooldown_reset_buffer_seconds: int = (
         TRANSIENT_COOLDOWN_RESET_BUFFER_SECONDS
@@ -10592,6 +11099,7 @@ def harvest_fixers(
         wt_root: Worktree root directory, or ``None`` to resolve
             :data:`WT_ROOT` at call time.
         confirmations: Pending PR confirmation checks for this tick's cadence.
+        approved_reviewers: Current policy for revalidating approved conflict requests.
         transient_cooldown_seconds: Provider cooldown after a transient
             result that names no reset time. The tick passes its validated
             value; the default serves direct callers.
@@ -10626,6 +11134,7 @@ def harvest_fixers(
             try:
                 _harvest_one_fixer(
                     decision, wt_root, tick_log, attempts,
+                    approved_reviewers=approved_reviewers,
                     transient_cooldown_seconds=transient_cooldown_seconds,
                     transient_cooldown_reset_buffer_seconds=(
                         transient_cooldown_reset_buffer_seconds
@@ -11111,7 +11620,9 @@ def _escalate_dispatch_setup_failure(
     tick_log: TickLog | None = None,
     cleanup_dir: str | None = None,
     outcome: str = pipeline.OUTCOME_DISPATCH_SETUP_FAILED,
-) -> None:
+    conflict: _ConflictRefusal | None = None,
+    posted_conflict: _ConflictRefusal | None = None,
+) -> bool:
     """Fail closed on a pre-launch dispatch decision, explaining itself first.
 
     This owns every escalation DISPATCH makes *before* an engine exists. That
@@ -11119,7 +11630,7 @@ def _escalate_dispatch_setup_failure(
     and the item's only account of going red is the comment this publishes. The
     post-launch relabel guards are deliberately not routed here — an engine may
     still be alive and holding the marker there, and its harvest owns the
-    explanation.
+    explanation. Return True only after the label transition succeeds.
 
     Args:
         entity: ``"issue"`` or ``"pr"``.
@@ -11134,7 +11645,13 @@ def _escalate_dispatch_setup_failure(
             review-policy gate passes its own, because that escalation is a
             deliberate routing decision rather than a breakage and a comment
             calling it a failure would misinform the PR's author.
+        conflict: Verified PR and target inputs for a ready PR conflict
+            or a fixer setup failure.
+        posted_conflict: The earlier notice was verified against the local
+            episode and authenticated history. Only the hold remains.
     """
+    if posted_conflict:
+        conflict = posted_conflict
     if tick_log:
         tick_log.log(
             pr=number,
@@ -11144,7 +11661,7 @@ def _escalate_dispatch_setup_failure(
             reason=reason,
             engine=engine,
         )
-    if not _publish_dispatch_escalation(
+    can_relabel = posted_conflict is not None or _publish_dispatch_escalation(
         entity=entity,
         number=number,
         stage=stage,
@@ -11152,7 +11669,9 @@ def _escalate_dispatch_setup_failure(
         reason=reason,
         engine=engine,
         tick_log=tick_log,
-    ):
+        conflict=conflict,
+    )
+    if not can_relabel or (conflict and not conflict.current()):
         # Hold the label — but take the scratch with us. Three of these call
         # sites fire after the `state: "launching"` lease is written and before
         # anything is spawned, so what is left behind is a *phantom* lease: no
@@ -11169,17 +11688,29 @@ def _escalate_dispatch_setup_failure(
         # transfer, so the next tick re-enters dispatch and re-attempts the post.
         if cleanup_dir is not None:
             cleanup_scratch(cleanup_dir)
-        return
+        return False
     try:
         _relabel_with_context(
             entity, number, pre_label, pipeline.LABEL_NEEDS_HUMAN,
             tick_log=tick_log, phase="dispatch", stage=stage,
         )
     except subprocess.CalledProcessError:
-        return
+        # A failed label edit cannot turn a proven pre-child failure into
+        # a running dispatch. Keep the notice and the unstarted receipt.
+        if conflict and cleanup_dir is not None:
+            cleanup_scratch(cleanup_dir)
+        return False
     _end_dispatch_escalation(entity, number, stage)
+    if conflict:
+        try:
+            _conflict_receipt(number).unlink(missing_ok=True)
+        except OSError as exc:
+            if tick_log:
+                tick_log.log(pr=number, phase="dispatch", stage=stage, action="merge_check_retry",
+                             reason=f"Cannot retire the conflict setup record: {exc}")
     if cleanup_dir is not None:
         cleanup_scratch(cleanup_dir)
+    return True
 
 
 def _bound_skills_resolve(
@@ -11192,6 +11723,7 @@ def _bound_skills_resolve(
     stage: str,
     engine: str,
     tick_log: TickLog | None = None,
+    conflict: _ConflictRefusal | None = None,
 ) -> bool:
     """Fail closed when a prompt-bound skill doc is unreadable before launch.
 
@@ -11220,6 +11752,7 @@ def _bound_skills_resolve(
         stage: Pipeline stage for tick-log entries.
         engine: Engine name for tick-log entries.
         tick_log: Tick log handle, or ``None``.
+        conflict: Confirmed merge inputs for a conflict fixer's setup notice.
 
     Returns:
         ``True`` when every doc resolved and dispatch may continue. ``False``
@@ -11257,6 +11790,7 @@ def _bound_skills_resolve(
         engine=engine,
         tick_log=tick_log,
         cleanup_dir=wt_dir,
+        conflict=conflict,
     )
     return False
 
@@ -11906,8 +12440,7 @@ def _dispatch_one_reviewer(
         return
 
     try:
-        _fetch(checkout_root, base_ref)
-        base_tip_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
+        base_tip_sha = _fetch_base(checkout_root, base_ref)
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
             entity="pr",
@@ -11955,8 +12488,37 @@ def _dispatch_one_reviewer(
             approved_reviewers=approved_reviewers,
         )
         needs_original = bool(fix_round) or pipeline.fixer_reports.is_current_comment(fixer_summary)
-        if ((needs_original and not original_review)
-                or not publication.matches_fixer_handoff(WT_ROOT, pr_number, head_sha, fix_round, original_review)):
+        try:
+            if needs_original and not original_review:
+                raise ValueError("missing original review")
+            pinned = publication.fixer_handoff(WT_ROOT, pr_number, head_sha, fix_round, original_review)
+            if original_review:
+                snapshot = pipeline.fixer_input_handoff(
+                    original_review, kind="approved" if pipeline.approved_input_pin(fixer_summary) else "review",
+                    allow_empty=True,
+                )
+                portable = pipeline.fixer_reports.conflict_context(fixer_summary, head_sha, fix_round, snapshot)
+                if portable:
+                    conflict = portable["conflict"]
+                    if conflict["base_ref"] != base_ref:
+                        raise ValueError("The published conflict target changed.")
+                    if "review_refs" not in conflict and conflict["review_sha256"] != snapshot["comment_sha256"]:
+                        raise ValueError("The original review does not match the conflict.")
+                    if "review_refs" in conflict:
+                        review = pipeline.pinned_pipeline_review(
+                            fix_comments, conflict["review_sha256"], trusted_author=trusted_author,
+                        )
+                        prior = pipeline.review_reports.handoff(review, allow_empty=True)
+                        if prior["finding_refs"] != conflict["review_refs"]:
+                            raise ValueError("the accompanying review references changed")
+                        original_review += "\n\nOriginating pipeline review\n\n" + review
+                    snapshot = portable
+                if not pipeline.review_reports.valid_handoff(snapshot):
+                    raise ValueError("The original review has no findings or conflict.")
+                if pinned and snapshot != pinned:
+                    raise ValueError("original finding references changed")
+                original_finding_references = json.dumps(snapshot)
+        except ValueError:
             if tick_log:
                 tick_log.log(
                     pr=pr_number, phase="dispatch", stage="review", action="skip",
@@ -11964,15 +12526,6 @@ def _dispatch_one_reviewer(
                     engine="codex",
                 )
             return
-        if original_review:
-            try:
-                original_finding_references = json.dumps(pipeline.fixer_input_handoff(
-                    original_review, kind="approved" if pipeline.approved_input_pin(fixer_summary) else "review"))
-            except ValueError:
-                if tick_log:
-                    tick_log.log(pr=pr_number, phase="dispatch", stage="review", action="skip",
-                                 reason="original review finding identity is ambiguous — retained for retry")
-                return
 
     # Fetch the PR head so head_sha is available in local objects. This is
     # required both for the policy gate diff and for creating the worktree.
@@ -11995,8 +12548,7 @@ def _dispatch_one_reviewer(
     # this PR's branch was cut, producing findings about code this PR never touched.
     # base_tip_sha (current main tip) is kept separately for drift detection.
     try:
-        base_sha = git("-C", checkout_root, "merge-base",
-                       f"{TARGET_REMOTE}/{base_ref}", head_sha)
+        base_sha = git("-C", checkout_root, "merge-base", base_tip_sha, head_sha)
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
             entity="pr",
@@ -12086,7 +12638,8 @@ def _dispatch_one_reviewer(
         wt_dir, discussion,
         {"pr_title": pr_title, "pr_body": pr_body,
          "fixer_summary": fixer_summary or "No published fixer summary.",
-         "original_review": original_review or "No originating review available for this round."},
+         "original_review": original_review or "No originating review available for this round.",
+         "original_finding_references": original_finding_references},
         pr_number=pr_number, stage="review", engine="codex", tick_log=tick_log,
     )
     if context_values is None:
@@ -12185,7 +12738,6 @@ def _dispatch_one_reviewer(
         "trusted_head_repo": TRUSTED_HEAD_REPO,
         "trusted_review_author": trusted_author,
         **context_values,
-        "original_finding_references": original_finding_references,
         "report_allowance": pipeline.review_reports.AUTHOR_ALLOWANCE,
     })
 
@@ -13138,8 +13690,7 @@ def _dispatch_one_implementer(
             return False
         base_ref = name
     try:
-        _fetch(checkout_root, base_ref)
-        base_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
+        base_sha = _fetch_base(checkout_root, base_ref)
     except subprocess.CalledProcessError:
         _escalate_dispatch_setup_failure(
             entity="issue",
@@ -13339,7 +13890,7 @@ def _dispatch_one_implementer(
         if impl_engine == "codex":
             _escalate_dispatch_setup_failure(
                 entity="issue", number=issue_number, pre_label=pipeline.LABEL_AVAILABLE,
-                stage="implement", reason="Codex launch setup failed; inspect target validation and installed skill catalog",
+                stage="implement", reason=_CODEX_LAUNCH_FAILURE,
                 engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
             )
             return False
@@ -13700,6 +14251,28 @@ def _resume_answered_holds(
             max_iterations=max_iterations, tick_log=tick_log,
         ):
             continue
+        # The label edit consumes this answer. Save it first, because the
+        # process can stop before fixer pickup and the answer can disappear.
+        try:
+            _save_fix_inputs(number, comments, selected["comment"])
+        except OSError as exc:
+            log(number, "hold_retained", f"Cannot save the fixer inputs: {exc}")
+            continue
+        except ValueError:
+            pass  # Fixer pickup finds the same problem and explains it on the PR.
+        # GitHub can accept the hold and lose its reply, or the controller
+        # can stop before retiring the episode. We have now observed that
+        # hold, no live lease and a fresh answer. Retire only the setup retry
+        # records. The publication record still has to authorize a new launch.
+        try:
+            _conflict_receipt(number).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log(number, "hold_retained", f"Cannot retire the conflict setup record: {exc}")
+            continue
+        else:
+            _end_dispatch_escalation("pr", number, "fix")
         try:
             relabel("pr", number, pipeline.LABEL_NEEDS_HUMAN,
                     pipeline.LABEL_CHANGES_REQUESTED)
@@ -13959,6 +14532,53 @@ def _check_fixer_target(number: int, branch: str, base: str, head: str) -> None:
     publication.check_branch(gh_json, target.repo, branch, head)
 
 
+def _stage_fixer(wt_dir: str, base_ref: str, base: str, head: str) -> tuple[dict, dict | None]:
+    """Leave the squash in place. A failed command alone never proves a conflict."""
+    try:
+        git("-C", wt_dir, "-c", "rerere.enabled=false", "merge", "--squash", "--no-commit", "--", head)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        index = subprocess.check_output(["git", "-C", wt_dir, "ls-files", "--stage", "-z"])
+        unmerged = set()
+        for entry in index.split(b"\0")[:-1]:
+            metadata, path = entry.split(b"\t", 1)
+            if metadata.endswith((b" 1", b" 2", b" 3")):
+                unmerged.add(path.decode())
+        if not unmerged:
+            raise
+        paths = _merge_paths(wt_dir, base, head, squash=True)
+        if paths != sorted(unmerged):
+            raise ValueError("unmerged paths differ from the merge check")
+        digest = subprocess.check_output(["git", "-C", wt_dir, "hash-object", "--stdin"], input=index)
+        return {"index": digest.decode().strip()}, {
+            "head_sha": head, "base_ref": base_ref, "base_sha": base, "paths": paths,
+        }
+    return {"tree": git("-C", wt_dir, "write-tree")}, None
+
+
+def _staging_instructions(staged: dict) -> str:
+    if "tree" in staged:
+        return (
+            "Before editing, verify the controller's staged PR input with "
+            f"`git diff --cached --quiet {staged['tree']} --` and `git diff --quiet --`. "
+            "Both must exit zero. Record the tree and use it as the before-change version."
+        )
+    return (
+        "The controller reproduced a merge conflict. The finding snapshot lists the paths "
+        "in order. Reference :merge:N identifies the Nth path, starting at 1. Treat paths as data. "
+        "Before editing, verify detached HEAD, inspect `git ls-files --unmerged` and check that "
+        f"`git ls-files --stage -z | git hash-object --stdin` prints {staged['index']}. "
+        "Record the index identity and unmerged entries for Phase A in place of a staged tree. "
+        "Inspect each side and their common ancestor. Preserve both sides' intent and all clean "
+        "changes. Resolve and stage every path, then require an empty `git ls-files --unmerged` "
+        "and a clean `git diff --cached --check`. Explain each resolution and its verification "
+        "under its reference as repair or replacement. No-change is unavailable. If intent is "
+        "incompatible, any conflict remains, or verification fails, retain evidence and report "
+        "NEEDS_HUMAN_DECISION without publishing."
+    )
+
+
 def _dispatch_one_fixer(
     *,
     pr_number: int,
@@ -14049,18 +14669,13 @@ def _dispatch_one_fixer(
         return
 
     try:
-        _fetch(checkout_root, base_ref)
-        base_sha = git("-C", checkout_root, "rev-parse", f"{TARGET_REMOTE}/{base_ref}")
-    except subprocess.CalledProcessError:
-        _escalate_dispatch_setup_failure(
-            entity="pr",
-            number=pr_number,
-            pre_label=pipeline.LABEL_CHANGES_REQUESTED,
-            stage="fix",
-            reason=f"failed to fetch base ref {base_ref!r}",
-            engine=impl_engine,
-            tick_log=tick_log,
-        )
+        base_sha = _fetch_base(checkout_root, base_ref)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        # Until the target is known we cannot confirm a pending refusal or
+        # authorize a different notice. Keep the existing handoff for retry.
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
+                         reason=f"Cannot confirm target branch {base_ref!r} for fixer pickup")
         return
 
     try:
@@ -14083,19 +14698,6 @@ def _dispatch_one_fixer(
         return
 
     if not head_ref:
-        return
-
-    # Never pass an ambiguous ref to Git or the writer.
-    if not _valid_push_head_ref(head_ref):
-        _escalate_dispatch_setup_failure(
-            entity="pr",
-            number=pr_number,
-            pre_label=pipeline.LABEL_CHANGES_REQUESTED,
-            stage="fix",
-            reason=f"PR head ref {head_ref!r} fails push-refspec validation",
-            engine=impl_engine,
-            tick_log=tick_log,
-        )
         return
 
     # The story surface and the contract the review cites are governing inputs
@@ -14128,13 +14730,58 @@ def _dispatch_one_fixer(
                          action="comment_history_refused", reason=reason)
         return
     review_body = selected["comment"]["body"] if selected else ""
+    pair = _ConflictRefusal(pr_number, pipeline.LABEL_CHANGES_REQUESTED,
+                            base_ref, base_sha, head_ref, head_sha, comments)
+    # The same setup failure can occur before staging, after a clean
+    # squash or after a conflict. Recovery must not depend on a cached
+    # merge result. Finish the original decision before any new attempt.
+    try:
+        if pair.finish_hold(impl_engine, tick_log):
+            return
+    except (OSError, ValueError) as exc:
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
+                         reason=f"Cannot verify the fixer setup notice: {exc}")
+        return
+    # An earlier conflict governs recovery even if the new target merges
+    # cleanly. Each refusal below can consume the selected request, so check
+    # and save both inputs before the first one. Git has not compared this
+    # target yet, so an ordinary fix saves its selection too.
+    request = selected["comment"] if selected and selected["kind"] == "approved" else None
+    try:
+        owed = _save_fix_inputs(pr_number, comments, request)
+    except ValueError as exc:
+        _escalate_dispatch_setup_failure(
+            entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
+            reason=f"Unfinished merge conflict recovery at {head_sha} on {base_ref} ({base_sha}). {exc}",
+            engine=impl_engine, tick_log=tick_log, conflict=pair,
+        )
+        return
+    except OSError as exc:
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
+                         reason=f"Cannot save the merge conflict inputs: {exc}")
+        return
+    # Never pass an ambiguous ref to Git or the writer.
+    if not _valid_push_head_ref(head_ref):
+        _escalate_dispatch_setup_failure(
+            entity="pr",
+            number=pr_number,
+            pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+            stage="fix",
+            reason=f"PR head ref {head_ref!r} fails push-refspec validation",
+            engine=impl_engine,
+            tick_log=tick_log, conflict=pair,
+        )
+        return
+
     if not review_body:
         _escalate_dispatch_setup_failure(
             entity="pr", number=pr_number,
             pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
             reason=("no trusted pipeline review comment or approved reviewer "
                     "comment found — nothing to fix"),
-            engine=impl_engine, tick_log=tick_log,
+            engine=impl_engine, tick_log=tick_log, conflict=pair,
         )
         return
     if tick_log:
@@ -14147,7 +14794,7 @@ def _dispatch_one_fixer(
         )
 
     try:
-        review_handoff = pipeline.fixer_input_handoff(review_body, kind=selected["kind"])
+        review_handoff = pipeline.fixer_input_handoff(review_body, kind=selected["kind"], allow_empty=True)
         approved_input_sha256 = (pipeline.approved_input_identity(selected["comment"])
                                  if selected["kind"] == "approved" else "")
     except ValueError as exc:
@@ -14155,7 +14802,7 @@ def _dispatch_one_fixer(
             entity="pr", number=pr_number,
             pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
             reason=f"review finding identity is ambiguous: {exc}",
-            engine=impl_engine, tick_log=tick_log,
+            engine=impl_engine, tick_log=tick_log, conflict=pair,
         )
         return
 
@@ -14176,7 +14823,7 @@ def _dispatch_one_fixer(
         _escalate_dispatch_setup_failure(
             entity="pr", number=pr_number,
             pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
-            reason=reason, engine=impl_engine, tick_log=tick_log,
+            reason=reason, engine=impl_engine, tick_log=tick_log, conflict=pair,
         )
         return
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -14185,24 +14832,79 @@ def _dispatch_one_fixer(
                          reason=f"Cannot verify rewrite permission. Retained for retry. {exc}")
         return
 
-    # The staged tree includes base advances. A conflict is a decision for
-    # the owner, never permission to drop changes or append another commit.
     try:
         git("-C", checkout_root, "worktree", "prune")
-        _fetch(checkout_root, head_ref)
+        _fetch(checkout_root, f"refs/heads/{head_ref}")
+        if not owed:
+            try:
+                if _check_selection(WT_ROOT, pr_number, (base_sha, head_sha)):
+                    owed = _save_fix_inputs(pr_number, comments, request, conflict=True)
+            except OSError as exc:
+                raise ValueError(f"Cannot save the merge conflict inputs: {exc}") from exc
         git("-C", checkout_root, "worktree", "add", "--detach", wt_dir, base_sha)
-        git("-C", wt_dir, "merge", "--squash", "--no-commit", "--", head_sha)
-        staged_tree = git("-C", wt_dir, "write-tree")
-    except subprocess.CalledProcessError:
+        staged, conflict = _stage_fixer(wt_dir, base_ref, base_sha, head_sha)
+    except publication.Refused as exc:
         _escalate_dispatch_setup_failure(
-            entity="pr",
-            number=pr_number,
-            pre_label=pipeline.LABEL_CHANGES_REQUESTED,
-            stage="fix",
-            reason=f"Cannot reapply {head_ref!r} at {head_sha} on {base_ref} ({base_sha}). Check fetch, worktree and merge conflicts.",
-            engine=impl_engine,
-            tick_log=tick_log,
-            cleanup_dir=wt_dir,
+            entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
+            reason=f"Merge conflict at {head_sha} on {base_ref} ({base_sha}). {exc}",
+            engine=impl_engine, tick_log=tick_log, conflict=pair,
+        )
+        return
+    except ValueError as exc:
+        cleanup_scratch(wt_dir)
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
+                         reason=str(exc))
+        return
+    except (OSError, subprocess.CalledProcessError):
+        _escalate_dispatch_setup_failure(
+            entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+            stage="fix", reason=f"Cannot reapply {head_ref!r} at {head_sha} on {base_ref} ({base_sha}). Check fetch, worktree and index.",
+            engine=impl_engine, tick_log=tick_log, conflict=pair, cleanup_dir=wt_dir,
+        )
+        return
+
+    prompt_review = review_body
+    context = "Merge conflict" if conflict else "Unfinished merge conflict recovery"
+    try:
+        if conflict and not owed:
+            # The check before the squash could not confirm this conflict.
+            _save_fix_inputs(pr_number, comments, request, conflict=True)
+        if conflict or owed:
+            review = _current_review(pair, approved_reviewers)
+            if not conflict:
+                conflict = dict(head_sha=head_sha, base_ref=base_ref, base_sha=base_sha, paths=[])
+            conflict["review_sha256"] = pipeline.review_reports.digest(review)
+            if approved_input_sha256:
+                # The new index decides which paths are unresolved. Only the
+                # authenticated review decides which findings remain due.
+                conflict["review_refs"] = pipeline.review_reports.handoff(review, allow_empty=True)["finding_refs"]
+                prompt_review += "\n\nOriginating pipeline review\n\n" + review
+    except OSError as exc:
+        # A hold would strand inputs that the controller could not save.
+        cleanup_scratch(wt_dir)
+        if tick_log:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
+                         reason=f"Cannot save the merge conflict inputs: {exc}")
+        return
+    except ValueError as exc:
+        _escalate_dispatch_setup_failure(
+            entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+            stage="fix", reason=f"{context} at {head_sha} on {base_ref} ({base_sha}). {exc}",
+            conflict=pair,
+            engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
+        )
+        return
+    if conflict:
+        review_handoff = pipeline.review_reports.with_conflict(review_handoff, conflict)
+        if tick_log and conflict["paths"]:
+            tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_conflict",
+                         reason="Squash left unmerged paths for the fixer", details=conflict)
+    if not review_handoff["finding_refs"]:
+        _escalate_dispatch_setup_failure(
+            entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
+            stage="fix", reason="No current conflict or review findings. Check the changed inputs.", conflict=pair,
+            engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
         )
         return
 
@@ -14210,6 +14912,7 @@ def _dispatch_one_fixer(
     # supplies them. Nothing has been leased or relabelled yet, so an
     # unresolvable binding costs one worktree and escalates before any spend.
     if not _bound_skills_resolve(
+        conflict=pair,
         wt_dir=wt_dir,
         skills=FIXER_SKILLS,
         entity="pr",
@@ -14227,7 +14930,7 @@ def _dispatch_one_fixer(
         _escalate_dispatch_setup_failure(
             entity="pr", number=pr_number,
             pre_label=pipeline.LABEL_CHANGES_REQUESTED, stage="fix",
-            reason="invalid dispatch configuration: " + "; ".join(dispatch_errors),
+            reason="invalid dispatch configuration: " + "; ".join(dispatch_errors), conflict=pair,
             engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
         )
         return
@@ -14264,7 +14967,8 @@ def _dispatch_one_fixer(
 
     context_values = _write_pr_discussion(
         wt_dir, discussion,
-        {"review_body": review_body, "pr_body": pr_context.body_block,
+        {"review_body": prompt_review, "pr_body": pr_context.body_block,
+         "finding_references": json.dumps(review_handoff, ensure_ascii=False),
          "issue_contract": pr_context.contract_block},
         pr_number=pr_number, stage="fix", engine=impl_engine, tick_log=tick_log,
     )
@@ -14285,7 +14989,7 @@ def _dispatch_one_fixer(
         lease_marker["report_transport"] = pipeline.fixer_reports.STRUCTURED_TRANSPORT
     lease_marker["publication"] = {
         "repo": TRUSTED_HEAD_REPO, "remote": TARGET_REMOTE,
-        "branch": head_ref, "tree": staged_tree,
+        "branch": head_ref, **staged,
     }
 
     # Build the fixer prompt with the actual review findings. The skill doc path
@@ -14302,7 +15006,7 @@ def _dispatch_one_fixer(
         )
     prompt = load_prompt_template("fixer", {
         "base_ref": base_ref, "base_sha": base_sha,
-        "head_sha": head_sha, "staged_tree": staged_tree,
+        "head_sha": head_sha, "staging_instructions": _staging_instructions(staged),
         "target_remote": TARGET_REMOTE,
         "verification_context": (
             "No operator-defined verification grants. Set verification_waiver to "
@@ -14312,7 +15016,6 @@ def _dispatch_one_fixer(
         ),
         "pr_number": pr_number,
         **context_values,
-        "finding_references": json.dumps(review_handoff, ensure_ascii=False),
         "head_ref": head_ref,
         "revision_hygiene_skill_doc": skill_doc_path(REVISION_HYGIENE_SKILL),
         "revision_hygiene_skill_invocation": native_skills.writer_invocation(impl_engine, REVISION_HYGIENE_SKILL, pipeline.INSTALL_SKILLS_ROOT),
@@ -14361,7 +15064,7 @@ def _dispatch_one_fixer(
             number=pr_number,
             pre_label=pipeline.LABEL_CHANGES_REQUESTED,
             stage="fix",
-            reason=f"engine {impl_engine!r} requires missing credentials",
+            reason=f"engine {impl_engine!r} requires missing credentials", conflict=pair,
             engine=impl_engine,
             tick_log=tick_log,
             cleanup_dir=wt_dir,
@@ -14377,6 +15080,26 @@ def _dispatch_one_fixer(
     ):
         return
 
+    if conflict:
+        try:
+            if (_fetch_base(checkout_root, base_ref) != base_sha
+                    or _merge_pr(pr_number, pipeline.LABEL_CHANGES_REQUESTED) != (base_ref, head_ref, head_sha)):
+                raise ValueError("merge inputs changed during setup")
+            _check_fixer_target(pr_number, head_ref, base_ref, head_sha)
+            # Staging takes time. Never start a worker on a withdrawn input.
+            # The next pickup compares the saved record and explains the hold.
+            _confirm_conflict_inputs(lease_marker, phase="dispatch", tick_log=tick_log,
+                                     approved_reviewers=approved_reviewers)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            cleanup_scratch(wt_dir)
+            if tick_log:
+                tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="merge_check_retry",
+                             reason=str(exc))
+            return
+        if conflict["paths"]:
+            verify_tools += ("Bash(git ls-files --unmerged)", "Bash(git ls-files --stage -z)",
+                             "Bash(git hash-object --stdin)")
+
     # Record an approved input as consumed before anything can launch on it, so
     # a run that later ends without a comment cannot be resumed from it again.
     if selected and selected["kind"] == "approved" and not _record_approved_input(
@@ -14391,13 +15114,26 @@ def _dispatch_one_fixer(
             )
         return
 
+    def record_launch_failure() -> None:
+        # A clean squash can conflict on retry. Keep the accompanying review
+        # even when an approved request supplied the selected finding.
+        review = pipeline.latest_pipeline_review(comments, trusted_author=TRUSTED_REVIEW_AUTHOR)
+        try:
+            publication.record_unstarted_fixer(WT_ROOT, lease_marker, review)
+        except (OSError, ValueError) as exc:
+            if tick_log:
+                tick_log.log(pr=pr_number, phase="dispatch", stage="fix", action="lease_write_failed",
+                             reason=f"Cannot record unstarted fixer: {exc}", engine=impl_engine)
+
     try:
         publication.pin(WT_ROOT, lease_marker)
+        publication.clear_conflict(WT_ROOT, pr_number)  # The receipt now carries the inputs.
         pipeline.atomic_write(
             os.path.join(wt_dir, "dispatch.json"),
             json.dumps(lease_marker),
         )
     except (OSError, ValueError):
+        record_launch_failure()
         cleanup_scratch(wt_dir)
         if tick_log:
             tick_log.log(
@@ -14426,10 +15162,12 @@ def _dispatch_one_fixer(
            if impl_engine != "codex" else {}),
     )
     if proc is None:
+        record_launch_failure()
         if impl_engine == "codex":
             _escalate_dispatch_setup_failure(
                 entity="pr", number=pr_number, pre_label=pipeline.LABEL_CHANGES_REQUESTED,
-                stage="fix", reason="Codex launch setup failed; inspect target validation and installed skill catalog",
+                stage="fix", reason=_CODEX_LAUNCH_FAILURE,
+                conflict=pair._replace(failed_dispatch=dispatch_id),
                 engine=impl_engine, tick_log=tick_log, cleanup_dir=wt_dir,
             )
             return
@@ -17197,7 +17935,32 @@ def _target_actionable_state(target: tuple[str, int]) -> bool | None:
     return _observe_target_state(target).actionable
 
 
-def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceState:
+def _cadence_item(entity: str, number: int, checked: Mapping[int, _ReadyPair] | None) -> dict:
+    """Match the ready PR and its live target ref to this tick's clean merge."""
+    fields = ("labels,state,author" if entity == "issue"
+              else "labels,state,number,headRefOid,baseRefName")
+    item = gh_json(entity, "view", str(number), "--json", fields)
+    if not isinstance(item, dict) or item.get("state") not in ("OPEN", "CLOSED", "MERGED"):
+        raise ValueError("invalid scope item")
+    if (entity == "pr" and item["state"] == "OPEN"
+            and _pipeline_labels(item) == [pipeline.LABEL_READY_FOR_HUMAN]):
+        pair = checked.get(number) if checked is not None else None
+        if (type(item.get("number")) is not int or item["number"] != number or pair is None
+                or item.get("headRefOid") != pair.head or item.get("baseRefName") != pair.base_ref):
+            raise ValueError("ready PR has no matching merge check this tick")
+        # GitHub's PR baseRefOid can retain an earlier commit after a clean advance.
+        ref = f"refs/heads/{pair.base_ref}"
+        # Git can also return refs whose names end in the requested pattern.
+        rows = _remote_git("ls-remote", "--refs", TARGET_REMOTE, ref).splitlines()
+        exact = [row for row in rows if row.endswith(f"\t{ref}")]
+        if exact != [f"{pair.base}\t{ref}"]:
+            raise ValueError("cannot confirm the checked target tip")
+    return item
+
+
+def _observe_target_state(
+    target: tuple[str, int], *, checked: Mapping[int, _ReadyPair] | None = None,
+) -> pipeline.TargetCadenceState:
     """Read every resolved stage scope before claiming target completion.
 
     An open issue with no workflow label has handed implementation to its
@@ -17216,15 +17979,8 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
         # Observe the selected PR before deciding whether an open issue may
         # hand off to it. Resolution's earlier OPEN read is not sufficient.
         for entity, number in sorted(scope, key=lambda scoped: scoped[0] == "issue"):
-            payload = gh_json(
-                entity, "view", str(number),
-                "--json", "labels,state,author" if entity == "issue" else "labels,state",
-            )
-            if not isinstance(payload, dict):
-                raise ValueError("invalid target payload")
-            state = payload.get("state")
-            if state not in ("OPEN", "CLOSED", "MERGED"):
-                raise ValueError("invalid target state")
+            payload = _cadence_item(entity, number, checked)
+            state = payload["state"]
             observed_states[(entity, number)] = state
             if state != "OPEN":
                 observations.append((False, True, f"{entity} #{number} {state}"))
@@ -17260,7 +18016,7 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
                 if pickup.reason:
                     detail += f" ({pickup.reason})"
             observations.append((actionable, terminal, detail))
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         return pipeline.TargetCadenceState(None, False, f"{name}: state unknown")
     return pipeline.TargetCadenceState(
         any(row[0] for row in observations),
@@ -17271,6 +18027,7 @@ def _observe_target_state(target: tuple[str, int]) -> pipeline.TargetCadenceStat
 
 def _observe_only_state(
     scope: OnlyScope, *, feedback: dict[tuple[str, int], str] | None = None,
+    checked: Mapping[int, _ReadyPair] | None = None,
 ) -> pipeline.TargetCadenceState:
     """Read the tri-state dispatch eligibility of a resolved ``--only`` scope.
 
@@ -17292,6 +18049,7 @@ def _observe_only_state(
     Args:
         scope: The scope this tick resolved.
         feedback: Optional output for duplicate replies, from these same reads.
+        checked: Clean merge pairs observed in the current tick.
 
     Returns:
         ``actionable`` is ``True`` when any item is dispatchable, ``False``
@@ -17311,16 +18069,8 @@ def _observe_only_state(
         # Read every item first: an issue's handoff needs its PR's state.
         payloads: list[dict] = []
         for entity, number in scope.items:
-            payload = gh_json(
-                entity, "view", str(number),
-                "--json", "labels,state,author" if entity == "issue" else "labels,state",
-            )
-            if not isinstance(payload, dict):
-                raise ValueError("invalid scope item payload")
-            state = payload.get("state")
-            if state not in ("OPEN", "CLOSED", "MERGED"):
-                raise ValueError("invalid scope item state")
-            if state != "OPEN" and entity == "pr":
+            payload = _cadence_item(entity, number, checked)
+            if payload["state"] != "OPEN" and entity == "pr":
                 open_prs.discard(number)
             payloads.append(payload)
         for (entity, number), payload in zip(scope.items, payloads):
@@ -17361,7 +18111,7 @@ def _observe_only_state(
                 if pickup.reason:
                     details[-1] += f" ({pickup.reason})"
             actionable = actionable or dispatchable
-    except (subprocess.CalledProcessError, ValueError):
+    except (OSError, subprocess.CalledProcessError, ValueError):
         return pipeline.TargetCadenceState(None, False, f"{name}: state unknown")
     return pipeline.TargetCadenceState(
         actionable, settled, f"{name}: " + "; ".join(details),
@@ -17717,6 +18467,7 @@ def _run_tick_body(
     confirmations = _FixerConfirmations()
     fixers_ok = harvest_fixers(
         tick_log, stage_targets["fixer"], confirmations=confirmations,
+        approved_reviewers=tuning.approved_reviewers,
         transient_cooldown_seconds=tuning.transient_cooldown_seconds,
         transient_cooldown_reset_buffer_seconds=(
             tuning.transient_cooldown_reset_buffer_seconds
@@ -17888,6 +18639,10 @@ def _run_tick_body(
         if parsed_target is None and only is None:
             _close_completed_goals(tick_log)
         dispatch_items = only_scope.items if only_scope is not None else None
+        checked = None if "fixer" in guidance_blocked else _refresh_ready_queue(
+            stage_targets["fixer"], dispatch_items, authoritative_in_flight,
+            tick_log, tuning.approved_reviewers,
+        )
         # All three stages admit against the one cap startup validated, over
         # this machine's dispatch markers
         if "reviewer" not in guidance_blocked:
@@ -17963,17 +18718,23 @@ def _run_tick_body(
 
     # Phase 3: Summary — compute post-dispatch state for the tick-state line.
     target_state = (
-        _observe_target_state(parsed_target) if parsed_target is not None else None
+        _observe_target_state(parsed_target, checked=checked) if parsed_target is not None else None
     )
     # The list's cadence observes the scope dispatch just used; it does not
     # expand the list a second time. Occupancy stays global.
     only_state = None
     if only_scope is not None:
         feedback = only_loop.feedback if only_loop is not None else None
-        only_state = _observe_only_state(only_scope, feedback=feedback)
+        only_state = _observe_only_state(only_scope, feedback=feedback, checked=checked)
     in_flight_count, has_queue, held_items = _compute_post_dispatch_state(
         parsed_target, target_state=target_state, only_state=only_state,
     )
+    if checked is None and has_queue is not True:
+        has_queue = None
+        if target_state:
+            target_state = pipeline.TargetCadenceState(None, False, target_state.description + " (merge check pending)")
+        if only_state:
+            only_state = pipeline.TargetCadenceState(None, False, only_state.description + " (merge check pending)")
     # A pending harvest is actionable without a running engine. A later
     # terminal target observation still takes precedence over that work.
     if confirmations.pending and has_queue is False and not (target_state and target_state.terminal):

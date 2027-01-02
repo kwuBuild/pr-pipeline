@@ -177,7 +177,12 @@ def test_change_during_setup_refuses_the_launch(pickup_repo, label, engine, chan
     [entry] = [e for e in log_entries(repo) if e["action"] == "launch_refused"]
     assert entry["stage"] == STAGES[label]
     assert not [e for e in log_entries(repo) if e["action"] in ("launch_failed", "escalate", "launch")]
-    assert {p.name: p.read_text() for p in publication_dir.glob("*.json")} == before
+    after = {p.name: p.read_text() for p in publication_dir.glob("*.json")}
+    if STAGES[label] == "fix":
+        # Pickup saved its selection for a later merge check. It binds nothing.
+        selection = json.loads(after.pop("conflict-7.json"))
+        assert selection["confirmed"] is False and selection["request"] is None
+    assert after == before
 
 
 def test_final_pickup_start_error_clears_reviewer_lease(pickup_repo, tmp_path):

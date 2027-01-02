@@ -756,6 +756,17 @@ globally, and targeting never changes labels or scratch for unrelated work.
 
 ### Target completion and cadence
 
+Before counting a ready PR as settled, the tick checks
+[mergeability](#merge-conflicts). For positional targets and `--only`, the
+final observation reads the labels, PR number, head and target branch together.
+For an open ready PR, the tick then checks the exact target ref on the same
+Git remote it fetched. GitHub can retain an earlier commit in the PR's
+`baseRefOid` field after the branch advances. The observed head, branch
+and live tip must match a clean pair checked in this tick. A newly resolved
+closing PR, a changed pair or an unconfirmed tip waits for the next tick.
+An incomplete check or conflict escalation also prevents a quiet heartbeat
+in the full queue.
+
 Both a one-shot targeted tick and `--loop` check the target after harvest and
 dispatch. When every active stage scope is closed, merged, or carries exactly
 one terminal label (`ai:ready-for-human`, `ai:needs-human-decision`, or
@@ -1960,7 +1971,7 @@ alone merges. There is no append-only setting.
 1. Dispatch fetches the target base. For a fix it checks
    [rewrite permission](#rewrite-authority-and-recovery) and stages the
    entire pinned PR on that base with a squash merge in a detached worktree.
-   A conflict stops dispatch for owner resolution.
+   A [merge conflict](#merge-conflicts) gives the fixer the unmerged index.
 2. The [implementer](lib/prompts/implementer.txt) or
    [fixer](lib/prompts/fixer.txt) verifies the full change and makes one local
    commit. Refresh the subject and complete `What:` and `Why:` sections every
@@ -1987,6 +1998,151 @@ alone merges. There is no append-only setting.
    counts each new review after a fix, even if the PR stays at the same
    commit or returns to an earlier one. A retry counts once. Reviewers
    judge the message and the final change.
+
+#### Merge conflicts
+
+Before promoting a clean review, the controller checks the reviewed head
+against the fetched target tip with `git merge-tree --write-tree`. The
+controller fetches `refs/heads/<base>` into its remote-tracking ref and
+reads that exact ref. A tag with the same name cannot stand in for the
+branch. Git's branch rules apply to the observed target. The stricter
+push restrictions still apply to the branch the controller rewrites.
+Use a Git installation that supports this merge mode. Each subsequent tick checks open
+`ai:ready-for-human` PRs in scope. A full tick covers the queue. A targeted
+tick or `--only` covers the named PRs and resolved closing PRs. A stopped
+loop checks again when you start it. The controller reuses a clean result
+only for the same repository, PR, head, base branch and tip. A clean base
+advance needs no label edit, comment or engine.
+
+A conflict can send the PR to `ai:changes-requested` even if the review
+found no blockers. The controller keeps the review intact. The conflict
+does not add a review round. The existing limit, holds, pickup checks and
+[rewrite permission](#rewrite-authority-and-recovery) still apply. The
+controller needs a trusted review for the exact head and target branch.
+It checks prior fixer evidence before spending another round.
+
+The controller uses the same recovery procedure for a ready PR with a
+conflict and for every fixer setup failure. It checks the target tip, head
+and workflow state before the explanation and again before the label edit.
+If GitHub accepted the explanation, the controller finishes the pending
+hold before reopening a ready PR or launching the fixer. This applies even
+before staging and after a clean squash. No merge cache is required.
+If fixer pickup cannot fetch the target, the controller retains the
+handoff and retries without posting a notice. A changed pair requires
+a fresh decision.
+
+The fixer receives the clean staged edits and unmerged entries from a
+fresh squash on the detached base. This also applies when an ordinary fix
+encounters a conflict. The controller appends one `:merge:N` reference per
+path to the selected findings. If a newer approved request supplies `C1`,
+the fixer also receives the original review and its finding references.
+The fixer must explain each resolution, preserve both sides' intent and
+verify the full staged change. The controller checks the originating review
+and any approved request again at [three later steps](#live-input-checks).
+The controller rejects unmerged entries and runs
+`git diff --check` against the fetched base. Incompatible
+intent, unresolved paths and failed or unavailable checks require a human
+decision. A conflict cannot use the no-change outcome.
+
+The controller saves the inputs the fixer must answer in
+`.tick-state/publication/conflict-N.json` under the worktree root.
+The record holds a digest of the latest pipeline review that no published
+fix has answered. If an approved request is selected, it also holds the
+request's source ID and body digest. `confirmed` says whether Git has
+reported a conflict for these inputs.
+
+The controller saves the record before any step that can consume an input:
+
+1. When a ready PR has an outstanding review, the controller saves the
+   review, any approved request and the two commits before an uncached
+   comparison. A restart finishes that comparison before it accepts a
+   newer target. A clean pair with no remaining work retires the record.
+   A later comment alone cannot reopen the settled conflict. If the
+   controller cannot read the history, only an ordinary clean PR without
+   pending recovery can settle.
+2. Hold release saves the approved answer before it changes the label.
+3. Fixer pickup saves its selection before the first setup check. After it
+   fetches the PR branch, it saves the target and head commits in
+   `comparison` before it checks the merge. It replaces that pair with the
+   result before the squash. If the process stops or the write fails, the
+   next tick repeats the saved comparison, even if the target has moved.
+   An uncertain result retains the selection and label for retry.
+4. Review harvest replaces the record after GitHub has accepted the new
+   review and before the label edit.
+
+A hold, a later `pr-pipeline adopt` or a stopped process therefore keeps both
+inputs. If the controller cannot write the record, it keeps the label and
+retries.
+
+An ordinary fix also saves its selection, because pickup does not yet know
+whether the target conflicts. Until Git confirms a conflict, that selection
+adds no hold. A clean fix uses the current inputs, and its launch removes the
+record. If Git then confirms a conflict, the first selection must still match.
+If a selected input is missing when Git confirms a conflict, the controller
+saves the confirmation against the original selection before it posts
+the hold. A later approved answer can replace the request. The original
+review remains due.
+
+If a later target merges cleanly, the fixer still answers the selected request
+and any outstanding review findings. This also applies to a review alone or
+a request whose review has no findings. The fixer receipt takes over from
+the saved record at dispatch. Until then, ready refresh, hold release and
+fixer pickup compare a confirmed record with the current history:
+
+| Change since the record was saved | Result |
+|---|---|
+| None | The fixer receives the same inputs. |
+| First approved request | The request joins the saved review. |
+| Saved request removed, edited or no longer eligible | Human decision, no launch. |
+| Another approved request before any controller notice | Human decision, no launch. |
+| Fresh approved request after the setup notice that held this record | The request replaces the saved one. The review findings remain due. |
+| Saved review missing, or for another head or target | Human decision. Run a new review. An older review in the history cannot take its place. |
+| Later pipeline review, with the saved review still in the history | It replaces the whole record. |
+| Invalid or unreadable record | Human decision. The controller keeps the record. Run a new review. |
+
+A setup notice consumes the selected request. Returning the PR to
+`ai:changes-requested` by hand does not restore it. Post the request again
+after the notice. A launched fixer has already retired the record, so an
+answer to its question follows the separate rule below.
+
+For a clean retry, the controller removes the path references and permits a
+verified no-change response.
+
+##### Live input checks
+
+The controller reads the live history for the original review and any selected
+request immediately before each of these steps:
+
+1. Launching the fixer. A withdrawn input stops the launch. The next pickup
+   compares the record and explains the hold.
+2. Making the first push, after the last branch and permission check. A
+   withdrawn input requires a human decision and nothing is pushed.
+3. Accepting a no-change response, both before the response is posted and
+   before the PR moves to `ai:revised`. If an input disappears between those
+   two points, the PR keeps `ai:fixing` and the next harvest explains the hold.
+
+The controller selects the latest eligible request from comments and
+submitted reviews, even if the fixer started with the review alone. It
+compares the source ID and body digest and checks the author's permission
+and submission state. A newer eligible request invalidates the old choice.
+After posting a no-change response, it excludes only that response when it
+repeats the check. If it cannot read the history, it retains the work. Each check
+and the step that follows it are separate operations, so a withdrawal between
+the two can still be missed. A push that may already have landed skips the
+input check. The controller confirms that push and requests the independent
+review.
+
+Only the controller can publish the single replacement using the pinned head
+lease. Publication returns the PR to `ai:revised` for independent review and
+another merge check.
+
+When a conflict fixer explicitly asks for a decision, post a fresh approved
+answer after its request. The controller checks that the question came from
+the same dispatch, head and original review before launching another fixer.
+An empty candidate or an interrupted launch alone gives no such permission.
+For a [Codex setup failure](#rewrite-authority-and-recovery), fix the
+launch problem before posting a fresh approved request.
+See [diagnostics](DEBUG.md) for merge evidence and retry behavior.
 
 #### Implementer completion
 
@@ -2066,8 +2222,25 @@ item replaces it. The separate `pr-N.json` record tracks branch ownership.
 
 Implementers start at `checking` during the
 [final pickup check](../../docs/reference/pr-pipeline-internals.md#issue-dispatch).
-For both writers, `pending` pins launch inputs. `prepared` pins the validated
-candidate before the push. The controller uses an explicit
+For both writers, `pending` pins launch inputs. If fixer setup fails after
+that write and the controller knows no child started, it records
+`unstarted` with the pipeline review digest. Once scratch custody clears,
+the same head, target branch and authenticated inputs can retry, even if a
+new base tip changes a clean squash into a conflict. An empty candidate in
+`pending` alone cannot establish that the fixer never ran.
+
+If Codex setup fails before a conflict fixer starts, the controller can
+post a setup explanation and hold the PR. A new approved comment after
+that explanation can start a new dispatch. The controller checks the
+`unstarted` record, the exact operator notice for that dispatch, the
+original review, both commits and the repository and branch identity.
+The new request needs its own source ID. A later clean squash still
+requires recovery checks for an unfinished conflict dispatch. A change
+to the target tip cannot authorize a fresh answer to the old setup notice.
+The usual permission, admission
+and iteration checks still apply. Preserve the records if a check fails.
+
+`prepared` pins the validated candidate before the push. The controller uses an explicit
 `--force-with-lease=refs/heads/<branch>:<original-head>` and the candidate
 SHA as source. Creation uses an empty expected head. Git must report a new
 ref (`*` in `git push --porcelain`) for that exact source and destination.
@@ -2076,11 +2249,13 @@ result supplies no creation evidence. The controller checks the remote
 head before recording `published` and confirms the open PR before review.
 
 Every implementer and fixer marker must include `publication` with the
-repository, remote, branch and tree. The dispatch ID identifies the run.
-Its spelling has no effect on publication. A missing field invalidates the
-marker. The tick cannot publish that result and blocks new dispatches in
-the checkout. The [admission diagnostic](DEBUG.md#admission-errors) identifies
-the file to inspect.
+repository, remote and branch. An implementer or a fixer with a clean
+squash also records `tree`. A [conflict fixer](#merge-conflicts) records
+`index`, the digest of the complete unmerged index. Exactly one of these
+fields must be present. The dispatch ID identifies the run. A missing
+required field invalidates the marker. The tick cannot publish that result
+and blocks new dispatches in the checkout. The
+[admission diagnostic](DEBUG.md#admission-errors) identifies the file to inspect.
 
 Before using either writer's result, harvest checks that `dispatch.json`
 still matches the marker validated during reconciliation. If the marker is
@@ -2738,9 +2913,11 @@ validation reason. A dead fixer without a report takes a human hold.
 The controller preserves its work and avoids a second code run. Process-tree death and the
 existing result authority still gate harvest; fixers do not use reviewer envelopes.
 
-Comment receipts retain the existing at-least-once publication contract: retries
-with a receipt suppress duplicates, while a crash after GitHub accepts a comment
-but before its receipt is saved can publish one duplicate. Head/hold checks run
+Comment receipts suppress duplicates. For [merge conflicts](#merge-conflicts),
+harvest also checks authenticated history to recover a lost comment response.
+Other fixer reports can repeat if GitHub accepts a comment and the controller
+exits before saving the receipt. See [publication durability](../../docs/architecture/control-plane.md#publication-durability).
+Head/hold checks run
 again before new-report publication and re-review transition. PR body replacement
 keeps its existing provenance, closure, concurrent-edit and pushed-head guards.
 
@@ -2754,6 +2931,13 @@ For `ai:revised`, the controller checks the latest trusted recheck against
 the [local fixer record](#rewrite-authority-and-recovery). The dispatch ID,
 original review fingerprint and live PR head must match. A changed fix uses
 the published candidate. A no-change fix uses the original head.
+
+A published conflict repair also carries the ordered paths and a
+`pr-pipeline:conflict-proof` fingerprint. Another checkout can authenticate
+the fix comment and reconstruct the same references from the original
+sources, published head and dispatch. A later review cannot replace the
+review that accompanied an approved request. Restoring this context grants
+no authority to rewrite the branch.
 
 If the report or original review is missing, or the local record disagrees,
 the PR stays at `ai:revised` without launching a reviewer. Restore the exact
@@ -2844,7 +3028,7 @@ When changes are still needed at the limit, the controller posts a separate
 **Review limit reached** comment before applying `ai:max-iterations`. It
 shows counted rounds and the configured limit, explains why no fixer starts,
 and asks the PR owner to decide how to proceed. A clean review can still
-advance to `ai:ready-for-human`. The count includes approved inputs, so it
+advance to `ai:ready-for-human` if the merge check passes. The count includes approved inputs, so it
 can exceed the number of reviewer runs and even the configured limit.
 
 The notice uses the reserved first line `<!-- pr-pipeline:iteration-limit -->`.
@@ -2897,10 +3081,13 @@ repost it as a way to reset the recorded rounds. The tick has no automatic edit
 waiver. A missing author or edit record must not be treated as zero genuine reviews.
 
 Review publication uses authenticated comment history for replay. Fixer and
-escalation publication use the existing controller-owned receipts under
-`WT_ROOT/.receipts/`; remote `FIX_MARKER` or `ESCALATION_MARKER` text cannot forge
-those receipts. Fixer comments are read only for authenticated re-review context.
-This boundary does not distinguish two actors using the same operator credential.
+escalation publication use controller-owned receipts under `WT_ROOT/.receipts/`.
+For a conflict, the controller also checks authenticated comments to recover
+a lost reply for a fixer report or a setup notice. It checks the dispatch
+or the setup episode against local evidence before completing the handoff.
+Fixer comments also supply re-review context. A remote marker alone grants
+no authority. This boundary cannot distinguish two actors who use the same
+operator credential.
 
 ### Escalation publication coverage
 

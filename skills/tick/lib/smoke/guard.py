@@ -57,6 +57,9 @@ def check_read(kind, operation, params):
     active = {"ai:implementing"} if kind == "issue" else {"ai:reviewing", "ai:fixing"}
     if label in active:
         assert fields == ["number"]
+    elif kind == "pr" and label == "ai:ready-for-human":
+        assert options.pop("--limit") == "1000000"
+        assert fields == ["number"] and query == ".[].number"
     else:
         assert options.pop("--limit") == "200"
         if kind == "issue":
@@ -228,14 +231,28 @@ if name == "git":
     command = args[2:] if args[:1] == ["-C"] else args
     if command != args:
         assert Path(args[1]).resolve().is_relative_to(root)
+    if command[:3] == ["-c", "rerere.enabled=false", "merge"]:
+        command = command[2:]
     assert command[0] in {
         "branch", "diff", "fetch", "merge-base", "remote", "rev-parse", "status", "worktree",
-        "merge", "write-tree", "ls-remote",
+        "merge", "write-tree", "ls-remote", "merge-tree", "cat-file", "ls-files", "show-ref", "check-ref-format",
     }
+    if command[0] == "check-ref-format":
+        assert args == ["check-ref-format", "--branch", "main"]
+    if command[0] == "show-ref":
+        assert command == ["show-ref", "--verify", "--hash", "refs/remotes/origin/main"]
     if command[0] == "remote":
         assert len(command) == 1 or command[1] == "get-url"
     if command[0] == "ls-remote":
-        assert args == ["ls-remote", "--exit-code", "origin", "HEAD"]
+        assert args in (["ls-remote", "--exit-code", "origin", "HEAD"],
+                        ["ls-remote", "--refs", "origin", "refs/heads/main"])
+    if command[0] == "ls-files":
+        assert command == ["ls-files", "--stage", "-z"]
+    if command[0] == "cat-file":
+        assert command == ["cat-file", "-e", os.environ["LOOP_TEST_SHA"] + "^{commit}"]
+    if command[0] == "merge-tree":
+        head = os.environ["LOOP_TEST_SHA"]
+        assert command == ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", head, head]
     if command[0] == "merge":
         assert command[1:4] == ["--squash", "--no-commit", "--"] and len(command) == 5
         assert command[4] == os.environ["LOOP_TEST_SHA"]
