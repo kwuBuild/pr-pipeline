@@ -79,14 +79,14 @@ version cache; it does not write pipeline configuration or target repositories.
 Run the commands below from the target checkout after that installation step.
 Adding `~/.claude/pr-pipeline/bin` to PATH is optional.
 
-**Codex terminal use.** Export `PR_PIPELINE_HOME` in the terminal using
+**Codex plugin terminal use.** Export `PR_PIPELINE_HOME` in the terminal using
 the absolute plugin root printed by the setup skill. It is the path before
 `/skills/setup/SKILL.md` in the installed skill location. Use this override
 for all launcher commands below, including the milestone watch. Refresh the
 path in a new session after upgrades. The launcher and operator config keep
 their existing locations under `~/.claude/pr-pipeline` even on Codex-only hosts.
 
-**Claude Code terminal use.** Without that override the launcher queries
+**Claude Code plugin terminal use.** Without that override the standard launcher queries
 `claude plugin list --json` on every invocation and requires
 one enabled `pr-pipeline@pr-pipeline` record with an existing absolute install
 path. Missing, disabled, malformed, or ambiguous installs fail with setup
@@ -107,8 +107,14 @@ override, which bypasses plugin discovery:
 export PR_PIPELINE_HOME=/absolute/path/to/pr-pipeline
 ```
 
-An empty or relative override is an error. Unset it to return to the plugin
-install. Paths with spaces are supported; quote the value when exporting it.
+An empty or relative override is an error. On the standard launcher, unset
+the override to use Claude plugin discovery. Quote paths that contain spaces.
+
+To use one checkout in Claude Code, Codex and every terminal, follow the
+[developer installation guide](../../docs/guides/developer-installation.md).
+Its launcher supplies the override, and `install-launcher.sh` keeps it. Use
+the guide's removal procedure to return to the plugin.
+
 The launcher forwards arguments, cwd, signals, and exit status to the existing
 entry points. `tick` accepts all tick subcommands and flags.
 [`enqueue`](#add-work-to-a-running-list) extends a native list loop. `status`, `events`,

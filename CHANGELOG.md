@@ -30,6 +30,11 @@ Before 1.0.0, a minor version can contain breaking changes.
   proceeds without them. On request, an interactive agent
   [turns the ones you select into `ai:proposed` issues](docs/reference/reviewer-report-contract.md#follow-up-triage).
 
+- Developers can select one Git checkout for Claude Code, Codex and the
+  terminal with `skills/setup/developer-install.sh`. See the
+  [developer installation guide](docs/guides/developer-installation.md).
+  Plugin installs do not change.
+
 ### Removed
 
 - Only the controller can publish implementer and fixer commits. A writer

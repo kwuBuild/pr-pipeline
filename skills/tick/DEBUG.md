@@ -650,11 +650,13 @@ interpreter nobody chose.
 `SKILL.md` anchors its commands at `${CLAUDE_PLUGIN_ROOT}`, which is substituted
 into plugin skill *content* as Claude loads it — the agent reads an absolute
 path and never sees the variable. This file and `README.md` use the standalone
-`~/.claude/pr-pipeline/bin/pr-pipeline` launcher. It resolves the current enabled
+`~/.claude/pr-pipeline/bin/pr-pipeline` launcher. The standard launcher resolves the current enabled
 plugin using `claude plugin list --json` each time, so a shell command needs no
 install-root variable. `CLAUDE_PLUGIN_ROOT` is not exported into a Bash tool
 call's environment. `PR_PIPELINE_HOME` is an optional absolute development
-checkout override; unset it to use the installed plugin again.
+checkout override. Unset it to use Claude plugin discovery with the standard
+launcher. For a persistent developer installation, follow
+[Return to the plugin](../../docs/guides/developer-installation.md#return-to-the-plugin).
 
 - **The standalone launcher is missing.** Run the launcher installation step
   described in [the quick start](README.md#quick-start-checklist), or rerun
@@ -664,6 +666,12 @@ checkout override; unset it to use the installed plugin again.
   duplicate installs, ensure `claude` and `jq` are on PATH, or fix/unset an
   invalid `PR_PIPELINE_HOME`. An unreadable or removed cache path is an error;
   the launcher does not guess a different cached version.
+- **The launcher says that the selected checkout is missing.** This machine uses
+  a developer installation. [Repair it or return to the plugin](../../docs/guides/developer-installation.md#if-the-checkout-is-missing).
+- **A session and the terminal run different code.** Run
+  `developer-install.sh install` again in the selected checkout. It names an
+  installed plugin or an override that hides the checkout. See
+  [Developer installation](../../docs/guides/developer-installation.md#install).
 - **An old command runs against `/skills/...`.** Replace the copied command
   with the standalone launcher; an empty shell variable is not an install root.
 - **A session that is already running holds a stale `CLAUDE_PLUGIN_ROOT`.**

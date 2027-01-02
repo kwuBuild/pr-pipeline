@@ -172,6 +172,10 @@ not work around it.
    In Codex, give the operator a shell-quoted `export PR_PIPELINE_HOME=...`
    with this install root. Refresh it after plugin updates. Without the
    override the launcher looks for the Claude plugin.
+   If the script reports `Kept the developer launcher`, this machine uses a
+   [developer installation](../../docs/guides/developer-installation.md).
+   That is a success on both hosts. Do not replace the launcher or ask for an
+   export. Run the launcher's `version` command and report the source and commit.
 7. **Report** for each repository: login, default branch, labels created and
    unknown `ai:` labels, grants, route and probe outcome, recorded
    `permission_mode`. Also report the deny-rule decision and the launcher path.
