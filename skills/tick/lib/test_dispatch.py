@@ -135,7 +135,7 @@ def test_run_tick_body_routes_issue_and_linked_pr_targets_by_stage() -> None:
     }
     hr.assert_called_once_with(None, ("pr", 551), max_iterations=5)
     hi.assert_called_once_with(None, ("issue", 462), **cooldown)
-    hf.assert_called_once_with(None, ("pr", 551), confirmations=mock.ANY, **cooldown)
+    hf.assert_called_once_with(None, ("pr", 551), confirmations=mock.ANY, approved_reviewers=(), **cooldown)
     assert isinstance(hf.call_args.kwargs["confirmations"], _FixerConfirmations)
     assert dr.call_args.kwargs == {
         "tick_log": None,
@@ -1327,7 +1327,7 @@ def test_dispatch_one_reviewer_escalates_on_base_fetch_failure(
     def git_side_effect(*args: str) -> str:
         if args == ("rev-parse", "--show-toplevel"):
             return str(repo_root)
-        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "main"):
+        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"):
             raise subprocess.CalledProcessError(1, ["git", "fetch"])
         raise AssertionError(f"unexpected git call: {args!r}")
 
@@ -1450,7 +1450,7 @@ def test_dispatch_one_implementer_escalates_on_base_fetch_failure(
     def git_side_effect(*args: str) -> str:
         if args == ("rev-parse", "--show-toplevel"):
             return str(repo_root)
-        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "main"):
+        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"):
             raise subprocess.CalledProcessError(1, ["git", "fetch"])
         raise AssertionError(f"unexpected git call: {args!r}")
 
@@ -1513,7 +1513,7 @@ def test_dispatch_one_implementer_branches_from_the_configured_base_ref(
                     )
 
     assert fetched == [
-        ("-C", str(repo_root), "fetch", "--quiet", "origin", "trunk"),
+        ("-C", str(repo_root), "fetch", "--quiet", "origin", "+refs/heads/trunk:refs/remotes/origin/trunk"),
     ]
 
 
@@ -1531,13 +1531,17 @@ def test_dispatch_one_fixer_escalates_on_worktree_creation_failure(
     def git_side_effect(*args: str) -> str:
         if args == ("rev-parse", "--show-toplevel"):
             return str(repo_root)
-        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "main"):
+        if args[:2] in (("-C", str(repo_root)), ("-C", os.getcwd())) and args[2:] == (
+            "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main",
+        ):
             return ""
-        if args == ("-C", str(repo_root), "rev-parse", "origin/main"):
+        if args[:2] in (("-C", str(repo_root)), ("-C", os.getcwd())) and args[2:] == (
+            "show-ref", "--verify", "--hash", "refs/remotes/origin/main",
+        ):
             return "base123"
         if args == ("-C", str(repo_root), "worktree", "prune"):
             return ""
-        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "feature/pr-42"):
+        if args == ("-C", str(repo_root), "fetch", "--quiet", "origin", "refs/heads/feature/pr-42"):
             return ""
         if args == (
             "-C", str(repo_root), "worktree", "add",
@@ -1546,7 +1550,9 @@ def test_dispatch_one_fixer_escalates_on_worktree_creation_failure(
             raise subprocess.CalledProcessError(1, ["git", "worktree", "add"])
         raise AssertionError(f"unexpected git call: {args!r}")
 
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
+    with mock.patch("tick.WT_ROOT", str(wt_root)), mock.patch(
+        "tick._merge_pr", return_value=("main", "feature/pr-42", "head123"),
+    ):
         with mock.patch("tick.git") as git_mock:
             git_mock.side_effect = git_side_effect
             with mock.patch("tick.gh_text") as gh_text_mock:
@@ -2133,7 +2139,7 @@ def test_reviewer_dispatch_pins_no_change_reasoning_and_round(
         return {"title": "Guard fix", "body": "Closes #7"}
 
     def git_read(*args: str) -> str:
-        if "merge-base" in args or ("rev-parse" in args and "--show-toplevel" not in args):
+        if "merge-base" in args or "show-ref" in args:
             return "b" * 40
         return reviewer_git(repo_root)(*args)
 
@@ -2629,7 +2635,9 @@ def test_dispatch_one_fixer_handles_escalation_relabel_failure(
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
 
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
+    with mock.patch("tick.WT_ROOT", str(wt_root)), mock.patch(
+        "tick._merge_pr", return_value=("main", "fix-branch", "abc123"),
+    ):
         with mock.patch(
             "tick.git", side_effect=fixer_git(repo_root),
         ):
@@ -3663,7 +3671,7 @@ def test_fixer_dispatch_uses_pr_branch_for_worktree(
                                     )
 
     worktree_and_checkout_calls = [c for c in git_calls if "worktree" in c and "add" in c]
-    assert any("fetch" in c and "feature-x" in c for c in git_calls)
+    assert any("fetch" in c and "refs/heads/feature-x" in c for c in git_calls)
     assert any("merge" in c and "--squash" in c and c[-1] == "def456" for c in git_calls)
 
     # Must NOT use a generated "fix-42-" branch name in the worktree
@@ -4182,7 +4190,7 @@ def test_fixer_dispatch_uses_bounded_unattended_flags(
     ]
     assert len(wt_add_calls) == 1
     assert "--detach" in wt_add_calls[0]
-    assert any("fetch" in c.args and "fix-branch" in c.args for c in git_mock.call_args_list)
+    assert any("fetch" in c.args and "refs/heads/fix-branch" in c.args for c in git_mock.call_args_list)
     assert not any("checkout" in c.args for c in git_mock.call_args_list)
     prompt_text = (wt_root / "pr-42" / "prompt.txt").read_text()
     assert "Do not push" in prompt_text and "fix-branch" in prompt_text
@@ -4208,7 +4216,7 @@ def test_fixer_dispatch_rejects_unsafe_head_ref(
                 git_mock.return_value = str(repo_root)
                 with mock.patch("tick.gh_text") as gh_text_mock:
                     gh_text_mock.side_effect = ["main", "abc123", bad_ref]
-                    with mock.patch(
+                    with mock.patch("tick.gh_json", side_effect=fixer_gh_json()), mock.patch(
                         "tick._escalate_dispatch_setup_failure"
                     ) as escalate_mock:
                         with mock.patch("subprocess.Popen") as popen:
@@ -4218,8 +4226,10 @@ def test_fixer_dispatch_rejects_unsafe_head_ref(
                             )
 
         popen.assert_not_called()
+        assert all(bad_ref not in arg for call in git_mock.call_args_list for arg in call.args)
         escalate_mock.assert_called_once()
         assert "head ref" in escalate_mock.call_args[1]["reason"]
+        assert escalate_mock.call_args.kwargs["conflict"].branch == bad_ref
 
 
 @pytest.mark.parametrize("tuning, deadline, stall", [
@@ -4901,7 +4911,9 @@ def test_dispatch_one_fixer_escalates_when_the_install_lacks_a_bound_skill(
             Path(args[-2]).mkdir(parents=True, exist_ok=True)
         return str(repo_root)
 
-    with mock.patch("tick.WT_ROOT", str(wt_root)):
+    with mock.patch("tick.WT_ROOT", str(wt_root)), mock.patch(
+        "tick._merge_pr", return_value=("main", "fix-branch", "abc123"),
+    ):
         with mock.patch("pipeline.INSTALL_SKILLS_ROOT", empty_install):
             with mock.patch("tick.git", side_effect=worktree):
                 with mock.patch("tick.gh_text") as gh_text_mock:

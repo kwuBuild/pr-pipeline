@@ -14,6 +14,8 @@ HUMAN = "NEEDS_HUMAN_DECISION"
 WAIVER = "VERIFICATION_UNCONFIGURED_WAIVER"
 LEGACY_NOTE = "Legacy fixer evidence: this dispatch predates complete per-finding report validation."
 COMMENT_MARKER = "<!-- pr-pipeline:fix-report 2 -->"
+CONFLICT_MARKER = "<!-- pr-pipeline:merge-conflict {} -->"
+CONFLICT_QUESTION = "<!-- pr-pipeline:conflict-question {} -->"
 TEXT_FIELDS = {"dispatch_id", "pinned_head", "published_head", "review_sha256", "outcome",
                "verification", "verification_status"}
 COMMON = TEXT_FIELDS | {"report_protocol_version", "findings", "verification_waiver"}
@@ -181,6 +183,11 @@ def binding_problem(report: dict, *, dispatch_id: str, pinned_head: str,
         return "Revision report does not match its dispatch, pinned head or originating review."
     if {f["reference"] for f in report["findings"]} != set(review_handoff["finding_refs"]):
         return "Missing or unknown originating finding references."
+    if review_handoff.get("conflict", {}).get("paths") and report["outcome"] != HUMAN:
+        if (report["outcome"] != PUSHED or any(
+                f["disposition"] not in {"repair", "replacement"}
+                for f in report["findings"] if ":merge:" in f["reference"])):
+            return "Each merge conflict requires a verified resolution in a new commit."
     return ""
 
 
@@ -203,14 +210,25 @@ def outcome_problem(report: dict, *, current_head: str, verification_unconfigure
     return ""
 
 
+_SUMMARY_HEADING = "Revision summary"
+_RESPONSE_HEADING = "Response to each finding"
+
+
+def unpublished_conflict(body: str) -> bool:
+    """A conflict run's no-change response leaves the PR head and its inputs as they were."""
+    lines = body.replace("\r\n", "\n").partition("\n\n")[0].splitlines()
+    return any(re.fullmatch("<!-- pr-pipeline:no-change [a-f0-9]{64} -->", line)
+               and CONFLICT_MARKER.format(line.split()[2]) in lines for line in lines)
+
+
 def render(report: dict, header: str, *, body_revision: str, recheck: bool) -> str:
     """Keep new proof in the comment unless the body edit precedes the post."""
     neutralize = review_reports.neutralize
     lines = [header]
     earlier = "revision_summary" in report
     if earlier:
-        lines += ["", "## Revision summary", "", neutralize(report["revision_summary"])]
-    lines += ["", "## Response to each finding"]
+        lines += ["", "## " + _SUMMARY_HEADING, "", neutralize(report["revision_summary"])]
+    lines += ["", "## " + _RESPONSE_HEADING]
     replaced = body_revision == "ready"
     fallback = "" if replaced else report.get("test_evidence", "")
     # A recheck can use the current list alongside fresh observations.
@@ -236,6 +254,54 @@ def render(report: dict, header: str, *, body_revision: str, recheck: bool) -> s
         if report.get(field):
             lines += ["", "## " + title, "", neutralize(report[field])]
     return "\n".join(lines)
+
+
+CONFLICT_INTRO = ("Controller detected a merge conflict. The numbered paths match "
+                  "the `:merge:N` responses below.\n\n    ")
+RECOVERY_INTRO = ("The target now merges cleanly. The findings from before it "
+                  "cleared still require responses.\n\n    ")
+
+
+def conflict_proof(head: str, token: str, snapshot: dict) -> str:
+    """Bind the readable controller snapshot to one published commit and dispatch."""
+    identity = review_reports.digest(review_reports.canonical([head, token, snapshot]))
+    return f"<!-- pr-pipeline:conflict-proof {identity} -->"
+
+
+def conflict_context(body: str, head: str, token: str, prior: dict) -> dict | None:
+    """Rebuild the handoff from an authenticated fixer comment, never engine prose."""
+    metadata, _, content = body.replace("\r\n", "\n").partition("\n\n")
+    lines = metadata.splitlines()
+    markers = [line for line in lines if line.startswith("<!-- pr-pipeline:merge-conflict ")]
+    proofs = [line for line in lines if line.startswith("<!-- pr-pipeline:conflict-proof ")]
+    if not markers and not proofs:
+        return None
+    dispatch = token.removeprefix("changed:")
+    if (not re.fullmatch("[a-f0-9]{64}", dispatch)
+            or markers != [CONFLICT_MARKER.format(dispatch)]
+            or lines.count(f"<!-- pr-pipeline:fix-dispatch {dispatch} -->") != 1):
+        raise ValueError("Missing or inconsistent published conflict dispatch.")
+    # Only the controller part, ahead of the first authored heading, can supply paths.
+    controller, _, report = content.partition("\n\n## ")
+    heading, newline, _ = report.partition("\n")
+    intro = RECOVERY_INTRO if RECOVERY_INTRO in controller else CONFLICT_INTRO
+    if (not newline or heading not in (_SUMMARY_HEADING, _RESPONSE_HEADING)
+            or controller.count(CONFLICT_INTRO) + controller.count(RECOVERY_INTRO) != 1):
+        raise ValueError("Missing controller conflict context.")
+    try:
+        conflict = review_reports.loads(controller.partition(intro)[2])
+    except RecursionError as exc:
+        raise ValueError("Invalid conflict context.") from exc
+    if (not isinstance(conflict, dict) or not isinstance(conflict.get("paths"), list)
+            or not isinstance(conflict.get("review_refs", []), list)):
+        raise ValueError("Invalid conflict fields.")
+    snapshot = review_reports.with_conflict(prior, conflict)
+    if (not review_reports.valid_handoff(snapshot)
+            or bool(conflict["paths"]) != (intro == CONFLICT_INTRO)
+            or (not token.startswith("changed:") and (conflict["paths"] or head != conflict["head_sha"]))
+            or proofs != [conflict_proof(head, token, snapshot)]):
+        raise ValueError("Conflict references or published head do not match.")
+    return snapshot
 
 
 def is_current_comment(body: str) -> bool:

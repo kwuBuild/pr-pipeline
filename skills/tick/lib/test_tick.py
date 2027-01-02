@@ -13557,7 +13557,7 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     side_effect_order: list[str] = []
     tick_log.log.side_effect = lambda **_kwargs: side_effect_order.append("log")
 
-    with mock.patch("tick.pipeline.harvest_review") as harvest_review:
+    with mock.patch("tick._merge_paths", return_value=[]) as merge, mock.patch("tick.pipeline.harvest_review") as harvest_review:
         harvest_review.return_value = {
             "action": "promote",
             "label": "ai:ready-for-human",
@@ -13595,6 +13595,7 @@ def test_harvest_one_reviewer_promotes_and_posts_comment(
     assert call_kwargs["current_head"] == "def456"
     assert call_kwargs["pre_label"] == "ai:implemented"
 
+    merge.assert_called_once_with(str(wt_dir), "abc123", "def456")
     # Comment posted via gh pr comment
     gh_mock.assert_any_call(
         "pr", "comment", "42", "--body-file", mock.ANY,
@@ -14887,7 +14888,7 @@ def test_harvest_one_fixer_verifies_candidate_before_recheck(tmp_path: Path, pub
     ):
         tick._harvest_one_fixer(writer_harvest_decision(work), str(root))
 
-    published_fix.publish.assert_called_once_with("e" * 40)
+    published_fix.publish.assert_called_once_with("e" * 40, mock.ANY)
     published_fix.confirm_pr.assert_called_once_with(12, "e" * 40)
     converge.assert_called_once_with("pr", 12, "ai:revised", tick_log=None, phase="harvest", stage="fix")
     assert len(bodies) == 1 and "`recheck` → `ai:revised`" in bodies[0]
@@ -18657,7 +18658,7 @@ def test_dispatch_one_implementer_creates_isolated_git_worktree(
             return str(repo)
         if "fetch" in args:
             return ""
-        if "rev-parse" in args:
+        if "show-ref" in args:
             return base_sha
         # Forward worktree commands to real git via the pre-mock Popen.
         proc = real_popen(
@@ -18816,7 +18817,9 @@ def test_dispatch_one_fixer_escalates_when_engine_resolve_fails(
     with mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": "sk-test"}, clear=True):
         with mock.patch("tick.WT_ROOT", str(wt_root)):
             with mock.patch("tick.git", side_effect=fixer_git(tmp_path)):
-                with mock.patch("tick.gh_text", return_value="main"):
+                with mock.patch("tick.gh_text", side_effect=["main", "a" * 40, "fix"]), mock.patch(
+                    "tick._merge_pr", return_value=("main", "fix", "a" * 40),
+                ):
                     with mock.patch(
                         "tick.gh_json",
                         side_effect=fixer_gh_json(
@@ -19554,7 +19557,7 @@ def test_run_tick_body_does_not_mutate_a_markerless_issue_with_an_open_pr(
         return {"labels": [{"name": "ai:implementing"}]}
 
     with mock.patch("tick.WT_ROOT", str(wt_root)):
-        with mock.patch("tick.gh") as gh_mock:
+        with mock.patch("tick.gh") as gh_mock, mock.patch("tick.gh_text", return_value=""):
             with mock.patch("tick.gh_json", side_effect=fake_gh_json):
                 with mock.patch("tick.harvest_reviewers", return_value=True):
                     with mock.patch("tick.harvest_implementers", return_value=True):

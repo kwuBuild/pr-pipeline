@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from urllib.parse import quote
 
@@ -44,30 +44,270 @@ def dispatch_path(root: str, marker: dict) -> Path:
     return directory(root) / f"{marker['stage']}-{marker['pr_number']}.json"
 
 
-def matches_fixer_handoff(root: str, number: int, head: str, fix_round: str, review: str) -> bool:
-    """Match the authenticated recheck to the dispatch that survives scratch cleanup."""
+def _conflict_path(root: str, number: int) -> Path:
+    return directory(root) / f"conflict-{number}.json"
+
+
+def _text_key(body: str) -> str:
+    # The controller digests its own text before GitHub can normalize the line endings.
+    return pipeline.review_reports.digest(body.replace("\r\n", "\n").strip())
+
+
+def _request_key(request: dict | None) -> dict | None:
+    """Identify an approved request by its source and exact text, as a receipt does."""
+    if request is None:
+        return None
+    return {"source": pipeline.approved_input_identity(request),
+            "body_sha256": pipeline.review_reports.digest(request["body"])}
+
+
+_MISSING_REVIEW = "The review that accompanied the merge conflict is missing. Run a new review."
+
+
+def _valid_pair(pair: object) -> bool:
+    return (isinstance(pair, list) and len(pair) == 2
+            and all(isinstance(oid, str) and re.fullmatch("[a-f0-9]{40}", oid) for oid in pair))
+
+
+def _conflict_record(root: str, number: int) -> dict | None:
+    missing = object()
+    try:
+        record = read(_conflict_path(root, number), missing=missing)
+    except OSError as exc:
+        raise Refused("Cannot read the merge conflict record. Run a new review.") from exc
+    if record is missing:
+        return None
+    if (not isinstance(record, dict) or set(record) - {"comparison"} != {"review", "request", "notice", "confirmed"}
+            or not isinstance(record["review"], str) or not isinstance(record["notice"], str)
+            or type(record["confirmed"]) is not bool
+            or ("comparison" in record and (record["confirmed"] or not _valid_pair(record["comparison"])))
+            or (record["request"] is not None and (
+                not isinstance(record["request"], dict)
+                or set(record["request"]) != {"source", "body_sha256"}
+                or not all(isinstance(value, str) for value in record["request"].values())))):
+        raise Refused("Invalid merge conflict record. Run a new review.")
+    return record
+
+
+def _selection(review: str, request: dict | None, confirmed: bool) -> dict:
+    return {"review": _text_key(review), "request": _request_key(request), "notice": "", "confirmed": confirmed}
+
+
+def check_selection(root: str, number: int, compare: Callable[[str, str], bool],
+                    *, pair: tuple[str, str] | None = None,
+                    ready: tuple[str, dict | None] | None = None) -> bool:
+    """Start a merge check, or finish one interrupted before its result was saved.
+
+    Record the fetched commits before asking Git. An interrupted write leaves
+    the same two commits to check, even if the target has moved since then.
+    Bind the original selection before checking the live history for losses.
+    """
+    record = _conflict_record(root, number)
+    # A ready PR has no preceding fixer pickup. Save the original selection
+    # and both commits in one write before Git can report a conflict.
+    if ready and pair and record is None:
+        record = _selection(*ready, confirmed=False)
+    if record is None:
+        return compare(*pair) if pair else False
+    if record["confirmed"]:
+        return True
+    path = _conflict_path(root, number)
+    if pair is not None:
+        if "comparison" in record or not _valid_pair(list(pair)):
+            raise Refused("Cannot start a new merge comparison.")
+        record["comparison"] = list(pair)
+        write(path, record)
+    if "comparison" not in record:
+        return False
+    record["confirmed"] = compare(*record["comparison"])
+    del record["comparison"]
+    if ready and not record["confirmed"]:
+        clear_conflict(root, number)
+    else:
+        write(path, record)
+    return record["confirmed"]
+
+
+def record_conflict(root: str, number: int, reviews: Sequence[str], request: dict | None = None,
+                    notices: Sequence[str] = (), *, confirmed: bool) -> None:
+    """Save what a fix must answer before any step can consume or drop it.
+
+    ``reviews`` is the authenticated history, oldest first. It ends with the
+    outstanding review and is the only proof that a later review replaced the
+    saved one. For the same review, a request can join the record, but a saved
+    one cannot disappear or change on its own. ``notices`` are the trusted
+    controller notices posted before ``request``. The one that held this record
+    asks for a decision, so a later approved request is an explicit replacement.
+
+    Until Git confirms a conflict, the record is only the first selection of an
+    ordinary fix, which can still change its inputs. Keep that selection for the
+    merge check to compare. Once ``confirmed``, a lost or changed input refuses.
+    """
+    keys = [_text_key(review) for review in reviews]
+    fresh = _selection(reviews[-1], request, confirmed)
+    record = _conflict_record(root, number)
+    if record and "comparison" in record:
+        raise Refused("Finish the pending merge comparison before replacing the selection.")
+    if record is not None and not _superseded(record["review"], keys):
+        fresh["confirmed"] = confirmed = confirmed or record["confirmed"]
+        lost = ""
+        if record["review"] != fresh["review"]:
+            lost = _MISSING_REVIEW
+        elif record["request"] == fresh["request"]:
+            fresh["notice"] = record["notice"]
+        elif record["request"] is not None and (
+            request is None or record["notice"] not in map(_text_key, notices)
+        ):
+            lost = ("The approved request selected for the merge conflict is missing or changed. "
+                    "Post a fresh approved request after this notice to replace it.")
+        if lost and confirmed:
+            # Git confirmed the conflict even though the selected input is
+            # gone. Keep that selection binding through the refusal and any
+            # later answer to its notice, even if the target then clears.
+            if not record["confirmed"]:
+                write(_conflict_path(root, number), {**record, "confirmed": True})
+            raise Refused(lost)
+        if lost or record == fresh:
+            return
+    write(_conflict_path(root, number), fresh)
+
+
+def record_conflict_notice(root: str, number: int, body: str) -> None:
+    """Name the notice whose answer may replace the saved request."""
+    try:
+        record = _conflict_record(root, number)
+    except Refused:
+        return  # The notice must still be able to report the damaged record.
+    if record is not None:
+        write(_conflict_path(root, number), {**record, "notice": _text_key(body)})
+
+
+def clear_conflict(root: str, number: int) -> None:
+    """A receipt took custody, a new review superseded it, or no work remains."""
+    _conflict_path(root, number).unlink(missing_ok=True)
+
+
+def _superseded(key: object, keys: list[str]) -> bool:
+    """A later review replaces an earlier one that is still in the history."""
+    return key in keys and key != keys[-1]
+
+
+def needs_conflict_history(root: str, number: int) -> bool:
+    """Return whether a clean ready PR still needs its live instructions checked."""
+    try:
+        record = _conflict_record(root, number)
+        if record and (record["confirmed"] or "comparison" in record):
+            return True
+        return _unfinished_conflict(root, number, [])
+    except Refused:
+        # Report damaged evidence only after checking who owns the ready label.
+        return True
+
+
+def owes_conflict_inputs(root: str, number: int, reviews: list[str]) -> bool:
+    """Check whether a clean squash must still answer a confirmed conflict's inputs."""
+    record = _conflict_record(root, number)
+    if record and "comparison" in record:
+        raise Refused("Finish the pending merge comparison before checking the selection.")
+    if record is not None and record["confirmed"]:
+        keys = [_text_key(review) for review in reviews]
+        if record["review"] not in keys:
+            raise Refused(_MISSING_REVIEW)
+        if not _superseded(record["review"], keys):
+            return True
+    return _unfinished_conflict(root, number, reviews)
+
+
+def _unfinished_conflict(root: str, number: int, reviews: list[str]) -> bool:
+    """A later clean squash cannot retire an unfinished conflict dispatch."""
+    path = dispatch_path(root, {"stage": "fix", "pr_number": number})
+    missing = object()
+    try:
+        state = read(path, missing=missing)
+    except OSError as exc:
+        raise Refused("Cannot read the previous fixer handoff.") from exc
+    if state is missing:
+        return False
+    if not isinstance(state, dict):
+        raise Refused("Cannot identify the previous fixer handoff.")
+    if state.get("status") not in ("unstarted", "pending"):
+        return False
+    marker = state.get("dispatch")
+    if not isinstance(marker, dict):
+        raise Refused("Missing previous fixer dispatch.")
+    target, handoff = marker.get("publication"), marker.get("review_handoff")
+    conflict = handoff.get("conflict") if isinstance(handoff, dict) else None
+    if isinstance(conflict, dict) and _superseded(
+        conflict.get("review_sha256"), [pipeline.review_reports.digest(review) for review in reviews],
+    ):
+        return False
+    return conflict is not None or (isinstance(target, dict) and "index" in target)
+
+
+def fixer_handoff(root: str, number: int, head: str, fix_round: str, review: str,
+                  *, retry_review: str = "", retry_approved: dict | None = None,
+                  last_fix: str = "", retry_setup: Callable[[dict], bool] | None = None) -> dict | None:
+    """Return the pinned snapshot only for the authenticated recheck and exact head."""
     path = dispatch_path(root, {"stage": "fix", "pr_number": number})
     try:
         path.lstat()
         state = read(path)
     except FileNotFoundError:
-        return True  # No local controlled dispatch. Keep legacy and manual review behavior.
-    except OSError:
-        return False
+        return None  # No local controlled dispatch. Keep legacy and manual review behavior.
+    except OSError as exc:
+        raise Refused("Cannot read the previous fixer handoff.") from exc
     marker = state.get("dispatch") if isinstance(state, dict) else None
+    # The receipt is also pending after a no-change fix or a lost result.
+    # Require the exact controller question and a newer approved answer.
+    if (retry_review and retry_approved and last_fix and isinstance(marker, dict)
+            and state == _pending_record(marker)
+            and pipeline.valid_marker({**marker, "state": "launching"}, expected_pr=number, expected_stage="fix")
+            and "conflict" in marker["review_handoff"] and marker["head_sha"] == head
+            and pipeline.reviewed_head(retry_review, head, marker["base_ref"], fix_round)
+            and pipeline.review_reports.digest(retry_review) == marker["review_handoff"]["conflict"]["review_sha256"]
+            and pipeline.approved_input_identity(retry_approved) != marker.get("approved_input_sha256")):
+        token = pipeline.review_reports.digest(marker["dispatch_id"])
+        metadata = last_fix.replace("\r\n", "\n").partition("\n\n")[0].splitlines()
+        if (pipeline.fixer_reports.CONFLICT_QUESTION.format(token) in metadata
+                and pipeline.fixer_reports.CONFLICT_MARKER.format(token) in metadata
+                and f"<!-- pr-pipeline:fix-dispatch {token} -->" in metadata
+                and f"<!-- pr-pipeline:fix-review {marker['review_sha256']} -->" in metadata):
+            return None
+    # Dispatch can also retry a proven launch failure without a new answer.
+    if retry_review and isinstance(marker, dict) and state.get("status") == "unstarted":
+        digest = pipeline.review_reports.digest
+        selected = retry_approved["body"] if retry_approved else retry_review
+        source = pipeline.approved_input_identity(retry_approved) if retry_approved else None
+        if (state == _unstarted_record(marker, retry_review)
+                and "publication" in marker
+                and pipeline.valid_marker({**marker, "state": "launching"}, expected_pr=number, expected_stage="fix")
+                and marker["head_sha"] == head
+                and pipeline.reviewed_head(retry_review, head, marker["base_ref"], fix_round)):
+            previous = marker.get("approved_input_sha256")
+            if marker["review_sha256"] == digest(selected) and previous == source:
+                return None
+            # A different approved source starts a new dispatch only after
+            # the controller's setup notice for this exact failed launch.
+            conflict = marker["review_handoff"].get("conflict")
+            if (source and source != previous and conflict and retry_setup
+                    and conflict["review_sha256"] == digest(retry_review) and retry_setup(marker)):
+                return None
+        raise Refused("Unstarted fixer inputs differ from the current review.")
     if (not isinstance(marker, dict) or marker.get("stage") != "fix"
             or marker.get("pr_number") != number or not review
-            or marker.get("review_sha256") != pipeline.review_reports.digest(review)):
-        return False
-    dispatch_id = marker.get("dispatch_id")
-    if not isinstance(dispatch_id, str) or not dispatch_id:
-        return False
-    token = pipeline.review_reports.digest(dispatch_id)
-    if state.get("status") == "published":
-        return head == state.get("candidate") and fix_round == f"changed:{token}"
+            or marker.get("review_sha256") != pipeline.review_reports.digest(review)
+            or not pipeline.review_reports.valid_handoff(marker.get("review_handoff"))
+            or marker["review_handoff"]["comment_sha256"] != marker["review_sha256"]
+            or not isinstance(marker.get("dispatch_id"), str) or not marker["dispatch_id"]):
+        raise Refused("Missing or inconsistent prior fixer evidence.")
+    token = pipeline.review_reports.digest(marker["dispatch_id"])
     # A no-change fix leaves the original head and the pending receipt intact.
-    return (state.get("status") == "pending" and state.get("candidate") == ""
-            and head == marker.get("head_sha") and fix_round == token)
+    if ((state.get("status") == "published" and head == state.get("candidate")
+         and fix_round == f"changed:{token}")
+            or (state.get("status") == "pending" and state.get("candidate") == ""
+                and head == marker.get("head_sha") and fix_round == token)):
+        return marker["review_handoff"]
+    raise Refused("Prior fixer report does not match the current head and round.")
 
 
 def owner_path(root: str, number: int) -> Path:
@@ -128,11 +368,27 @@ def matches_issue_check(root: str, marker: dict) -> bool:
     return canonical(read(dispatch_path(root, marker))) == canonical(_issue_check_record(marker))
 
 
+def _pending_record(marker: dict) -> dict:
+    return {"dispatch": binding(marker), "status": "pending", "candidate": ""}
+
+
 def pin(root: str, marker: dict) -> None:
     """Store the immutable launch contract outside the writer worktree."""
-    write(dispatch_path(root, marker), {
-        "dispatch": binding(marker), "status": "pending", "candidate": "",
-    })
+    write(dispatch_path(root, marker), _pending_record(marker))
+
+
+def _unstarted_record(marker: dict, review: str) -> dict:
+    return {"dispatch": binding(marker), "status": "unstarted", "candidate": "",
+            "pipeline_review_sha256": pipeline.review_reports.digest(review)}
+
+
+def record_unstarted_fixer(root: str, marker: dict, review: str) -> None:
+    """The launcher knows no child started. Never downgrade a different receipt."""
+    path = dispatch_path(root, marker)
+    canonical = pipeline.review_reports.canonical
+    if canonical(read(path)) != canonical(_pending_record(marker)):
+        raise Refused("Cannot confirm the unstarted fixer dispatch.")
+    write(path, _unstarted_record(marker, review))
 
 
 def fixer_authority_digest(root: str, marker: dict, head: str) -> str:
@@ -160,6 +416,10 @@ class CandidateMismatch(Refused):
 
 class Held(Refused):
     """A human hold or another workflow stage takes precedence over harvest."""
+
+
+class InputsUnavailable(Held):
+    """GitHub cannot confirm the inputs of a conflict fix. Retain the work for retry."""
 
 
 class ConfirmationBlocked(Refused):
@@ -402,12 +662,19 @@ class Publisher:
         if (not subject.strip() or "\n" in subject or not what.startswith("What:\n")
                 or not what[6:].strip() or not why.strip()):
             raise Refused("A complete subject and nonempty What: and Why: sections are required.")
+        if "index" in self.marker["publication"]:
+            if self.git("-C", self.work, "ls-files", "--unmerged"):
+                raise Refused("The fixer left unmerged entries in the index.")
+            try:
+                self.git("-C", self.work, "diff", "--check", self.base, candidate, "--")
+            except subprocess.CalledProcessError:
+                raise Refused("Check the resolution for leftover conflict markers or whitespace errors.") from None
         tree = self.git("-C", self.work, "write-tree")
         if (not headers.startswith("tree " + tree + "\n")
                 or tree == self.git("rev-parse", self.base + "^{tree}")
                 or self.git("-C", self.work, "diff", "--name-only", "HEAD", "--")):
             raise Refused("Local tree is dirty or empty. Verify the complete PR diff.")
-        if not self.create and tree == self.marker["publication"]["tree"]:
+        if not self.create and tree == self.marker["publication"].get("tree"):
             # A new parent or timestamp alone does not address a finding.
             original = self.git("--no-replace-objects", "cat-file", "commit", self.original)
             if message.split() == original.partition("\n\n")[2].split():
@@ -415,14 +682,14 @@ class Publisher:
 
     def unchanged(self) -> None:
         """A no-change run must leave the pre-staged PR exactly as supplied."""
-        if (self.state["status"] != "pending"
+        if ("index" in self.marker["publication"] or self.state["status"] != "pending"
                 or self.git("-C", self.work, "rev-parse", "HEAD") != self.base
                 or self.git("-C", self.work, "write-tree") != self.marker["publication"]["tree"]
                 or self.git("-C", self.work, "diff", "--name-only", "--")):
             raise Refused("No-change run modified the staged PR or created a commit.")
         self.check_pr(self.number, self.original)
 
-    def publish(self, candidate: str) -> None:
+    def publish(self, candidate: str, confirm_inputs: Callable[[], None] = lambda: None) -> None:
         self._candidate(candidate)
         status = self.state["status"]
         if status != "pending" and self.state["candidate"] != candidate:
@@ -446,6 +713,9 @@ class Publisher:
         # The verified parent is the base fetched at dispatch. The lease
         # protects the destination branch even if the base advances.
         self._policy()
+        # Last read before the first push. A refusal here leaves a pending
+        # receipt, which still rules out a rewrite.
+        confirm_inputs()
         if status == "pending":
             self._checkpoint("prepared", candidate)
         # Never derive the expected SHA from tracking refs or a retry's read.

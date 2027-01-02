@@ -625,7 +625,12 @@ def published_fix(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     publisher.state = {"status": "pending", "candidate": ""}
     publisher.check_fixer_terminal.return_value = {"ai:fixing"}
     publisher.published.side_effect = lambda head: publisher.state["candidate"] == head
-    publisher.publish.side_effect = lambda head: publisher.state.update(status="published", candidate=head)
+
+    def publish(head, confirm_inputs):
+        confirm_inputs()
+        publisher.state.update(status="published", candidate=head)
+
+    publisher.publish.side_effect = publish
     monkeypatch.setattr("tick.writer_publication", lambda *args: publisher)
     return publisher
 
@@ -816,8 +821,9 @@ def allow_escalation_comment(
 
 @pytest.fixture
 def managed_fixer_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Synthetic launch tests have no remote. CLI and real-target tests verify ownership."""
+    """Synthetic launches have neither a remote nor Git objects to compare."""
     monkeypatch.setattr("tick._check_fixer_target", lambda *args: None)
+    monkeypatch.setattr("tick._check_selection", lambda *args: False)
 
 
 def seed_managed_pr(root: Path, repo: str, number: int, head: str) -> None:
